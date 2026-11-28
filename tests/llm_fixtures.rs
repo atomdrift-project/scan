@@ -13,7 +13,7 @@
 //! runs under `make test`; `make test-llm` runs it. It needs the network,
 //! installed rules and models, and `~/.tok/llm`, and skips (and says so) when
 //! the token file is absent. The endpoint defaults to
-//! `https://llm.isotope13.ai/v1`; `SCAN_LLM` overrides it, as it does for scan.
+//! `local` (`http://localhost:8000/v1`); `SCAN_LLM` overrides it, as it does for scan.
 //! `SCAN_LLM_FIXTURES_DIR` grades another directory laid out the same way (a
 //! `MANIFEST.tsv` beside xz-compressed samples) — a held-out set, or goldens
 //! built from a larger corpus — and `SCAN_LLM_SYSTEM_PROMPT_FILE` swaps in a
@@ -34,7 +34,7 @@ use std::sync::Mutex;
 
 use clap::Parser as _;
 
-const DEFAULT_ENDPOINT: &str = "https://llm.isotope13.ai/v1";
+const DEFAULT_ENDPOINT: &str = "local";
 /// Grades asked per sample at most; two agreeing grades settle it early.
 const MAX_VOTES: usize = 3;
 /// Samples rendered and graded at once.

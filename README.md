@@ -142,7 +142,7 @@ No model is hardcoded: unless you pass `--llm-model`, atomscan asks the endpoint
 
 If the endpoint requires a bearer token, put it in `~/.tok/llm` (mode 0600) and atomscan sends it automatically; `SCAN_LLM_KEY` overrides that file.
 
-`--llm` also takes a comma-separated failover chain, tried in order — `--llm 'https://llm.isotope13.ai/v1,openrouter'` grades on your own endpoint and reaches for the billed one only when it cannot answer.
+`--llm` also takes a comma-separated failover chain, tried in order — `--llm 'https://llm.example/v1,openrouter'` grades on your own endpoint and reaches for the billed one only when it cannot answer.
 
 ```bash
 atomscan --llm ./project

@@ -655,12 +655,12 @@ fn llm_failover_chain_resolves_each_endpoint_separately() -> Result<()> {
     std::fs::write(tok.join("llm"), "sk-vllm\n")?;
     std::fs::write(tok.join("openrouter"), "sk-openrouter\n")?;
     let env = llm_env(Some(dir.path()));
-    // The shape we deploy by default. Both models pinned so the test
+    // A self-hosted endpoint in front of OpenRouter. Both models pinned so the test
     // resolves without touching the network.
     let cli = Cli::try_parse_from(with_default_subcommand([
         "atomscan",
         "--llm",
-        "https://llm.isotope13.ai/v1,openrouter",
+        "https://llm.example/v1,openrouter",
         "--llm-model",
         "Qwen/Qwen3.8-27B,qwen/qwen3.8-27b",
         "/tmp/a",
@@ -669,7 +669,7 @@ fn llm_failover_chain_resolves_each_endpoint_separately() -> Result<()> {
         .global
         .interpret_config_with(&env)?
         .context("chain should resolve")?;
-    assert_eq!(cfg.base_url, "https://llm.isotope13.ai/v1");
+    assert_eq!(cfg.base_url, "https://llm.example/v1");
     assert_eq!(cfg.model, "Qwen/Qwen3.8-27B");
     // Each endpoint takes its own token file: the vLLM key must not be
     // sent to OpenRouter, nor the reverse.
@@ -700,7 +700,7 @@ fn an_unusable_fallback_is_dropped_but_the_primary_stands() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand([
         "atomscan",
         "--llm",
-        "https://llm.isotope13.ai/v1,openrouter",
+        "https://llm.example/v1,openrouter",
         "--llm-model",
         "Qwen/Qwen3.8-27B",
         "/tmp/a",
@@ -709,7 +709,7 @@ fn an_unusable_fallback_is_dropped_but_the_primary_stands() -> Result<()> {
         .global
         .interpret_config_with(&env)?
         .context("primary should stand")?;
-    assert_eq!(cfg.base_url, "https://llm.isotope13.ai/v1");
+    assert_eq!(cfg.base_url, "https://llm.example/v1");
     assert!(
         cfg.fallbacks.is_empty(),
         "an OpenRouter slot with no key must not be kept: {:?}",

@@ -48,7 +48,7 @@ def main():
     ap.add_argument("--out", required=True, help="directory for renders and results")
     ap.add_argument("--traits", help="CLEAVE_TRAITS_DIR for every render (pin a frozen copy)")
     ap.add_argument("--exe", default=str(SCAN / "target/release/atomscan"))
-    ap.add_argument("--endpoint", default=os.environ.get("SCAN_LLM", "https://llm.isotope13.ai/v1"))
+    ap.add_argument("--endpoint", default=os.environ.get("SCAN_LLM", "http://localhost:8000/v1"))
     ap.add_argument("--model", default="Qwen/Qwen3.8-27B")
     ap.add_argument("-n", type=int, default=4, help="grades per sample per arm")
     ap.add_argument("--workers", type=int, default=8)

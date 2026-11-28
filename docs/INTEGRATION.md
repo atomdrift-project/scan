@@ -161,7 +161,7 @@ Comma-separate `--llm` to name a chain, tried in order. For example, the
 Atomdrift Uplink hosted endpoint with OpenRouter behind it:
 
 ```bash
-atomscan --llm 'https://llm.isotope13.ai/v1,openrouter' ./project
+atomscan --llm 'https://llm.example/v1,openrouter' ./project
 ```
 
 The first endpoint that answers wins, so an outage on the first costs a retry
