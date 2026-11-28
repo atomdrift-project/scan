@@ -1,5 +1,5 @@
 //! The hopper wire: the credential, the HTTP client, and the addresses
-//! `--hopper` names. Retries follow `crate::retry`, as every call out does.
+//! `--hopper` and `--hopper-replica` name. Retries follow `crate::retry`, as every call out does.
 //!
 //! Hopper holds the corpus: every result this process files, and every verdict
 //! it may reuse instead of analyzing again. [`crate::upload`] files results,
@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -70,13 +70,12 @@ pub fn http() -> Option<&'static reqwest::blocking::Client> {
     .as_ref()
 }
 
-/// Split `--hopper` into the endpoints to try, in preference order.
+/// Split an address list into its addresses, in preference order.
 ///
-/// One address is the ordinary case. Several, comma-separated, name the same
-/// hopper reached more than one way: put the replica first and the primary
-/// behind it, and a replica outage costs a lookup a retry rather than an
-/// answer. Only reads walk this list; writes go to one primary address, chosen
-/// once at startup ([`worker_endpoint`]).
+/// A list names one hopper reached more than one way, a LAN address ahead of
+/// a public one; [`primary`] and [`replica`] each take the first that answers.
+/// The primary and its replicas are separate lists (`--hopper` and
+/// `--hopper-replica`), so no address's role is inferred from where it sits.
 #[must_use]
 pub fn endpoints(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -118,54 +117,62 @@ pub fn warn_if_cleartext(raw: &str) {
     }
 }
 
-/// The one address writes go to: the first `--hopper` address that says it is
-/// the primary.
+/// The primary address: the first in `raw` that says it is the primary.
 ///
-/// Queue polls, results, renewals and uploads all land here. A replica serves
-/// reads; a write sent to it either costs an extra hop through its relay or,
-/// without one, is refused outright, and it refuses the work queue even with a
-/// relay. So writes skip every replica in the list.
-///
-/// The list may name the primary more than one way, a LAN address ahead of a
-/// public one, and writes then take the first that answers. That is decided
-/// once, at the first call for this list: each address is asked
-/// `GET /_/replica` in turn, so one that cannot be reached costs a single
-/// `ROLE_PROBE_TIMEOUT` at startup rather than a timeout on every write. The
-/// choice holds until the process restarts. When no address answers as the
-/// primary (hopper is down or still starting), writes go to the last address,
-/// the primary by the ordering [`endpoints`] asks for.
+/// Every write goes here, and every read first. Decided once per list, at the
+/// first call: each address is asked `GET /_/replica` in turn, so one that
+/// cannot be reached costs a single `ROLE_PROBE_TIMEOUT` at startup rather
+/// than a timeout on every call, and the choice holds until the process
+/// restarts. An address that says it is a replica is misconfigured: logged,
+/// and skipped. When no address answers (hopper is down or still starting),
+/// the last is used, so list the most widely reachable address last.
 ///
 /// A single address is used as given, without asking. Returns `None` for an
-/// empty or blank `--hopper`, which is how the deploy says "do not file results
-/// anywhere".
+/// empty or blank list, which is how a deploy says "no hopper".
 #[must_use]
-pub fn worker_endpoint(raw: &str) -> Option<String> {
-    let mut endpoints = endpoints(raw);
-    if endpoints.len() <= 1 {
-        return endpoints.pop();
+pub fn primary(raw: &str) -> Option<String> {
+    chosen(raw, &Role::Primary)
+}
+
+/// The replica reads fall back to when the primary does not answer: the first
+/// in `raw` that says it is a replica, chosen as [`primary`] is.
+#[must_use]
+pub fn replica(raw: &str) -> Option<String> {
+    chosen(raw, &Role::Replica)
+}
+
+/// The address of role `want` chosen from `raw`, asking once per list.
+fn chosen(raw: &str, want: &Role) -> Option<String> {
+    type Choices = BTreeMap<(&'static str, String), Arc<OnceLock<String>>>;
+    static CHOSEN: Mutex<Choices> = Mutex::new(BTreeMap::new());
+    let endpoints = endpoints(raw);
+    match endpoints.as_slice() {
+        [] => return None,
+        [only] => return Some(only.clone()),
+        _ => {}
     }
-    static CHOSEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-    // Held across the probe so concurrent first callers ask once, not each.
-    let mut chosen = CHOSEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(primary) = chosen.get(raw) {
-        return Some(primary.clone());
-    }
-    // On a thread of its own: the blocking client panics when it is built or
-    // used on an async runtime's thread, and a caller may be on one.
-    let primary = std::thread::scope(|s| s.spawn(|| choose_primary(&endpoints, probe_role)).join())
-        .ok()
-        .or_else(|| endpoints.last().cloned())?;
-    chosen.insert(raw.to_owned(), primary.clone());
-    drop(chosen);
-    Some(primary)
+    // One cell per list and role: concurrent first callers of one list ask
+    // once, while the primary and replica lists are asked in parallel.
+    let cell = Arc::clone(
+        CHOSEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((want.name(), raw.to_owned()))
+            .or_default(),
+    );
+    let pick = cell.get_or_init(|| {
+        // On a thread of its own: the blocking client panics when it is built
+        // or used on an async runtime's thread, and a caller may be on one.
+        std::thread::scope(|s| s.spawn(|| choose(&endpoints, want, probe_role)).join())
+            .unwrap_or_else(|_| endpoints.last().cloned().unwrap_or_default())
+    });
+    Some(pick.clone())
 }
 
 /// How long the startup check may spend asking one address what it is.
 const ROLE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What one `--hopper` address said it is.
+/// What one hopper address said it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
     Primary,
@@ -174,26 +181,38 @@ enum Role {
     Unknown(String),
 }
 
-/// The first of `endpoints` that `role` calls the primary, else the last.
-fn choose_primary(endpoints: &[String], role: impl Fn(&str) -> Role) -> String {
+impl Role {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Replica => "replica",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// The first of `endpoints` that `role` says is `want`, else the last.
+fn choose(endpoints: &[String], want: &Role, role: impl Fn(&str) -> Role) -> String {
+    let listed = want.name();
     for endpoint in endpoints {
         match role(endpoint) {
-            Role::Primary => {
-                tracing::info!(hopper = %endpoint, "hopper writes go to this address");
+            Role::Unknown(reason) => {
+                tracing::warn!(hopper = %endpoint, listed, reason = %reason, "hopper address did not answer; skipped");
+            }
+            said if said == *want => {
+                tracing::info!(hopper = %endpoint, role = listed, "hopper address chosen");
                 return endpoint.clone();
             }
-            Role::Replica => {
-                tracing::info!(hopper = %endpoint, "hopper address is a replica; writes skip it");
-            }
-            Role::Unknown(reason) => {
-                tracing::warn!(hopper = %endpoint, reason = %reason, "hopper address did not say it is the primary; writes skip it");
+            said => {
+                tracing::error!(hopper = %endpoint, listed, says = said.name(), "hopper address is listed under the wrong role; skipped");
             }
         }
     }
     let fallback = endpoints.last().cloned().unwrap_or_default();
     tracing::warn!(
         hopper = %fallback,
-        "no hopper address answered as the primary; writes go to the last address until restart",
+        role = listed,
+        "no hopper address answered; using the last until restart",
     );
     fallback
 }
@@ -304,15 +323,18 @@ pub fn is_permanent(status: StatusCode) -> bool {
     status.is_client_error() && !crate::retry::is_transient(status)
 }
 
-/// How long a hopper lookup with a safe fallback retries one address before
-/// moving to the next: long enough to ride out a restart or a shed, short
-/// enough that an outage costs seconds, not minutes, on the path waiting on it.
+/// How long a hopper lookup with a safe fallback retries before giving up:
+/// long enough to ride out a restart or a shed, short enough that an outage
+/// costs seconds, not minutes, on the path waiting on it.
 pub(crate) const LOOKUP_RETRY_BUDGET: Duration = Duration::from_secs(15);
 
-/// The sha256 of the content hopper holds under `purl`, asking each address
-/// in turn and retrying transient failures within `LOOKUP_RETRY_BUDGET`;
-/// `None` on any failure or absence, so a caller posts nothing rather than
-/// guess. A pending record (bytes held, never analyzed) counts as absence.
+/// The sha256 of the content hopper holds under `purl`, asked of the primary
+/// and retrying transient failures within `LOOKUP_RETRY_BUDGET`; `None` on any
+/// failure or absence, so a caller posts nothing rather than guess. A pending
+/// record (bytes held, never analyzed) counts as absence.
+///
+/// Never a replica: the answer names the row a result is filed under, and a
+/// lagging replica would name a stale one.
 #[must_use]
 pub(crate) fn sha_for_purl(hopper_url: &str, purl: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
@@ -323,30 +345,28 @@ pub(crate) fn sha_for_purl(hopper_url: &str, purl: &str) -> Option<String> {
         state: Option<State>,
     }
     let client = http()?;
+    let base = primary(hopper_url)?;
     let _span = tracing::info_span!("purl_lookup", purl).entered();
-    for base in endpoints(hopper_url) {
-        let url = format!("{base}/v1/lookup");
-        let lookup = crate::retry::send("hopper purl lookup", LOOKUP_RETRY_BUDGET, |_| {
-            bearer(client.get(&url).query(&[("purl", purl)]), token())
-        });
-        match lookup {
-            Ok(resp) if resp.status().is_success() => {
-                return resp
-                    .json::<LookupResponse>()
-                    .map_err(|e| tracing::warn!(endpoint = %base, error = %error_chain(&e), "hopper: purl lookup answer unreadable"))
-                    .ok()
-                    .filter(|r| r.state != Some(State::Pending))
-                    .and_then(|r| r.sha256);
-            }
-            Ok(resp) => {
-                tracing::warn!(endpoint = %base, status = %resp.status(), "hopper: purl lookup non-success");
-            }
-            Err(e) => {
-                tracing::warn!(endpoint = %base, error = %error_chain(&e), "hopper: purl lookup failed");
-            }
+    let url = format!("{base}/v1/lookup");
+    let lookup = crate::retry::send("hopper purl lookup", LOOKUP_RETRY_BUDGET, |_| {
+        bearer(client.get(&url).query(&[("purl", purl)]), token())
+    });
+    match lookup {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<LookupResponse>()
+            .map_err(|e| tracing::warn!(endpoint = %base, error = %error_chain(&e), "hopper: purl lookup answer unreadable"))
+            .ok()
+            .filter(|r| r.state != Some(State::Pending))
+            .and_then(|r| r.sha256),
+        Ok(resp) => {
+            tracing::warn!(endpoint = %base, status = %resp.status(), "hopper: purl lookup non-success");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(endpoint = %base, error = %error_chain(&e), "hopper: purl lookup failed");
+            None
         }
     }
-    None
 }
 
 /// One artifact as `/v1/lookup` reports it: hopper's corpus, and Uplink's
@@ -459,33 +479,27 @@ mod tests {
 
     use super::*;
 
-    /// `--hopper` may name the same corpus more than once: the replica first,
-    /// the primary behind it. Reads walk the list in order.
+    /// A list names one hopper several ways, in preference order.
     #[test]
     fn hopper_endpoints_are_a_preference_order() {
-        assert_eq!(endpoints("https://ro/"), vec!["https://ro"]);
+        assert_eq!(endpoints("https://rw/"), vec!["https://rw"]);
         assert_eq!(
-            endpoints(" https://ro/ , http://rw:8081/ "),
-            vec!["https://ro", "http://rw:8081"],
+            endpoints(" http://lan:8081/ , https://rw/ "),
+            vec!["http://lan:8081", "https://rw"],
         );
         assert!(endpoints("").is_empty());
         assert!(endpoints(" , , ").is_empty());
     }
 
-    /// Queue polling is the exception: hopper refuses `/v1/work/next` on a replica
-    /// with a 403 whether or not its relay is on, so a worker takes one primary
-    /// address and nothing else. Handing it the raw string would put the commas
-    /// inside a hostname and fail every poll with `invalid dns name`.
+    /// One address is used as given, without asking; handing a caller the raw
+    /// list would put the commas inside a hostname. An empty list is a valid
+    /// deploy that names no hopper, not an address.
     #[test]
-    fn a_worker_polls_one_address() {
-        // The ordinary single-address case is used as given, without asking.
-        assert_eq!(
-            worker_endpoint("https://rw/").as_deref(),
-            Some("https://rw")
-        );
-        // Nowhere to file results is a valid deploy, not an address.
-        assert_eq!(worker_endpoint(""), None);
-        assert_eq!(worker_endpoint(" , , "), None);
+    fn a_list_resolves_to_one_address() {
+        assert_eq!(primary("https://rw/").as_deref(), Some("https://rw"));
+        assert_eq!(replica("https://ro/").as_deref(), Some("https://ro"));
+        assert_eq!(primary(""), None);
+        assert_eq!(replica(" , , "), None);
     }
 
     fn roles<'a>(table: &'a [(&'a str, Role)]) -> impl Fn(&str) -> Role + 'a {
@@ -499,46 +513,83 @@ mod tests {
         }
     }
 
-    fn list(raw: &str) -> Vec<String> {
-        endpoints(raw)
-    }
-
-    /// Public replica first, then the primary on the LAN, then the same
-    /// primary through the public tunnel: writes take the LAN.
+    /// The LAN address answers: it is chosen, and the public one never asked.
     #[test]
-    fn writes_take_the_first_address_that_is_the_primary() {
+    fn the_first_address_that_answers_in_its_role_is_chosen() {
         let table = [
-            ("https://ro", Role::Replica),
             ("http://lan", Role::Primary),
             ("https://rw", Role::Primary),
+            ("http://lan-ro", Role::Replica),
+            ("https://ro", Role::Replica),
         ];
         assert_eq!(
-            choose_primary(&list("https://ro,http://lan,https://rw"), roles(&table)),
+            choose(
+                &endpoints("http://lan,https://rw"),
+                &Role::Primary,
+                roles(&table)
+            ),
             "http://lan",
+        );
+        assert_eq!(
+            choose(
+                &endpoints("http://lan-ro,https://ro"),
+                &Role::Replica,
+                roles(&table)
+            ),
+            "http://lan-ro",
         );
     }
 
-    /// The LAN path is down at startup: writes take the public address.
+    /// Off the LAN, the LAN address does not answer: the public one is chosen.
     #[test]
-    fn an_unreachable_primary_address_falls_through_to_the_next() {
+    fn an_unreachable_address_falls_through_to_the_next() {
         let table = [
-            ("https://ro", Role::Replica),
             ("http://lan", Role::Unknown("connection refused".into())),
             ("https://rw", Role::Primary),
         ];
         assert_eq!(
-            choose_primary(&list("https://ro,http://lan,https://rw"), roles(&table)),
+            choose(
+                &endpoints("http://lan,https://rw"),
+                &Role::Primary,
+                roles(&table)
+            ),
             "https://rw",
         );
     }
 
-    /// Hopper down or starting: nothing answers, and writes go to the last
-    /// address, as they did before the check.
+    /// An address listed under the wrong role is skipped, never used for it:
+    /// a replica refuses writes, and a primary is not a fallback for itself.
     #[test]
-    fn with_no_answer_writes_go_to_the_last_address() {
-        let table = [("https://ro", Role::Replica)];
+    fn an_address_in_the_wrong_list_is_skipped() {
+        let table = [("https://ro", Role::Replica), ("https://rw", Role::Primary)];
         assert_eq!(
-            choose_primary(&list("https://ro,http://lan,https://rw"), roles(&table)),
+            choose(
+                &endpoints("https://ro,https://rw"),
+                &Role::Primary,
+                roles(&table)
+            ),
+            "https://rw",
+        );
+        assert_eq!(
+            choose(
+                &endpoints("https://rw,https://ro"),
+                &Role::Replica,
+                roles(&table)
+            ),
+            "https://ro",
+        );
+    }
+
+    /// Hopper down or starting: nothing answers, and the last address, the
+    /// most widely reachable, is used.
+    #[test]
+    fn with_no_answer_the_last_address_is_used() {
+        assert_eq!(
+            choose(
+                &endpoints("http://lan,https://rw"),
+                &Role::Primary,
+                roles(&[])
+            ),
             "https://rw",
         );
     }
@@ -566,10 +617,10 @@ mod tests {
         (base, asked)
     }
 
-    /// End to end over HTTP: the replica and an unreachable address are
-    /// skipped, the primary is chosen, and a second call asks nobody.
+    /// End to end over HTTP: an unreachable address and a misplaced replica are
+    /// skipped, each role is chosen, and a second call asks nobody.
     #[test]
-    fn the_primary_is_found_once_per_process() {
+    fn each_role_is_found_once_per_process() {
         let (replica, replica_asked) = answer_role(r#"{"replica":true,"lag_seconds":0}"#);
         let (primary, primary_asked) = answer_role(r#"{"replica":false,"lag_seconds":null}"#);
         // Bound then dropped: nothing listens there, so the probe is refused.
@@ -577,10 +628,12 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             format!("http://{}", listener.local_addr().expect("address"))
         };
-        let raw = format!("{replica},{dead},{primary}");
-        assert_eq!(worker_endpoint(&raw), Some(primary.clone()));
-        assert_eq!(worker_endpoint(&raw), Some(primary));
-        assert_eq!(replica_asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let raw = format!("{dead},{replica},{primary}");
+        assert_eq!(super::primary(&raw), Some(primary.clone()));
+        assert_eq!(super::primary(&raw), Some(primary.clone()));
+        assert_eq!(super::replica(&raw), Some(replica.clone()));
+        assert_eq!(super::replica(&raw), Some(replica));
+        assert_eq!(replica_asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(primary_asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

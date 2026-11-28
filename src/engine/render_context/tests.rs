@@ -841,7 +841,11 @@ fn interpret_context_puts_provenance_before_each_packages_traits() {
 
 #[test]
 fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
-    let (report, edges, deps, registries) = provenance_fixture();
+    let (report, edges, deps, mut registries) = provenance_fixture();
+    let record = &mut registries[0].provenance.record;
+    record.age_days = Some(3);
+    record.downloads_recent = Some(12_345);
+    record.has_install_script = Some(true);
     let fetched = Fetched {
         edges: &edges,
         deps: &deps,
@@ -854,24 +858,32 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
     )
     .expect("hostile dependency is shown");
     let terminal = crate::output::strip_ansi(&terminal);
-    let provenance = terminal.find("dependency from this file").unwrap();
-    let finding = terminal.find("dependency package finding").unwrap();
-    assert!(provenance < finding);
+    // One heading, one line per dependency, then the rows that explain it:
+    // provenance first, findings after.
     assert!(
-        terminal
-            .contains("\n   └─ dependency from this file · HOSTILE 97%\n      🔗  pkg:test/dep@1")
+        terminal.starts_with("\n Dependencies\n \u{2514}\u{2500} HOSTILE "),
+        "{terminal}"
     );
-    assert!(terminal.contains("\n      ●●● dependency package finding"));
-    assert!(!terminal.contains("\n\n    ●●●"));
+    let header = terminal.lines().nth(2).unwrap();
+    assert!(header.ends_with("pkg:test/dep@1"), "{header}");
+    let origin = terminal
+        .find("\n    \u{00b7}   served from https://example.test/dep.tgz\n")
+        .unwrap_or_else(|| panic!("an unrecognized download host is named: {terminal}"));
+    let registry = terminal
+        .find("\n    \u{00b7}   3d old \u{00b7} 12,345 downloads \u{00b7} install script\n")
+        .unwrap_or_else(|| panic!("registry standing and signals share one row: {terminal}"));
+    let finding = terminal
+        .find("\n    \u{25cf}\u{25cf}\u{25cf} dependency package finding")
+        .unwrap_or_else(|| panic!("finding row: {terminal}"));
+    assert!(origin < registry && registry < finding, "{terminal}");
     assert_eq!(terminal.matches("pkg:test/dep@1").count(), 1);
-    assert!(
-        terminal.contains(&"d".repeat(64)),
-        "hash must stay complete"
-    );
-    assert!(!terminal.contains("📄"));
-    assert!(!terminal.contains("transfer"));
-    assert!(!terminal.contains("cache:"));
-    assert!(terminal.contains("metadata  https://registry.example/dep"));
+    // The bytes' hash, the registry's URLs, and the transfer stay in the JSON;
+    // so does the registry sidecar's notable whole-file fact.
+    assert!(!terminal.contains(&"d".repeat(64)), "{terminal}");
+    assert!(!terminal.contains("registry.example"), "{terminal}");
+    assert!(!terminal.contains("new package"), "{terminal}");
+    assert!(!terminal.contains("cache"), "{terminal}");
+    assert!(!terminal.lines().any(|l| l.ends_with(' ')), "{terminal:?}");
 
     // A single suspicious finding is visible even when the model grades
     // the dependency benign; notable-only packages remain omitted.

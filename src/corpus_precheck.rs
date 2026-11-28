@@ -323,14 +323,11 @@ pub fn local_traits() -> Option<&'static str> {
 }
 
 impl Precheck {
-    /// A precheck against the first hopper `hopper_base_url` names, or `None`
-    /// when it names none.
+    /// A precheck against the primary `hopper_base_url` names, or `None` when
+    /// it names none. Not a replica: a lagging one would report a fresh
+    /// verdict absent and cost an analysis the precheck exists to save.
     fn new(hopper_base_url: &str, max_age: Duration) -> Option<Self> {
-        // `--hopper` may be a comma list, replica first: lookups belong on the
-        // first entry, which is where a cheap read should land.
-        let base = crate::hopper::endpoints(hopper_base_url)
-            .into_iter()
-            .next()?;
+        let base = crate::hopper::primary(hopper_base_url)?;
         Some(Self {
             lookup_url: format!("{base}/v1/lookup"),
             max_age,

@@ -596,19 +596,17 @@ struct ServeArgs {
     #[arg(long, value_name = "PATH")]
     token_file: Option<PathBuf>,
 
-    /// The hopper this server reads from and files to.
+    /// The primary hopper this server reads from and files to.
     ///
     /// Every analyzed result (parent and members) is renewed by POSTing to
     /// `<URL>/v1/work/result` as analyses complete, and a lookup this server's
     /// own index cannot answer is deferred to the same place.
     ///
-    /// Several addresses may be given, comma-separated, in preference order:
-    /// put a read replica first and the primary behind it. Reads try them in
-    /// that order. Writes go to the first address that says it is the
-    /// primary, asked once at startup, so the primary may be listed twice, a
-    /// LAN address ahead of a public one.
+    /// Several addresses for the primary may be given, comma-separated, in
+    /// preference order: the first that answers as the primary at startup is
+    /// used. List the most widely reachable last.
     ///
-    /// `--hopper https://hopper-replica.example.com,http://hopper.lan:8081,https://hopper.example.com`
+    /// `--hopper http://hopper.lan:8081,https://hopper.example.com`
     ///
     /// Upload failures are reported as errors, but never make the scan
     /// fatal. Also settable via the `SCAN_HOPPER` env var. Authenticates
@@ -621,6 +619,14 @@ struct ServeArgs {
         env = scan::env::SCAN_HOPPER.name
     )]
     hopper: Option<String>,
+
+    /// Hopper replicas lookups fall back to when the primary does not answer.
+    ///
+    /// Comma-separated, in preference order, like `--hopper`; the first that
+    /// answers as a replica at startup is used. Never asked first: a replica
+    /// lags, and its "not found" may be a verdict the primary already holds.
+    #[arg(long, value_name = "URL", env = scan::env::SCAN_HOPPER_REPLICA.name)]
+    hopper_replica: Option<String>,
 
     /// Per-request analysis timeout in seconds; 0 disables. Raise when
     /// `--follow` is on and dependency analysis can exceed the default.
@@ -1120,6 +1126,7 @@ fn serve(
         allow_cidr: args.allow_cidr,
         token_file: args.token_file,
         hopper,
+        hopper_replica: args.hopper_replica,
         analysis_timeout_secs: args.analysis_timeout,
         rules: scan::rules::RulesStartup {
             model_dir: None,

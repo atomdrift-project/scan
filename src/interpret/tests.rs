@@ -1410,3 +1410,67 @@ fn sanitize_normalizes_archive_delimiter() {
         "nested delimiters all collapse",
     );
 }
+
+/// An endpoint shedding load is probed again within seconds; one that is down
+/// waits the full cooldown, whichever failure kind came before.
+#[test]
+fn an_overloaded_endpoint_is_probed_again_sooner() {
+    let mut b = Breakers::new(Duration::from_secs(60));
+    assert_eq!(b.overload_cooldown, Duration::from_secs(10));
+    b.overload_cooldown = Duration::from_millis(50);
+    for _ in 0..BREAKER_TRIP_AFTER {
+        b.overloaded("http://busy/v1");
+        b.failed("http://down/v1");
+    }
+    assert_eq!(b.admit("http://busy/v1"), Admit::Skip);
+    assert_eq!(b.admit("http://down/v1"), Admit::Skip);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(b.admit("http://busy/v1"), Admit::Probe);
+    assert_eq!(b.admit("http://down/v1"), Admit::Skip);
+    // The probe meets an outage this time: the long cooldown applies.
+    b.failed("http://busy/v1");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(b.admit("http://busy/v1"), Admit::Skip);
+}
+
+/// 408, 429 and 503 are a busy endpoint, any other 5xx a broken one: each
+/// trips the breaker with its own cooldown, and every call still falls over.
+#[test]
+fn a_shedding_endpoint_trips_with_the_overload_cooldown() {
+    let tries = BREAKER_TRIP_AFTER as usize;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
+    for (status, busy) in [
+        ("429 Too Many Requests", true),
+        ("503 Service Unavailable", true),
+        ("408 Request Timeout", true),
+        ("500 Internal Server Error", false),
+    ] {
+        let (primary, _p) = fake_llm(vec![(status, r#"{"error":"busy"}"#); tries]);
+        let (live, _l) = fake_llm(vec![("200 OK", GRADE_BODY); tries]);
+        let cfg = InterpretConfig {
+            base_url: primary.clone(),
+            model: "primary-model".to_string(),
+            api_key: None,
+            fallbacks: vec![LlmEndpoint {
+                base_url: live,
+                model: "fallback-model".to_string(),
+                api_key: None,
+            }],
+            ..Default::default()
+        };
+        let mut breakers = Breakers::new(Duration::from_secs(60));
+        breakers.overload_cooldown = Duration::from_millis(50);
+        for _ in 0..tries {
+            let (_, model) =
+                chat_raw_with(&breakers, &cfg, &client, "s", "u", 8, 0).expect("fallback answers");
+            assert_eq!(model, "fallback-model", "{status}");
+        }
+        assert_eq!(breakers.admit(&primary), Admit::Skip, "{status}");
+        std::thread::sleep(Duration::from_millis(60));
+        let expected = if busy { Admit::Probe } else { Admit::Skip };
+        assert_eq!(breakers.admit(&primary), expected, "{status}");
+    }
+}

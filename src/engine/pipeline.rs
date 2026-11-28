@@ -16,7 +16,7 @@ use cleave::{AnalysisReport, Criticality, FileAnalysis};
 use fletch::fetch::FetchRecord;
 
 use super::render_cards::{
-    CardHead, CardProvenance, render_terminal_context, render_terminal_fetch_context,
+    CardHead, CardProvenance, raised_by, render_terminal_context, render_terminal_fetch_context,
 };
 use super::render_context::{
     Fetched, Primary, ReportIndex, interpret_user_message, render_dependency_context,
@@ -274,6 +274,8 @@ pub(crate) fn classify_report(
     let rendered_context = if needs.render_context {
         let card = CardHead {
             decision: &decision,
+            own: scored.root.verdict.class,
+            raised_by: None,
             reasons: &scored.reasons,
             interpretation: llm.interpretation.as_ref(),
             uplink_reason: uplink_reason.as_deref(),
@@ -1470,8 +1472,13 @@ fn render(
             .filter(|file| !index.is_fetched(file.id) && !registry_ids.contains(&file.id))
             .collect();
         card.provenance = card_provenance(req);
+        card.raised_by = raised_by(&card, members, fetched, index);
         let mut rendered = render_terminal_context(&own, &card, members);
         if let Some(account) = render_terminal_fetch_context(fetched, typed, index) {
+            // The card ends flush; the account opens with its own blank line.
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
             rendered.push_str(&account);
         }
         return rendered;

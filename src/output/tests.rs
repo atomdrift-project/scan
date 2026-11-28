@@ -202,6 +202,22 @@ fn terminal_trait_grid_is_three_rows_and_keeps_location_tail() {
     assert!(!rendered.contains("Must not render"));
 }
 
+/// A row with no location ends at its description: padding it out to an
+/// empty location column only leaves trailing blanks on the line.
+#[test]
+fn trait_row_without_location_has_no_trailing_blanks() {
+    let _plain = PlainOutput::new();
+    let row = |location: &str| TerminalTrait {
+        criticality: cleave::Criticality::Suspicious,
+        description: "Contacts remote host".to_string(),
+        location: location.to_string(),
+    };
+    let rendered = terminal_trait_rows(&[row("install.js:3"), row("")], 72);
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert!(lines[0].ends_with("install.js:3"));
+    assert!(lines[1].ends_with("Contacts remote host"), "{:?}", lines[1]);
+}
+
 #[test]
 fn embedded_branch_uses_two_lines_without_a_closing_rule() {
     // See `terminal_trait_grid_is_three_rows_and_keeps_location_tail`.
@@ -227,13 +243,16 @@ fn embedded_branch_uses_two_lines_without_a_closing_rule() {
 fn plain_renderers_emit_grep_able_text() {
     // See `terminal_trait_grid_is_three_rows_and_keeps_location_tail`.
     let _plain = PlainOutput::new();
+    let hostile = crate::model::Decision {
+        class: Classification::Hostile,
+        probability: 0.97,
+        threshold: 0.5,
+        level: Level::Clean,
+    };
     let lines = [
         terminal_artifact_line("pkg.tgz", "npm", 2048, true),
         terminal_identity_line("lodash 4.17.21").unwrap(),
         terminal_registry_line("published 3d ago").unwrap(),
-        terminal_reference_status_heading("NOT FETCHED", "left-pad"),
-        terminal_reference_locator_row("https://example.com/x"),
-        terminal_reference_hash_row("ab12", "pe", 0),
         terminal_trailer(&[crate::explain::Reason {
             feature: "agg:max_crit".to_string(),
             importance: 1.0,
@@ -241,12 +260,22 @@ fn plain_renderers_emit_grep_able_text() {
             description: "aggregate: max crit".to_string(),
         }])
         .unwrap(),
-        terminal_reference_branch(
-            Some((Classification::Hostile, 0.97)),
-            "dependency",
+        terminal_dependency_heading(),
+        terminal_dependency_branch(
+            DependencyStatus::Registry("REMOVED"),
+            "pkg:cargo/negentropy@0.5.1",
+            "",
+            "",
+            false,
+            60,
+        ),
+        terminal_dependency_branch(
+            DependencyStatus::Graded(hostile),
+            "pkg:npm/left-pad@1.3.0",
             "package.json",
             "body",
             true,
+            60,
         ),
     ];
     assert_eq!(
@@ -255,14 +284,117 @@ fn plain_renderers_emit_grep_able_text() {
             "pkg.tgz \u{00b7} NPM \u{00b7} 2.0KB",
             "   lodash 4.17.21",
             "   published 3d ago",
-            "  ↳ NOT FETCHED · left-pad",
-            " \u{1f517}  https://example.com/x",
-            " \u{1f9ec}  ab12  \u{00b7} PE",
-            "\u{00b7} aggregate: max crit",
-            "   \u{2514}\u{2500} dependency from package.json \u{00b7} HOSTILE 97%\n     body\n",
+            " \u{00b7}   aggregate: max crit",
+            " Dependencies",
+            " \u{251c}\u{2500} REMOVED       pkg:cargo/negentropy@0.5.1\n",
+            " \u{2514}\u{2500} HOSTILE  97%  pkg:npm/left-pad@1.3.0        package.json\n   body\n",
         ]
     );
     assert!(lines.iter().all(|l| !l.contains('\x1b')));
+}
+
+/// A branch header fills exactly the width it is given: the location column
+/// ends where the finding rows' does, and an over-long locator is cut, never
+/// wrapped.
+#[test]
+fn dependency_branch_header_fits_its_width() {
+    let _plain = PlainOutput::new();
+    let graded = DependencyStatus::Graded(crate::model::Decision {
+        class: Classification::Suspicious,
+        probability: 0.7,
+        threshold: 0.5,
+        level: Level::Clean,
+    });
+    for locator in [
+        "pkg:pypi/ty@0.0.112",
+        &format!("https://example.test/{}", "x".repeat(200)),
+    ] {
+        let rendered = terminal_dependency_branch(graded, locator, "Dockerfile:14", "", true, 80);
+        let header = rendered.lines().next().unwrap();
+        assert_eq!(header.width(), 80, "{header}");
+        assert!(header.ends_with("Dockerfile:14"), "{header}");
+        assert!(header.contains("SUSPECT"), "{header}");
+    }
+}
+
+/// The cause of a verdict rides the rule after the stamp, and the rule keeps
+/// its width whether or not there is one.
+#[test]
+fn rule_note_follows_the_stamp_without_widening_the_rule() {
+    let rule = |note| {
+        strip_ansi(&terminal_rule(
+            Classification::Hostile,
+            0.97,
+            0.5,
+            Level::Clean,
+            note,
+            60,
+        ))
+    };
+    let plain = rule(None);
+    let noted = rule(Some("via 2 dependencies"));
+    assert!(
+        noted.contains("97%] \u{2501}\u{2501} via 2 dependencies \u{2501}")
+            || noted.contains("97%  \u{2501}\u{2501} via 2 dependencies \u{2501}"),
+        "{noted}"
+    );
+    assert_eq!(noted.width(), plain.width());
+}
+
+/// The card says when the LLM read the sample the other way from the verdict
+/// it could not overturn, and stays quiet when they agree.
+#[test]
+fn interpretation_states_a_disagreement_with_the_verdict() {
+    use crate::interpret::{Graded, Interpretation, LlmGrade, MlVerdict};
+    let _plain = PlainOutput::new();
+    let llm = |grade| {
+        Interpretation::Graded(Graded {
+            grade,
+            outcome: Classification::Hostile,
+            blended: 0.9,
+            interpretation: "legitimate linter tooling".to_string(),
+            model: "m".to_string(),
+            analyzer_directed: false,
+            before: MlVerdict {
+                class: Classification::Hostile,
+                prob: 0.9,
+                lvl: Level::Manual,
+            },
+            corroborated: false,
+            suspicious_finding: false,
+            readable: true,
+            may_soften: true,
+            cached: false,
+        })
+    };
+    let line = |grade, verdict| terminal_interpretation(Some(&llm(grade)), verdict).unwrap();
+    assert!(
+        line(LlmGrade::Benign, Classification::Hostile)
+            .ends_with("AI disagrees: legitimate linter tooling")
+    );
+    assert!(!line(LlmGrade::Benign, Classification::Benign).contains("disagrees"));
+    assert!(!line(LlmGrade::Suspicious, Classification::Hostile).contains("disagrees"));
+    assert!(line(LlmGrade::Hostile, Classification::Benign).contains("AI disagrees"));
+}
+
+/// The home directory reads as `~`, and only as a whole path component; piped
+/// output keeps the path whole for the scripts that read it.
+#[test]
+fn artifact_line_spells_home_as_tilde_on_a_terminal_only() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let home = home.to_string_lossy();
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return;
+    }
+    let path = format!("{home}/Downloads/x.tgz");
+    assert_eq!(home_relative(&path), "~/Downloads/x.tgz");
+    let sibling = format!("{home}2/x.tgz");
+    assert_eq!(home_relative(&sibling), sibling);
+    let _plain = PlainOutput::new();
+    assert_eq!(terminal_artifact_line(&path, "", 0, true), path);
 }
 
 #[test]

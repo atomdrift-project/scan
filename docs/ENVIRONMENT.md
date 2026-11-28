@@ -10,6 +10,7 @@ does not parse is a startup error, not a silent default.
 | Variable | Flag |
 | --- | --- |
 | `SCAN_HOPPER` | `--hopper` |
+| `SCAN_HOPPER_REPLICA` | `--hopper-replica` |
 | `SCAN_FOLLOW` | `--follow` |
 | `SCAN_REGISTRY_MAP` | `--registry-map` |
 | `SCAN_TOKEN` | An Atomdrift sign-in token, in place of `atomscan login`: how CI reaches the paid feeds and Uplink with no saved sign-in. |

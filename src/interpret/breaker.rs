@@ -94,10 +94,16 @@ impl Drop for Permit<'_> {
 // the chain is tried at once. When every endpoint is open, a call fails
 // immediately instead of waiting. After the cooldown exactly one call probes
 // an endpoint, and that call's outcome closes the breaker or re-arms the
-// cooldown.
+// cooldown. The failure that opens or re-arms it picks the cooldown: an
+// endpoint that is down stays skipped for a minute, one shedding load is
+// probed again within seconds, because a saturated GPU drains that fast and
+// every call meanwhile goes to an endpoint further down the chain.
 
-/// How long a tripped endpoint is skipped before one request probes it again.
+/// How long a tripped endpoint that is down is skipped before one request
+/// probes it again.
 pub(super) const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+/// The same for an endpoint that answered but is shedding load.
+const OVERLOAD_COOLDOWN: Duration = Duration::from_secs(10);
 /// Consecutive transport failures that trip an endpoint's breaker. One is a
 /// blip; three in a row against a chain that answers in seconds is an outage.
 pub(super) const BREAKER_TRIP_AFTER: u32 = 3;
@@ -114,15 +120,18 @@ pub(super) struct BreakerState {
 struct Opened {
     /// When it opened, or when its last probe failed.
     since: Instant,
+    /// How long it stays skipped from `since`.
+    cooldown: Duration,
     /// A half-open probe is in flight: other callers keep skipping until it
     /// reports back.
     probing: bool,
 }
 
 impl Opened {
-    fn now() -> Self {
+    fn now(cooldown: Duration) -> Self {
         Self {
             since: Instant::now(),
+            cooldown,
             probing: false,
         }
     }
@@ -143,7 +152,10 @@ pub(super) enum Admit {
 /// process-wide instance never carries one test's failures into another.
 pub(super) struct Breakers {
     pub(super) inner: Mutex<HashMap<String, BreakerState>>,
+    /// The cooldown for an endpoint that is down.
     pub(super) cooldown: Duration,
+    /// The cooldown for one shedding load; never longer than `cooldown`.
+    pub(super) overload_cooldown: Duration,
 }
 
 pub(super) static BREAKERS: OnceLock<Breakers> = OnceLock::new();
@@ -153,6 +165,7 @@ impl Breakers {
         Self {
             inner: Mutex::new(HashMap::new()),
             cooldown,
+            overload_cooldown: cooldown.min(OVERLOAD_COOLDOWN),
         }
     }
 
@@ -166,10 +179,9 @@ impl Breakers {
     }
 
     pub(super) fn admit(&self, endpoint: &str) -> Admit {
-        let cooldown = self.cooldown;
         self.with_state(endpoint, |st| match &mut st.open {
             None => Admit::Send,
-            Some(open) if !open.probing && open.since.elapsed() >= cooldown => {
+            Some(open) if !open.probing && open.since.elapsed() >= open.cooldown => {
                 open.probing = true;
                 Admit::Probe
             }
@@ -188,18 +200,30 @@ impl Breakers {
         })
     }
 
-    /// A transport failure (unreachable, timeout, 5xx). Returns whether this
-    /// call opened the breaker; a failed probe re-arms the cooldown instead.
+    /// The endpoint is down: unreachable, or a 5xx other than 503. Returns
+    /// whether this call opened the breaker; a failed probe re-arms the
+    /// cooldown instead.
     pub(super) fn failed(&self, endpoint: &str) -> bool {
+        self.trip(endpoint, self.cooldown)
+    }
+
+    /// The endpoint answered but is shedding load: 408, 429, 503, or a request
+    /// that timed out after connecting. As [`Self::failed`], with the short
+    /// cooldown.
+    pub(super) fn overloaded(&self, endpoint: &str) -> bool {
+        self.trip(endpoint, self.overload_cooldown)
+    }
+
+    fn trip(&self, endpoint: &str, cooldown: Duration) -> bool {
         self.with_state(endpoint, |st| {
             st.consecutive_failures += 1;
             match &mut st.open {
                 Some(open) => {
-                    *open = Opened::now();
+                    *open = Opened::now(cooldown);
                     false
                 }
                 None if st.consecutive_failures >= BREAKER_TRIP_AFTER => {
-                    st.open = Some(Opened::now());
+                    st.open = Some(Opened::now(cooldown));
                     true
                 }
                 None => false,

@@ -32,7 +32,7 @@ mod queue;
 pub use origin::{ORIGIN_HEADER, Origin};
 
 use crate::engine::{ScanResult, UploadDoc, UploadStamp};
-use crate::hopper::{bearer, error_chain, worker_endpoint};
+use crate::hopper::{bearer, error_chain};
 use crate::interpret::Interpretation;
 use crate::retry::{backoff, fuzz, is_transient, parse_retry_after};
 
@@ -742,9 +742,8 @@ impl Hopper {
     ) -> Self {
         // Every call here is a write (the held probe is a POST on the
         // intake path), so all of them go to the primary address chosen at
-        // startup. A replica serves reads; sending it writes only adds a hop,
-        // or a refusal when it runs no relay.
-        let primary = worker_endpoint(hopper_url).unwrap_or_default();
+        // startup.
+        let primary = crate::hopper::primary(hopper_url).unwrap_or_default();
         Self {
             http,
             result: format!("{primary}/v1/work/result"),

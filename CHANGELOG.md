@@ -2,6 +2,18 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Features
+
+- breaking: `serve --hopper` names only the primary; replicas move to `--hopper-replica`, which lookups use only when the primary does not answer.
+- Each hopper list resolves at startup to its first address that answers in its role, so an unreachable LAN address costs one timeout, not one per read.
+- An LLM endpoint shedding load (408, 429, 503, or a timeout after connecting) is probed again after 10 s instead of 60 s, so a saturated GPU takes its traffic back once it drains.
+
+### Fixes
+
+- Purl lookups and the corpus precheck ask the primary, never a lagging replica that reports a fresh verdict absent.
+
 ## 3.0.0-beta.4 (2026-11-27)
 
 ### Features

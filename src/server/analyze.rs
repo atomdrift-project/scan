@@ -700,7 +700,7 @@ mod tests {
     }
 
     async fn fallback_route(base: &str, purl: &'static str) -> HopperRoute {
-        let corpus = Corpus::new(Some(base)).expect("corpus configured");
+        let corpus = Corpus::new(Some(base), None).expect("corpus configured");
         let runtime = Handle::current();
         tokio::task::spawn_blocking(move || {
             offer_registry_fallback(

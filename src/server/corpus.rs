@@ -6,13 +6,13 @@
 //! to reconcile against the other, so a server that does not know finds out
 //! rather than reporting absence.
 //!
-//! `--hopper` may name several addresses for the same corpus, in preference
-//! order: put the replica first and the primary behind it. Reads and writes
-//! take the same list, because routing them separately is a topology this
-//! server would have to know and hopper's write relay exists so that it does
-//! not — a replica answers lookups locally and forwards the renewals.
+//! Reads go to the primary (`--hopper`), and fall back to a replica
+//! (`--hopper-replica`) only when the primary does not answer. Never the
+//! replica first: it lags, and a lagging replica reports a verdict the primary
+//! already holds as absent. Each list resolves to one address at startup, the
+//! first that answers in its role ([`crate::hopper::primary`]).
 //!
-//! A head that fails is rested rather than retried on the next request: the
+//! A primary that fails is rested rather than retried on the next request: the
 //! cost of an unreachable address is a timeout, and paying that in front of
 //! every lookup would be worse than the outage it is reacting to.
 
@@ -42,28 +42,7 @@ const READ_RETRY_BUDGET: Duration = Duration::from_millis(500);
 /// How long a sample download may take: the bytes can run to the upload limit.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How stale the preferred address may be before its silence stops counting as
-/// an answer.
-///
-/// A replica 404 is taken as "nothing known" so that the miss load — which for
-/// a caller gating installs is most of the load — stays off the primary. That
-/// bargain assumes the replica is current. When it is not, a verdict the
-/// primary already holds reads as absence: analyze a package, get `block`, look
-/// it up a minute later and be told nobody has ever seen it.
-///
-/// The replica remains an acceptable read source while it is within the
-/// four-hour operational freshness window. A miss inside that window can
-/// still be a replication race, but the caller's contract is to fall through
-/// to local analysis when Hopper has no analyzed verdict; a stale replica is
-/// different because its absence cannot be trusted at all.
-const MAX_REPLICA_LAG: Duration = Duration::from_secs(4 * 60 * 60);
-
-/// How long a lag reading is trusted before asking again. Short enough to catch
-/// a replica falling behind, long enough that it costs one request a minute
-/// rather than one per lookup.
-const LAG_TTL: Duration = Duration::from_secs(30);
-
-/// How long the preferred address stops leading after a failure.
+/// How long the primary stops leading after a failure.
 ///
 /// Long enough that a restart or a failover is not fronted by a timeout on
 /// every lookup, short enough that a recovered address takes the load back
@@ -125,24 +104,29 @@ pub(super) struct Sample {
 /// The corpus behind this server's index.
 #[derive(Debug)]
 pub(super) struct Corpus {
-    /// Every address the corpus can be reached at, in preference order.
+    /// The primary, then the replica when one is configured.
     bases: Vec<String>,
     client: reqwest::Client,
-    /// When the preferred address may lead again, or `None` while it leads.
+    /// When the primary may lead again, or `None` while it leads.
     rested: Mutex<Option<Instant>>,
-    /// The preferred address's data lag when last asked, and when we asked.
-    /// `None` inside means it could not tell us.
-    lag: Mutex<Option<(Instant, Option<Duration>)>>,
 }
 
 impl Corpus {
     /// A corpus reader, or `None` when `--hopper` named nothing and there is
-    /// nothing behind this server to defer to.
-    pub(super) fn new(hopper: Option<&str>) -> Option<Arc<Self>> {
-        let bases = crate::hopper::endpoints(hopper.unwrap_or(""));
-        if bases.is_empty() {
-            return None;
-        }
+    /// nothing behind this server to defer to. Without a primary a replica is
+    /// a fallback from nothing, so it alone is not a corpus.
+    pub(super) fn new(hopper: Option<&str>, replica: Option<&str>) -> Option<Arc<Self>> {
+        let hopper = hopper?;
+        // Asked at once, so an unreachable address in one list does not
+        // delay the other.
+        let (primary, replica) = std::thread::scope(|s| {
+            let replica = s.spawn(|| replica.and_then(crate::hopper::replica));
+            (
+                crate::hopper::primary(hopper),
+                replica.join().ok().flatten(),
+            )
+        });
+        let bases: Vec<String> = std::iter::once(primary?).chain(replica).collect();
         // No fallback to `Client::default()`: it has no timeout, and it panics
         // on the same TLS-backend failure that failed this build.
         let client = reqwest::Client::builder()
@@ -157,7 +141,6 @@ impl Corpus {
             bases,
             client,
             rested: Mutex::new(None),
-            lag: Mutex::new(None),
         }))
     }
 
@@ -171,8 +154,8 @@ impl Corpus {
     ///
     /// The response is accumulated only up to Scan's configured upload limit;
     /// callers pass that limit so this path has the same memory bound as a
-    /// direct `/v1/analyze` upload. Sample bytes are immutable, so a replica
-    /// miss can simply fall through to the next configured address. The error
+    /// direct `/v1/analyze` upload. Sample bytes are immutable, so a miss can
+    /// simply fall through to the replica. The error
     /// names internal addresses: log it, do not serve it.
     pub(super) async fn sample(&self, sha: &str, max_bytes: usize) -> Result<Sample, SampleError> {
         use sha2::Digest as _;
@@ -199,9 +182,9 @@ impl Corpus {
                 if response.status().is_server_error() {
                     self.note_at(base, false, Instant::now());
                 }
-                // A replica may know the row but not have the backing file.
+                // An address may know the row but not have the backing file.
                 // Unlike a lookup 404, that is not an authoritative absence:
-                // let the next configured address (normally the primary) try.
+                // let the replica try.
                 continue;
             }
             let declared = response.content_length();
@@ -258,9 +241,9 @@ impl Corpus {
         order
     }
 
-    /// Record how an address behaved. Only the preferred one's standing
-    /// changes: everything else is where it falls back to, and demoting those
-    /// would leave nowhere to fall.
+    /// Record how an address behaved. Only the primary's standing changes: the
+    /// replica is where it falls back to, and demoting that would leave
+    /// nowhere to fall.
     fn note_at(&self, base: &str, reachable: bool, now: Instant) {
         if self.bases.first().map(String::as_str) != Some(base) {
             return;
@@ -271,9 +254,9 @@ impl Corpus {
 
     /// Ask the corpus and retain the serving source for the HTTP response.
     ///
-    /// `fresh` asks Hopper's authoritative side even when the preferred
-    /// endpoint is a replica: an explicit refresh is a read-after-write
-    /// request, which accepting replication lag would defeat.
+    /// `fresh` asks Hopper's authoritative side even when the answer comes
+    /// from the replica: an explicit refresh is a read-after-write request,
+    /// which accepting replication lag would defeat.
     pub(super) async fn known_with_source(
         &self,
         sha: Option<&str>,
@@ -284,32 +267,24 @@ impl Corpus {
             return (Reached::Nothing, None);
         };
         let mut path = format!("/v1/lookup?{query}");
-        // A replica too far behind cannot be believed about an absence, so its
-        // reads are relayed to the primary until it catches up. `fresh=1` is
-        // hopper's own read-after-write hatch and a no-op on the primary, which
-        // has no relay to forward to — so this is safe to send to whichever
-        // address answers.
-        let force_primary = fresh || self.preferred_is_stale().await;
-        if force_primary {
+        // Hopper's read-after-write hatch: a replica relays it to the primary,
+        // and the primary, with no relay, ignores it.
+        if fresh {
             path.push_str("&fresh=1");
         }
 
         for base in self.order_at(Instant::now()) {
             match self.ask(base, &path).await {
-                // An answer, whichever kind. A 404 from the replica is taken as
-                // the answer rather than re-asked at the primary: "we hold
-                // nothing" is the common reply for a caller gating installs,
-                // and confirming every one of them against the primary would
-                // put the whole miss load back on the machine the replica
-                // exists to spare. The cost is a narrow window after a write
-                // where replication lag reads as absence.
+                // An answer, whichever kind. A 404 is believed: from the
+                // primary it is the truth, and from the replica, reached only
+                // when the primary is down, it is the best answer there is.
                 Some((reached, source)) => {
                     self.note_at(base, true, Instant::now());
                     tracing::debug!(
                         endpoint = %base,
                         sha256 = sha.unwrap_or(""),
                         purl = purl.unwrap_or(""),
-                        force_primary,
+                        fresh,
                         outcome = match &reached {
                             Reached::Record(_) => "record",
                             Reached::Nothing => "nothing",
@@ -345,67 +320,6 @@ impl Corpus {
             "corpus unreachable at every address; answering unavailable",
         );
         (Reached::Unreachable, None)
-    }
-
-    /// Whether the preferred address is too far behind to be trusted about an
-    /// absence.
-    ///
-    /// Only the preferred address is asked: it is the one whose 404 we would
-    /// otherwise believe, and the addresses behind it are where a stale reading
-    /// sends the traffic. A reading is cached for [`LAG_TTL`] so this costs a
-    /// request a minute rather than one per lookup.
-    ///
-    /// An address that cannot tell us its lag is trusted as before. The other
-    /// choice — treat silence as staleness — relays every read to the primary
-    /// the moment this endpoint has a bad day, which is the load the replica
-    /// exists to prevent. A single address is never stale by this measure:
-    /// there is nowhere to send the traffic instead.
-    async fn preferred_is_stale(&self) -> bool {
-        let [base, _, ..] = self.bases.as_slice() else {
-            return false;
-        };
-        let now = Instant::now();
-        let cached = lock(&self.lag)
-            .filter(|(at, _)| now.duration_since(*at) < LAG_TTL)
-            .map(|(_, lag)| lag);
-        let lag = match cached {
-            Some(lag) => lag,
-            None => {
-                let fresh = self.ask_lag(base).await;
-                *lock(&self.lag) = Some((now, fresh));
-                if let Some(lag) = fresh.filter(|lag| *lag > MAX_REPLICA_LAG) {
-                    tracing::warn!(
-                        endpoint = %base,
-                        lag_secs = lag.as_secs(),
-                        max_secs = MAX_REPLICA_LAG.as_secs(),
-                        "corpus replica is behind; relaying reads to the primary",
-                    );
-                }
-                fresh
-            }
-        };
-        lag.is_some_and(|lag| lag > MAX_REPLICA_LAG)
-    }
-
-    /// One address's reported data lag, or `None` when it did not say.
-    async fn ask_lag(&self, base: &str) -> Option<Duration> {
-        #[derive(serde::Deserialize)]
-        struct Status {
-            lag_seconds: Option<i64>,
-        }
-        let mut request = self.client.get(format!("{base}/_/replica"));
-        if let Some(token) = crate::hopper::token() {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let status = response.json::<Status>().await.ok()?;
-        status
-            .lag_seconds
-            .and_then(|secs| u64::try_from(secs).ok())
-            .map(Duration::from_secs)
     }
 
     /// One endpoint's answer, or `None` when it could not give one.
@@ -471,7 +385,7 @@ impl Corpus {
                 // next, and 403 is exactly how a replica declines a route it will
                 // not serve. Answering "nothing known" here would be a claim about
                 // the artifact made on the strength of never having asked, and it
-                // would strand every lookup on a replica whose token went stale.
+                // would strand every lookup on an address whose token went stale.
                 401 | 403 => {
                     tracing::warn!(endpoint = %base, status, "corpus turned us away");
                     None
@@ -541,17 +455,19 @@ fn lookup_query(sha: Option<&str>, purl: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn corpus(addresses: &str) -> Arc<Corpus> {
-        Corpus::new(Some(addresses)).expect("configured")
+    fn corpus(primary: &str, replica: &str) -> Arc<Corpus> {
+        Corpus::new(Some(primary), Some(replica)).expect("configured")
     }
 
     #[test]
     fn nothing_configured_is_no_corpus() {
-        assert!(Corpus::new(None).is_none());
+        assert!(Corpus::new(None, None).is_none());
         // A blank setting is not an address, and treating it as one would put a
         // doomed request in front of every lookup.
-        assert!(Corpus::new(Some("  ")).is_none());
-        assert!(Corpus::new(Some(" , , ")).is_none());
+        assert!(Corpus::new(Some("  "), None).is_none());
+        assert!(Corpus::new(Some(" , , "), None).is_none());
+        // A replica is a fallback, never a corpus of its own.
+        assert!(Corpus::new(None, Some("http://ro")).is_none());
     }
 
     #[test]
@@ -563,60 +479,60 @@ mod tests {
         assert_eq!(record.traits_version.as_deref(), Some("abc12"));
     }
 
-    /// Reads belong on the replica; the primary is where they fall back to.
+    /// Reads belong on the primary; the replica is where they fall back to.
     #[test]
-    fn the_replica_leads() {
-        let c = corpus("http://ro, http://rw/");
-        assert_eq!(c.order_at(Instant::now()), vec!["http://ro", "http://rw"]);
+    fn the_primary_leads() {
+        let c = corpus("http://rw/", "http://ro");
+        assert_eq!(c.order_at(Instant::now()), vec!["http://rw", "http://ro"]);
     }
 
-    /// A failing replica must not be retried in front of every lookup: the cost
+    /// A failing primary must not be retried in front of every lookup: the cost
     /// of an unreachable endpoint is a timeout, and paying it on the way to
     /// every answer is worse than the outage it reacts to.
     #[test]
-    fn a_failed_replica_stops_leading_then_takes_it_back() {
-        let c = corpus("http://ro, http://rw/");
+    fn a_failed_primary_stops_leading_then_takes_it_back() {
+        let c = corpus("http://rw", "http://ro");
         let t0 = Instant::now();
 
-        c.note_at("http://ro", false, t0);
+        c.note_at("http://rw", false, t0);
         assert_eq!(
             c.order_at(t0),
-            vec!["http://rw", "http://ro"],
-            "a failing replica still leads",
+            vec!["http://ro", "http://rw"],
+            "a failing primary still leads",
         );
 
-        // Tried last rather than not at all: if the primary is down too, an
+        // Tried last rather than not at all: if the replica is down too, an
         // endpoint we doubt beats no endpoint.
         assert_eq!(
             c.order_at(t0 + REST - Duration::from_millis(1)).first(),
-            Some(&"http://rw")
+            Some(&"http://ro")
         );
         assert_eq!(
             c.order_at(t0 + REST).first(),
-            Some(&"http://ro"),
-            "a rested replica never took the load back",
+            Some(&"http://rw"),
+            "a rested primary never took the load back",
         );
     }
 
-    /// A replica that answers is trusted again immediately — the rest is a
+    /// A primary that answers is trusted again immediately — the rest is a
     /// reaction to failure, not a penalty to serve out.
     #[test]
-    fn a_recovered_replica_leads_again_at_once() {
-        let c = corpus("http://ro, http://rw/");
-        let t0 = Instant::now();
-        c.note_at("http://ro", false, t0);
-        c.note_at("http://ro", true, t0);
-        assert_eq!(c.order_at(t0).first(), Some(&"http://ro"));
-    }
-
-    /// The primary is the floor. Demoting it on a failure would leave the
-    /// fallback order pointing at nothing.
-    #[test]
-    fn the_primary_is_never_demoted() {
-        let c = corpus("http://ro, http://rw/");
+    fn a_recovered_primary_leads_again_at_once() {
+        let c = corpus("http://rw", "http://ro");
         let t0 = Instant::now();
         c.note_at("http://rw", false, t0);
-        assert_eq!(c.order_at(t0), vec!["http://ro", "http://rw"]);
+        c.note_at("http://rw", true, t0);
+        assert_eq!(c.order_at(t0).first(), Some(&"http://rw"));
+    }
+
+    /// The replica is the floor. Demoting it on a failure would leave the
+    /// fallback order pointing at nothing.
+    #[test]
+    fn the_replica_is_never_demoted() {
+        let c = corpus("http://rw", "http://ro");
+        let t0 = Instant::now();
+        c.note_at("http://ro", false, t0);
+        assert_eq!(c.order_at(t0), vec!["http://rw", "http://ro"]);
     }
 
     /// One address is the ordinary deployment, and it must not be demoted into
@@ -624,7 +540,7 @@ mod tests {
     /// would answer `unavailable` for the whole cooldown.
     #[test]
     fn one_address_is_a_valid_deployment() {
-        let c = corpus("http://only");
+        let c = corpus("http://only", "");
         let t0 = Instant::now();
         assert_eq!(c.order_at(t0), vec!["http://only"]);
         c.note_at("http://only", false, t0);
@@ -644,7 +560,7 @@ mod tests {
     async fn an_unreachable_corpus_reports_itself() {
         // Port 1 refuses immediately, so this measures the decision rather than
         // a timeout.
-        let c = corpus("http://127.0.0.1:1");
+        let c = corpus("http://127.0.0.1:1", "");
         assert_eq!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
@@ -657,7 +573,7 @@ mod tests {
     /// same timeout again before falling back.
     #[tokio::test]
     async fn a_failed_read_rests_the_address() {
-        let c = corpus("http://127.0.0.1:1, http://127.0.0.1:2");
+        let c = corpus("http://127.0.0.1:1", "http://127.0.0.1:2");
         let before = c.order_at(Instant::now());
         assert_eq!(before.first(), Some(&"http://127.0.0.1:1"));
         let _ = c
@@ -780,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn a_transient_read_is_retried_before_failing_over() {
         let (base, attempts) = flaky_endpoint();
-        let c = corpus(&base);
+        let c = corpus(&base, "");
         assert!(matches!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
@@ -791,24 +707,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sample_bytes_fall_through_a_replica_miss_and_stay_bounded() {
-        let replica = endpoint("404 Not Found", r#"{"error":"not found"}"#);
-        let primary = endpoint("200 OK", "hello");
-        let c = corpus(&format!("{replica},{primary}"));
+    async fn sample_bytes_fall_through_a_miss_and_stay_bounded() {
+        let missing = endpoint("404 Not Found", r#"{"error":"not found"}"#);
+        let held = endpoint("200 OK", "hello");
+        let c = corpus(&missing, &held);
         let sample = c
             .sample(
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 5,
             )
             .await
-            .expect("primary bytes");
+            .expect("replica bytes");
         assert_eq!(sample.bytes, bytes::Bytes::from_static(b"hello"));
         assert_eq!(
             sample.sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
             "hashed as it arrived"
         );
 
-        let c = corpus(&primary);
+        let c = corpus(&held, "");
         assert!(
             c.sample(
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -821,86 +737,25 @@ mod tests {
         );
     }
 
-    /// A replica beyond the four-hour window cannot be believed about an absence.
-    ///
-    /// The bargain is that a replica's 404 is taken as the answer so the miss
-    /// load stays off the primary. It holds only while the replica is current.
-    /// A replica that lags by minutes reads a verdict the primary already holds
-    /// as `unknown` — analyze a package, get a decision, look it up a minute
-    /// later and be told nobody has seen it.
-    #[tokio::test]
-    async fn a_replica_that_is_behind_has_its_reads_relayed() {
-        let behind = endpoint("200 OK", r#"{"replica":true,"lag_seconds":14401}"#);
-        let c = corpus(&format!("{behind},http://127.0.0.1:1"));
-        assert!(
-            c.preferred_is_stale().await,
-            "four hours plus one second was believed"
-        );
-
-        // Cached, so this costs a request a minute and not one per lookup.
-        assert!(c.preferred_is_stale().await);
-    }
-
-    /// A replica that is keeping up is believed, which is the whole point of
-    /// having one.
-    #[tokio::test]
-    async fn a_current_replica_is_still_trusted() {
-        let current = endpoint("200 OK", r#"{"replica":true,"lag_seconds":2}"#);
-        let c = corpus(&format!("{current},http://127.0.0.1:1"));
-        assert!(!c.preferred_is_stale().await);
-    }
-
-    /// The policy boundary is inclusive: exactly four hours remains a valid
-    /// replica source, while the next second forces a primary relay.
-    #[tokio::test]
-    async fn exactly_four_hours_of_replica_lag_is_still_trusted() {
-        let current = endpoint("200 OK", r#"{"replica":true,"lag_seconds":14400}"#);
-        let c = corpus(&format!("{current},http://127.0.0.1:1"));
-        assert!(!c.preferred_is_stale().await);
-    }
-
-    /// And one that cannot say is trusted as before. Treating silence as
-    /// staleness would relay every read to the primary the moment this endpoint
-    /// had a bad day — the exact load the replica exists to prevent.
-    #[tokio::test]
-    async fn an_address_that_cannot_report_its_lag_is_trusted() {
-        let quiet = endpoint("404 Not Found", r#"{}"#);
-        let c = corpus(&format!("{quiet},http://127.0.0.1:1"));
-        assert!(!c.preferred_is_stale().await);
-
-        // Unreachable is the same answer, not a worse one.
-        let c = corpus("http://127.0.0.1:1,http://127.0.0.1:2");
-        assert!(!c.preferred_is_stale().await);
-    }
-
-    /// A single address is never stale by this measure: `fresh=1` would ask the
-    /// same machine the same question, and there is nowhere else to send it.
-    #[tokio::test]
-    async fn one_address_is_never_relayed_past_itself() {
-        let behind = endpoint("200 OK", r#"{"replica":true,"lag_seconds":9999}"#);
-        let c = corpus(&behind);
-        assert!(!c.preferred_is_stale().await);
-    }
-
-    /// A stale token on the replica must not read as an empty corpus.
+    /// A refused credential must not read as an empty corpus.
     ///
     /// 401 and 403 are the endpoint declining us, not the corpus reporting on
     /// the artifact — and a credential can be wrong for one address and right
     /// for the next. Taking either as "nothing known" would answer `unknown`
     /// for every package in the corpus, indefinitely, without ever asking the
-    /// primary sitting one line down the list.
+    /// replica behind it.
     #[tokio::test]
-    async fn a_refused_credential_falls_through_to_the_primary() {
+    async fn a_refused_credential_falls_through_to_the_replica() {
         for status in ["401 Unauthorized", "403 Forbidden"] {
-            let replica = endpoint(status, r#"{"error":"nope"}"#);
-            let primary = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
-            let c = corpus(&format!("{replica},{primary}"));
+            let primary = endpoint(status, r#"{"error":"nope"}"#);
+            let replica = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
+            let c = corpus(&primary, &replica);
             let reached = c
                 .known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
                 .0;
             let Reached::Record(record) = reached else {
-                panic!("{status} at the replica became {reached:?}");
+                panic!("{status} at the primary became {reached:?}");
             };
             assert_eq!(record.sha256.as_deref(), Some("abc"));
         }
@@ -913,7 +768,7 @@ mod tests {
     async fn a_corpus_that_refuses_everywhere_is_unreachable() {
         let a = endpoint("401 Unauthorized", r#"{"error":"nope"}"#);
         let b = endpoint("403 Forbidden", r#"{"error":"nope"}"#);
-        let c = corpus(&format!("{a},{b}"));
+        let c = corpus(&a, &b);
         assert_eq!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
@@ -924,12 +779,12 @@ mod tests {
 
     /// A malformed query, though, really is wrong everywhere: the next address
     /// is running the same build and would say the same thing. Failing over on
-    /// it would double every bad request against the primary.
+    /// it would double every bad request.
     #[tokio::test]
     async fn a_bad_request_is_not_retried_elsewhere() {
-        let replica = endpoint("400 Bad Request", r#"{"error":"nope"}"#);
-        let primary = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
-        let c = corpus(&format!("{replica},{primary}"));
+        let primary = endpoint("400 Bad Request", r#"{"error":"nope"}"#);
+        let replica = endpoint("200 OK", r#"{"sha256":"abc","fires_at":-1}"#);
+        let c = corpus(&primary, &replica);
         assert_eq!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
@@ -943,7 +798,7 @@ mod tests {
     /// analyzed, which is exactly the fail-open an outage must not cause.
     #[tokio::test]
     async fn an_unreadable_record_is_unavailable_not_unknown() {
-        let c = corpus(&endpoint("200 OK", "<html>gateway error</html>"));
+        let c = corpus(&endpoint("200 OK", "<html>gateway error</html>"), "");
         assert_eq!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await
@@ -960,7 +815,7 @@ mod tests {
             "200 OK",
             r#"{"sha256":"abc","state":"pending","fires_at":null}"#,
         );
-        let c = corpus(&held);
+        let c = corpus(&held, "");
         assert_eq!(
             c.known_with_source(None, Some("pkg:npm/left-pad@1.3.0"), false)
                 .await

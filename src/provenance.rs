@@ -522,35 +522,6 @@ impl RegistryProvenance {
     pub fn raw(&self) -> Option<serde_json::Value> {
         take_registry_raw(&mut self.document_value()?)
     }
-
-    /// Provider URLs carried by the preserved document, deduplicated in input
-    /// order. Terminal rendering uses this instead of re-querying a registry.
-    #[must_use]
-    pub(crate) fn source_urls(&self) -> Vec<String> {
-        self.document.with_bytes(|bytes| {
-            let Ok(document) = serde_json::from_slice::<UrlDocument<'_>>(bytes) else {
-                return Vec::new();
-            };
-            let mut urls = Vec::new();
-            let (registry_url, raw) = document.into_parts();
-            if let Some(url) = registry_url {
-                urls.push(url);
-            }
-            if let Some(raw) = raw
-                && let Ok(sources) = serde_json::from_str::<Vec<SourceUrl>>(raw.get())
-            {
-                for source in sources {
-                    if let Some(url) = source.url
-                        && !url.is_empty()
-                        && !urls.iter().any(|existing| existing == &url)
-                    {
-                        urls.push(url);
-                    }
-                }
-            }
-            urls
-        })
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -661,12 +632,6 @@ struct UrlRegistry<'a> {
     sources: Option<&'a serde_json::value::RawValue>,
 }
 
-#[derive(Deserialize)]
-struct SourceUrl {
-    #[serde(default)]
-    url: Option<String>,
-}
-
 fn registry_raw_json(json: &[u8]) -> Option<&serde_json::value::RawValue> {
     serde_json::from_slice::<UrlDocument<'_>>(json)
         .ok()?
@@ -775,10 +740,6 @@ mod tests {
         assert_eq!(provenance.record.name, "left-pad");
         assert_eq!(provenance.document_value().unwrap()["future"]["kept"], true);
         assert_eq!(provenance.raw().unwrap()["provider_only"], "value");
-        assert_eq!(
-            provenance.source_urls(),
-            vec!["https://registry.example/left-pad"]
-        );
     }
 
     #[test]
@@ -854,20 +815,12 @@ mod tests {
             storage.decoded.get().is_none(),
             "owned reads must release decoded storage"
         );
-        assert_eq!(
-            provenance.source_urls(),
-            vec!["https://registry.example/left-pad"]
-        );
         assert!(storage.decoded.get().is_none());
         assert_eq!(provenance.document().as_ptr(), cloned.document().as_ptr());
         assert!(
             std::str::from_utf8(provenance.document())
                 .unwrap()
                 .contains(std::str::from_utf8(&body).unwrap())
-        );
-        assert_eq!(
-            provenance.source_urls(),
-            vec!["https://registry.example/left-pad"]
         );
     }
 

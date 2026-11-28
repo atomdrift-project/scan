@@ -17,7 +17,8 @@ require a bearer token on every route.
 | `--allow-cidr`        | none              | Comma-separated networks, besides loopback, allowed to connect. |
 | `--token-file`        | none              | File holding the bearer token. See [Authentication](#authentication). |
 | `--allow-local-paths` | none              | Directory `?path=` may read from. Repeatable. See [Local files](#local-files). |
-| `--hopper`            | none              | Hopper base URL(s). Results are filed there, and lookups this server cannot answer are deferred to it. |
+| `--hopper`            | none              | The primary hopper's address(es), in preference order; the first that answers as the primary at startup is used. Results are filed there, and lookups this server cannot answer are deferred to it. |
+| `--hopper-replica`    | none              | Replica address(es), chosen the same way. Lookups fall back to it only when the primary does not answer. |
 | `--analysis-timeout`  | `2040`            | Per-request analysis budget in seconds; `0` disables. |
 
 Global flags (`--follow`, `--llm`, `--level`, …) apply as they do to a scan;
@@ -70,7 +71,8 @@ takes a slot.
     GET /v1/lookup?purl=a&purl=b                  up to 50 per request
     GET /v1/lookup?purl=…&false_positive_budget=25
 
-Answers from this server's own index first, then from `--hopper`. With no
+Answers from this server's own index first, then from `--hopper`, falling
+back to `--hopper-replica` only when the primary does not answer. With no
 hopper it answers from the index alone.
 
     {

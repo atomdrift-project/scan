@@ -471,7 +471,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
             None
         }
     };
-    let corpus = corpus::Corpus::new(config.hopper());
+    let corpus = corpus::Corpus::new(config.hopper(), config.hopper_replica());
     match &corpus {
         Some(c) => tracing::info!(addresses = %c.addresses(), "lookups defer to the corpus"),
         // Not a warning: a server with no corpus behind it answers from its

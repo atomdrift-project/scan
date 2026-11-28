@@ -125,9 +125,13 @@ struct GradeReason {
 /// A failed LLM call, classified by whether it implies the endpoint is unhealthy.
 #[derive(Debug)]
 pub(super) enum CallError {
-    /// Unreachable, timed out, or a 5xx — a health problem; counts against
-    /// the endpoint's breaker.
+    /// Unreachable, or a 5xx other than 503 — the endpoint is down; counts
+    /// against its breaker.
     Transport(anyhow::Error),
+    /// 408, 429, 503, or a request that timed out after connecting — the
+    /// endpoint is up but shedding load; counts against its breaker, which
+    /// then probes it again sooner.
+    Overloaded(anyhow::Error),
     /// The endpoint answered but the reply was unusable (4xx, undecodable, no
     /// grade) — not a health problem; resets the endpoint's breaker.
     BadReply(anyhow::Error),
@@ -136,7 +140,7 @@ pub(super) enum CallError {
 impl CallError {
     pub(super) fn into_inner(self) -> anyhow::Error {
         match self {
-            Self::Transport(e) | Self::BadReply(e) => e,
+            Self::Transport(e) | Self::Overloaded(e) | Self::BadReply(e) => e,
         }
     }
 }
@@ -274,26 +278,36 @@ pub(super) fn chat_raw_with(
             }
             Err(e) => e,
         };
-        // `transport` trips the endpoint's breaker, `bad-reply` resets it: the
-        // one thing a reader of the fall-over warning cannot infer from the
-        // message.
+        // `transport` and `overloaded` trip the endpoint's breaker, `bad-reply`
+        // resets it: the one thing a reader of the fall-over warning cannot
+        // infer from the message.
         let (kind, cause) = match &e {
-            CallError::Transport(cause) => {
-                if breakers.failed(at.base_url) {
+            CallError::Transport(cause) | CallError::Overloaded(cause) => {
+                let (kind, opened, cooldown) = match &e {
+                    CallError::Overloaded(_) => (
+                        "overloaded",
+                        breakers.overloaded(at.base_url),
+                        breakers.overload_cooldown,
+                    ),
+                    _ => ("transport", breakers.failed(at.base_url), breakers.cooldown),
+                };
+                if opened {
                     tracing::warn!(
                         endpoint = %at.base_url,
                         failures = BREAKER_TRIP_AFTER,
-                        cooldown_secs = breakers.cooldown.as_secs(),
-                        "LLM endpoint breaker opened after consecutive transport \
-                         failures; skipping it until a probe succeeds"
+                        kind,
+                        cooldown_secs = cooldown.as_secs(),
+                        "LLM endpoint breaker opened after consecutive failures; \
+                         skipping it until a probe succeeds"
                     );
                 } else if admit == Admit::Probe {
                     tracing::info!(
                         endpoint = %at.base_url,
+                        kind,
                         "LLM endpoint probe failed; breaker stays open"
                     );
                 }
-                ("transport", cause)
+                (kind, cause)
             }
             CallError::BadReply(cause) => {
                 if breakers.answered(at.base_url) {
@@ -510,12 +524,17 @@ fn post(
         "LLM endpoint returned {status}: {:?}",
         body_snippet(raw.trim())
     );
-    // 5xx, 408 and 429 are the endpoint failing or shedding load, so they
-    // count against its health; any other 4xx is our request being wrong.
-    let e = if status.is_server_error()
-        || status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
-    {
+    // 408, 429 and 503 are the endpoint shedding load, and other 5xx it
+    // failing, so both count against its health; any other 4xx is our request
+    // being wrong.
+    let e = if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        CallError::Overloaded(e)
+    } else if status.is_server_error() {
         CallError::Transport(e)
     } else {
         CallError::BadReply(e)
@@ -523,20 +542,20 @@ fn post(
     Err((e, format!("http-{}", status.as_u16())))
 }
 
-/// A transport failure, labelled `timeout` when the request ran out of time
-/// and `transport-error` otherwise.
+/// A failed send. A request that timed out after connecting found a live
+/// endpoint too busy to answer: overloaded, labelled `timeout`. Anything else,
+/// a connect timeout included, found nobody there: `transport-error`.
 fn transport(e: anyhow::Error) -> Failure {
-    let timed_out = e.chain().any(|cause| {
+    let busy = e.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
+            .is_some_and(|e| e.is_timeout() && !e.is_connect())
     });
-    let outcome = if timed_out {
-        "timeout"
+    if busy {
+        (CallError::Overloaded(e), "timeout".to_owned())
     } else {
-        "transport-error"
-    };
-    (CallError::Transport(e), outcome.to_owned())
+        (CallError::Transport(e), "transport-error".to_owned())
+    }
 }
 
 /// Read a success response and return the reply text with the endpoint's

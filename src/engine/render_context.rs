@@ -10,7 +10,7 @@ use cleave::types::Rel;
 use cleave::{AnalysisReport, Criticality, FileAnalysis};
 use fletch::fetch::FetchRecord;
 
-use super::{DepResult, is_inside};
+use super::{DepResult, EmbeddedFile, is_inside};
 use crate::fetch::DependencyRegistry;
 use crate::model::{Classification, Decision, Level};
 use crate::provenance::RegistryProvenance;
@@ -337,7 +337,6 @@ impl<'a> ReportIndex<'a> {
 /// A fetched payload grafted into the report, with what scan knows about it.
 pub(super) struct FetchedSubject<'a> {
     pub(super) edge: &'a FetchRecord,
-    pub(super) root: &'a FileAnalysis,
     /// Every file of the payload, its root included.
     pub(super) files: HashSet<u32>,
     graded: Option<&'a DepResult>,
@@ -348,6 +347,17 @@ impl FetchedSubject<'_> {
     /// The verdict scan computed for the payload, when it graded it.
     pub(super) fn verdict(&self) -> Option<Decision> {
         self.graded.and_then(|d| d.verdict)
+    }
+
+    /// The member whose own reading is the payload's verdict — the file that
+    /// raised it — or `None` when the payload's root reading decided it.
+    pub(super) fn deciding_member(&self) -> Option<&EmbeddedFile> {
+        let graded = self.graded?;
+        let verdict = graded.verdict?;
+        graded
+            .members
+            .values()
+            .find(|member| member.decision() == verdict)
     }
 
     /// Whether a file of the payload carries a finding at `crit` or graver.
@@ -392,7 +402,6 @@ pub(super) fn fetched_subjects<'a>(
             let root = *index.fetched_by_sha.get(content)?;
             Some(FetchedSubject {
                 edge,
-                root,
                 files: payloads.remove(&root.id)?,
                 graded: graded.get(content).copied(),
                 registry: registries.get(edge.locator.as_str()).copied(),

@@ -62,8 +62,12 @@ pub struct ServerConfig {
     /// upload server driving outbound fetches is an SSRF-shaped exposure, so
     /// turning it on is an explicit operator decision.
     pub fetch: crate::fetch::FetchPolicy,
-    /// Hopper API root(s). Enables result renewal and corpus deferral.
+    /// The primary hopper's address list. Enables result renewal and corpus
+    /// deferral.
     pub hopper: Option<String>,
+    /// Replica address list corpus reads fall back to when the primary does
+    /// not answer.
+    pub hopper_replica: Option<String>,
     /// Passwords to try against encrypted archives.
     pub zip_passwords: crate::ArchivePasswords,
 }
@@ -88,6 +92,7 @@ impl Default for ServerConfig {
             interpret: None,
             fetch: crate::fetch::FetchPolicy::default(),
             hopper: None,
+            hopper_replica: None,
             zip_passwords: crate::ArchivePasswords::default(),
         }
     }
@@ -120,9 +125,17 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// The hopper root, or `None` when none is set or it is blank.
+    /// The primary hopper's address list, or `None` when none is set or it is
+    /// blank.
     pub(super) fn hopper(&self) -> Option<&str> {
         self.hopper.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    /// The replica address list, or `None` when none is set or it is blank.
+    pub(super) fn hopper_replica(&self) -> Option<&str> {
+        self.hopper_replica
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -150,8 +163,11 @@ pub struct Startup {
     pub allow_cidr: Option<String>,
     /// File holding the bearer token. `None` disables authentication.
     pub token_file: Option<PathBuf>,
-    /// Hopper API root. Enables result renewal and corpus deferral.
+    /// The primary hopper's address list. Enables result renewal and corpus
+    /// deferral.
     pub hopper: Option<String>,
+    /// Replica address list corpus reads fall back to.
+    pub hopper_replica: Option<String>,
     /// Per-request analysis timeout in seconds. Zero disables.
     pub analysis_timeout_secs: u64,
     /// Rules, model and analysis settings.
@@ -224,6 +240,7 @@ impl Startup {
         };
 
         let hopper = self.hopper.filter(|s| !s.trim().is_empty());
+        let hopper_replica = self.hopper_replica.filter(|s| !s.trim().is_empty());
 
         let config = ServerConfig {
             bind: self.bind,
@@ -241,6 +258,7 @@ impl Startup {
             interpret: rules.interpret,
             fetch: rules.fetch,
             hopper,
+            hopper_replica,
             zip_passwords: rules.zip_passwords,
         };
         config.validate()?;

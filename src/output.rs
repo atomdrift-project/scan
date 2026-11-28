@@ -128,6 +128,13 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 
 const TERMINAL_MARKER_WIDTH: usize = 3;
 
+/// Widest a card row grows: keeps the reading measure composed on very wide
+/// terminals, while a narrow one still caps it so a row never wraps.
+pub(crate) const MAX_ROW_WIDTH: usize = 160;
+
+/// Columns a dependency branch's stem (` │ `) takes before its rows.
+pub(crate) const BRANCH_STEM_WIDTH: usize = 3;
+
 /// Prefix a card row with one fixed-width marker rail and one-cell gutter.
 /// Emoji are generally two terminal cells while severity dots are one cell
 /// each; measuring display width keeps their following text on one column.
@@ -415,6 +422,22 @@ pub(crate) fn class_color(classification: Classification) -> Rgb {
     }
 }
 
+/// A verdict's percentage, as every badge and branch prints it: the level's
+/// calibrated confidence when it carries one, otherwise where the probability
+/// sat relative to its cutoff. One scale everywhere, so a dependency's number
+/// reads against the banner's.
+fn verdict_percent(probability: f32, threshold: f32, level: Level) -> String {
+    display_confidence(level).map_or_else(
+        || {
+            format!(
+                "{:.0}%",
+                display_probability(probability, threshold) * 100.0
+            )
+        },
+        |conf| format!("{conf}%"),
+    )
+}
+
 /// The verdict word stamped on cards and badges.
 const fn verdict_word(classification: Classification) -> &'static str {
     match classification {
@@ -450,15 +473,7 @@ pub(crate) fn terminal_badge(
 ) -> (String, usize) {
     // ` ` + 7-char word + ` ` + 4-char percentage + ` `.
     const BADGE_WIDTH: usize = 14;
-    let pct = display_confidence(level).map_or_else(
-        || {
-            format!(
-                "{:.0}%",
-                display_probability(probability, threshold) * 100.0
-            )
-        },
-        |conf| format!("{conf}%"),
-    );
+    let pct = verdict_percent(probability, threshold, level);
     let word = verdict_word(classification);
     if !color_enabled() {
         let stamp = format!("{word}[{pct}]");
@@ -495,24 +510,26 @@ pub(crate) fn terminal_trailer(reasons: &[crate::explain::Reason]) -> Option<Str
 }
 
 /// The card's one-line reason slot: a dim `·` in the glyph gutter, then
-/// `body` in the reason ink.
-fn reason_line(body: &str) -> String {
+/// `body` in the reason ink — on the same rail as the finding rows in plain
+/// output too, so the two line up however the card is printed.
+pub(crate) fn reason_line(body: &str) -> String {
     let p = palette();
-    let lead = if color_enabled() {
-        terminal_marker_prefix_with_width(1, &fg(p.dim, "\u{00b7}"), 1)
-    } else {
-        "\u{00b7} ".to_string()
-    };
+    let lead = terminal_marker_prefix_with_width(1, &fg(p.dim, "\u{00b7}"), 1);
     format!("{lead}{}", fg(p.reason, body))
 }
 
 /// The LLM interpretation as its own headline-grade line, sitting directly
-/// above the SHA-256: `✨ <one-line interpretation>` in bold foreground (white
-/// on dark terminals), the sparkle marking it as model-generated. A failed
-/// interpretation renders dim instead — an error is not a finding. `None` when
-/// no interpretation ran.
+/// below the SHA-256: `✨ <one-line interpretation>` in bold foreground (white
+/// on dark terminals), the sparkle marking it as model-generated. When the
+/// LLM's grade and the card's `verdict` fall on opposite sides of benign — it
+/// read a hostile verdict's sample as legitimate, say, and could not veto the
+/// findings behind it — the line opens with a dim `AI disagrees:`, so the
+/// contradiction is stated rather than left for the reader to puzzle out. A
+/// failed interpretation renders dim instead — an error is not a finding.
+/// `None` when no interpretation ran.
 pub(crate) fn terminal_interpretation(
     interpretation: Option<&crate::interpret::Interpretation>,
+    verdict: Classification,
 ) -> Option<String> {
     let llm = interpretation?;
     let lead = rail(1, "\u{2728}", " \u{2728} ");
@@ -522,7 +539,13 @@ pub(crate) fn terminal_interpretation(
             format!("{lead}{}", fg(p.very_dim, "interpretation unavailable"))
         }
         crate::interpret::Interpretation::Graded(graded) => {
-            format!("{lead}{}", fg_bold(p.path_name, &graded.interpretation))
+            let text = fg_bold(p.path_name, &tty_text(&graded.interpretation));
+            let llm_benign = graded.grade == crate::interpret::LlmGrade::Benign;
+            if llm_benign == (verdict == Classification::Benign) {
+                format!("{lead}{text}")
+            } else {
+                format!("{lead}{}{text}", fg(p.dim, "AI disagrees: "))
+            }
         }
     })
 }
@@ -597,9 +620,6 @@ fn severity_dots(criticality: cleave::Criticality) -> (String, usize) {
 /// Severity is encoded twice (dot count and color), while the evidence anchor
 /// sits in a quiet right column for fast triage and copy/paste.
 pub(crate) fn terminal_trait_rows(traits: &[TerminalTrait], terminal_width: usize) -> String {
-    /// Widest a row grows: keeps the reading measure composed on very wide
-    /// terminals, while a narrow one still caps it so a row never wraps.
-    const MAX_ROW_WIDTH: usize = 160;
     /// Leading space + 3-cell marker rail + 1-cell gutter.
     const ROW_PREFIX_WIDTH: usize = 5;
     /// Narrowest content area that still gets a location column.
@@ -634,7 +654,7 @@ pub(crate) fn terminal_trait_rows(traits: &[TerminalTrait], terminal_width: usiz
             let description = elide(&t.description, description_width, Keep::Head);
             let (dots, dots_width) = severity_dots(t.criticality);
             let prefix = terminal_marker_prefix_with_width(1, &dots, dots_width);
-            if location_width == 0 {
+            if location_width == 0 || t.location.is_empty() {
                 return format!("{prefix}{description}");
             }
             let location = elide(&t.location, location_width, Keep::Ends);
@@ -697,134 +717,200 @@ pub(crate) fn human_size(bytes: u64) -> String {
 
 /// The card-opening rule: ` ━━ <stamp> ━━━…`, heavy strokes in the band color
 /// running the terminal width, with the fixed-width verdict stamp embedded near
-/// the left edge. Color-mode only — plain output frames nothing.
+/// the left edge. `note` — what raised the verdict, `via 2 dependencies` —
+/// rides the rule right after the stamp, so the verdict and its cause read as
+/// one phrase. Color-mode only — plain output frames nothing.
 pub(crate) fn terminal_rule(
     classification: Classification,
     probability: f32,
     threshold: f32,
     level: Level,
+    note: Option<&str>,
     width: usize,
 ) -> String {
+    /// Rule strokes kept on each side of a note.
+    const MIN_FILL: usize = 2;
     let (stamp, stamp_w) = terminal_badge(classification, probability, threshold, level);
     let accent = class_color(classification);
+    let strokes = |n: usize| fg(accent, &"\u{2501}".repeat(n));
     // ` ` + `━━` + ` ` + stamp + ` ` + fill, with a 1-col right margin.
-    let fill = width.saturating_sub(stamp_w + 7).max(2);
+    let open = stamp_w + 7;
+    let note = note
+        .map(|note| {
+            elide(
+                &tty_text(note),
+                width.saturating_sub(open + 2 * MIN_FILL + 2),
+                Keep::Tail,
+            )
+        })
+        .filter(|note| !note.is_empty());
+    let Some(note) = note else {
+        let fill = width.saturating_sub(open).max(MIN_FILL);
+        return format!(" {} {stamp} {}", strokes(2), strokes(fill));
+    };
+    // ` ━━ stamp ━━ note ━━━…`: the note and its two flanking spaces join the
+    // left side, and the fill shrinks to make room for them.
+    let fill = width
+        .saturating_sub(open + MIN_FILL + 2 + note.width())
+        .max(MIN_FILL);
     format!(
-        " {} {stamp} {}",
-        fg(accent, "\u{2501}\u{2501}"),
-        fg(accent, &"\u{2501}".repeat(fill)),
+        " {} {stamp} {} {} {}",
+        strokes(2),
+        strokes(MIN_FILL),
+        fg_bold(accent, &note),
+        strokes(fill),
     )
 }
 
+/// `label` with the home directory spelled `~`: the same path, a dozen
+/// columns shorter on every card of a directory scan.
+fn home_relative(label: &str) -> std::borrow::Cow<'_, str> {
+    let home = dirs::home_dir();
+    let home = home
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    match label.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}").into(),
+        _ => label.into(),
+    }
+}
+
 /// The card's artifact line: ` 📦 name · TYPE · size` (📄 for a standalone,
-/// member-less file) — bright name, dim metadata. Plain mode drops the glyph
-/// so piped output stays grep-able text.
+/// member-less file) — bright name, dim metadata. On a terminal the name is
+/// spelled relative to `~` and cut in the middle when it would wrap, keeping
+/// its directory and file name. Plain mode drops the glyph and keeps the name
+/// whole, so piped output stays grep-able text a script can read paths from.
 pub(crate) fn terminal_artifact_line(
     label: &str,
     file_type: &str,
     size: u64,
     container: bool,
 ) -> String {
-    let label = tty_text(label);
+    /// The narrowest the name is ever cut to, however long its metadata.
+    const MIN_LABEL_WIDTH: usize = 24;
     let glyph = if container {
         "\u{1f4e6}" // 📦
     } else {
         "\u{1f4c4}" // 📄
     };
     let meta = type_and_size(file_type, size);
-    let p = palette();
     let meta = if meta.is_empty() {
-        String::new()
+        meta
     } else {
-        format!(" {}", fg(p.dim, &format!("\u{00b7} {meta}")))
+        format!(" \u{00b7} {meta}")
     };
+    let label = if color_enabled() {
+        // Leading space + marker rail + gutter, then the name and its metadata.
+        let room = cleave::output::terminal_width()
+            .min(MAX_ROW_WIDTH)
+            .saturating_sub(TERMINAL_MARKER_WIDTH + 2 + meta.width())
+            .max(MIN_LABEL_WIDTH);
+        elide(&tty_text(&home_relative(label)), room, Keep::Ends)
+    } else {
+        tty_text(label).into_owned()
+    };
+    let p = palette();
     format!(
-        "{}{}{meta}",
+        "{}{}{}",
         rail(1, glyph, ""),
         fg_bold(p.path_name, &label),
+        fg(p.dim, &meta),
     )
 }
 
-/// Render one fetched artifact as a branch beneath the file that referenced it.
-/// Provenance belongs in the relationship (`dependency from package.json`),
-/// while URL, hash, and traits occupy one aligned child column.
-pub(crate) fn terminal_reference_branch(
-    verdict: Option<(Classification, f32)>,
-    subject: &str,
-    source: &str,
+/// What a dependency branch says in its verdict slot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DependencyStatus {
+    /// The model graded the fetched bytes.
+    Graded(crate::model::Decision),
+    /// The bytes landed, but the model could not grade them.
+    Ungraded,
+    /// No bytes landed; the registry record itself flags the package
+    /// (`REMOVED`, `ON HOLD`).
+    Registry(&'static str),
+}
+
+/// The heading that opens a card's dependency tree.
+pub(crate) fn terminal_dependency_heading() -> String {
+    format!(" {}", fg_bold(palette().label, "Dependencies"))
+}
+
+/// One dependency as a branch of the card's tree, fitted to `width` columns:
+///
+/// ```text
+///  ├─ HOSTILE  96%  pkg:pypi/semgrep@1.187.0                   Dockerfile:15
+///  │  ●   PyPI sdist includes dependency_links metadata
+/// ```
+///
+/// The verdict slot is fixed-width, so verdicts line up down the tree; the
+/// locator follows, and where the dependency was declared sits in the quiet
+/// right column the finding rows use. `body` — the branch's rows, rendered
+/// [`BRANCH_STEM_WIDTH`] narrower — hangs on the stem.
+pub(crate) fn terminal_dependency_branch(
+    status: DependencyStatus,
+    locator: &str,
+    location: &str,
     body: &str,
     last: bool,
+    width: usize,
 ) -> String {
-    let relationship = format!("{} from {}", tty_text(subject), tty_text(source));
-    let fork = if last {
-        "\u{2514}\u{2500}"
-    } else {
-        "\u{251c}\u{2500}"
-    };
-    let stem = if last { "  " } else { "\u{2502} " };
-    let indent = "   ";
+    /// ` ├─ ` before the verdict slot.
+    const FORK_WIDTH: usize = 4;
+    /// The verdict slot: a 7-column word, a space, a 4-column percentage.
+    const STATUS_WIDTH: usize = 12;
+    /// Gap after the verdict slot, and before the location column.
+    const GAP: usize = 2;
     let p = palette();
-    let status = match verdict {
-        Some((classification, probability)) => format!(
-            "{} {}",
-            fg_bold(class_color(classification), verdict_word(classification)),
-            fg(p.dim, &format!("{:.0}%", probability * 100.0)),
-        ),
-        None => fg_bold(p.warning, "NOT EVALUATED"),
+    let (fork, stem) = if last {
+        ("\u{2514}\u{2500}", "   ")
+    } else {
+        ("\u{251c}\u{2500}", " \u{2502} ")
     };
+    let status = match status {
+        DependencyStatus::Graded(d) => format!(
+            "{} {}",
+            fg_bold(
+                class_color(d.class),
+                &format!("{:<7}", verdict_word(d.class))
+            ),
+            fg(
+                p.dim,
+                &format!(
+                    "{:>4}",
+                    verdict_percent(d.probability, d.threshold, d.level)
+                )
+            ),
+        ),
+        DependencyStatus::Ungraded => fg_bold(p.warning, &format!("{:<12}", "UNRATED")),
+        DependencyStatus::Registry(word) => fg_bold(p.warning, &format!("{word:<12}")),
+    };
+    let room = width.saturating_sub(FORK_WIDTH + STATUS_WIDTH + GAP);
+    let location = tty_text(location);
+    let location_width = if location.is_empty() {
+        0
+    } else {
+        location.width().min(room / 2)
+    };
+    let locator_room = room.saturating_sub(location_width + usize::from(location_width > 0) * GAP);
+    let locator = elide(&tty_text(locator), locator_room, Keep::Ends);
     let mut out = format!(
-        "{indent}{} {} {} {status}\n",
+        " {} {status}  {}",
         fg(p.very_dim, fork),
-        fg_bold(p.path_name, &relationship),
-        fg(p.very_dim, "\u{00b7}"),
+        fg_bold(p.path_name, &locator)
     );
+    if location_width > 0 {
+        let location = elide(&location, location_width, Keep::Ends);
+        let pad = room.saturating_sub(locator.width() + location.width());
+        let _ = write!(out, "{}{}", " ".repeat(pad), fg(p.dim, &location));
+    }
+    out.push('\n');
     let stem = fg(p.very_dim, stem);
     for line in body.lines() {
-        out.push_str(indent);
-        out.push_str(&stem);
-        out.push_str(line);
-        out.push('\n');
+        let _ = writeln!(out, "{stem}{line}");
     }
     out
-}
-
-/// Non-graded counterpart for a fetched/registry branch.
-pub(crate) fn terminal_reference_status_heading(status: &str, subject: &str) -> String {
-    let p = palette();
-    format!(
-        "  ↳ {} {} {}",
-        fg_bold(p.warning, status),
-        fg(p.very_dim, "·"),
-        fg(p.dim, &tty_text(subject)),
-    )
-}
-
-/// The fetched locator as a secondary identity line in the nested branch.
-pub(crate) fn terminal_reference_locator(locator: &str) -> String {
-    format!("    {}", fg_bold(palette().path_name, &tty_text(locator)))
-}
-
-/// Locator row used inside a compact fetched-reference branch.
-pub(crate) fn terminal_reference_locator_row(locator: &str) -> String {
-    format!(
-        "{}{}",
-        terminal_marker_prefix(1, "\u{1f517}"), // 🔗
-        fg_bold(palette().path_name, &tty_text(locator))
-    )
-}
-
-/// Hash/type/size row used inside a compact fetched-reference branch.
-pub(crate) fn terminal_reference_hash_row(sha256: &str, file_type: &str, size: u64) -> String {
-    let meta = type_and_size(file_type, size);
-    let hash = format!(
-        "{}{}",
-        terminal_marker_prefix(1, "\u{1f9ec}"), // 🧬
-        fg(palette().very_dim, sha256)
-    );
-    if meta.is_empty() {
-        return hash;
-    }
-    format!("{hash}  {}", fg(palette().dim, &format!("\u{00b7} {meta}")))
 }
 
 /// Frame one independently-scanned package nested inside an archive as a
@@ -1286,6 +1372,7 @@ fn remote_card(remote: Remote<'_>) -> String {
             probability,
             threshold,
             verdict.fires_at,
+            None,
             cleave::output::terminal_width(),
         ));
         out.push('\n');
@@ -1304,10 +1391,18 @@ fn remote_card(remote: Remote<'_>) -> String {
     let identity = purl
         .filter(|purl| *purl != label)
         .and_then(|purl| terminal_identity_line(&tty_text(purl)));
+    // A reason that only repeats one of the findings below says nothing new.
     let reason = verdict
         .reason
         .as_deref()
-        .filter(|r| !r.trim().is_empty())
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .filter(|r| {
+            !verdict
+                .findings
+                .iter()
+                .any(|f| f.desc.as_deref().map(str::trim) == Some(*r))
+        })
         .map(|r| reason_line(&tty_text(r)));
     for row in [
         identity,
@@ -1600,7 +1695,7 @@ pub(crate) fn detection_inventory_text(hashes_and_purls: u64, rules: u64) -> Str
 }
 
 /// Format an integer with `,` thousands separators (e.g. `1093027` → `1,093,027`).
-fn with_commas(n: u64) -> String {
+pub(crate) fn with_commas(n: u64) -> String {
     let digits = n.to_string();
     let len = digits.len();
     let mut out = String::with_capacity(len + len / 3);
