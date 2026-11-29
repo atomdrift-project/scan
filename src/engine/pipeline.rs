@@ -267,15 +267,20 @@ pub(crate) fn classify_report(
         );
     }
 
+    // The rules this analysis ran under, read once so the juror, the upload
+    // and the stored report name the same ones.
+    let installed = crate::corpus_precheck::installed_traits();
     let uplink_started = Instant::now();
-    let (uplink, uplink_reason) = uplink_opinion(&sha256, decision.class, &req);
+    let ml = scored.decision.level;
+    let (uplink, uplink_reason, shown) =
+        uplink_opinion(&sha256, &decision, ml, installed.as_ref(), &req);
 
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
         let card = CardHead {
-            decision: &decision,
+            decision: &shown,
             own: scored.root.verdict.class,
-            raised_by: None,
+            raised_by: (shown.class > decision.class).then(|| "via Uplink".to_string()),
             reasons: &scored.reasons,
             interpretation: llm.interpretation.as_ref(),
             uplink_reason: uplink_reason.as_deref(),
@@ -329,6 +334,7 @@ pub(crate) fn classify_report(
             records: &prepared.fetch.records,
             root_purl: root_purl.as_ref(),
             level: req.model.active_level(),
+            traits: installed.as_ref(),
         })
     } else {
         None
@@ -350,7 +356,7 @@ pub(crate) fn classify_report(
     // The model has read every fact it featurizes from; what is stored keeps
     // only those, named by the report's `fp`.
     compact.retain_model_facts();
-    let cleave = StoredReport::new(&compact);
+    let cleave = StoredReport::new(&compact, installed.as_ref());
     if let Some(doc) = &mut upload {
         doc.attach_reports(&compact);
     }
@@ -371,11 +377,11 @@ pub(crate) fn classify_report(
         phase,
         settled: settled.then(|| std::mem::take(&mut prepared.fetch.shown)),
         result: ScanResult {
-            classification: decision.class,
+            classification: shown.class,
             dependency_attention: crate::fetch::dependency_attention(&prepared.fetch.records),
             probability: decision.probability,
             threshold: decision.threshold,
-            level: decision.level,
+            level: shown.level,
             version: String::new(),
             analyzed_at: String::new(),
             cleave: Some(cleave),
@@ -491,53 +497,77 @@ fn is_settled(
     settled
 }
 
-/// What Atomdrift Uplink says of a file this run flags: graded suspicious or
-/// hostile at the run's level, or marked by the bloom filters as known-bad or
-/// sighted. When Uplink's verdict stands it is reported in place of this
-/// result; otherwise the result stands and Uplink lends its reason, when no
-/// LLM interpretation was asked for. Either way the opinion is kept for the
-/// full result's `uplink` juror.
+/// The Uplink juror: what Atomdrift Uplink says of this file, weighed against
+/// `decision` under the installed rules `ours` ([`crate::remote::weigh`]).
+/// `ml` is where ML alone fired.
 ///
-/// Which verdict stands depends on who flagged the file. A sighted file
-/// (somebody else's claim) takes the worse of the two verdicts, however old
-/// Uplink's is. Any other takes Uplink's when it is current, reached under
-/// traits at least as new as ours.
+/// A file this run flags (suspicious or hostile, or marked by the bloom
+/// filters) is asked about; any other is weighed only against an answer this
+/// run already holds, so its digest is not sent for nothing. Uplink lends the
+/// card its reason when it moved the verdict, or when no LLM was asked.
+///
+/// Also returns the run's verdict: where the juror moved `decision`, beside
+/// the model's numbers, which `decision` keeps as the model and the LLM left
+/// them.
 fn uplink_opinion(
     sha256: &str,
-    class: Classification,
+    decision: &Decision,
+    ml: Level,
+    ours: Option<&crate::corpus_precheck::InstalledTraits>,
     req: &ClassifyRequest<'_>,
-) -> (Option<crate::remote::Opinion>, Option<String>) {
+) -> (Option<crate::remote::Opinion>, Option<String>, Decision) {
     use crate::output::BloomMark;
-    let mark = req.bloom_mark;
-    let sighted = mark == Some(BloomMark::Sighted);
-    let marked = sighted || mark.is_some_and(BloomMark::is_known_bad);
-    if sha256.is_empty() || (class == Classification::Benign && !marked) {
-        return (None, None);
+    if sha256.is_empty() {
+        return (None, None, *decision);
     }
-    let Some(verdict) = crate::remote::second_opinion(sha256) else {
-        return (None, None);
-    };
-    let remote = crate::remote::classification(verdict.fires_at, req.model.active_level());
-    let stands = if sighted {
-        remote.is_some_and(|remote| remote > class)
+    let marked = req
+        .bloom_mark
+        .is_some_and(|mark| mark == BloomMark::Sighted || mark.is_known_bad());
+    let verdict = if marked || decision.class != Classification::Benign {
+        crate::remote::second_opinion(sha256)
     } else {
-        crate::remote::current(&verdict)
+        crate::remote::remembered(sha256)
     };
+    let Some(verdict) = verdict else {
+        return (None, None, *decision);
+    };
+    let levels = crate::interpret::LevelContext {
+        fired: ml,
+        active: req.model.active_level(),
+        grid_max: req.model.grid_max(),
+    };
+    let moved_to = crate::remote::weigh((decision.class, decision.level), &verdict, ours, levels);
     tracing::info!(
         path = req.label,
         sha256,
-        local = ?class,
-        remote = ?remote,
-        ?mark,
-        analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
-        stands,
-        "Uplink asked about a flagged file"
+        local = ?decision.class,
+        remote = ?verdict.fires_at,
+        theirs = verdict.traits_version.as_deref().unwrap_or_default(),
+        theirs_at = verdict.traits_at.as_deref().unwrap_or_default(),
+        theirs_feed = verdict.feed.as_deref().unwrap_or_default(),
+        mine = ours.map_or("", |ours| ours.commit.as_str()),
+        mark = ?req.bloom_mark,
+        moved_to = ?moved_to,
+        "Uplink juror weighed its answer"
     );
     let reason = verdict
         .reason
         .clone()
-        .filter(|reason| !stands && req.interpret.is_none() && !reason.trim().is_empty());
-    (Some(crate::remote::Opinion { verdict, stands }), reason)
+        .or_else(|| verdict.findings.iter().find_map(|f| f.desc.clone()))
+        .filter(|reason| {
+            (moved_to.is_some() || req.interpret.is_none()) && !reason.trim().is_empty()
+        });
+    let (class, level) = moved_to.unwrap_or((decision.class, decision.level));
+    let shown = Decision {
+        class,
+        level,
+        ..*decision
+    };
+    (
+        Some(crate::remote::Opinion { verdict, moved_to }),
+        reason,
+        shown,
+    )
 }
 
 /// The report after cleave's finalize, reference fetching and grafting: what
@@ -1008,6 +1038,9 @@ fn grade_dependencies(
     upload: bool,
 ) -> Result<Vec<DepResult>> {
     use rayon::prelude::*;
+    let installed = upload
+        .then(crate::corpus_precheck::installed_traits)
+        .flatten();
     let provenance_by_locator: HashMap<&str, &crate::provenance::RegistryProvenance> = registries
         .iter()
         .map(|registry| (registry.locator.as_str(), &registry.provenance))
@@ -1047,6 +1080,7 @@ fn grade_dependencies(
                                 records: &[],
                                 root_purl: root_purl.as_ref(),
                                 level: model.active_level(),
+                                traits: installed.as_ref(),
                             })
                         });
                     // Same retention rubric as the root report: grading consumed
@@ -1472,7 +1506,9 @@ fn render(
             .filter(|file| !index.is_fetched(file.id) && !registry_ids.contains(&file.id))
             .collect();
         card.provenance = card_provenance(req);
-        card.raised_by = raised_by(&card, members, fetched, index);
+        if card.raised_by.is_none() {
+            card.raised_by = raised_by(&card, members, fetched, index);
+        }
         let mut rendered = render_terminal_context(&own, &card, members);
         if let Some(account) = render_terminal_fetch_context(fetched, typed, index) {
             // The card ends flush; the account opens with its own blank line.

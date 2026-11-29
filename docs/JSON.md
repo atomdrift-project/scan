@@ -25,11 +25,13 @@ One JSON object per line, per file, whatever the verdict:
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
 | `severity` | `benign`, `suspicious` or `hostile`; `null` when there is no verdict |
 | `fires_at` | the tightest false-positive level at which the file grades hostile (see below) |
+| `own_fires_at` | the analysis's own level, before threat-feed citations or the artifacts it points at tightened it into `fires_at`; `null` when nothing analyzed it |
 | `reason` | the LLM's one-sentence rationale, when it gave one |
 | `findings` | at most three findings at crit 4 or 5, worst first |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
-| `traits_version` | the traits revision it was reached under; `null` when the answer names none, which a reader must treat as rules it cannot identify |
+| `traits_version` | the traits revision it was reached under, as a full commit; `null` when the answer names none, which a reader must treat as rules it cannot identify |
+| `traits_at`, `feed` | when those traits were committed (RFC 3339) and the feed they came from (`oss`, `supporter`, `zero-day`): together, whether they are newer than a reader's own; `null` when not said |
 
 The fields are the server's ([SERVER_API.md](SERVER_API.md)), with those the
 CLI adds: `path`, the file it was asked about; `source`, what answered for a
@@ -85,15 +87,19 @@ one line per file, then one line per report. Several files scanned in one
 run write one body each, each starting with its header. The format is
 specified in `JSON_PLAN.md` at the repository root; in short:
 
-- **Header:** `{"v":8,"scan":{"engine","ruleset","level","at"},"files":N}`.
+- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","level","at"},"files":N}`.
+  `ruleset` is the installed traits' full commit (cleave's own revision for a
+  git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
+  from, are present only when the install says.
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.
 - **File lines:** the scanned artifact first, then up to 256 of its members,
   the gravest first, and the containers on the way to them. Each carries
   `sha256`, `size`, `type`, its `verdict`, one object per juror (`ml`,
-  `floor`, and on the artifact `llm`, and `uplink` when Uplink held a
-  verdict that did not replace the local one: `class`, `fires_at`,
-  `reason`, `analyzed_at`, `engine`), `ident` when the file claims an
+  `floor`, and on the artifact `llm`, and `uplink` when Uplink was asked:
+  `class`, `fires_at`, `own_fires_at`, `reason`, `analyzed_at`, `engine`, `ruleset` (the
+  rules it was reached under; equal to the header's, they are this run's)
+  and `findings`), `ident` when the file claims an
   identity, `contents` for a container, `refs` on the artifact, and `report`,
   the sha256 of its report line. The artifact's `verdict` also says what the
   LLM gate decided of it, whether or not the LLM then ran: `llm_admission` is
@@ -104,10 +110,12 @@ specified in `JSON_PLAN.md` at the repository root; in short:
   says where the file sat; a source in another file is cited by its sha256.
 
 A file with no analysis has no full result: a bloom, Uplink or failed file
-gets its decision line instead, as in `--format json`. So does a file whose
-Uplink verdict replaced its analysis. The `uplink` juror is never
-uploaded: hopper is Uplink's source. A reader tells the two
-apart by the header's `"v":8` against a decision's `decision` key.
+gets its decision line instead, as in `--format json`. When the Uplink juror
+moved an analyzed file's verdict, its full result shows where to
+(`"by":"uplink"`), with the local jurors beside it.
+The `uplink` juror is never uploaded, and an upload carries scan's own
+verdict: hopper is Uplink's source. A reader tells the two apart by the
+header's `"v":8` against a decision's `decision` key.
 
 `--all-members` (hidden, for coverage tools) gives every member cleave listed
 a line, analyzed or not, rather than the 256 an upload keeps: a member with no

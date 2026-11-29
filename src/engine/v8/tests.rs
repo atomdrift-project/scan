@@ -120,6 +120,7 @@ fn build_listed(
         records,
         root_purl: None,
         level: Some(25),
+        traits: None,
     })
     .expect("a report with files yields a document");
     doc.attach_reports(report);
@@ -170,6 +171,57 @@ fn package_members() -> MemberEvals {
         // The dependency's file is hostile; it must not reach the package.
         (5, member(5, hostile, None)),
     ])
+}
+
+/// The header names installed traits by their full commit, with when they
+/// were committed and the feed they came from; a manifest that kept only the
+/// day gives no time, and a git checkout is named by the report's revision.
+#[test]
+fn the_header_names_installed_traits_in_full() {
+    let report = package();
+    let members = package_members();
+    let kept = HashSet::from([2, 3]);
+    let header = |traits: Option<&crate::corpus_precheck::InstalledTraits>| {
+        let doc = UploadDoc::new(&Inputs {
+            report: &report,
+            root: OwnReading {
+                verdict: benign(),
+                model: benign(),
+                floor: None,
+            },
+            root_mods: &[],
+            root_skip: &[],
+            members: &members,
+            kept: &kept,
+            every: false,
+            listed: &[],
+            records: &[],
+            root_purl: None,
+            level: Some(25),
+            traits,
+        })
+        .expect("a report with files yields a document");
+        lines(&doc, None)[0]["scan"].clone()
+    };
+    let mut installed = crate::corpus_precheck::InstalledTraits {
+        commit: "d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3".into(),
+        committed: Some(1_795_420_800),
+        feed: cleave::feed::Feed::ZeroDay,
+    };
+    let scan = header(Some(&installed));
+    assert_eq!(scan["ruleset"], "d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3");
+    assert_eq!(scan["ruleset_at"], "2026-11-23T08:00:00Z");
+    assert_eq!(scan["feed"], "zero-day");
+
+    installed.committed = None;
+    let scan = header(Some(&installed));
+    assert!(scan.get("ruleset_at").is_none(), "a day is not a time");
+    assert_eq!(scan["feed"], "zero-day");
+
+    let scan = header(None);
+    assert_eq!(scan["ruleset"], "r1");
+    assert!(scan.get("ruleset_at").is_none());
+    assert!(scan.get("feed").is_none());
 }
 
 #[test]
@@ -918,13 +970,16 @@ fn uplink_is_a_juror_in_shown_output_only() {
     let opinion = crate::remote::Opinion {
         verdict: crate::corpus_precheck::Verdict {
             fires_at: Level::At(25),
+            own_fires_at: None,
             reason: Some("packed coinminer\0 with C2".into()),
             findings: Vec::new(),
             analyzed_at: Some("2026-08-23T17:23:02Z".into()),
             engine_version: Some("2.8.0-beta.2".into()),
             traits_version: None,
+            traits_at: None,
+            feed: None,
         },
-        stands: false,
+        moved_to: None,
     };
     let stamp = Stamp {
         at: "2026-11-12T15:00:00Z",
@@ -955,4 +1010,89 @@ fn uplink_is_a_juror_in_shown_output_only() {
     assert!(shown[2..].iter().all(|line| line.get("uplink").is_none()));
     let upload = parse(doc.encode(&sha('a'), None, &stamp).unwrap());
     assert!(upload.iter().all(|line| line.get("uplink").is_none()));
+}
+
+/// When the Uplink juror moved scan's verdict, the shown artifact verdict is
+/// where it moved it, decided by Uplink, beside the local analysis and with what Uplink's
+/// rests on. The upload is untouched: scan's own verdict and no Uplink juror,
+/// since hopper is where Uplink's answers come from.
+#[test]
+fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
+    let doc = build_kept(&package(), &package_members(), &HashSet::from([2, 3]), &[]);
+    let finding = |id: &str| crate::hopper::Finding {
+        id: id.into(),
+        crit: 5,
+        desc: Some("cited".into()),
+    };
+    let opinion = crate::remote::Opinion {
+        verdict: crate::corpus_precheck::Verdict {
+            fires_at: Level::At(7),
+            own_fires_at: None,
+            reason: None,
+            findings: ["intel/feed/malicious", "b", "c", "d"]
+                .map(finding)
+                .to_vec(),
+            analyzed_at: Some("2026-11-28T23:38:58Z".into()),
+            engine_version: Some("3.0.0-beta.4".into()),
+            traits_version: Some("e9489".into()),
+            traits_at: None,
+            feed: None,
+        },
+        moved_to: Some((Classification::Hostile, Level::At(7))),
+    };
+    let stamp = Stamp {
+        at: "2026-11-29T15:00:00Z",
+        model: "v20.20",
+        worker: None,
+        ms: None,
+    };
+    let parse = |body: Vec<u8>| {
+        body.split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let local = parse(doc.encode(&sha('a'), None, &stamp).unwrap());
+    assert_ne!(
+        local[1]["verdict"]["fires_at"], 7,
+        "precondition: Uplink disagrees"
+    );
+
+    let shown = parse(
+        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, false)
+            .unwrap(),
+    );
+    assert_eq!(shown[1]["verdict"]["class"], "hostile");
+    assert_eq!(shown[1]["verdict"]["fires_at"], 7);
+    assert_eq!(shown[1]["verdict"]["by"], "uplink");
+    assert_eq!(
+        shown[1]["ml"], local[1]["ml"],
+        "the local analysis is kept beside it"
+    );
+    assert_eq!(
+        shown[1]["uplink"],
+        serde_json::json!({
+            "class": "hostile",
+            "fires_at": 7,
+            "analyzed_at": "2026-11-28T23:38:58Z",
+            "engine": "3.0.0-beta.4",
+            "ruleset": "e9489",
+            "findings": [
+                {"id": "intel/feed/malicious", "crit": 5, "desc": "cited"},
+                {"id": "b", "crit": 5, "desc": "cited"},
+                {"id": "c", "crit": 5, "desc": "cited"},
+            ],
+        })
+    );
+    assert_eq!(
+        shown[2..],
+        local[2..],
+        "only the artifact's line speaks for Uplink"
+    );
+
+    assert_eq!(
+        parse(doc.encode(&sha('a'), None, &stamp).unwrap()),
+        local,
+        "showing Uplink's verdict changed what is uploaded"
+    );
 }

@@ -392,12 +392,23 @@ pub struct Record {
     /// The tightest false-positive budget at which it grades hostile.
     #[serde(default)]
     pub fires_at: crate::model::Level,
+    /// Atomscan's own level for these bytes, before threat-feed citations or
+    /// the artifacts it points at tightened it into `fires_at`. Absent from
+    /// older servers' answers, and from bytes atomscan never judged.
+    #[serde(default)]
+    pub own_fires_at: Option<crate::model::Level>,
     /// The scanner build that analyzed it.
     #[serde(default)]
     pub engine_version: Option<String>,
     /// The traits commit it was analyzed under, abbreviated.
     #[serde(default)]
     pub traits_version: Option<String>,
+    /// When that traits commit was made, RFC 3339: how new the rules were.
+    #[serde(default)]
+    pub traits_at: Option<String>,
+    /// The rule feed those traits came from: `oss`, `supporter` or `zero-day`.
+    #[serde(default)]
+    pub feed: Option<String>,
     /// When it was analyzed, RFC 3339.
     #[serde(default)]
     pub analyzed_at: Option<String>,

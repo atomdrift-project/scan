@@ -328,6 +328,13 @@ const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
     "objectives/impact/crypto-manipulation/hijack-transfer/address::browser-selected-wallet-copy-override",
     "objectives/exfiltration/stealer/financial/payment-card::payment-input-websocket-value-flow",
     "objectives/exfiltration/stealer/credential/environment/current-process::httpx-credential-env-values-concealed-upload",
+    // A model's chat template or prompt layer that carries a fetch-and-run
+    // command, orders secrets sent to a URL, or builds a URL from the chat.
+    // Each requires a template marker beside its own harmful evidence; none
+    // fired on 276 Hugging Face templates or 184 Ollama library models.
+    "objectives/execution/automation/prompt-agent::chat-template-download-and-run",
+    "objectives/exfiltration/llm::chat-template-secret-exfil",
+    "objectives/exfiltration/llm::chat-template-conversation-url",
 ];
 const REVIEWED_HOSTILE_MIN_CONFIDENCE: f32 = 0.98;
 

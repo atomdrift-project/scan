@@ -765,3 +765,68 @@ fn required_operands_are_usage_errors() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("required"));
     }
 }
+
+/// A poisoned model template blocks on one reviewed trait, with no model or
+/// trait-floor agreement: a template that fetches and runs a payload, or sends
+/// the user's secrets or chat to a URL, is harm bound in a single matcher. A
+/// hostile template trait outside the reviewed list does not block alone.
+#[test]
+fn reviewed_model_template_traits_block_alone() {
+    let f = Fixture::new();
+    let rules = [
+        (
+            "objectives/execution/automation/prompt-agent",
+            "chat-template-download-and-run",
+            true,
+        ),
+        (
+            "objectives/exfiltration/llm",
+            "chat-template-secret-exfil",
+            true,
+        ),
+        (
+            "objectives/exfiltration/llm",
+            "chat-template-conversation-url",
+            true,
+        ),
+        (
+            "objectives/execution/automation/prompt-agent",
+            "chat-template-ordered-command",
+            false,
+        ),
+    ];
+    for (i, (dir, id, _)) in rules.iter().enumerate() {
+        let rule_dir = f.traits.join(dir);
+        fs::create_dir_all(&rule_dir).unwrap();
+        fs::write(
+            rule_dir.join(format!("{id}-fixture.yaml")),
+            format!(
+                r"
+defaults:
+  platforms: [unix, windows]
+  for: [text]
+traits:
+  - id: {id}
+    desc: Synthetic model template marker {i}
+    crit: hostile
+    conf: 0.99
+    if: {{type: text, substr: atomscan-template-release-test-{i}}}
+"
+            ),
+        )
+        .unwrap();
+    }
+    for (i, (_, _, blocked)) in rules.iter().enumerate() {
+        let template = f.root.path().join(format!("chat_template-{i}.txt"));
+        fs::write(
+            &template,
+            format!("{{%- if add_generation_prompt %}}atomscan-template-release-test-{i}{{%- endif %}}\n"),
+        )
+        .unwrap();
+        let mut cmd = f.command(&["--local", "-f", "json", template.to_str().unwrap()]);
+        cmd.env("SCAN_LOCAL", "1")
+            .env("SCAN_NO_ANALYSIS_CACHE", "1");
+        // `run` asserts the exit status: 1 blocks, 0 allows.
+        f.run(&mut cmd, i32::from(*blocked), Duration::from_secs(60));
+    }
+}

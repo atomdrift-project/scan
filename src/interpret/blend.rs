@@ -294,7 +294,7 @@ impl LevelContext {
     ///
     /// A file that never fires is not near. Manual-threshold mode has no
     /// calibrated axis, so the gate abstains and the remaining guards decide.
-    pub(super) fn near_hostile_boundary(self) -> bool {
+    pub(crate) fn near_hostile_boundary(self) -> bool {
         match (self.fired, self.active) {
             (Level::Clean, Some(_)) => false,
             (Level::At(fired), Some(active)) => {

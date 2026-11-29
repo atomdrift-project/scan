@@ -797,19 +797,7 @@ impl<'a> Session<'a> {
         });
         self.advance();
         match classified {
-            // Uplink's verdict on a flagged file, reached under traits at
-            // least as new as ours, stands in for this one.
-            Ok((result, settled)) => match result.uplink.as_ref().filter(|o| o.stands) {
-                Some(opinion) => self.account_remote(
-                    &target.origin.path.display().to_string(),
-                    &result.sha256,
-                    None,
-                    &opinion.verdict,
-                    target.kept,
-                    result.bloom_mark,
-                ),
-                None => self.report(target, result, settled),
-            },
+            Ok((result, settled)) => self.report(target, result, settled),
             Err(error) => self.report_error(target.origin.path, &error),
         }
     }

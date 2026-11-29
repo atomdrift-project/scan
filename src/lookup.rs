@@ -110,12 +110,19 @@ pub struct Verdict {
     /// must treat them as reached under rules it cannot identify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traits: Option<String>,
+    /// When those traits were committed (RFC 3339) and the feed they came from,
+    /// when the install said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<String>,
 }
 
 impl Verdict {
     /// Project a finished scan into the stored answer. `purl` is the locator
     /// the artifact was requested by, when the request named one.
     pub fn from_scan(result: &crate::engine::ScanResult, purl: Option<&str>) -> Self {
+        let installed = result.cleave.as_ref().and_then(|report| report.installed());
         let why = match &result.interpretation {
             Some(crate::interpret::Interpretation::Graded(graded)) => graded.decision_reason(),
             _ => None,
@@ -136,6 +143,10 @@ impl Verdict {
                 .cleave
                 .as_ref()
                 .and_then(|report| report.traits_version().map(str::to_owned)),
+            traits_at: installed
+                .and_then(|traits| traits.committed)
+                .map(crate::civil::rfc3339),
+            feed: installed.map(|traits| traits.feed.slug().to_owned()),
         }
     }
 }
@@ -729,6 +740,8 @@ mod tests {
             purl: None,
             why: None,
             traits: None,
+            traits_at: None,
+            feed: None,
             hits: Vec::new(),
         }
     }
@@ -1127,6 +1140,8 @@ mod pick_verdict_tests {
             purl: None,
             why: None,
             traits: None,
+            traits_at: None,
+            feed: None,
             hits: Vec::new(),
         }
     }

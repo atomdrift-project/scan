@@ -23,17 +23,14 @@
 //! - a PURL only when `public_purl` says it names a package on a mainstream
 //!   public registry.
 //!
-//! Never a URL, a path or a file name, and never a file's contents. A remote
-//! verdict replaces local analysis and is reported
-//! as a `"source": "remote"` record, the way a bloom decision is reported as
-//! `"source": "bloom"`.
+//! Never a URL, a path or a file name, and never a file's contents.
 //!
-//! A verdict on a large file stands however old it is. On a sighted file the
-//! worse of Uplink's verdict and the local one stands. On any other flagged
-//! file Uplink's stands only when it is current: reached no earlier than the
-//! installed traits were committed. Otherwise the local result stands, and
-//! Uplink's reason is shown only when no `--llm` interpretation was asked
-//! for.
+//! An answer asked for before analysis stands in for it under the same or
+//! newer rules (`stands_in`), reported as a `"source": "uplink"` record. Any
+//! other answer is a juror after floor, ML and the LLM (`weigh`), shown beside
+//! the local analysis. A run that files to a hopper never lets an answer stand
+//! in, and uploads only its own verdict: hopper is where Uplink's answers come
+//! from.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,7 +41,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use crate::corpus_precheck::{Standing, Verdict};
+use crate::corpus_precheck::{InstalledTraits, Standing, Verdict};
 use crate::model::{Classification, Level};
 
 /// Uplink's API for a subscriber. Fixed: an override would let any step of a
@@ -124,12 +121,161 @@ pub(crate) fn asking() -> bool {
     ASKING.get().copied().unwrap_or(false)
 }
 
-/// What Uplink said of a file this run analyzed, and whether its verdict
-/// stands in for the local one.
+/// What Uplink said of a file this run analyzed, and where its juror moved
+/// the local verdict, when it did ([`weigh`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Opinion {
     pub(crate) verdict: Verdict,
-    pub(crate) stands: bool,
+    pub(crate) moved_to: Option<(Classification, Level)>,
+}
+
+/// Findings no local rule produces: threat-feed and corpus citations.
+const INTEL_PREFIX: &str = "intel/";
+
+/// A citation at this criticality is a strong one: the corpus marks one
+/// that rests on a single weak voice at 4.
+const STRONG_INTEL_CRIT: u8 = 5;
+
+/// How the rules behind an answer compare with this run's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    /// This run's: the same rules reach the same verdict.
+    Same,
+    /// Committed later, and no poorer: what these rules become on update.
+    Newer,
+    /// Older, poorer, or not named well enough to tell.
+    Other,
+}
+
+/// The rules behind `verdict` against this run's installed traits. Newer needs
+/// the revision, its commit time and its feed, so an answer missing any of
+/// them — every older server's — is never newer. Supporter republishes
+/// zero-day's rulesets, so only the open-source roll-up is poorer.
+fn rules_of(verdict: &Verdict, ours: Option<&InstalledTraits>) -> Rules {
+    use cleave::feed::Feed;
+    let (Some(theirs), Some(ours)) = (verdict.traits_version.as_deref(), ours) else {
+        return Rules::Other;
+    };
+    if theirs == ours.commit {
+        return Rules::Same;
+    }
+    let later = verdict
+        .traits_at
+        .as_deref()
+        .and_then(crate::corpus_precheck::parse_rfc3339_epoch)
+        .zip(ours.committed)
+        .is_some_and(|(theirs, ours)| theirs > ours);
+    let no_poorer = verdict
+        .feed
+        .as_deref()
+        .and_then(Feed::from_slug)
+        .is_some_and(|feed| feed != Feed::Oss || ours.feed == Feed::Oss);
+    if later && no_poorer {
+        Rules::Newer
+    } else {
+        Rules::Other
+    }
+}
+
+/// Whether Uplink's answer may stand in for analyzing a file here: never in a
+/// run that files to a hopper, which owes it its own analysis; under the same
+/// or newer rules; and, from a server that names no rules, as answers always
+/// did — any verdict, a known-bad file's only when `current`. That fallback
+/// goes once every Uplink server names its rules: beamline holds an answer
+/// that does not for at most 72 hours.
+fn stands_in(
+    verdict: &Verdict,
+    ours: Option<&InstalledTraits>,
+    uploading: bool,
+    known_bad: bool,
+    current: bool,
+) -> bool {
+    if uploading {
+        return false;
+    }
+    match rules_of(verdict, ours) {
+        Rules::Same | Rules::Newer => true,
+        Rules::Other if verdict.traits_version.is_some() => false,
+        Rules::Other => !known_bad || current,
+    }
+}
+
+/// The local verdict `local` after the Uplink juror, or `None` when it stays.
+///
+/// First Uplink's rules verdict: its own level, or, from a server that does not
+/// say, the answer's when no citation folded into it. Under the same rules it
+/// adds nothing; under newer ones it stands, lower included; under any other it
+/// raises one step. Then threat-feed citations (`intel/` findings) raise toward
+/// the answer's level one step, or two when one is strong and ML fired near the
+/// hostile cutoff (`ml`).
+pub(crate) fn weigh(
+    local: (Classification, Level),
+    verdict: &Verdict,
+    ours: Option<&InstalledTraits>,
+    ml: crate::interpret::LevelContext,
+) -> Option<(Classification, Level)> {
+    let intel = |f: &&crate::hopper::Finding| f.id.starts_with(INTEL_PREFIX);
+    let cited = verdict.findings.iter().any(|f| intel(&f));
+    let graded = |level: Level| classification(level, ml.active).map(|class| (class, level));
+    let own = verdict
+        .own_fires_at
+        .or((!cited).then_some(verdict.fires_at))
+        .and_then(graded);
+    let mut moved = local;
+    match (rules_of(verdict, ours), own) {
+        (Rules::Newer, Some(own)) if own.0 != local.0 => moved = own,
+        (Rules::Other, Some(own)) if own.0 > local.0 => moved = toward(local, own, 1, ml),
+        _ => {}
+    }
+    if cited && let Some(answer) = graded(verdict.fires_at).filter(|a| a.0 > moved.0) {
+        let strong = verdict
+            .findings
+            .iter()
+            .filter(intel)
+            .any(|f| f.crit >= STRONG_INTEL_CRIT);
+        let steps = if strong && ml.near_hostile_boundary() {
+            2
+        } else {
+            1
+        };
+        moved = toward(moved, answer, steps, ml);
+    }
+    (moved != local).then_some(moved)
+}
+
+/// `from` raised `steps` toward the graver `to`, no further: to `to`'s level
+/// where it reaches `to`'s class, the worse of the two, else to the weakest
+/// level of the class it reaches.
+fn toward(
+    from: (Classification, Level),
+    to: (Classification, Level),
+    steps: u8,
+    ml: crate::interpret::LevelContext,
+) -> (Classification, Level) {
+    let reached = if from.0 == Classification::Benign && steps < 2 {
+        Classification::Suspicious
+    } else {
+        Classification::Hostile
+    }
+    .min(to.0);
+    if reached == to.0 {
+        (reached, worse_level(from.1, to.1))
+    } else {
+        let weakest = ml.active.map_or(from.1, |active| {
+            Level::At(crate::model::suspicious_ceiling(active, ml.grid_max))
+        });
+        (reached, weakest)
+    }
+}
+
+/// The worse of two levels: the lower one where both fire, the one that fires
+/// where only one does.
+const fn worse_level(a: Level, b: Level) -> Level {
+    match (a, b) {
+        (Level::At(x), Level::At(y)) => Level::At(if x < y { x } else { y }),
+        (Level::At(_), _) | (Level::Clean | Level::Manual, Level::Clean | Level::Manual) => a,
+        (_, Level::At(_)) => b,
+    }
 }
 
 /// Whether Uplink reached `verdict` under traits at least as new as this
@@ -160,8 +306,10 @@ fn remember(sha: &str, verdict: &Verdict) {
         .insert(sha.to_owned(), verdict.clone());
 }
 
-/// What Uplink answered about `sha` earlier in this process.
-fn remembered(sha: &str) -> Option<Verdict> {
+/// What Uplink answered about `sha` earlier in this process. Asks nobody: a
+/// file this run neither flagged nor sent is judged only by what it already
+/// learned.
+pub(crate) fn remembered(sha: &str) -> Option<Verdict> {
     ANSWERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -182,7 +330,7 @@ fn recently_unknown(cache: Option<&crate::analysis_cache::AnalysisCache>, sha: &
 /// the bloom filters, or graded suspicious or hostile), when asking and it holds one.
 /// Any size: a flagged file is worth the question.
 pub(crate) fn second_opinion(sha: &str) -> Option<Verdict> {
-    let precheck = crate::corpus_precheck::armed().filter(|p| p.is_uplink())?;
+    let precheck = crate::corpus_precheck::uplink()?;
     if let Some(verdict) = remembered(sha) {
         return Some(verdict);
     }
@@ -293,15 +441,13 @@ pub(crate) fn classification(fires_at: Level, level: Option<u16>) -> Option<Clas
 /// `known_bad` says the bloom filters convict (by digest), are asked about,
 /// and, when `limit` is not zero, of at most `limit` bytes: a file the scan
 /// will not analyze is not worth a question, and neither is one `passed_over`
-/// says this machine already vouches for (by path and digest). A known-bad
-/// file is answered only by a [`current`] verdict; an older one leaves it to
-/// local analysis.
+/// says this machine already vouches for (by path and digest).
 /// A digest in `known` is used as it is; any other is hashed by streaming the
 /// file — bounded memory, never a second resident copy — and the digests go
-/// out in batches. A file
-/// whose digest comes back with a standing verdict is answered; everything
-/// else, including every file when lookups are off or the API is
-/// unreachable, is analyzed.
+/// out in batches. A file whose answer [`stands_in`] for its analysis is
+/// answered; everything else, including every file when lookups are off or
+/// the API is unreachable, is analyzed, and every answer is remembered for the
+/// juror that weighs it after.
 pub(crate) fn answer_known(
     paths: Vec<PathBuf>,
     known: &std::collections::HashMap<PathBuf, String>,
@@ -309,9 +455,11 @@ pub(crate) fn answer_known(
     passed_over: impl Fn(&Path, &str) -> bool + Sync,
     known_bad: impl Fn(&str) -> bool + Sync,
 ) -> (Vec<(PathBuf, String, Verdict)>, Vec<PathBuf>) {
-    let Some(precheck) = crate::corpus_precheck::armed().filter(|p| p.is_uplink()) else {
+    let Some(precheck) = crate::corpus_precheck::uplink() else {
         return (Vec::new(), paths);
     };
+    let uploading = crate::corpus_precheck::hopper().is_some();
+    let ours = crate::corpus_precheck::installed_traits();
     let floor = crate::analysis::SMALL_JOB_MAX_BYTES;
     let digests: Vec<Option<String>> = paths
         .par_iter()
@@ -364,16 +512,25 @@ pub(crate) fn answer_known(
             && let Some(Standing::Adopt(verdict)) = known.get(&sha)
         {
             remember(&sha, verdict);
-            if known_bad(&sha) && !current(verdict) {
+            if stands_in(
+                verdict,
+                ours.as_ref(),
+                uploading,
+                known_bad(&sha),
+                current(verdict),
+            ) {
+                answered.push((path, sha, verdict.clone()));
+            } else {
                 tracing::debug!(
                     path = %path.display(),
                     sha,
+                    uploading,
+                    theirs = verdict.traits_version.as_deref().unwrap_or_default(),
+                    mine = ours.as_ref().map_or("", |ours| ours.commit.as_str()),
                     analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
-                    "known-bad file's Uplink verdict predates the traits; analyzing here"
+                    "Uplink's answer does not stand in; analyzing here and weighing it after"
                 );
                 rest.push(path);
-            } else {
-                answered.push((path, sha, verdict.clone()));
             }
         } else {
             rest.push(path);
@@ -408,8 +565,13 @@ fn unknown_key(sha256: &str) -> String {
 }
 
 /// The verdict Uplink holds for a fetched artifact's bytes, when asking.
+///
+/// Never in a run that files to a hopper, which owes it its own analysis.
 pub(crate) fn known_bytes(bytes: &[u8]) -> Option<(String, Verdict)> {
-    let precheck = crate::corpus_precheck::armed().filter(|p| p.is_uplink())?;
+    if crate::corpus_precheck::hopper().is_some() {
+        return None;
+    }
+    let precheck = crate::corpus_precheck::uplink()?;
     let sha = crate::digest::hex(&Sha256::digest(bytes));
     match precheck.standing(&sha) {
         Standing::Adopt(verdict) => Some((sha, verdict)),
@@ -419,8 +581,13 @@ pub(crate) fn known_bytes(bytes: &[u8]) -> Option<(String, Verdict)> {
 
 /// The verdict Uplink holds for a package coordinate, when asking, without
 /// fetching it.
+///
+/// Never in a run that files to a hopper, which owes it its own analysis.
 pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
-    let precheck = crate::corpus_precheck::armed().filter(|p| p.is_uplink())?;
+    if crate::corpus_precheck::hopper().is_some() {
+        return None;
+    }
+    let precheck = crate::corpus_precheck::uplink()?;
     if !public_purl(purl) {
         tracing::debug!(
             event = "remote.withheld",
@@ -597,5 +764,321 @@ mod tests {
         );
         assert!(answered.is_empty());
         assert_eq!(rest, vec![path]);
+    }
+
+    fn answer(fires_at: Level, traits: Option<&str>, citations: &[u8]) -> Verdict {
+        Verdict {
+            fires_at,
+            findings: citations
+                .iter()
+                .map(|&crit| crate::hopper::Finding {
+                    id: "intel/feed/malicious".into(),
+                    crit,
+                    desc: None,
+                })
+                .collect(),
+            traits_version: traits.map(str::to_owned),
+            ..Verdict::default()
+        }
+    }
+
+    /// `verdict` reached under rules committed at `date` on `feed`.
+    fn dated(mut verdict: Verdict, date: &str, feed: &str) -> Verdict {
+        verdict.traits_at = Some(date.to_owned());
+        verdict.feed = Some(feed.to_owned());
+        verdict
+    }
+
+    /// This run: traits `e9489`, committed 2026-11-23, on the supporter feed.
+    static OURS: std::sync::LazyLock<InstalledTraits> =
+        std::sync::LazyLock::new(|| InstalledTraits {
+            commit: "e9489".into(),
+            committed: Some(1_795_392_000),
+            feed: cleave::feed::Feed::Supporter,
+        });
+    const LATER: &str = "2026-11-28T00:00:00Z";
+    const EARLIER: &str = "2026-11-01T00:00:00Z";
+
+    /// Newer rules need a later commit, and are never the open-source roll-up
+    /// measured against paid rules; an answer missing the time or the feed, as
+    /// every older server's does, is never newer.
+    #[test]
+    fn newer_rules_need_a_later_commit_and_no_poorer_feed() {
+        let other = || answer(Level::At(25), Some("d16ff"), &[]);
+        assert_eq!(
+            rules_of(&answer(Level::At(25), Some("e9489"), &[]), Some(&*OURS)),
+            Rules::Same
+        );
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "supporter"), Some(&*OURS)),
+            Rules::Newer
+        );
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "zero-day"), Some(&*OURS)),
+            Rules::Newer
+        );
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "oss"), Some(&*OURS)),
+            Rules::Other,
+            "a poorer feed"
+        );
+        assert_eq!(
+            rules_of(&dated(other(), EARLIER, "zero-day"), Some(&*OURS)),
+            Rules::Other,
+            "older"
+        );
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "nightly"), Some(&*OURS)),
+            Rules::Other,
+            "unknown feed"
+        );
+        assert_eq!(
+            rules_of(&other(), Some(&*OURS)),
+            Rules::Other,
+            "no date or feed"
+        );
+        let mut undated = dated(other(), LATER, "zero-day");
+        undated.traits_at = None;
+        assert_eq!(rules_of(&undated, Some(&*OURS)), Rules::Other, "no date");
+        let open = InstalledTraits {
+            feed: cleave::feed::Feed::Oss,
+            ..OURS.clone()
+        };
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "oss"), Some(&open)),
+            Rules::Newer,
+            "later open-source rules for an open-source run"
+        );
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "zero-day"), None),
+            Rules::Other,
+            "a run with no installed traits"
+        );
+        let untimed = InstalledTraits {
+            committed: None,
+            ..OURS.clone()
+        };
+        assert_eq!(
+            rules_of(&dated(other(), LATER, "zero-day"), Some(&untimed)),
+            Rules::Other
+        );
+        assert_eq!(
+            rules_of(
+                &dated(answer(Level::At(25), None, &[]), LATER, "zero-day"),
+                Some(&*OURS)
+            ),
+            Rules::Other,
+            "no revision"
+        );
+    }
+
+    /// An answer stands in for an analysis only when its rules are this run's
+    /// or newer, never in a run that files to a hopper, and — when an older
+    /// server names no rules — as answers always did.
+    #[test]
+    fn an_answer_stands_in_only_for_the_same_or_newer_rules() {
+        let same = answer(Level::At(25), Some("e9489"), &[]);
+        let newer = dated(answer(Level::At(25), Some("d16ff"), &[]), LATER, "zero-day");
+        let other = answer(Level::At(25), Some("d16ff"), &[]);
+        let unnamed = answer(Level::At(25), None, &[]);
+
+        assert!(stands_in(&same, Some(&*OURS), false, false, false));
+        assert!(stands_in(&newer, Some(&*OURS), false, true, false));
+        assert!(
+            !stands_in(&same, Some(&*OURS), true, false, true),
+            "an uploading run analyzes"
+        );
+        assert!(
+            !stands_in(&newer, Some(&*OURS), true, false, true),
+            "an uploading run analyzes"
+        );
+        assert!(
+            !stands_in(&other, Some(&*OURS), false, false, true),
+            "other rules are weighed"
+        );
+
+        // An older server: today's rule.
+        assert!(stands_in(&unnamed, Some(&*OURS), false, false, false));
+        assert!(stands_in(&unnamed, Some(&*OURS), false, true, true));
+        assert!(!stands_in(&unnamed, Some(&*OURS), false, true, false));
+        assert!(!stands_in(&unnamed, Some(&*OURS), true, false, true));
+    }
+
+    /// The juror raises within its bounds; same rules add nothing; other or
+    /// unnamed rules move one step; a strong citation moves two only near the
+    /// cutoff; only newer rules lower.
+    #[test]
+    fn the_uplink_juror_moves_within_its_bounds() {
+        const L25: Option<u16> = Some(25);
+        let near = crate::interpret::LevelContext {
+            fired: Level::At(30),
+            active: L25,
+            grid_max: 25000,
+        };
+        let far = crate::interpret::LevelContext {
+            fired: Level::Clean,
+            ..near
+        };
+        let benign = (Classification::Benign, Level::Clean);
+        let hostile = (Classification::Hostile, Level::At(5));
+        let weakest_suspicious = Level::At(crate::model::suspicious_ceiling(25, 25000));
+        let newer = |fires_at, cited: &[u8]| {
+            dated(answer(fires_at, Some("d16ff"), cited), LATER, "zero-day")
+        };
+
+        // Only newer rules lower, and an equal verdict moves nothing.
+        assert_eq!(
+            weigh(
+                hostile,
+                &answer(Level::Clean, None, &[]),
+                Some(&*OURS),
+                near
+            ),
+            None
+        );
+        assert_eq!(
+            weigh(
+                hostile,
+                &answer(Level::Clean, Some("d16ff"), &[]),
+                Some(&*OURS),
+                near
+            ),
+            None
+        );
+        let local = (Classification::Suspicious, Level::At(100));
+        assert_eq!(
+            weigh(
+                local,
+                &answer(Level::At(200), None, &[5]),
+                Some(&*OURS),
+                near
+            ),
+            None
+        );
+
+        // Newer rules stand either way: lower, or higher in full.
+        assert_eq!(
+            weigh(hostile, &newer(Level::Clean, &[]), Some(&*OURS), near),
+            Some((Classification::Benign, Level::Clean))
+        );
+        assert_eq!(
+            weigh(benign, &newer(Level::At(3), &[]), Some(&*OURS), far),
+            Some((Classification::Hostile, Level::At(3)))
+        );
+        assert_eq!(
+            weigh(hostile, &newer(Level::At(2), &[]), Some(&*OURS), far),
+            None,
+            "same class"
+        );
+        // Citations folded into a newer answer: its own level stands, and the
+        // citations raise from there only as they alone could. Without its own
+        // level the rules cannot be told from the citations, and only the
+        // citations count.
+        let own = |mut verdict: Verdict, level| {
+            verdict.own_fires_at = Some(level);
+            verdict
+        };
+        assert_eq!(
+            weigh(
+                hostile,
+                &own(newer(Level::At(100), &[4]), Level::Clean),
+                Some(&*OURS),
+                far
+            ),
+            Some((Classification::Suspicious, Level::At(100)))
+        );
+        assert_eq!(
+            weigh(hostile, &newer(Level::At(100), &[4]), Some(&*OURS), far),
+            None
+        );
+        assert_eq!(
+            weigh(benign, &newer(Level::At(25), &[5]), Some(&*OURS), far),
+            Some((Classification::Suspicious, weakest_suspicious))
+        );
+        // Other rules' own level and a citation are two kinds of evidence, and
+        // each raises a step: together they reach hostile wherever ML fired.
+        let other = own(answer(Level::At(0), Some("d16ff"), &[4]), Level::At(0));
+        assert_eq!(
+            weigh(benign, &other, Some(&*OURS), far),
+            Some((Classification::Hostile, Level::At(0)))
+        );
+        let uncited = own(answer(Level::At(0), Some("d16ff"), &[]), Level::At(0));
+        assert_eq!(
+            weigh(benign, &uncited, Some(&*OURS), far),
+            Some((Classification::Suspicious, weakest_suspicious))
+        );
+
+        // The same rules reached the same verdict; only a citation adds to it.
+        let same = |fires_at, cited: &[u8]| answer(fires_at, Some("e9489"), cited);
+        assert_eq!(
+            weigh(benign, &same(Level::At(10), &[]), Some(&*OURS), near),
+            None
+        );
+        assert_eq!(
+            weigh(hostile, &same(Level::Clean, &[]), Some(&*OURS), near),
+            None
+        );
+        assert_eq!(
+            weigh(benign, &same(Level::At(10), &[4]), Some(&*OURS), far),
+            Some((Classification::Suspicious, weakest_suspicious))
+        );
+
+        // Other or unnamed rules: one step, to the weakest level of the class
+        // it reaches, or the worse level when it reaches Uplink's.
+        for theirs in [Some("d16ff"), None] {
+            assert_eq!(
+                weigh(
+                    benign,
+                    &answer(Level::At(0), theirs, &[]),
+                    Some(&*OURS),
+                    near
+                ),
+                Some((Classification::Suspicious, weakest_suspicious)),
+                "{theirs:?}"
+            );
+            let local = (Classification::Suspicious, Level::At(100));
+            assert_eq!(
+                weigh(
+                    local,
+                    &answer(Level::At(10), theirs, &[]),
+                    Some(&*OURS),
+                    near
+                ),
+                Some((Classification::Hostile, Level::At(10))),
+                "{theirs:?}"
+            );
+        }
+
+        // A strong citation carries two steps only where ML is near the cutoff.
+        let cited = answer(Level::At(25), None, &[5]);
+        assert_eq!(
+            weigh(benign, &cited, Some(&*OURS), near),
+            Some((Classification::Hostile, Level::At(25)))
+        );
+        assert_eq!(
+            weigh(benign, &cited, Some(&*OURS), far),
+            Some((Classification::Suspicious, weakest_suspicious))
+        );
+        assert_eq!(
+            weigh(
+                benign,
+                &answer(Level::At(25), None, &[4]),
+                Some(&*OURS),
+                near
+            ),
+            Some((Classification::Suspicious, weakest_suspicious)),
+            "a weak citation is one step"
+        );
+
+        // An answer with no level says nothing.
+        assert_eq!(
+            weigh(
+                benign,
+                &answer(Level::Manual, None, &[5]),
+                Some(&*OURS),
+                near
+            ),
+            None
+        );
     }
 }

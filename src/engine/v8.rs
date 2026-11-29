@@ -119,6 +119,9 @@ pub(super) struct Inputs<'a> {
     /// The deploy level every class is graded at; `None` under manual
     /// thresholds.
     pub level: Option<u16>,
+    /// The installed traits the analysis ran under, which name its ruleset;
+    /// `None` for a git checkout, named by the report's own revision.
+    pub traits: Option<&'a crate::corpus_precheck::InstalledTraits>,
 }
 
 /// A member cleave listed in an archive, analyzed or not.
@@ -142,6 +145,13 @@ pub(super) struct Listed {
 pub struct UploadDoc {
     level: Option<u16>,
     ruleset: String,
+    /// When the ruleset's traits were committed (Unix seconds) and the feed
+    /// they came from, when the install says: how new the rules are. Defaulted
+    /// so an LLM input stored before they existed still decodes.
+    #[serde(default)]
+    committed: Option<u64>,
+    #[serde(default)]
+    feed: Option<String>,
     /// File lines; the artifact is first.
     files: Vec<FileEntry>,
     refs: Vec<Ref>,
@@ -325,6 +335,10 @@ pub enum Juror {
     DriftHeuristic,
     /// isomer's interpreter of that difference.
     DriftLlm,
+    /// Atomdrift Uplink, when its juror moved scan's verdict. Only ever in a
+    /// document as it is shown: hopper is where Uplink's verdicts come from,
+    /// so an upload carries scan's own verdict and never names it.
+    Uplink,
 }
 
 /// A scanner that is not atomdrift's, reporting beside its jurors: it never
@@ -495,10 +509,12 @@ impl UploadDoc {
 
         let mut doc = Self {
             level: inputs.level,
+            committed: inputs.traits.and_then(|traits| traits.committed),
+            feed: inputs.traits.map(|traits| traits.feed.slug().to_owned()),
             ruleset: inputs
-                .report
-                .traits_version
-                .clone()
+                .traits
+                .map(|traits| traits.commit.clone())
+                .or_else(|| inputs.report.traits_version.clone())
                 .unwrap_or_else(crate::analysis_cache::ruleset_version),
             files: Vec::new(),
             refs: refs(nodes, &own, inputs.records, inputs.root_purl),
@@ -800,13 +816,20 @@ impl UploadDoc {
         llm: Option<&Interpretation>,
         stamp: &Stamp<'_>,
     ) -> Option<Vec<u8>> {
-        self.encode_with(sha256, (llm, None), stamp, false)
+        let opinions = Opinions {
+            llm,
+            ..Opinions::default()
+        };
+        self.encode_with(sha256, opinions, stamp, false)
     }
 
     /// [`Self::encode`] as it is shown rather than uploaded: with `uplink`
     /// as the artifact's Uplink juror, and, with `every`, naming every member
     /// the document holds, kept or not (`--all-members`). Never uploaded:
     /// hopper is where Uplink's verdicts come from.
+    ///
+    /// When the Uplink juror moved the verdict, the artifact's verdict is shown
+    /// where it moved it, decided by Uplink; the upload keeps scan's own.
     #[must_use]
     pub(crate) fn encode_shown(
         &self,
@@ -816,14 +839,19 @@ impl UploadDoc {
         stamp: &Stamp<'_>,
         every: bool,
     ) -> Option<Vec<u8>> {
-        let uplink = uplink.and_then(|opinion| uplink_object(opinion, self.level));
-        self.encode_with(sha256, (llm, uplink.as_deref()), stamp, every)
+        let object = uplink.and_then(|opinion| uplink_object(opinion, self.level));
+        let opinions = Opinions {
+            llm,
+            uplink: object.as_deref(),
+            moved: uplink.and_then(|opinion| opinion.moved_to),
+        };
+        self.encode_with(sha256, opinions, stamp, every)
     }
 
     fn encode_with(
         &self,
         sha256: &str,
-        opinions: (Option<&Interpretation>, Option<&RawValue>),
+        opinions: Opinions<'_>,
         stamp: &Stamp<'_>,
         every: bool,
     ) -> Option<Vec<u8>> {
@@ -841,11 +869,10 @@ impl UploadDoc {
         self.write(sha256, opinions, stamp, every, false)
     }
 
-    /// `opinions` are the artifact's LLM and Uplink jurors.
     fn write(
         &self,
         sha256: &str,
-        (llm, uplink): (Option<&Interpretation>, Option<&RawValue>),
+        opinions: Opinions<'_>,
         stamp: &Stamp<'_>,
         every: bool,
         with_reports: bool,
@@ -861,11 +888,14 @@ impl UploadDoc {
             }
         }
         let mut out = Vec::new();
+        let committed = self.committed.map(crate::civil::rfc3339);
         let header = Header {
             v: VERSION,
             scan: ScanStamp {
                 engine: ENGINE_VERSION,
                 ruleset: &self.ruleset,
+                ruleset_at: committed.as_deref(),
+                feed: self.feed.as_deref(),
                 level: self.level,
                 worker: stamp.worker,
                 at: stamp.at,
@@ -882,9 +912,13 @@ impl UploadDoc {
                 continue;
             }
             let key = if i == 0 { sha256 } else { file.sha256.as_str() };
-            let mut line =
-                self.file_line(i, key, llm.filter(|_| i == 0), stamp.model, with_reports);
-            line.uplink = uplink.filter(|_| i == 0 && line.verdict.is_some());
+            let artifact = if i == 0 {
+                opinions
+            } else {
+                Opinions::default()
+            };
+            let mut line = self.file_line(i, key, artifact, stamp.model, with_reports);
+            line.uplink = artifact.uplink.filter(|_| line.verdict.is_some());
             line.contents = self.contents(i, &at);
             if line.report.is_some()
                 && let Some(report) = &file.report
@@ -933,10 +967,11 @@ impl UploadDoc {
         &'a self,
         i: usize,
         sha256: &'a str,
-        llm: Option<&'a Interpretation>,
+        opinions: Opinions<'a>,
         model: &'a str,
         with_reports: bool,
     ) -> FileLine<'a> {
+        let llm = opinions.llm;
         let file = &self.files[i];
         let mut line = FileLine {
             sha256,
@@ -957,6 +992,23 @@ impl UploadDoc {
         };
         let Some(judged) = &file.judged else {
             return line;
+        };
+        let moved;
+        let judged = match opinions.moved {
+            Some((class, level)) => {
+                moved = Judged {
+                    verdict: Decision {
+                        class,
+                        level,
+                        ..judged.verdict
+                    },
+                    by: Juror::Uplink,
+                    verdict_in: None,
+                    ..judged.clone()
+                };
+                &moved
+            }
+            None => judged,
         };
         let reason = match llm {
             Some(Interpretation::Graded(graded)) => graded.interpretation.as_str(),
@@ -984,7 +1036,7 @@ impl UploadDoc {
                 match juror {
                     Juror::DriftHeuristic => line.drift_heuristic = Some(object),
                     Juror::DriftLlm => line.drift_llm = Some(object),
-                    Juror::Ml | Juror::Floor | Juror::Llm => {}
+                    Juror::Ml | Juror::Floor | Juror::Llm | Juror::Uplink => {}
                 }
             }
             line.scanners = (!self.scanners.is_empty()).then(|| {
@@ -1575,21 +1627,41 @@ fn floor_object(f: &FloorDecision, within: Option<&str>) -> Option<Box<RawValue>
     })
 }
 
+/// The artifact's opinions from outside the document: the LLM's, and when it
+/// is shown, Uplink's and the verdict Uplink's juror moved it to.
+#[derive(Clone, Copy, Default)]
+struct Opinions<'a> {
+    llm: Option<&'a Interpretation>,
+    uplink: Option<&'a RawValue>,
+    moved: Option<(Classification, Level)>,
+}
+
 #[derive(Serialize)]
 struct UplinkObject<'a> {
     class: &'static str,
     fires_at: Level,
+    /// Uplink's own level, before citations tightened `fires_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_fires_at: Option<Level>,
     #[serde(skip_serializing_if = "str::is_empty")]
     reason: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyzed_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine: Option<&'a str>,
+    /// The rules Uplink's verdict was reached under, spelled as the header's
+    /// `scan.ruleset`: equal, and it is the verdict these rules would reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ruleset: Option<&'a str>,
+    /// Uplink's findings worth reporting, threat-feed citations among them, as
+    /// a decision reports them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    findings: Vec<crate::server::decision::V1Finding>,
 }
 
-/// Uplink's opinion as the `uplink` juror, graded at the run's `level`: one
-/// that did not stand in for the local verdict, which a standing one never
-/// reaches a full result to be. `None` for a verdict with no level.
+/// Uplink's opinion as the `uplink` juror, graded at the run's `level`, with
+/// what it rests on: when and under which rules it was reached, and its
+/// strongest findings. `None` for a verdict with no level.
 fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option<Box<RawValue>> {
     let verdict = &opinion.verdict;
     let class = crate::remote::classification(verdict.fires_at, level)?;
@@ -1597,9 +1669,17 @@ fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option
     fit(&reason, |reason| UplinkObject {
         class: class_word(class),
         fires_at: verdict.fires_at,
+        own_fires_at: verdict.own_fires_at,
         reason,
         analyzed_at: verdict.analyzed_at.as_deref(),
         engine: verdict.engine_version.as_deref(),
+        ruleset: verdict.traits_version.as_deref(),
+        findings: crate::server::decision::V1Finding::worth_reporting(
+            verdict
+                .findings
+                .iter()
+                .map(crate::server::decision::V1Finding::from_corpus),
+        ),
     })
 }
 
@@ -1654,6 +1734,13 @@ struct Header<'a> {
 struct ScanStamp<'a> {
     engine: &'a str,
     ruleset: &'a str,
+    /// When the ruleset's traits were committed, RFC 3339, when the install
+    /// kept the time: never a day rounded, which would misorder two commits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ruleset_at: Option<&'a str>,
+    /// The feed those traits came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feed: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     level: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1729,6 +1816,7 @@ pub(crate) fn fixture_result(sha256: &str, report: &CompactReport) -> super::Sca
         records: &[],
         root_purl: None,
         level: Some(25),
+        traits: None,
     });
     if let Some(doc) = &mut doc {
         doc.attach_reports(report);

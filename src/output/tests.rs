@@ -86,6 +86,7 @@ fn uplink_verdict_renders_as_a_card() {
     // (These tests run uncolored, so the plain card form is checked.)
     let verdict = crate::corpus_precheck::Verdict {
         fires_at: Level::At(0),
+        own_fires_at: None,
         reason: None,
         findings: vec![crate::hopper::Finding {
             id: "intel/feed/malicious".to_string(),
@@ -95,6 +96,8 @@ fn uplink_verdict_renders_as_a_card() {
         analyzed_at: Some("2026-10-22T08:00:00Z".to_string()),
         engine_version: None,
         traits_version: None,
+        traits_at: None,
+        feed: None,
     };
     let mut out = Vec::new();
     write_remote_verdict(

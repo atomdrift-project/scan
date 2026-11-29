@@ -145,6 +145,10 @@ pub(crate) struct V1Decision {
     /// `false_positive_budget` that it is compared against. Present so a caller
     /// can tune that budget against real numbers; `null` when there is none.
     pub(super) fires_at: Level,
+    /// The analysis's own level, before threat-feed citations or the artifacts
+    /// it points at tightened it into `fires_at`; `null` when nothing analyzed
+    /// the bytes.
+    pub(super) own_fires_at: Level,
     pub(super) reason: Option<String>,
     pub(super) findings: Vec<V1Finding>,
     pub(super) engine_version: Option<String>,
@@ -153,6 +157,11 @@ pub(crate) struct V1Decision {
     /// when the answer names no analyzer, which a reader must treat as rules
     /// it cannot identify, never as its own.
     pub(super) traits_version: Option<String>,
+    /// When those traits were committed (RFC 3339), and the feed they came
+    /// from: together, how new the rules are against a reader's own. `null`
+    /// when the answer does not say, which a reader must not take for newer.
+    pub(super) traits_at: Option<String>,
+    pub(super) feed: Option<String>,
     pub(super) analyzed_at: Option<String>,
 }
 
@@ -201,6 +210,7 @@ impl V1Decision {
             sha256: sha.map(str::to_owned),
             severity: Some(severity),
             fires_at,
+            own_fires_at: Level::Manual,
             reason: claim.finding.as_ref().map(|f| f.desc.to_owned()),
             findings: claim
                 .finding
@@ -210,6 +220,8 @@ impl V1Decision {
                 .collect(),
             engine_version: None,
             traits_version: None,
+            traits_at: None,
+            feed: None,
             analyzed_at: None,
         })
     }
@@ -226,10 +238,13 @@ impl V1Decision {
             sha256: sha.map(str::to_owned),
             severity: None,
             fires_at: Level::Manual,
+            own_fires_at: Level::Manual,
             reason: None,
             findings: Vec::new(),
             engine_version: None,
             traits_version: None,
+            traits_at: None,
+            feed: None,
             analyzed_at: None,
         }
     }
@@ -295,10 +310,13 @@ impl V1Decision {
             sha256: Some(v.sha256.clone()),
             severity: Some(severity),
             fires_at: v.lvl,
+            own_fires_at: v.lvl,
             reason: v.why.clone(),
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(v.eng.clone()),
             traits_version: v.traits.clone(),
+            traits_at: v.traits_at.clone(),
+            feed: v.feed.clone(),
             analyzed_at: Some(v.at.clone()),
         }
     }
@@ -335,10 +353,13 @@ impl V1Decision {
                 .or_else(|| sha.map(str::to_owned)),
             severity: Some(severity),
             fires_at: r.fires_at,
+            own_fires_at: r.own_fires_at.unwrap_or(Level::Manual),
             reason: r.reason.clone(),
             findings: V1Finding::worth_reporting(r.findings.iter().map(V1Finding::from_corpus)),
             engine_version: r.engine_version.clone(),
             traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
+            traits_at: r.traits_at.clone(),
+            feed: r.feed.clone(),
             analyzed_at: r.analyzed_at.clone(),
         }
     }
@@ -367,10 +388,13 @@ impl V1Decision {
             sha256: Some(verdict.sha256),
             severity: Some(severity),
             fires_at: verdict.lvl,
+            own_fires_at: verdict.lvl,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),
             traits_version: verdict.traits,
+            traits_at: verdict.traits_at,
+            feed: verdict.feed,
             analyzed_at: Some(verdict.at),
         }
     }
@@ -421,12 +445,15 @@ impl V1Decision {
             sha256: Some(sha256.to_owned()),
             severity: Some(severity),
             fires_at: verdict.fires_at,
+            own_fires_at: verdict.own_fires_at.unwrap_or(Level::Manual),
             reason: verdict.reason.clone(),
             findings: V1Finding::worth_reporting(
                 verdict.findings.iter().map(V1Finding::from_corpus),
             ),
             engine_version: verdict.engine_version.clone(),
             traits_version: verdict.traits_version.clone(),
+            traits_at: verdict.traits_at.clone(),
+            feed: verdict.feed.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
         }
     }
@@ -543,7 +570,7 @@ impl V1Finding {
         }
     }
 
-    pub(super) fn from_corpus(f: &crate::hopper::Finding) -> Self {
+    pub(crate) fn from_corpus(f: &crate::hopper::Finding) -> Self {
         Self {
             id: f.id.clone(),
             crit: f.crit,
@@ -568,7 +595,7 @@ impl V1Finding {
     /// answer rather than a gap to fill: ten "Rust test marker" hits explain
     /// nothing about an allow, and listing them invites a caller to read
     /// significance into noise.
-    pub(super) fn worth_reporting(all: impl Iterator<Item = Self>) -> Vec<Self> {
+    pub(crate) fn worth_reporting(all: impl Iterator<Item = Self>) -> Vec<Self> {
         let mut kept: Vec<Self> = all.filter(|f| f.crit >= REPORT_MIN_CRIT).collect();
         // Stable, so equal criticalities keep the order their source listed
         // them in — the same tiebreak as the trigger's `ORDER BY crit DESC,

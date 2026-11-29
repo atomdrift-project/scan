@@ -162,27 +162,42 @@ pub enum HopperRoute {
 pub struct StoredReport {
     /// The worst findings, attributed to no PURL; see [`Self::hits`].
     hits: Vec<Hit>,
-    /// cleave's wire traits revision (a 5-character commit, or a `w`-prefixed
-    /// dirty-tree revision), when the rules in use had one.
-    traits_version: Option<String>,
+    /// The installed traits the rules came from; `None` for a git checkout.
+    installed: Option<crate::corpus_precheck::InstalledTraits>,
+    /// A git checkout's revision, as cleave names it (`w`-prefixed when dirty).
+    revision: Option<String>,
 }
 
 impl StoredReport {
-    /// Keep what a finished result needs of `report`.
+    /// Keep what a finished result needs of `report`, reached under the
+    /// installed `traits` (`None` for a git checkout, named by the report).
     #[must_use]
-    pub fn new(report: &CompactReport) -> Self {
+    pub fn new(
+        report: &CompactReport,
+        traits: Option<&crate::corpus_precheck::InstalledTraits>,
+    ) -> Self {
         Self {
             hits: collect_hits(report),
-            traits_version: report.traits_version.clone(),
+            installed: traits.cloned(),
+            revision: report.traits_version.clone(),
         }
     }
 
-    /// The traits revision the report was produced under, as cleave writes it
-    /// on the wire: what tells a reader whether another analyzer would reach
-    /// the same verdict.
+    /// The traits revision the report was produced under: what tells a reader
+    /// whether another analyzer would reach the same verdict.
     #[must_use]
     pub fn traits_version(&self) -> Option<&str> {
-        self.traits_version.as_deref()
+        self.installed
+            .as_ref()
+            .map(|traits| traits.commit.as_str())
+            .or(self.revision.as_deref())
+    }
+
+    /// The installed traits the report was produced under; `None` for a git
+    /// checkout.
+    #[must_use]
+    pub fn installed(&self) -> Option<&crate::corpus_precheck::InstalledTraits> {
+        self.installed.as_ref()
     }
 
     /// The worst findings, most critical first. A finding not from a

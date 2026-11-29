@@ -764,12 +764,12 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
         .known_with_source(Some(&sha), None, /* fresh = */ true)
         .await;
     if let Reached::Record(record) = reached {
-        // Reads the installed traits on first use, so off the reactor.
+        // Reads the installed traits' manifest, so off the reactor.
         let local = tokio::task::spawn_blocking(crate::corpus_precheck::local_traits)
             .await
             .ok()
             .flatten();
-        if crate::corpus_precheck::same_analyzer(&record, local) {
+        if crate::corpus_precheck::same_analyzer(&record, local.as_deref()) {
             let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
             let mut resp = answered(decided, corpus_source(source), req.elapsed_ms());
             insert_follow(

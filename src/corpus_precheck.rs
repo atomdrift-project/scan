@@ -29,14 +29,19 @@
 //!
 //! # Atomdrift Uplink
 //!
-//! A scan that asks Uplink (any but `--local`) arms the same precheck against Uplink's API
-//! instead (`configure_uplink`): with the subscription token on a paid plan,
-//! with no credential otherwise. The wire is the same `/v1/lookup`; what
+//! A scan that asks Uplink (any but `--local`) arms a second precheck, against
+//! Uplink's API (`configure_uplink`): with the subscription token on a paid
+//! plan, with no credential otherwise. The wire is the same `/v1/lookup`; what
 //! changes is whose judgment it is. Hopper is a corpus of other runs, so only
 //! the same analyzer's verdict is ours. Uplink is the service the scan asked
 //! to judge for it, so an analyzed verdict stands whatever produced it — with
 //! one bound kept from rule 2: a clean verdict older than the max age is
-//! analyzed again rather than trusted.
+//! analyzed again rather than trusted. How much an Uplink answer counts for
+//! against a local analysis is [`crate::remote`]'s policy, not this module's.
+//!
+//! The two are armed side by side, so a run that files to a hopper can still
+//! ask Uplink. Fetching dependencies asks the hopper when there is one, whose
+//! same-analyzer reuse is lossless, and Uplink otherwise.
 //!
 //! Uplink not answering is never a scan's problem: local analysis is always a
 //! complete answer. An unreachable or failing service is not asked again for
@@ -46,7 +51,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use crate::hopper::{Finding, Record, Status};
@@ -177,24 +182,22 @@ enum Backend {
     Uplink(Option<cleave::feed::Token>),
 }
 
-/// The armed precheck.
+/// The armed prechecks: this process's hopper, and Atomdrift Uplink.
 ///
-/// Process-wide on purpose: every fetch path in the process consults it, and
-/// none of them is handed configuration. Written only by [`configure`] and
-/// [`configure_uplink`], which run at startup before any scan; each replaces
-/// what was there, so the last backend a process was pointed at is the one
-/// it asks. Read only through [`armed`], which hands out a snapshot: a
-/// precheck in use is never mutated, only replaced.
-static ARMED: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
+/// Process-wide on purpose: every fetch path in the process consults them,
+/// and none of them is handed configuration. Written only by [`configure`]
+/// and [`configure_uplink`], which run at startup before any scan, each to its
+/// own slot. Read only through [`armed`], [`hopper`] and [`uplink`], which hand
+/// out a snapshot: a precheck in use is never mutated, only replaced.
+static HOPPER: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
+static UPLINK: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
 
 /// [`DEFAULT_MAX_AGE_DAYS`] as a duration.
 const DEFAULT_MAX_AGE: Duration =
     Duration::from_secs(DEFAULT_MAX_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs());
 
 /// Arm the precheck against Uplink's API, for a scan that asks it:
-/// the subscribers' host with `token`, the open one without. A later
-/// [`configure`] (`--hopper`) replaces it: the hopper a process submits to is
-/// still the one it asks.
+/// the subscribers' host with `token`, the open one without.
 pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
     let precheck = Precheck::uplink(token);
     let now = crate::civil::now_secs();
@@ -212,9 +215,9 @@ pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
         url = %precheck.lookup_url,
         tid = %precheck.tid(),
         max_age_days = DEFAULT_MAX_AGE_DAYS,
-        "Uplink lookups enabled: known artifacts are answered without local analysis"
+        "Uplink lookups enabled"
     );
-    *ARMED.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(precheck));
+    *UPLINK.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(precheck));
 }
 
 /// Arm the precheck against the hopper this process already talks to. Called
@@ -222,7 +225,7 @@ pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
 /// through — so enablement follows `--hopper` with no second setting.
 pub(crate) fn configure(hopper_base_url: &str) {
     let precheck = Precheck::new(hopper_base_url, DEFAULT_MAX_AGE);
-    let mut armed = ARMED.write().unwrap_or_else(PoisonError::into_inner);
+    let mut armed = HOPPER.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(p) = &precheck
         && armed
             .as_ref()
@@ -237,9 +240,27 @@ pub(crate) fn configure(hopper_base_url: &str) {
     *armed = precheck.map(Arc::new);
 }
 
-/// The armed precheck, or `None` when this process has no hopper.
+/// The precheck fetching asks: this process's hopper when it has one, whose
+/// same-analyzer reuse costs no accuracy, and Uplink otherwise. `None` when
+/// neither is armed.
 pub(crate) fn armed() -> Option<Arc<Precheck>> {
-    ARMED.read().unwrap_or_else(PoisonError::into_inner).clone()
+    hopper().or_else(uplink)
+}
+
+/// The hopper this process files to and asks, when it has one.
+pub(crate) fn hopper() -> Option<Arc<Precheck>> {
+    HOPPER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Uplink, when this run asks it.
+pub(crate) fn uplink() -> Option<Arc<Precheck>> {
+    UPLINK
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Downloaded bytes require current-analyzer coverage; package coordinates
@@ -258,6 +279,9 @@ enum Lookup {
 #[derive(Debug, Clone, Default)]
 pub struct Verdict {
     pub fires_at: Level,
+    /// Atomscan's own level, before citations tightened `fires_at`, when the
+    /// answer said.
+    pub own_fires_at: Option<Level>,
     pub reason: Option<String>,
     pub findings: Vec<Finding>,
     /// When it was analyzed (RFC 3339), when the answer said.
@@ -268,17 +292,24 @@ pub struct Verdict {
     /// (an older answer, or one built from threat feeds alone) means rules
     /// this build cannot identify, never its own.
     pub traits_version: Option<String>,
+    /// When those traits were committed (RFC 3339), and the feed they came
+    /// from, when the answer said: together, whether they are newer than ours.
+    pub traits_at: Option<String>,
+    pub feed: Option<String>,
 }
 
 impl From<Record> for Verdict {
     fn from(rec: Record) -> Self {
         Self {
             fires_at: rec.fires_at,
+            own_fires_at: rec.own_fires_at,
             reason: rec.reason,
             findings: rec.findings,
             analyzed_at: rec.analyzed_at,
             engine_version: rec.engine_version,
             traits_version: rec.traits_version.filter(|v| !v.is_empty()),
+            traits_at: rec.traits_at,
+            feed: rec.feed,
         }
     }
 }
@@ -317,14 +348,41 @@ pub(crate) struct PurlHit {
     pub(crate) standing: Standing,
 }
 
-/// This process's traits commit, truncated to the 5 characters hopper stores
-/// in `traits_version`, so string equality against a stored record means
-/// "same analyzer".
-pub fn local_traits() -> Option<&'static str> {
-    static TRAITS: OnceLock<Option<String>> = OnceLock::new();
-    TRAITS
-        .get_or_init(|| cleave::traits_repo::version().map(|v| v.chars().take(5).collect()))
-        .as_deref()
+/// The installed traits as uploads and lookups name them: the full commit,
+/// when it was made, and the feed it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledTraits {
+    /// The commit hash, in full.
+    pub commit: String,
+    /// When it was committed, Unix seconds. Absent from install manifests
+    /// written before the time was kept, which recorded only the day.
+    pub committed: Option<u64>,
+    /// The feed it came from.
+    pub feed: cleave::feed::Feed,
+}
+
+/// The installed traits, read from the install's manifest on every call so a
+/// long-running process names the rules it runs now. `None` for a git
+/// checkout, which has no manifest.
+#[must_use]
+pub fn installed_traits() -> Option<InstalledTraits> {
+    let dir = cleave::traits_repo::try_resolve().ok()?;
+    let installed = cleave::rule_update::installed(&dir)?;
+    Some(InstalledTraits {
+        commit: installed.commit,
+        committed: installed.committed,
+        feed: cleave::feed::current(),
+    })
+}
+
+/// This process's traits revision, as hopper names it: the installed commit
+/// in full, or for a git checkout cleave's own revision. String equality
+/// against a record's `traits_version` means "same rules".
+#[must_use]
+pub fn local_traits() -> Option<String> {
+    installed_traits()
+        .map(|traits| traits.commit)
+        .or_else(cleave::traits_repo::version)
 }
 
 impl Precheck {
@@ -549,7 +607,7 @@ impl Precheck {
         match self.backend {
             Backend::Hopper => standing_of(
                 rec,
-                local_traits(),
+                local_traits().as_deref(),
                 self.max_age.as_secs(),
                 crate::civil::now_secs(),
                 lookup,
@@ -861,11 +919,27 @@ fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
 /// The model bundle is deliberately not part of the key: traits change every
 /// few hours and models about weekly, so a model fix reaches reused verdicts
 /// with the next traits change.
+///
+/// Records written before revisions were stored in full name their commit by
+/// its first five characters, and match the commit they abbreviate. Remove
+/// once uploads carry full revisions everywhere: a legacy row then costs only
+/// a re-analysis.
 #[must_use]
 pub fn same_analyzer(rec: &Record, mine: Option<&str>) -> bool {
+    let Some(theirs) = rec.traits_version.as_deref() else {
+        return false;
+    };
     rec.fires_at != Level::Manual
-        && mine.is_some_and(|mine| !mine.is_empty() && rec.traits_version.as_deref() == Some(mine))
+        && mine.is_some_and(|mine| {
+            !mine.is_empty()
+                && (theirs == mine
+                    || (theirs.len() == LEGACY_TRAITS_LEN && mine.starts_with(theirs)))
+        })
 }
+
+/// How many characters of a commit records stored before revisions were kept
+/// in full.
+const LEGACY_TRAITS_LEN: usize = 5;
 
 /// The policy, pure so the tests can hold it still: rule 1 (same analyzer,
 /// verdict adopted) or, for package coordinates only, rule 2 (benign and fresh).
@@ -1498,6 +1572,31 @@ mod tests {
         assert_eq!(rec.fires_at, Level::Clean);
         assert!(rec.analyzed_at.is_some());
         assert_eq!(rec.findings, []);
+    }
+
+    /// A record names its analyzer by the full commit, or — written before
+    /// revisions were kept in full — by its first five characters, which match
+    /// the commit they abbreviate and nothing longer or shorter.
+    #[test]
+    fn same_analyzer_matches_a_full_or_legacy_revision() {
+        let rec = |traits: &str| Record {
+            fires_at: Level::At(25),
+            traits_version: Some(traits.to_owned()),
+            ..Record::default()
+        };
+        let mine = Some("d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3");
+        assert!(same_analyzer(
+            &rec("d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3"),
+            mine
+        ));
+        assert!(same_analyzer(&rec("d16ff"), mine), "a legacy abbreviation");
+        assert!(!same_analyzer(&rec("e9489"), mine));
+        assert!(
+            !same_analyzer(&rec("d16ff354d"), mine),
+            "only the legacy length"
+        );
+        assert!(!same_analyzer(&rec("d16f"), mine));
+        assert!(!same_analyzer(&rec("d16ff"), None));
     }
 
     /// A verdict keeps the analyzer the answer named, and an answer that names
