@@ -1,6 +1,6 @@
 use super::{
-    Cli, Commands, MaxRssPolicy, default_cli_follow_policy, fetch_policy, resolve_hopper_value,
-    with_default_subcommand,
+    Cli, Commands, MaxRssPolicy, RulesAction, default_cli_follow_policy, fetch_policy,
+    resolve_hopper_value, with_default_subcommand,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -18,6 +18,40 @@ fn update_rules_takes_no_flags_of_its_own() {
     for flag in ["--nsrl", "--check", "--models-only"] {
         assert!(Cli::try_parse_from(["atomscan", "update-rules", flag]).is_err());
     }
+}
+
+/// `rules update` is the spelling help shows; `update-rules` keeps working.
+#[test]
+fn rules_update_is_spelled_both_ways() {
+    let cli = Cli::try_parse_from(["atomscan", "rules", "update"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Rules {
+            action: RulesAction::Update
+        })
+    ));
+    for (args, want) in [
+        (["atomscan", "rules", "list"], "list"),
+        (["atomscan", "rules", "version"], "version"),
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let got = match cli.command {
+            Some(Commands::Rules {
+                action: RulesAction::List,
+            }) => "list",
+            Some(Commands::Rules {
+                action: RulesAction::Version,
+            }) => "version",
+            _ => "other",
+        };
+        assert_eq!(got, want);
+    }
+    assert!(matches!(
+        Cli::try_parse_from(["atomscan", "update-rules"])
+            .unwrap()
+            .command,
+        Some(Commands::UpdateRules)
+    ));
 }
 
 #[test]

@@ -231,3 +231,37 @@ pub fn refresh_rules_at_startup(refresh: Refresh) -> Result<()> {
         None => Ok(()),
     }
 }
+
+/// `atomscan rules list`: what each rule source has installed on this host.
+/// The traits lines are cleave's own (one per feed, `*` on the one in use);
+/// the models and filters follow, one line each.
+#[must_use]
+pub fn list() -> String {
+    let mut out = cleave::commands::rules::list();
+    let models = crate::models_repo::install_target()
+        .ok()
+        .and_then(|dir| crate::model_update::installed(&dir));
+    out.push_str(&match (crate::models_repo::version(), models) {
+        (Some(version), Some(installed)) => format!("  models     {version} {}\n", installed.date),
+        (Some(version), None) => format!("  models     {version}\n"),
+        (None, _) => "  models     not installed\n".to_string(),
+    });
+    out.push_str(&match crate::bloom_repo::installed_manifest() {
+        Some(m) => format!(
+            "  blooms     {} entries, built {}\n",
+            m.filter.values().map(|e| e.n).sum::<u64>(),
+            m.built
+        ),
+        None => "  blooms     not installed\n".to_string(),
+    });
+    out.push_str(&match crate::nsrl_repo::installed_manifest() {
+        Some(m) => format!(
+            "  nsrl       {} {} entries, built {}\n",
+            crate::nsrl_repo::installed_release().unwrap_or_default(),
+            m.filter.values().map(|e| e.n).sum::<u64>(),
+            m.built
+        ),
+        None => "  nsrl       not installed\n".to_string(),
+    });
+    out
+}

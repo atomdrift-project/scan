@@ -122,7 +122,7 @@ pub fn refresh_if_stale(refresh: Refresh, mode: Mode, terminal: bool) -> anyhow:
     );
     // Always stamp the attempt — success *or* failure — so an offline host
     // records that it tried and won't re-check (and re-time-out) every run; the
-    // next attempt is a day away, or immediate with `-u`/`update-rules`.
+    // next attempt is a day away, or immediate with `-u`/`rules update`.
     if let Some(refused) = outcome.refused {
         if live {
             eprint!("\r\x1b[2K");
@@ -338,7 +338,7 @@ struct Outcome {
     refused: Option<String>,
 }
 
-/// Refresh every rule source, quietly: the same refresh `update-rules` and a
+/// Refresh every rule source, quietly: the same refresh `rules update` and a
 /// server's startup run. Staleness, rather than absence, is the only
 /// difference in trigger.
 fn refresh() -> Outcome {

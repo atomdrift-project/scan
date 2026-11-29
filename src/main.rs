@@ -532,7 +532,15 @@ enum Commands {
         hopper: Option<String>,
     },
 
-    /// Update models, cleave traits, and the known-file filters
+    /// Install, list and inspect rules: cleave's traits, the models, and the
+    /// known-file filters, kept current together
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+
+    /// `rules update`, under the name it had first
+    #[command(hide = true)]
     UpdateRules,
 
     /// Sign in to Atomdrift, for the zero-day and supporter feeds. Shared
@@ -547,6 +555,39 @@ enum Commands {
 
     /// Print version information
     Version,
+}
+
+/// `atomscan rules` actions. Rules are every source a scan reads: cleave's
+/// traits, the classifier models, and the known-file filters.
+#[derive(Debug, Subcommand)]
+enum RulesAction {
+    /// Bring every rule source up to date
+    Update,
+    /// List the rules installed on this host; `*` marks the traits in use
+    List,
+    /// Print the rules in use, source by source
+    Version,
+    /// Build rules.source (--source) and/or rules.compiled (--compiled) from a traits tree
+    Pack {
+        /// Traits directory to pack
+        traits_dir: PathBuf,
+        /// Write rules.source (the rule sources) here
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Write rules.compiled (the rules compiled by this build) here
+        #[arg(long)]
+        compiled: Option<PathBuf>,
+        /// Traits commit to record in the compiled rules
+        #[arg(long, default_value = "")]
+        commit: String,
+    },
+    /// Write a readable copy of a rules.source or rules.compiled into a new directory
+    Unpack {
+        /// rules.source or rules.compiled file
+        file: PathBuf,
+        /// Directory to create
+        dir: PathBuf,
+    },
 }
 
 // `serve`'s flags. No doc comment: clap would promote it onto the subcommand,
@@ -713,6 +754,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 | Commands::Purl { .. }
                 | Commands::Serve(_)
                 | Commands::UpdateRules
+                | Commands::Rules {
+                    action: RulesAction::Update
+                }
                 | Commands::Login
         )
     {
@@ -761,7 +805,42 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(finish_scan(&scan::pkg::run_pkg(&purl, &config)?))
         }
         Commands::Serve(args) => serve(global, args, interpret, fetch),
-        Commands::UpdateRules => Ok(update_rules()),
+        Commands::UpdateRules
+        | Commands::Rules {
+            action: RulesAction::Update,
+        } => Ok(update_rules()),
+        Commands::Rules {
+            action: RulesAction::List,
+        } => {
+            print!("{}", scan::rules::list());
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Rules {
+            action:
+                RulesAction::Pack {
+                    traits_dir,
+                    source,
+                    compiled,
+                    commit,
+                },
+        } => {
+            print!(
+                "{}",
+                cleave::commands::rules::pack(
+                    &traits_dir,
+                    source.as_deref(),
+                    compiled.as_deref(),
+                    &commit
+                )?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Rules {
+            action: RulesAction::Unpack { file, dir },
+        } => {
+            print!("{}", cleave::commands::rules::unpack(&file, &dir)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Login => {
             cleave::rule_update::login()?;
             Ok(ExitCode::SUCCESS)
@@ -776,7 +855,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             scan::validate::run(&config)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Version => {
+        Commands::Version
+        | Commands::Rules {
+            action: RulesAction::Version,
+        } => {
             version::print(global.format)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -857,7 +939,7 @@ fn bootstrap(global: &GlobalArgs, command: &Commands) -> Result<Option<Interpret
     // Default-on refresh: bring rules + models (+ bloom) current when the local
     // ruleset is over 24h stale — or immediately with `-u/--update` — unless
     // `--no-update` disables it. Scanning commands only: the daemons refresh on
-    // restart, and `version`/`update-rules` manage updates themselves.
+    // restart, and `version`/`rules` manage updates themselves.
     if command.is_scan() && global.offline {
         // cleave installs a missing rules tree on first use; not here. Uplink
         // is never resolved, which leaves it off.
@@ -1013,7 +1095,7 @@ fn scan_config(
     fetch: scan::fetch::FetchPolicy,
     hopper: Option<String>,
 ) -> Result<scan::ScanConfig> {
-    // Resolved only here: `update-rules` and `version` don't need it, and
+    // Resolved only here: `rules` and `version` don't need it, and
     // resolving triggers the auto-clone.
     let model_dir = scan::cli::resolve_model_dir(None)?;
     let level = scan::cli::operating_level(global.level, false, &model_dir);
@@ -1165,7 +1247,7 @@ fn serve(
     Ok(ExitCode::SUCCESS)
 }
 
-/// `atomscan update-rules`: bring every rule source up to date. Traits and
+/// `atomscan rules update`: bring every rule source up to date. Traits and
 /// models failing is an error; the bloom and NSRL filters only let a scan skip
 /// work, so their failure is a warning.
 fn update_rules() -> ExitCode {

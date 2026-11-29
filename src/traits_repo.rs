@@ -4,7 +4,7 @@
 //! (`cleave::rule_update`), verified by sha256 against the bucket's own
 //! manifest; that guards against corruption, not a compromised bucket (they
 //! are not signed). This module resolves the install dir and delegates, so
-//! `scan update-rules` fetches traits the same way `cleave update-rules` does.
+//! `atomscan rules update` fetches traits the same way `cleave rules update` does.
 
 use anyhow::Result;
 use std::path::Path;
@@ -36,16 +36,19 @@ pub fn prepare_runtime_env() {
     cleave::traits_repo::set_override_dir(Some(installed));
 }
 
-/// The test cleave applies to a candidate traits directory.
+/// The test cleave applies to a candidate traits directory: a tree of rule
+/// files, or installed rules (`rules.source` and/or `rules.compiled`).
 fn looks_like_traits(path: &Path) -> bool {
     path.is_dir()
         && (path.join("objectives").is_dir()
             || path.join("micro-behaviors").is_dir()
-            || path.join("metadata").is_dir())
+            || path.join("metadata").is_dir()
+            || path.join("rules.source").is_file()
+            || path.join("rules.compiled").is_file())
 }
 
 /// Install or refresh cleave traits from the published bundle, the same path
-/// `cleave update-rules` uses. Returns `true` when the installed commit changed.
+/// `cleave rules update` uses. Returns `true` when the installed commit changed.
 ///
 /// The target is read again afterwards: a feed that was refused and not named
 /// with `--feed` falls the run back to another feed's tree, and it is that
@@ -72,5 +75,22 @@ pub fn feed_refusal(error: &anyhow::Error) -> Option<&str> {
     match error.downcast_ref::<cleave::rule_update::Error>()? {
         cleave::rule_update::Error::Refused(refusal) => Some(&refusal.message),
         cleave::rule_update::Error::Other(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::looks_like_traits;
+
+    #[test]
+    fn installed_rules_and_rule_trees_both_look_like_traits() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!looks_like_traits(dir.path()));
+        std::fs::write(dir.path().join("rules.compiled"), b"x").unwrap();
+        assert!(looks_like_traits(dir.path()), "a compiled-only install");
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tree.path().join("objectives")).unwrap();
+        assert!(looks_like_traits(tree.path()), "a checkout");
     }
 }

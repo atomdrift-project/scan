@@ -198,7 +198,7 @@ and hood, and CI can supply a token with `SCAN_TOKEN` instead.
 
 ## NSRL Modern allowlist
 
-`atomscan update-rules` installs the NSRL Modern allowlist as its own Bloom
+`atomscan rules update` installs the NSRL Modern allowlist as its own Bloom
 bundle, versioned separately from the daily known-good/known-bad filters. The
 first download is about 512 MiB; after that, the daily rules check downloads
 filter bytes only when the NSRL manifest changes.

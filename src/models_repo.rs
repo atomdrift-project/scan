@@ -2,7 +2,7 @@
 //!
 //! Models are distributed as `.tar.zst` bundles from the update bucket,
 //! verified by sha256 against the bucket's own (unsigned) manifest — see
-//! [`crate::model_update`], which `scan update-rules` drives. This module
+//! [`crate::model_update`], which `atomscan rules update` drives. This module
 //! handles *resolution* (where the bundle lives) and the first-run bootstrap
 //! install. The bundle root *is* what [`crate::model::Model::load`] reads: a
 //! routed ensemble whose `general/` route holds `feature_spec.json` and

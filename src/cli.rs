@@ -276,7 +276,7 @@ pub struct GlobalArgs {
     /// Make no network connection at all: no rule, model or release check, no
     /// Atomdrift Uplink, no following of references, no hopper and no LLM,
     /// whatever other flags and environment variables say. The rules and
-    /// models must already be installed. `url`, `purl`, `update-rules`,
+    /// models must already be installed. `url`, `purl`, `rules update`,
     /// `serve` and `login` need the network, and refuse to run. Implies
     /// `--local`.
     #[arg(long, global = true, conflicts_with = "update")]
