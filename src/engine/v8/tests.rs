@@ -922,6 +922,7 @@ fn uplink_is_a_juror_in_shown_output_only() {
             findings: Vec::new(),
             analyzed_at: Some("2026-08-23T17:23:02Z".into()),
             engine_version: Some("2.8.0-beta.2".into()),
+            traits_version: None,
         },
         stands: false,
     };

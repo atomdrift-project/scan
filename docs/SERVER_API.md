@@ -84,6 +84,7 @@ hopper it answers from the index alone.
       "reason": "Postinstall launches a reverse shell.",
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
       "engine_version": "2.13.0",
+      "traits_version": "e9489",
       "analyzed_at": "2026-08-01T00:00:00Z"
     }
 

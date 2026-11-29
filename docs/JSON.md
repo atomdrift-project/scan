@@ -17,7 +17,7 @@ One JSON object per line, per file, whatever the verdict:
 ```json
 {"decision":"block","purl":null,"path":"./pkg/evil.tgz","sha256":"ab12…","severity":"hostile",
  "fires_at":12,"reason":null,"findings":[{"id":"objectives/c2/backdoor::a","crit":5,"file":"package/install.js"}],
- "engine_version":"3.0.0","analyzed_at":"2026-11-12T15:00:00Z"}
+ "engine_version":"3.0.0","traits_version":"e9489","analyzed_at":"2026-11-12T15:00:00Z"}
 ```
 
 | Field | Meaning |
@@ -29,6 +29,7 @@ One JSON object per line, per file, whatever the verdict:
 | `findings` | at most three findings at crit 4 or 5, worst first |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
+| `traits_version` | the traits revision it was reached under; `null` when the answer names none, which a reader must treat as rules it cannot identify |
 
 The fields are the server's ([SERVER_API.md](SERVER_API.md)), with those the
 CLI adds: `path`, the file it was asked about; `source`, what answered for a

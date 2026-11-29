@@ -94,6 +94,7 @@ fn uplink_verdict_renders_as_a_card() {
         }],
         analyzed_at: Some("2026-10-22T08:00:00Z".to_string()),
         engine_version: None,
+        traits_version: None,
     };
     let mut out = Vec::new();
     write_remote_verdict(

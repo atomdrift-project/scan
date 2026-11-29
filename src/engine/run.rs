@@ -599,8 +599,9 @@ pub(crate) fn report_remote(
 /// Unlike [`run`], no `ScanSummary` aggregation happens here; one call =
 /// one [`ScanResult`]. Callers that need bulk counters should aggregate.
 ///
-/// The caller has run [`super::prefetch_cleave_resources`] once, as
-/// [`crate::Analyzer::new`] does, so a call pays nothing for it.
+/// The caller has built cleave's shared resources once on a non-rayon thread,
+/// as [`crate::Analyzer::load`] does; each file type's regex set builds when
+/// that type is first analyzed.
 ///
 /// # Errors
 /// Propagates cleave analysis failures, model inference errors, and feature

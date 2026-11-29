@@ -20,6 +20,7 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         at: "2026-01-02T00:00:00Z".into(),
         purl: Some(purl.into()),
         why: None,
+        traits: None,
         hits: Vec::new(),
     });
     let calls = Arc::new(AtomicUsize::new(0));
@@ -480,6 +481,7 @@ fn every_decision_has_the_same_shape() {
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:npm/evil@1.0.0".into()),
         why: Some("Reverse shell in postinstall.".into()),
+        traits: None,
         hits: vec![Hit {
             id: "objectives/c2/backdoor".into(),
             crit: 5,
@@ -527,7 +529,7 @@ fn every_decision_has_the_same_shape() {
         k
     };
     let expected = keys(&shapes[0]);
-    assert_eq!(expected.len(), 9, "the shape changed: {expected:?}");
+    assert_eq!(expected.len(), 10, "the shape changed: {expected:?}");
     for shape in &shapes[1..] {
         assert_eq!(
             keys(shape),
@@ -584,6 +586,54 @@ fn every_decision_has_the_same_shape() {
     }
 }
 
+/// `traits_version` names the analyzer a verdict came from, so a reader can
+/// tell its own rules' verdict from another's. It passes through from either
+/// side of the index, and an answer that names no analyzer — an index entry
+/// written before the revision was recorded, or a corpus record with an empty
+/// one — says `null`, never something a reader could mistake for its own.
+#[test]
+fn traits_version_names_the_analyzer_or_is_null() {
+    use crate::hopper::Record;
+    use crate::lookup::Verdict;
+
+    let traits =
+        |d: &V1Decision| serde_json::to_value(d).expect("serializes")["traits_version"].clone();
+    let stored = |traits: Option<&str>| Verdict {
+        sha256: "a".repeat(64),
+        lvl: Level::At(25),
+        eng: "3.0.0".into(),
+        at: "2026-11-29T00:00:00Z".into(),
+        purl: None,
+        why: None,
+        traits: traits.map(str::to_owned),
+        hits: Vec::new(),
+    };
+    let corpus = |traits: Option<&str>| Record {
+        sha256: Some("a".repeat(64)),
+        fires_at: Level::At(25),
+        engine_version: Some("3.0.0".into()),
+        traits_version: traits.map(str::to_owned),
+        analyzed_at: Some("2026-11-29T00:00:00Z".into()),
+        ..Record::default()
+    };
+
+    assert_eq!(
+        traits(&V1Decision::stored(&stored(Some("e9489")), None, 25)),
+        "e9489"
+    );
+    assert!(traits(&V1Decision::stored(&stored(None), None, 25)).is_null());
+    assert_eq!(
+        traits(&V1Decision::corpus(&corpus(Some("e9489")), None, None, 25)),
+        "e9489"
+    );
+    assert!(traits(&V1Decision::corpus(&corpus(None), None, None, 25)).is_null());
+    assert!(
+        traits(&V1Decision::corpus(&corpus(Some("")), None, None, 25)).is_null(),
+        "an empty revision names no analyzer"
+    );
+    assert!(traits(&V1Decision::unanalyzed(Some(&"a".repeat(64)), None)).is_null());
+}
+
 /// A caller gets an answer about the package they named, spelled the way
 /// they named it.
 ///
@@ -632,6 +682,7 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
         // What the index holds, which is always the normalized key.
         purl: Some(normalized.to_string()),
         why: None,
+        traits: None,
         hits: Vec::new(),
     };
 
@@ -690,6 +741,7 @@ fn only_the_strongest_few_findings_reach_the_wire() {
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:cargo/tokio@1.40.0".into()),
         why: None,
+        traits: None,
         hits: (0..10)
             .map(|i| hit(&format!("testing/harness::{i}"), 3))
             .collect(),
@@ -876,6 +928,7 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
         at: "2026-10-29T00:00:00Z".into(),
         purl: None,
         why: None,
+        traits: None,
         hits: Vec::new(),
     });
     for url in [

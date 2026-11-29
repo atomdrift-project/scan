@@ -148,6 +148,11 @@ pub(crate) struct V1Decision {
     pub(super) reason: Option<String>,
     pub(super) findings: Vec<V1Finding>,
     pub(super) engine_version: Option<String>,
+    /// The traits revision the verdict was reached under: equal to a reader's
+    /// own, it says the reader's rules would reach the same verdict. `null`
+    /// when the answer names no analyzer, which a reader must treat as rules
+    /// it cannot identify, never as its own.
+    pub(super) traits_version: Option<String>,
     pub(super) analyzed_at: Option<String>,
 }
 
@@ -204,6 +209,7 @@ impl V1Decision {
                 .into_iter()
                 .collect(),
             engine_version: None,
+            traits_version: None,
             analyzed_at: None,
         })
     }
@@ -223,6 +229,7 @@ impl V1Decision {
             reason: None,
             findings: Vec::new(),
             engine_version: None,
+            traits_version: None,
             analyzed_at: None,
         }
     }
@@ -291,6 +298,7 @@ impl V1Decision {
             reason: v.why.clone(),
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(v.eng.clone()),
+            traits_version: v.traits.clone(),
             analyzed_at: Some(v.at.clone()),
         }
     }
@@ -330,6 +338,7 @@ impl V1Decision {
             reason: r.reason.clone(),
             findings: V1Finding::worth_reporting(r.findings.iter().map(V1Finding::from_corpus)),
             engine_version: r.engine_version.clone(),
+            traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
             analyzed_at: r.analyzed_at.clone(),
         }
     }
@@ -361,6 +370,7 @@ impl V1Decision {
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),
+            traits_version: verdict.traits,
             analyzed_at: Some(verdict.at),
         }
     }
@@ -416,6 +426,7 @@ impl V1Decision {
                 verdict.findings.iter().map(V1Finding::from_corpus),
             ),
             engine_version: verdict.engine_version.clone(),
+            traits_version: verdict.traits_version.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
         }
     }

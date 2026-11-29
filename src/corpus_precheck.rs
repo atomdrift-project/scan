@@ -264,6 +264,10 @@ pub struct Verdict {
     pub analyzed_at: Option<String>,
     /// The scanner build that produced it, when the answer said.
     pub engine_version: Option<String>,
+    /// The traits revision it was reached under, when the answer said. Absent
+    /// (an older answer, or one built from threat feeds alone) means rules
+    /// this build cannot identify, never its own.
+    pub traits_version: Option<String>,
 }
 
 impl From<Record> for Verdict {
@@ -274,6 +278,7 @@ impl From<Record> for Verdict {
             findings: rec.findings,
             analyzed_at: rec.analyzed_at,
             engine_version: rec.engine_version,
+            traits_version: rec.traits_version.filter(|v| !v.is_empty()),
         }
     }
 }
@@ -1493,5 +1498,22 @@ mod tests {
         assert_eq!(rec.fires_at, Level::Clean);
         assert!(rec.analyzed_at.is_some());
         assert_eq!(rec.findings, []);
+    }
+
+    /// A verdict keeps the analyzer the answer named, and an answer that names
+    /// none — absent, as from an older server or a cache, or empty — keeps
+    /// none, so nothing downstream can mistake it for this build's own.
+    #[test]
+    fn verdict_keeps_only_a_named_traits_revision() {
+        let traits = |json: &str| {
+            let rec: Record = serde_json::from_str(json).expect("parse");
+            Verdict::from(rec).traits_version
+        };
+        assert_eq!(
+            traits(r#"{"fires_at":25,"traits_version":"e9489"}"#).as_deref(),
+            Some("e9489")
+        );
+        assert_eq!(traits(r#"{"fires_at":25}"#), None);
+        assert_eq!(traits(r#"{"fires_at":25,"traits_version":""}"#), None);
     }
 }

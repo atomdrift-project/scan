@@ -45,10 +45,13 @@ impl Analyzer {
     /// Load model + feature spec + SHAP table from `model_dir` and prepare
     /// for repeated scans.
     ///
-    /// Also runs [`crate::engine::prefetch_cleave_resources`] before returning —
-    /// this satisfies cleave's "warm me on a non-rayon thread first"
-    /// requirement so downstream callers don't have to think about it. The
-    /// call is idempotent; future re-invocations short-circuit.
+    /// Also builds cleave's YARA engine and capability mapper before returning,
+    /// which satisfies cleave's "warm me on a non-rayon thread first"
+    /// requirement so downstream callers don't have to think about it. Each
+    /// file type's regex set is left to build when a payload of that type is
+    /// first analyzed: building all of them costs ~0.5 s of CPU, and a caller
+    /// judging one download meets one or two types. [`Self::scan_path`] warms
+    /// everything itself when it fans out over a directory.
     ///
     /// # Errors
     /// Propagates `Model::load` failures (missing or malformed model
@@ -71,7 +74,7 @@ impl Analyzer {
             .with_level(Some(crate::model::DEFAULT_SEVERITY_LEVEL));
         // Warm cleave's globals from this (non-rayon) thread so the first
         // analysis cannot race into a deadlock against rayon workers.
-        crate::engine::prefetch_cleave_resources();
+        cleave::prefetch_shared_resources_for_few_files(true);
         Ok(Self {
             model_dir,
             model,

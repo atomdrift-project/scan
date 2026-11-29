@@ -105,6 +105,11 @@ pub struct Verdict {
     /// Worst findings, most critical first, at most `MAX_STORED_HITS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Hit>,
+    /// The traits revision the verdict was reached under. Absent from entries
+    /// written before it was recorded, which then name no analyzer: a reader
+    /// must treat them as reached under rules it cannot identify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traits: Option<String>,
 }
 
 impl Verdict {
@@ -127,6 +132,10 @@ impl Verdict {
                 .as_ref()
                 .map(|report| report.hits(purl))
                 .unwrap_or_default(),
+            traits: result
+                .cleave
+                .as_ref()
+                .and_then(|report| report.traits_version().map(str::to_owned)),
         }
     }
 }
@@ -719,6 +728,7 @@ mod tests {
             at: "2026-08-20T00:00:00Z".to_string(),
             purl: None,
             why: None,
+            traits: None,
             hits: Vec::new(),
         }
     }
@@ -745,6 +755,20 @@ mod tests {
             assert_eq!(v.lvl, lvl);
             assert_eq!(serde_json::to_string(&v).expect("serialize"), json);
         }
+    }
+
+    /// An entry written before the traits revision was recorded names no
+    /// analyzer, and one written after keeps the revision it was reached under.
+    #[test]
+    fn stored_traits_revision_is_kept_or_absent() {
+        let old = r#"{"sha256":"ab","lvl":25,"eng":"2.11.0","at":"2026-08-20T00:00:00Z"}"#;
+        let v: Verdict = serde_json::from_str(old).expect("an old entry reads");
+        assert_eq!(v.traits, None, "an old entry names no analyzer");
+
+        let new = r#"{"sha256":"ab","lvl":25,"eng":"3.0.0","at":"2026-11-29T00:00:00Z","traits":"e9489"}"#;
+        let v: Verdict = serde_json::from_str(new).expect("a new entry reads");
+        assert_eq!(v.traits.as_deref(), Some("e9489"));
+        assert_eq!(serde_json::to_string(&v).expect("serialize"), new);
     }
 
     /// An index in a fresh directory, kept alive by the returned guard.
@@ -1102,6 +1126,7 @@ mod pick_verdict_tests {
             at: "2026-01-01T00:00:00Z".to_owned(),
             purl: None,
             why: None,
+            traits: None,
             hits: Vec::new(),
         }
     }

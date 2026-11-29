@@ -151,7 +151,8 @@ pub enum HopperRoute {
 }
 
 /// What a finished result keeps of its cleave report: the worst findings,
-/// which the verdict index and the JSON decision report.
+/// which the verdict index and the JSON decision report, and the traits
+/// revision that produced them.
 ///
 /// The report itself is not kept. The terminal card is rendered and the
 /// upload document built before a result leaves the pipeline, and a result
@@ -161,6 +162,9 @@ pub enum HopperRoute {
 pub struct StoredReport {
     /// The worst findings, attributed to no PURL; see [`Self::hits`].
     hits: Vec<Hit>,
+    /// cleave's wire traits revision (a 5-character commit, or a `w`-prefixed
+    /// dirty-tree revision), when the rules in use had one.
+    traits_version: Option<String>,
 }
 
 impl StoredReport {
@@ -169,7 +173,16 @@ impl StoredReport {
     pub fn new(report: &CompactReport) -> Self {
         Self {
             hits: collect_hits(report),
+            traits_version: report.traits_version.clone(),
         }
+    }
+
+    /// The traits revision the report was produced under, as cleave writes it
+    /// on the wire: what tells a reader whether another analyzer would reach
+    /// the same verdict.
+    #[must_use]
+    pub fn traits_version(&self) -> Option<&str> {
+        self.traits_version.as_deref()
     }
 
     /// The worst findings, most critical first. A finding not from a
