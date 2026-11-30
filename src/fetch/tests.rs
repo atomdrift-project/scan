@@ -210,44 +210,125 @@ fn fetched_payload_with_finding(id: &str) -> Analyzed {
     }
 }
 
-#[test]
-fn published_npm_lockfiles_identify_publisher_development_graph() {
-    let locator = "pkg:npm/library@1.0.0";
-    for name in ["yarn.lock", "package-lock.json", "pnpm-lock.yaml"] {
-        assert!(is_published_npm_development_lock(
-            locator,
-            &format!("{locator}!!package/{name}")
-        ));
+/// Model a published tarball with a stale lockfile in a shipped scaffold.
+fn npm_archive_with_scaffold_lock(root: &str, archive_type: &str) -> AnalysisReport {
+    let lock = br#"{
+        "name":"demo","version":"0.0.0","lockfileVersion":2,
+        "packages":{
+            "":{"dependencies":{"saxa":"^0.0.18"}},
+            "node_modules/saxa":{"version":"0.0.18","dependencies":{"fs":"0.0.1-security"}},
+            "node_modules/fs":{"version":"0.0.1-security"}
+        }
+    }"#;
+    let files: [(&str, &[u8]); 5] = [
+        (
+            "package/package.json",
+            br#"{"name":"cli","version":"1.0.0","dependencies":{"runtime":"1.2.3"}}"#,
+        ),
+        (
+            "package/scaffold/project/package.json",
+            br#"{"name":"board","version":"1.0.0","dependencies":{"example-dep":"2.0.0"}}"#,
+        ),
+        ("package/scaffold/project/package-lock.json", lock),
+        (
+            "package/npm-shrinkwrap.json",
+            br#"{"name":"cli","lockfileVersion":3,
+                "packages":{"":{},"node_modules/shrinkwrapped":{"version":"3.0.0"}}}"#,
+        ),
+        (
+            "package/yarn.lock",
+            b"# yarn lockfile v1\n\npublisher-only@^4.0.0:\n  version \"4.1.0\"\n",
+        ),
+    ];
+    let mut nodes = vec![serde_json::json!({
+        "id": 0, "path": root, "depth": 0, "file_type": archive_type,
+        "sha256": "d".repeat(64), "size": 2048,
+    })];
+    for (i, (name, bytes)) in files.into_iter().enumerate() {
+        let parsed = filefacts::OpenOptions::new()
+            .path(Path::new(name))
+            .open(bytes);
+        nodes.push(serde_json::json!({
+            "id": i + 1, "parent_id": 0, "depth": 1,
+            "path": format!("{root}!!{name}"), "file_type": parsed.fileid().file_type().label(),
+            "sha256": format!("{i:064x}"), "size": bytes.len(),
+            "filefacts": {"references": parsed.references()},
+        }));
     }
-    assert!(!is_published_npm_development_lock(
-        locator,
-        "pkg:npm/library@1.0.0!!package/npm-shrinkwrap.json"
-    ));
-    assert!(!is_published_npm_development_lock(
-        "pkg:pypi/library@1.0.0",
-        "pkg:pypi/library@1.0.0!!package/yarn.lock"
-    ));
-    assert!(!is_published_npm_development_lock(
-        locator,
-        "/workspace/yarn.lock"
-    ));
-    let mut refs = vec![url_ref("https://example.test/package.tgz")];
-    mark_published_npm_development_refs(
-        locator,
-        "pkg:npm/library@1.0.0!!package/yarn.lock",
-        &mut refs,
+    report_of(&serde_json::json!(nodes))
+}
+
+#[test]
+fn directly_scanned_npm_archive_ignores_shipped_ordinary_locks() {
+    fn coordinates(report: &AnalysisReport) -> HashSet<String> {
+        collect_references(report, Path::new("not-on-disk"), CiRefs::Skip)
+            .into_iter()
+            .flat_map(|(_, refs)| refs)
+            .map(|r| locator(&r).to_owned())
+            .collect()
+    }
+    for root in ["cli-1.0.0.tgz", "cli-1.0.0(1).tgz"] {
+        let published = npm_archive_with_scaffold_lock(root, "npm");
+        let coords = coordinates(&published);
+        assert!(coords.contains("pkg:npm/runtime@1.2.3"), "{coords:?}");
+        assert!(coords.contains("pkg:npm/example-dep@2.0.0"), "{coords:?}");
+        assert!(coords.contains("pkg:npm/shrinkwrapped@3.0.0"), "{coords:?}");
+        for excluded in [
+            "pkg:npm/fs@0.0.1-security",
+            "pkg:npm/saxa@0.0.18",
+            "pkg:npm/publisher-only@4.1.0",
+        ] {
+            assert!(!coords.contains(excluded), "{coords:?}");
+        }
+
+        let source = npm_archive_with_scaffold_lock(root, "tar");
+        assert!(coordinates(&source).contains("pkg:npm/fs@0.0.1-security"));
+        let mut standalone = published;
+        standalone
+            .files
+            .retain(|file| file.path.ends_with("/package-lock.json"));
+        let lock = &mut standalone.files[0];
+        lock.path = "/workspace/package-lock.json".to_owned();
+        lock.parent_id = None;
+        lock.depth = 0;
+        assert!(coordinates(&standalone).contains("pkg:npm/fs@0.0.1-security"));
+    }
+}
+
+#[test]
+fn fetched_npm_archive_ignores_shipped_ordinary_locks() {
+    let mut parent = report_of(&serde_json::json!([{
+        "id": 0, "path": "parent.txt", "depth": 0, "file_type": "text",
+        "sha256": "a".repeat(64), "size": 12,
+    }]));
+    let mut graft = Graft::new(&parent);
+    let mut record = fetched_record();
+    record.locator = "pkg:npm/cli@1.0.0".to_owned();
+    record.source_sha256 = Some("a".repeat(64));
+    let groups = merge_payload(
+        &mut parent,
+        &mut graft,
+        &record,
+        Analyzed {
+            sub: Some(npm_archive_with_scaffold_lock("cli-1.0.0.tgz", "npm")),
+            content_sha: "d".repeat(64),
+            next_from_bytes: Vec::new(),
+            corpus: None,
+        },
     );
-    assert_eq!(
-        refs[0].context.as_ref().unwrap().scope,
-        filefacts::DependencyScope::Development
+    let coords: HashSet<_> = groups
+        .iter()
+        .flat_map(|(_, refs)| refs.iter().map(locator))
+        .collect();
+    assert!(coords.contains("pkg:npm/runtime@1.2.3"), "{coords:?}");
+    assert!(coords.contains("pkg:npm/shrinkwrapped@3.0.0"), "{coords:?}");
+    assert!(!coords.contains("pkg:npm/fs@0.0.1-security"), "{coords:?}");
+    assert!(
+        parent
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("/scaffold/project/package-lock.json"))
     );
-    let mut shrinkwrap = vec![url_ref("https://example.test/package.tgz")];
-    mark_published_npm_development_refs(
-        locator,
-        "pkg:npm/library@1.0.0!!package/npm-shrinkwrap.json",
-        &mut shrinkwrap,
-    );
-    assert!(shrinkwrap[0].context.is_none());
 }
 
 #[test]

@@ -19,6 +19,7 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 ### Fixes
 
+- Published npm packages no longer inherit dependency verdicts from bundled development lockfiles.
 - Purl lookups and the corpus precheck ask the primary, never a lagging replica that reports a fresh verdict absent.
 - An Uplink verdict analyzed recently under older or open-source rules no longer overrides analysis under your newer ones.
 - Same-rules checks compare the full traits commit, not its first five characters.

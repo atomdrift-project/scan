@@ -161,6 +161,17 @@ fn colocated_lock<'a>(
     })
 }
 
+/// Ordinary lockfiles inside a published npm package describe a separate
+/// install. npm honors npm-shrinkwrap.json when installing a dependency.
+pub(super) fn ordinary_npm_lock_archive(path: &str) -> Option<&str> {
+    let (archive, member) = path.rsplit_once("!!")?;
+    matches!(
+        member.rsplit('/').next(),
+        Some("package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
+    )
+    .then_some(archive)
+}
+
 /// Every reference the report's files declare or import, grouped by the
 /// declaring file's sha, plus the root's and flagged members' text hunts.
 pub(super) fn collect_references_from_input(
@@ -210,6 +221,12 @@ fn declared_references(report: &AnalysisReport, ci: CiRefs) -> Vec<Group> {
         // so this one gate covers it too.
         let in_ci = ci_files.contains(file);
         if ci == CiRefs::Skip && in_ci {
+            continue;
+        }
+        if ordinary_npm_lock_archive(&file.path)
+            .and_then(|archive| by_path.get(archive))
+            .is_some_and(|archive| archive.file_type == FileType::Npm.label())
+        {
             continue;
         }
         let Some(view) = &file.filefacts else {
@@ -532,6 +549,11 @@ fn hunt_download_members(
             );
             continue;
         };
+        if root.file_type == FileType::Npm.label()
+            && ordinary_npm_lock_archive(&file.path).is_some()
+        {
+            continue;
+        }
         if file.size > MEMBER_HUNT_MAX_BYTES {
             tracing::debug!(
                 member,

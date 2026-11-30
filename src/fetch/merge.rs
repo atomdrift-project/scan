@@ -1,6 +1,6 @@
 //! Analyzing what was fetched and grafting it into the root's report.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -14,6 +14,7 @@ use crate::corpus_precheck::{Precheck, Standing, Verdict};
 use super::budget::PAYLOADS_ANALYZED_TOTAL;
 use super::discover::{
     CiFiles, LocalModules, is_vendored_node_module, mark_scope, npm_import_name,
+    ordinary_npm_lock_archive,
 };
 use super::imports::{is_python_import_candidate, static_es_module_refs};
 use super::render::{delivered_bytes, fetch_target};
@@ -425,29 +426,6 @@ fn append_adopted_node(
     graft.push(report, node);
 }
 
-/// Published npm packages' ordinary lockfiles describe the publisher's own
-/// development install. npm uses npm-shrinkwrap.json in consumed packages;
-/// retain it. Directly scanned workspaces retain their lockfiles as before.
-pub(super) fn is_published_npm_development_lock(locator: &str, path: &str) -> bool {
-    if !locator.starts_with("pkg:npm/") || !path.contains("!!") {
-        return false;
-    }
-    matches!(
-        path.rsplit('/').next(),
-        Some("package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
-    )
-}
-
-pub(super) fn mark_published_npm_development_refs(
-    locator: &str,
-    path: &str,
-    refs: &mut [Reference],
-) {
-    if is_published_npm_development_lock(locator, path) {
-        mark_scope(refs, filefacts::DependencyScope::Development);
-    }
-}
-
 /// Fold an [`Analyzed`] payload into the report: append its file nodes nested
 /// under the file that declared the reference, and return the references the
 /// payload yields for the next hop. The fetch edge (`source_sha256 →
@@ -489,8 +467,20 @@ pub(super) fn merge_payload(
     // If the payload was an archive, its members' facts (declared deps, npm
     // hooks) are the next hop too — the bytes hunt only saw the container.
     // The payload's own node is skipped; the bytes hunt already covered it.
-    let ci_files = CiFiles::of(&report.files[first_new..]);
-    for file in &report.files[first_new..] {
+    let files = &report.files[first_new..];
+    let ci_files = CiFiles::of(files);
+    let npm_archives: HashSet<_> = files
+        .iter()
+        .filter(|file| file.file_type == filefacts::FileType::Npm.label())
+        .map(|file| file.path.as_str())
+        .collect();
+    for file in files {
+        if ordinary_npm_lock_archive(&file.path).is_some_and(|archive| {
+            npm_archives.contains(archive)
+                || (archive == rec.locator && rec.locator.starts_with("pkg:npm/"))
+        }) {
+            continue;
+        }
         if file.sha256 == analyzed.content_sha {
             continue;
         }
@@ -507,7 +497,6 @@ pub(super) fn merge_payload(
             ),
             &file.path,
         );
-        mark_published_npm_development_refs(&rec.locator, &file.path, &mut refs);
         if ci_files.contains(file) {
             mark_scope(&mut refs, filefacts::DependencyScope::Ci);
         }
