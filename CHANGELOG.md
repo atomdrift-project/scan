@@ -2,17 +2,33 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 3.0.0-beta.5 (2026-11-29)
 
 ### Features
 
-- breaking: `serve --hopper` names only the primary; replicas move to `--hopper-replica`, which lookups use only when the primary does not answer.
-- Each hopper list resolves at startup to its first address that answers in its role, so an unreachable LAN address costs one timeout, not one per read.
-- An LLM endpoint shedding load (408, 429, 503, or a timeout after connecting) is probed again after 10 s instead of 60 s, so a saturated GPU takes its traffic back once it drains.
+- breaking: `serve --hopper` names only the primary; replicas move to --hopper-replica, asked only when the primary is silent.
+- Uplink answers under your traits or newer replace analysis; any other may raise the local verdict, never lower it.
+- Threat-feed citations in an Uplink answer raise the local verdict one step, or two when ML already sits near hostile.
+- A run that files to a hopper analyzes every file itself and uploads only its own verdict.
+- `atomscan rules` updates, lists, prints, packs and unpacks rules; update-rules remains as a hidden alias.
+- Model chat templates that fetch and run code, or post secrets or chats to a URL, now block alone.
+- JSON verdicts carry the full `traits_version`, its commit time and feed, so readers know which rules judged.
+- Cards open the LLM line with `AI disagrees:` when its grade and the verdict fall on opposite sides of benign.
+- Dependencies render as one-line branches, worst first, and the banner names what raised the verdict, like `via 2 dependencies`.
+- Cards hide whole-file trivia like entropy and member counts; benign cards list only findings disagreeing with the verdict.
 
 ### Fixes
 
 - Purl lookups and the corpus precheck ask the primary, never a lagging replica that reports a fresh verdict absent.
+- An Uplink verdict analyzed recently under older or open-source rules no longer overrides analysis under your newer ones.
+- Same-rules checks compare the full traits commit, not its first five characters.
+- A long-running server names the rules it runs now, not the ones it started with.
+
+### Optimizations
+
+- Judging a single download no longer builds every file type's regex set up front, saving about 0.5 s of CPU.
+- Each hopper list picks its answering address once at startup, so an unreachable LAN address costs one timeout total.
+- An LLM endpoint shedding load with 408, 429 or 503 is probed again after 10 s, not 60 s.
 
 ## 3.0.0-beta.4 (2026-11-27)
 
