@@ -1,0 +1,24 @@
+{
+  "purl": "pkg:golang/github.com/nwverse/persona@v0.0.0-20261130032651-6a8f1d7990b2",
+  "sha256": "a02db71843949bbe44600703387c0b8b7e7e57edd7cd37ea8e19d619d23f8332",
+  "severity": "benign",
+  "fires_at": -1,
+  "reason": "Cleared by review: not malicious.",
+  "findings": [
+    {
+      "id": "objectives/command-and-control/botnet/polling::bot-api-shell-tasking",
+      "crit": 5
+    },
+    {
+      "id": "objectives/anti-static/obfuscation/encoding/content::b64decode-exec",
+      "crit": 4
+    },
+    {
+      "id": "objectives/anti-static/obfuscation/encoding/custom::unicode-codepoint-offset-decoder",
+      "crit": 4
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T06:25:54Z",
+  "status": "analyzed"
+}

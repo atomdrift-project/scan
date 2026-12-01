@@ -92,6 +92,9 @@ pub(super) struct Replay {
     /// The path the scan was shown under.
     label: String,
     pub(super) class: Classification,
+    /// Whether a review ruled the file dual-use, which is tallied as that.
+    #[serde(default)]
+    pub(super) dual_use: bool,
     /// Whether it carried suspicious or hostile static findings.
     pub(super) severe: bool,
     pub(super) flagged_candidates: u32,
@@ -117,6 +120,7 @@ impl Replay {
             sha256: result.sha256.clone(),
             label: label.to_string(),
             class: result.classification,
+            dual_use: result.review() == Some(crate::hopper::ReviewLabel::DualUse),
             severe: result.has_severe_findings(),
             flagged_candidates: result.dependency_attention.flagged_candidates,
             notes,
@@ -131,6 +135,7 @@ impl Replay {
         sha256: &str,
         label: &str,
         class: Classification,
+        dual_use: bool,
         output: Option<String>,
     ) -> Self {
         Self {
@@ -139,6 +144,7 @@ impl Replay {
             sha256: sha256.to_string(),
             label: label.to_string(),
             class,
+            dual_use,
             severe: false,
             flagged_candidates: 0,
             notes: String::new(),
@@ -376,6 +382,7 @@ mod tests {
             sha256: "ab".repeat(32),
             label: String::new(),
             class: Classification::Hostile,
+            dual_use: false,
             severe: true,
             flagged_candidates: 1,
             notes: "    \u{2716} fail\n".to_string(),
@@ -709,6 +716,7 @@ mod tests {
             &sha256,
             &first,
             Classification::Hostile,
+            false,
             Some(shown(&first)),
         )
         .store(Role::Found, &config);
@@ -718,7 +726,7 @@ mod tests {
             assert_eq!(replay.output, Some(shown(label)), "{label}");
             assert!(replay.notes.is_empty());
         }
-        let kept = Replay::remote(&sha256, &first, Classification::Benign, None);
+        let kept = Replay::remote(&sha256, &first, Classification::Benign, false, None);
         assert!(kept.expires, "the service may change its mind");
         assert!(kept.fresh(kept.at + RESOLUTION_TTL.as_secs()));
         assert!(!kept.fresh(kept.at + RESOLUTION_TTL.as_secs() + 1));

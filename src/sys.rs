@@ -121,6 +121,7 @@ fn merge(a: &ScanSummary, b: &ScanSummary, start: Instant) -> ScanSummary {
         total_files: a.total_files.saturating_add(b.total_files),
         hostile: a.hostile.saturating_add(b.hostile),
         suspicious: a.suspicious.saturating_add(b.suspicious),
+        dual_use: a.dual_use.saturating_add(b.dual_use),
         benign: a.benign.saturating_add(b.benign),
         errors: a.errors.saturating_add(b.errors),
         dependency_attention,

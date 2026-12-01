@@ -1,0 +1,11 @@
+{
+  "purl": "pkg:golang/github.com/kombifyio/homelab@v0.53.5",
+  "sha256": "710c5d81c6e3603a22c72d1175d1f9eac14c87e9ee24b041fe0494605f07fe8e",
+  "severity": "hostile",
+  "fires_at": 0,
+  "reason": "Exfiltrates credentials, installs backdoor",
+  "findings": [],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T21:07:41Z",
+  "status": "analyzed"
+}

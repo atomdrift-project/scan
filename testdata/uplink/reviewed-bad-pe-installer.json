@@ -1,0 +1,23 @@
+{
+  "sha256": "77881faeab9d542dd48e871e07f4f16dba9cc8704bbb008a89f19cb1bb195571",
+  "severity": "hostile",
+  "fires_at": 0,
+  "reason": "Confirmed malicious by review.",
+  "findings": [
+    {
+      "id": "objectives/anti-static/pack/manual-map::opaque-resource-manual-pe-mapper-with-fnv-hashing",
+      "crit": 5
+    },
+    {
+      "id": "objectives/anti-analysis/tool-detect/process::analysis-tool-references-with-process-enumeration",
+      "crit": 4
+    },
+    {
+      "id": "objectives/anti-analysis/tool-detect/process::analysis-tool-termination-api-references",
+      "crit": 4
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T05:41:58Z",
+  "status": "analyzed"
+}

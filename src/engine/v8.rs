@@ -37,6 +37,8 @@ const VERSION: u8 = 8;
 const MAX_OBJECT: usize = 900;
 /// `reason` and `error`, before any further cut an object needs to fit.
 const MAX_TEXT: usize = 400;
+/// A top finding's description.
+const MAX_DESC: usize = 120;
 /// File lines in one body.
 const MAX_FILES: usize = 1_000_000;
 /// Entries in one container's `contents`: the same number as the files one
@@ -423,6 +425,11 @@ fn opinion(mut object: Value) -> Result<Box<RawValue>, OpinionError> {
 struct Finding {
     id: String,
     crit: u8,
+    /// The rule's one line, as a card shows it: a reader of the stored
+    /// verdict has no rules to look the id up in. At most [`MAX_DESC`] bytes,
+    /// and left out when the verdict would not fit with it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    desc: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1010,6 +1017,8 @@ impl UploadDoc {
             }
             None => judged,
         };
+        // The LLM's sentence in its own words, whether or not the verdict
+        // followed it: a review's agreement travels as its label.
         let reason = match llm {
             Some(Interpretation::Graded(graded)) => graded.interpretation.as_str(),
             _ => "",
@@ -1229,6 +1238,7 @@ fn top(findings: &[CompactTrait]) -> Vec<Finding> {
             top.push(Finding {
                 id: finding.id.clone(),
                 crit: crit.rank(),
+                desc: bounded(&without_nul(&finding.description), MAX_DESC).to_owned(),
             });
         }
     }
@@ -1551,18 +1561,33 @@ fn verdict_object(
     llm_admission: Option<LlmGate>,
 ) -> Option<Box<RawValue>> {
     let reason = without_nul(reason);
-    // Shorten the reason first and give up findings only if that is not
-    // enough.
-    (0..=top.len()).rev().find_map(|keep| {
-        fit(&reason, |reason| VerdictObject {
-            outcome: "ok",
-            class: class_word(judged.verdict.class),
-            fires_at: judged.verdict.level,
-            by: judged.by,
-            within: judged.verdict_in.as_deref(),
-            llm_admission,
-            reason,
-            top: top.get(..keep).unwrap_or_default(),
+    let object = |reason, top| VerdictObject {
+        outcome: "ok",
+        class: class_word(judged.verdict.class),
+        fires_at: judged.verdict.level,
+        by: judged.by,
+        within: judged.verdict_in.as_deref(),
+        llm_admission,
+        reason,
+        top,
+    };
+    // Whole when it fits. Otherwise the findings' descriptions go first, since
+    // an id still names its finding; then the reason is shortened, and
+    // findings are given up only if that is not enough.
+    let whole = serde_json::to_string(&object(bounded(&reason, MAX_TEXT), top)).ok()?;
+    if whole.len() <= MAX_OBJECT {
+        return RawValue::from_string(whole).ok();
+    }
+    let bare: Vec<Finding> = top
+        .iter()
+        .map(|finding| Finding {
+            desc: String::new(),
+            ..finding.clone()
+        })
+        .collect();
+    (0..=bare.len()).rev().find_map(|keep| {
+        fit(&reason, |reason| {
+            object(reason, bare.get(..keep).unwrap_or_default())
         })
     })
 }
@@ -1645,6 +1670,9 @@ struct UplinkObject<'a> {
     own_fires_at: Option<Level>,
     #[serde(skip_serializing_if = "str::is_empty")]
     reason: &'a str,
+    /// What a review ruled the bytes to be, when one settled them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed: Option<crate::hopper::ReviewLabel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyzed_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1671,6 +1699,7 @@ fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option
         fires_at: verdict.fires_at,
         own_fires_at: verdict.own_fires_at,
         reason,
+        reviewed: verdict.reviewed,
         analyzed_at: verdict.analyzed_at.as_deref(),
         engine: verdict.engine_version.as_deref(),
         ruleset: verdict.traits_version.as_deref(),

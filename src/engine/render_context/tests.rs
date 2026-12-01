@@ -855,6 +855,7 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
         fetched,
         &report,
         &ReportIndex::new(&report),
+        false,
     )
     .expect("hostile dependency is shown");
     let terminal = crate::output::strip_ansi(&terminal);
@@ -902,6 +903,7 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
         fetched,
         &report,
         &ReportIndex::new(&report),
+        false,
     )
     .expect("suspicious static dependency finding must be shown");
     assert!(terminal.contains("dependency package finding"));
@@ -912,9 +914,35 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
             fetched,
             &report,
             &ReportIndex::new(&report),
+            false,
         )
         .is_none()
     );
+
+    // Under a card a review cleared, a dependency the model alone grades
+    // hostile is not listed; one with a severe finding still is.
+    let mut deps = deps;
+    deps[0].verdict.as_mut().unwrap().class = Classification::Hostile;
+    let fetched = Fetched {
+        edges: &edges,
+        deps: &deps,
+        registries: &registries,
+    };
+    let branch = |report: &cleave::AnalysisReport, cleared| {
+        crate::engine::render_cards::render_terminal_fetch_context(
+            fetched,
+            report,
+            &ReportIndex::new(report),
+            cleared,
+        )
+    };
+    assert!(
+        branch(&report, false).is_some(),
+        "a verdict alone is listed"
+    );
+    assert!(branch(&report, true).is_none(), "but not under a ruling");
+    report.files[1].findings[0].crit = cleave::Criticality::Suspicious;
+    assert!(branch(&report, true).is_some(), "a severe finding still is");
 }
 
 /// The grader sees the package's whole registry identity — every signal a

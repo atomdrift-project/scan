@@ -484,6 +484,9 @@ pub struct ScanSummary {
     pub hostile: u32,
     /// Number of suspicious files.
     pub suspicious: u32,
+    /// Number of files a review ruled dual-use: legitimate, but capable of
+    /// misuse. Counted apart from the suspicious ones no person ruled on.
+    pub dual_use: u32,
     /// Number of benign files.
     pub benign: u32,
     /// Number of files that could not be analyzed.

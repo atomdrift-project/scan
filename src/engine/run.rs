@@ -1,6 +1,7 @@
 //! The CLI scan drivers: walk paths, analyze, classify, print, tally.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -23,6 +24,7 @@ use super::{
 use crate::bloom_repo::{Decision as BloomDecision, Gate, KNOWN_GOOD_FRESH, Lookup};
 use crate::corpus_precheck::Verdict;
 use crate::explain::ShapImportance;
+use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Model};
 use crate::output::{BloomMark, BloomVerdict};
 use crate::provenance::RegistryProvenance;
@@ -705,6 +707,9 @@ struct Session<'a> {
     uploader: Option<crate::upload::Uploader>,
     /// Set once stdout's reader has gone away; the scan stops on it.
     broken_pipe: AtomicBool,
+    /// The files whose cards the terminal has shown, by content: digest to
+    /// the first path shown for it. See [`Self::write_card`].
+    shown: Mutex<HashMap<String, String>>,
     started: Instant,
 }
 
@@ -736,6 +741,7 @@ impl<'a> Session<'a> {
             progress: None,
             uploader,
             broken_pipe: AtomicBool::new(false),
+            shown: Mutex::default(),
             started: Instant::now(),
         }
     }
@@ -762,7 +768,7 @@ impl<'a> Session<'a> {
                 });
             });
             if benign.is_some_and(|n| n > 0) {
-                self.tally.count(Classification::Benign);
+                self.tally.count(Classification::Benign, false);
             }
             self.advance();
             return;
@@ -845,7 +851,7 @@ impl<'a> Session<'a> {
             );
         }
         tracing::info!(path = %path.display(), sha256 = %replay.sha256, "scan replayed");
-        self.tally.count(replay.class);
+        self.tally.count(replay.class, replay.dual_use);
         self.tally
             .static_flags
             .fetch_add(u32::from(replay.severe), Ordering::Relaxed);
@@ -860,7 +866,8 @@ impl<'a> Session<'a> {
             });
         }
         if let Some(output) = &replay.output {
-            self.write_result(|| write_stdout(output.as_bytes()));
+            let label = path.display().to_string();
+            self.write_result(|| self.write_card(&replay.sha256, &label, output.as_bytes()));
         }
     }
 
@@ -934,8 +941,7 @@ impl<'a> Session<'a> {
         kept: Option<Role>,
         bloom_mark: Option<BloomMark>,
     ) {
-        let Some(class) = crate::remote::classification(verdict.fires_at, self.config.level())
-        else {
+        let Some(class) = crate::remote::adopted_class(verdict, self.config.level()) else {
             // Already taken out of local analysis, so it is answered by nothing:
             // an error, never a silent gap that lets the scan exit clean.
             tracing::error!(
@@ -946,7 +952,8 @@ impl<'a> Session<'a> {
             self.tally.errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.tally.count(class);
+        let dual_use = verdict.reviewed == Some(ReviewLabel::DualUse);
+        self.tally.count(class, dual_use);
         let shown = self.config.format().emits_every_result()
             || bloom_mark.is_some_and(BloomMark::forces_terminal_display)
             || self.config.filter().shows(class);
@@ -963,7 +970,7 @@ impl<'a> Session<'a> {
                     bloom_mark,
                 };
                 crate::output::write_remote_verdict(&mut bytes, remote, self.config.format())?;
-                write_stdout(&bytes)?;
+                self.write_card(sha, label, &bytes)?;
                 written = Some(bytes);
                 Ok(())
             });
@@ -974,13 +981,45 @@ impl<'a> Session<'a> {
         if let Some(role) = kept.filter(|_| complete) {
             match written.map(String::from_utf8).transpose() {
                 Ok(output) => {
-                    Replay::remote(sha, label, class, output).store(role, self.config);
+                    Replay::remote(sha, label, class, dual_use, output).store(role, self.config);
                 }
                 Err(_) => {
                     tracing::debug!("remote verdict output is not UTF-8; not kept for replay")
                 }
             }
         }
+    }
+
+    /// Write the result `card` of the file `label`, whose bytes are `sha`.
+    /// The terminal does not repeat a card for bytes it already showed under
+    /// another name: a copy keeps its verdict and its name, and points at the
+    /// first. Every other format carries each result whole.
+    fn write_card(&self, sha: &str, label: &str, card: &[u8]) -> io::Result<()> {
+        if !matches!(self.config.format(), OutputFormat::Terminal) {
+            return write_stdout(card);
+        }
+        let first = match self
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(sha.to_owned())
+        {
+            Entry::Vacant(slot) => {
+                slot.insert(label.to_owned());
+                None
+            }
+            Entry::Occupied(slot) => Some(slot.get().clone()),
+        };
+        let copy = first.and_then(|first| {
+            // Beside the first, its file name says which; elsewhere, its path.
+            let beside = Path::new(label).parent() == Path::new(&first).parent();
+            let name = Path::new(&first)
+                .file_name()
+                .filter(|_| beside)
+                .map_or(first.as_str().into(), |name| name.to_string_lossy());
+            crate::output::copy_card(std::str::from_utf8(card).ok()?, sha, &name)
+        });
+        write_stdout(copy.as_deref().map_or(card, str::as_bytes))
     }
 
     /// Write one result to stdout around the progress bar, unless an earlier
@@ -1005,7 +1044,9 @@ impl<'a> Session<'a> {
     }
 
     fn report(&self, target: &Target<'_>, result: ScanResult, settled: Option<String>) {
-        self.tally.count(result.classification);
+        let review = result.review();
+        self.tally
+            .count(result.classification, review == Some(ReviewLabel::DualUse));
         self.tally
             .static_flags
             .fetch_add(u32::from(result.has_severe_findings()), Ordering::Relaxed);
@@ -1018,7 +1059,11 @@ impl<'a> Session<'a> {
         // known-bad file the model happens to rate benign. JSON, tiny, and
         // interpret are machine/LLM payload formats: they emit every scanned
         // file. Severe static findings also admit a terminal result, even when
-        // the model's verdict is benign; `--show` selects their severity.
+        // the model's verdict is benign; `--show` selects their severity. Not
+        // for a file a review cleared: a person answered for those findings,
+        // where the model only failed to weigh them.
+        let cleared =
+            review == Some(ReviewLabel::Good) && result.classification == Classification::Benign;
         let sidecar = if target.sidecar {
             let policy = SidecarPolicy::new(result.classification, result.has_severe_findings());
             tracing::debug!(
@@ -1041,16 +1086,18 @@ impl<'a> Session<'a> {
                     .bloom_mark
                     .is_some_and(BloomMark::forces_terminal_display)
                 || self.config.filter().shows(result.classification)
-                || findings_match_filter(
-                    self.config.filter(),
-                    &result.top_findings,
-                    &result.embedded_files,
-                ));
+                || (!cleared
+                    && findings_match_filter(
+                        self.config.filter(),
+                        &result.top_findings,
+                        &result.embedded_files,
+                    )));
         let mut written = None;
         if shown {
             self.write_result(|| {
                 let bytes = encode_result(&result, self.config)?;
-                write_stdout(&bytes)?;
+                let label = target.origin.path.display().to_string();
+                self.write_card(&result.sha256, &label, &bytes)?;
                 written = Some(bytes);
                 Ok(())
             });
@@ -1685,6 +1732,7 @@ pub(crate) fn detection_counts(config: &ScanConfig) -> DetectionCounts {
 struct Tally {
     hostile: AtomicU32,
     suspicious: AtomicU32,
+    dual_use: AtomicU32,
     benign: AtomicU32,
     errors: AtomicU32,
     static_flags: AtomicU32,
@@ -1692,9 +1740,11 @@ struct Tally {
 }
 
 impl Tally {
-    /// Record one classified file against the matching counter.
-    fn count(&self, classification: Classification) {
+    /// Record one classified file against the matching counter. A file a
+    /// review ruled `dual_use` is counted as that, whatever class holds it.
+    fn count(&self, classification: Classification, dual_use: bool) {
         let counter = match classification {
+            _ if dual_use => &self.dual_use,
             Classification::Hostile => &self.hostile,
             Classification::Suspicious => &self.suspicious,
             Classification::Benign => &self.benign,
@@ -1703,20 +1753,22 @@ impl Tally {
     }
 
     /// Assemble the final [`ScanSummary`]. Every analyzed file lands in exactly
-    /// one of the three verdict counters (errors are counted apart), so their
+    /// one of the four verdict counters (errors are counted apart), so their
     /// sum is the total file count.
     fn summary(&self, scan_start: Instant) -> ScanSummary {
         let hostile = self.hostile.load(Ordering::Relaxed);
         let suspicious = self.suspicious.load(Ordering::Relaxed);
+        let dual_use = self.dual_use.load(Ordering::Relaxed);
         let benign = self.benign.load(Ordering::Relaxed);
         let errors = self.errors.load(Ordering::Relaxed);
         ScanSummary {
             // Only files that were actually analyzed count as scanned. Errors
             // (missing paths, read failures) are reported separately so a path
             // that was never opened is never tallied as a clean scan.
-            total_files: hostile + suspicious + benign,
+            total_files: hostile + suspicious + dual_use + benign,
             hostile,
             suspicious,
+            dual_use,
             benign,
             errors,
             dependency_attention: super::DependencyAttention {

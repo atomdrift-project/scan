@@ -23,10 +23,11 @@ One JSON object per line, per file, whatever the verdict:
 | Field | Meaning |
 | --- | --- |
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
-| `severity` | `benign`, `suspicious` or `hostile`; `null` when there is no verdict |
+| `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
 | `fires_at` | the tightest false-positive level at which the file grades hostile (see below) |
 | `own_fires_at` | the analysis's own level, before threat-feed citations or the artifacts it points at tightened it into `fires_at`; `null` when nothing analyzed it |
-| `reason` | the LLM's one-sentence rationale, when it gave one |
+| `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `reviewed`) |
+| `reviewed` | a person's ruling on these exact bytes, when Uplink holds one: `{"label":"good"}` (cleared), `{"label":"bad"}` (confirmed malicious) or `{"label":"dual-use"}` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
@@ -97,7 +98,8 @@ specified in `JSON_PLAN.md` at the repository root; in short:
   the gravest first, and the containers on the way to them. Each carries
   `sha256`, `size`, `type`, its `verdict`, one object per juror (`ml`,
   `floor`, and on the artifact `llm`, and `uplink` when Uplink was asked:
-  `class`, `fires_at`, `own_fires_at`, `reason`, `analyzed_at`, `engine`, `ruleset` (the
+  `class`, `fires_at`, `own_fires_at`, `reason`, `reviewed` (a review's label:
+  `good`, `bad` or `dual-use`), `analyzed_at`, `engine`, `ruleset` (the
   rules it was reached under; equal to the header's, they are this run's)
   and `findings`), `ident` when the file claims an
   identity, `contents` for a container, `refs` on the artifact, and `report`,

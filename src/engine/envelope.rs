@@ -3,6 +3,7 @@
 use cleave::types::{CompactReport, CompactTrait};
 
 use super::{FindingCounts, FloorDecision, PendingLlm, Reason, UploadDoc};
+use crate::hopper::ReviewLabel;
 use crate::interpret::Interpretation;
 use crate::lookup::{Hit, collect_hits};
 use crate::model::{Classification, Decision, Level, RouteScore, SkippedRoute};
@@ -391,6 +392,13 @@ impl ScanResult {
         };
         let llm = self.interpretation.as_ref();
         doc.encode_shown(&self.sha256, llm, self.uplink.as_ref(), &stamp, every)
+    }
+
+    /// What a review ruled this file to be, when Uplink reported one.
+    pub(crate) fn review(&self) -> Option<ReviewLabel> {
+        self.uplink
+            .as_ref()
+            .and_then(|opinion| opinion.verdict.reviewed)
     }
 
     /// Static findings remain attention-worthy when the model grades benign.

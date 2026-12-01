@@ -1,0 +1,16 @@
+{
+  "purl": "pkg:golang/github.com/usa-reddragon/talaria@v0.32.18",
+  "sha256": "c499d7424efeabb6c80d6b8553b502b17a92f270baf640e3df9424eb874e34d4",
+  "severity": "hostile",
+  "fires_at": 25,
+  "reason": "Reviewed as dual-use: legitimate, but capable of misuse.",
+  "findings": [
+    {
+      "id": "micro-behaviors/data/decode/table::python-alphabet-substitution-decode",
+      "crit": 4
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-12-01T02:29:02Z",
+  "status": "analyzed"
+}

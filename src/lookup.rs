@@ -99,7 +99,8 @@ pub struct Verdict {
     /// The PURL this artifact was fetched as, when it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purl: Option<String>,
-    /// One-sentence explanation of the interpreted decision, when `--llm` ran.
+    /// The LLM's one-sentence account of the artifact, when `--llm` ran, in
+    /// its own words whether or not the verdict followed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
     /// Worst findings, most critical first, at most `MAX_STORED_HITS`.
@@ -124,7 +125,11 @@ impl Verdict {
     pub fn from_scan(result: &crate::engine::ScanResult, purl: Option<&str>) -> Self {
         let installed = result.cleave.as_ref().and_then(|report| report.installed());
         let why = match &result.interpretation {
-            Some(crate::interpret::Interpretation::Graded(graded)) => graded.decision_reason(),
+            Some(crate::interpret::Interpretation::Graded(graded)) => {
+                Some(graded.interpretation.trim())
+                    .filter(|why| !why.is_empty())
+                    .map(str::to_owned)
+            }
             _ => None,
         };
         Self {

@@ -1,0 +1,9 @@
+{
+  "sha256": "0aad886b47d06a5eca8e54d32a9766985f23283f49adc1c5045509a191bca5ca",
+  "severity": "hostile",
+  "fires_at": 1,
+  "findings": [],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T20:11:11Z",
+  "status": "analyzed"
+}

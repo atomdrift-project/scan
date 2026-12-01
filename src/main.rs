@@ -1169,7 +1169,7 @@ fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
         1
     } else if degradation.is_some() {
         4
-    } else if summary.suspicious > 0 {
+    } else if summary.suspicious > 0 || summary.dual_use > 0 {
         2
     } else if summary.errors > 0 {
         3

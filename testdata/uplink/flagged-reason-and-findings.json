@@ -1,0 +1,23 @@
+{
+  "sha256": "c3db495d24b0c7a2ec13713307c166906c68930c766286c8b117290b680462e1",
+  "severity": "hostile",
+  "fires_at": 0,
+  "reason": "Foxveil stealer indicators",
+  "findings": [
+    {
+      "id": "objectives/anti-analysis/timing/evasion::masked-dispatch-timing-anti-analysis-loader",
+      "crit": 5
+    },
+    {
+      "id": "objectives/anti-analysis/timing/evasion::timing-sabotaged-payload-key",
+      "crit": 5
+    },
+    {
+      "id": "objectives/anti-static/obfuscation/payload/loader/binary-stage::macho-adhoc-icache-flush-concealed-loader",
+      "crit": 5
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-12-01T01:56:33Z",
+  "status": "analyzed"
+}

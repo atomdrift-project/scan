@@ -55,7 +55,7 @@ atomscan ./package/ || echo "flagged — block this upload"
 | ---- | ------------------------------------------------ |
 | `0`  | All clean.                                        |
 | `1`  | At least one **hostile** file.                    |
-| `2`  | At least one **suspicious** file, none hostile.   |
+| `2`  | At least one **suspicious** or reviewed **dual-use** file, none hostile. |
 | `3`  | An error occurred, nothing hostile or suspicious. |
 | `4`  | The rule set was incomplete — see below.          |
 | `130`| Interrupted (Ctrl-C) before every file was analyzed. |

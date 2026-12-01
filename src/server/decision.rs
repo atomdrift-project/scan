@@ -86,6 +86,42 @@ pub enum Severity {
     /// wants a name — it is not a second opinion about what the grades are, and
     /// `agrees_with_the_model_grid` holds the two together.
     Hostile,
+    /// A review ruled it dual-use: legitimate, but capable of misuse. No
+    /// level says this; it is a person's label, carried in `reviewed`, and
+    /// it is never a block.
+    #[serde(rename = "dual-use")]
+    DualUse,
+}
+
+/// `decided` as a review's ruling leaves it. A dual-use artifact is called
+/// that and allowed, whatever level its capabilities fire at; cleared and
+/// convicted ones already arrive at the level the review set. An artifact
+/// with no level stays unanalyzed.
+fn reviewed_as(
+    decided: (Decision, Severity),
+    review: Option<crate::hopper::ReviewLabel>,
+) -> (Decision, Severity) {
+    match (decided.0, review) {
+        (Decision::Allow | Decision::Block, Some(crate::hopper::ReviewLabel::DualUse)) => {
+            (Decision::Allow, Severity::DualUse)
+        }
+        _ => decided,
+    }
+}
+
+/// The decision and severity of a file the CLI graded `class`, which a review
+/// may have ruled on.
+fn graded_as(
+    class: crate::model::Classification,
+    review: Option<crate::hopper::ReviewLabel>,
+) -> (Decision, Severity) {
+    let severity = Severity::of(class);
+    let decided = if severity == Severity::Hostile {
+        Decision::Block
+    } else {
+        Decision::Allow
+    };
+    reviewed_as((decided, severity), review)
 }
 
 /// The decision and severity for one artifact at one caller's budget.
@@ -152,6 +188,11 @@ pub struct V1Decision {
     /// the bytes.
     pub(super) own_fires_at: Level,
     pub(super) reason: Option<String>,
+    /// A person's ruling on these bytes, by its label: `good`, `bad` or
+    /// `dual-use`. It outranks what was measured, and `reason`,
+    /// `own_fires_at` and `findings` still say what that was. `null` when no
+    /// review settled them.
+    pub(super) reviewed: Option<crate::hopper::Review>,
     pub(super) findings: Vec<V1Finding>,
     pub(super) engine_version: Option<String>,
     /// The traits revision the verdict was reached under: equal to a reader's
@@ -216,6 +257,7 @@ impl V1Decision {
             fires_at,
             own_fires_at: Level::Manual,
             reason: claim.finding.as_ref().map(|f| f.desc.to_owned()),
+            reviewed: None,
             findings: claim
                 .finding
                 .as_ref()
@@ -244,6 +286,7 @@ impl V1Decision {
             fires_at: Level::Manual,
             own_fires_at: Level::Manual,
             reason: None,
+            reviewed: None,
             findings: Vec::new(),
             engine_version: None,
             traits_version: None,
@@ -319,6 +362,7 @@ impl V1Decision {
             fires_at: v.lvl,
             own_fires_at: v.lvl,
             reason: v.why.clone(),
+            reviewed: None,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(v.eng.clone()),
             traits_version: v.traits.clone(),
@@ -339,7 +383,13 @@ impl V1Decision {
         purl: Option<&str>,
         budget: u16,
     ) -> Self {
-        let (decided, severity) = decide(r.fires_at, budget);
+        let reviewed = r
+            .reviewed
+            .filter(|review| review.label != crate::hopper::ReviewLabel::Unknown);
+        let (decided, severity) = reviewed_as(
+            decide(r.fires_at, budget),
+            reviewed.map(|review| review.label),
+        );
         Self {
             decision: decided,
             purl: r.purl.clone().or_else(|| purl.map(str::to_owned)),
@@ -363,6 +413,7 @@ impl V1Decision {
             fires_at: r.fires_at,
             own_fires_at: r.own_fires_at.unwrap_or(Level::Manual),
             reason: r.reason.clone(),
+            reviewed,
             findings: V1Finding::worth_reporting(r.findings.iter().map(V1Finding::from_corpus)),
             engine_version: r.engine_version.clone(),
             traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
@@ -380,13 +431,13 @@ impl V1Decision {
     /// thresholds, where no budget applies, this still has the class.
     pub(crate) fn scanned(result: &crate::engine::ScanResult, path: &str) -> Self {
         let verdict = crate::lookup::Verdict::from_scan(result, None);
-        let severity = Severity::of(result.classification);
+        let reviewed = result
+            .uplink
+            .as_ref()
+            .and_then(|opinion| opinion.verdict.reviewed);
+        let (decision, severity) = graded_as(result.classification, reviewed);
         Self {
-            decision: if severity == Severity::Hostile {
-                Decision::Block
-            } else {
-                Decision::Allow
-            },
+            decision,
             purl: verdict.purl,
             url: None,
             path: Some(path.to_owned()),
@@ -398,6 +449,7 @@ impl V1Decision {
             fires_at: verdict.lvl,
             own_fires_at: verdict.lvl,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
+            reviewed: reviewed.map(|label| crate::hopper::Review { label }),
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),
             traits_version: verdict.traits,
@@ -437,13 +489,9 @@ impl V1Decision {
         verdict: &crate::corpus_precheck::Verdict,
         class: crate::model::Classification,
     ) -> Self {
-        let severity = Severity::of(class);
+        let (decision, severity) = graded_as(class, verdict.reviewed);
         Self {
-            decision: if severity == Severity::Hostile {
-                Decision::Block
-            } else {
-                Decision::Allow
-            },
+            decision,
             purl: purl.map(str::to_owned),
             url: None,
             path: Some(path.to_owned()),
@@ -455,6 +503,9 @@ impl V1Decision {
             fires_at: verdict.fires_at,
             own_fires_at: verdict.own_fires_at.unwrap_or(Level::Manual),
             reason: verdict.reason.clone(),
+            reviewed: verdict
+                .reviewed
+                .map(|label| crate::hopper::Review { label }),
             findings: V1Finding::worth_reporting(
                 verdict.findings.iter().map(V1Finding::from_corpus),
             ),

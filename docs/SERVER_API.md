@@ -127,6 +127,15 @@ this server's `--level`. `decision` is `block` when `fires_at` is at or below
 the budget. `severity` is `benign`, `suspicious` or `hostile`, independent of
 the budget.
 
+`reviewed` is a person's ruling on these exact bytes, by its label, and `null`
+when no review settled them: `{"label": "good"}` (cleared, `fires_at` `-1`),
+`{"label": "bad"}` (confirmed malicious, `fires_at` `0`) or
+`{"label": "dual-use"}` (legitimate, but capable of misuse). A dual-use
+artifact keeps its measured `fires_at`, answers `severity: "dual-use"` and is
+never a `block`: whether to run such a tool is the caller's policy, which can
+read the label. `reason`, `own_fires_at` and `findings` stay the analysis's,
+so a ruling that confirms the analysis can be told from one that overturns it.
+
 Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
 
 ### `POST /v1/analyze`

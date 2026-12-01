@@ -1,0 +1,11 @@
+{
+  "purl": "pkg:golang/github.com/stek29/spoofskipper-sing-box@v1.13.4-beta.1",
+  "sha256": "3c6d5fbdcbdaf4b7dda90126993e83c49a1acbe2aecf9dce87384ef04df3fbe5",
+  "severity": "hostile",
+  "fires_at": 0,
+  "reason": "Reviewed as dual-use: legitimate, but capable of misuse.",
+  "findings": [],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-12-01T03:28:34Z",
+  "status": "analyzed"
+}

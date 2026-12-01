@@ -11,6 +11,7 @@ use crate::OutputFormat;
 pub use crate::civil::parse_ymd;
 use crate::civil::{SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE};
 use crate::engine::{ScanResult, ScanSummary, level_confidence};
+use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Level, RouteScore};
 
 impl OutputFormat {
@@ -171,6 +172,9 @@ pub(crate) struct Palette {
     pub(crate) hostile: Rgb,
     pub(crate) suspicious: Rgb,
     pub(crate) benign: Rgb,
+    /// A review's dual-use ruling: its own yellow, apart from suspicious
+    /// amber, because no analysis grades it — a person labelled it.
+    pub(crate) dual_use: Rgb,
 
     // Live activity: the progress bar, spinners, in-flight fetches.
     pub(crate) live: Rgb,
@@ -194,6 +198,7 @@ impl Palette {
             hostile: Rgb(255, 70, 70),
             suspicious: Rgb(255, 175, 55),
             benign: Rgb(80, 200, 80),
+            dual_use: Rgb(234, 179, 8),
 
             live: Rgb(100, 180, 255),
             bar: Rgb(80, 160, 220),
@@ -215,6 +220,7 @@ impl Palette {
             hostile: Rgb(200, 30, 30),
             suspicious: Rgb(180, 120, 0),
             benign: Rgb(30, 140, 30),
+            dual_use: Rgb(202, 138, 4),
 
             live: Rgb(0, 110, 200),
             bar: Rgb(30, 120, 190),
@@ -369,9 +375,12 @@ pub(crate) fn fg_bold(rgb: Rgb, text: &str) -> String {
     Ink::stdout().fg_bold(rgb, text)
 }
 
-/// `text` as a stamp: bold white on a solid `background`. Colour mode only.
-fn stamp(Rgb(r, g, b): Rgb, text: &str) -> String {
-    format!("\x1b[1;38;2;255;255;255;48;2;{r};{g};{b}m{text}\x1b[0m")
+/// A stamp's ink on every class color.
+const STAMP_INK: Rgb = Rgb(255, 255, 255);
+
+/// `text` as a stamp: bold `ink` on a solid `background`. Colour mode only.
+fn stamp(Rgb(r, g, b): Rgb, Rgb(ir, ig, ib): Rgb, text: &str) -> String {
+    format!("\x1b[1;38;2;{ir};{ig};{ib};48;2;{r};{g};{b}m{text}\x1b[0m")
 }
 
 /// Rescale raw model probability for display.
@@ -447,6 +456,27 @@ const fn verdict_word(classification: Classification) -> &'static str {
     }
 }
 
+/// The word and accent color a card leads with: the verdict's, or dual-use's
+/// own when a review ruled the artifact that, which no analysis grades.
+fn stamp_face(classification: Classification, review: Option<ReviewLabel>) -> (&'static str, Rgb) {
+    if review == Some(ReviewLabel::DualUse) {
+        ("DUAL-USE", palette().dual_use)
+    } else {
+        (verdict_word(classification), class_color(classification))
+    }
+}
+
+/// Whether a review's `label` is the verdict the card shows. It is not for a
+/// cleared file that enough hostile rules contest to hold it at suspicious
+/// ([`crate::remote::reviewed_class`]).
+const fn review_agrees(label: ReviewLabel, classification: Classification) -> bool {
+    match label {
+        ReviewLabel::Good => matches!(classification, Classification::Benign),
+        ReviewLabel::Bad => matches!(classification, Classification::Hostile),
+        ReviewLabel::DualUse | ReviewLabel::Unknown => true,
+    }
+}
+
 /// The card's marker rail — `marker` in its fixed-width column — when color
 /// is on; `plain` (grep-able text, no glyph alignment) when it is off.
 fn rail(indent: usize, marker: &str, plain: &str) -> String {
@@ -461,33 +491,56 @@ fn rail(indent: usize, marker: &str, plain: &str) -> String {
 /// band percentage on a filled, classification-colored background —
 /// ` HOSTILE 100% ` (red), ` SUSPECT  62% ` (orange), ` BENIGN    3% `
 /// (green) — so the verdict reads in both the color and the word. Every stamp
-/// is the same [`BADGE_WIDTH`] columns (7-char word slot, right-aligned
-/// percentage), so verdicts line up down a scan listing. Plain
-/// `HOSTILE[100%]` when color is disabled (piped). Returns the stamp and its
-/// visible width (for aligning lines beneath it).
+/// is the same [`BADGE_WIDTH`] columns (the word, then a right-aligned
+/// percentage), so verdicts line up down a scan listing.
+///
+/// A verdict a `review` settled carries no confidence: a person ruled on it.
+/// Its mark takes the percentage's place — ✓ when the label is the verdict
+/// shown, ✗ when the rules still contest it — and a dual-use ruling is
+/// stamped as that, ` DUAL-USE   ✓ `, in its own yellow.
+///
+/// Plain `HOSTILE[100%]`, `HOSTILE[reviewed]` or `SUSPECT[contested]` when
+/// color is disabled (piped). Returns the stamp and its visible width (for
+/// aligning lines beneath it).
 pub(crate) fn terminal_badge(
     classification: Classification,
     probability: f32,
     threshold: f32,
     level: Level,
+    review: Option<ReviewLabel>,
 ) -> (String, usize) {
-    // ` ` + 7-char word + ` ` + 4-char percentage + ` `.
+    // ` ` + word and mark sharing 12 columns + ` `.
     const BADGE_WIDTH: usize = 14;
-    let pct = verdict_percent(probability, threshold, level);
-    let word = verdict_word(classification);
-    if !color_enabled() {
-        let stamp = format!("{word}[{pct}]");
+    /// Ink for the dual-use stamp: white is unreadable on its yellow.
+    const DUAL_USE_INK: Rgb = Rgb(66, 32, 6);
+    let color = color_enabled();
+    let (word, accent) = stamp_face(classification, review);
+    let mark = match review {
+        None => verdict_percent(probability, threshold, level),
+        Some(label) => match (review_agrees(label, classification), color) {
+            (true, true) => "\u{2713}",
+            (false, true) => "\u{2717}",
+            (true, false) => "reviewed",
+            (false, false) => "contested",
+        }
+        .to_string(),
+    };
+    if !color {
+        let stamp = format!("{word}[{mark}]");
         let width = stamp.chars().count();
         return (stamp, width);
     }
-    // Bold white on the class anchor color (fixed red/yellow/green — the word
-    // names the verdict, so the hue must agree with it; the percentage carries
-    // the confidence), fixed-width so every stamp is the same size block.
+    // Bold on the accent color (fixed red/yellow/green — the word names the
+    // verdict, so the hue must agree with it; the percentage carries the
+    // confidence), fixed-width so every stamp is the same size block.
+    let ink = if review == Some(ReviewLabel::DualUse) {
+        DUAL_USE_INK
+    } else {
+        STAMP_INK
+    };
+    let room = (BADGE_WIDTH - 2).saturating_sub(word.len());
     (
-        stamp(
-            class_color(classification),
-            &format!(" {word:<7} {pct:>4} "),
-        ),
+        stamp(accent, ink, &format!(" {word}{mark:>room$} ")),
         BADGE_WIDTH,
     )
 }
@@ -518,18 +571,37 @@ pub(crate) fn reason_line(body: &str) -> String {
     format!("{lead}{}", fg(p.reason, body))
 }
 
+/// The card of a file whose bytes this run already showed a card for, under
+/// the name `first`: `card` down to its hash line, which that card carries,
+/// then a pointer to it where the reason and findings would only repeat.
+/// `None` when `card` has no line for `sha256`; it is then shown whole.
+pub(crate) fn copy_card(card: &str, sha256: &str, first: &str) -> Option<String> {
+    let hash_line = card.lines().position(|line| {
+        strip_ansi(line)
+            .split_whitespace()
+            .any(|word| word == sha256)
+    })?;
+    let mut out: String = card.split_inclusive('\n').take(hash_line).collect();
+    let note = "same bytes as ";
+    // One row: the indent, the marker column and its space, then the note.
+    let room = cleave::output::terminal_width()
+        .min(MAX_ROW_WIDTH)
+        .saturating_sub(TERMINAL_MARKER_WIDTH + 2 + note.len());
+    let name = elide(&tty_text(first), room, Keep::Ends);
+    out.push_str(&reason_line(&format!("{note}{name}")));
+    out.push('\n');
+    Some(out)
+}
+
 /// The LLM interpretation as its own headline-grade line, sitting directly
 /// below the SHA-256: `✨ <one-line interpretation>` in bold foreground (white
-/// on dark terminals), the sparkle marking it as model-generated. When the
-/// LLM's grade and the card's `verdict` fall on opposite sides of benign — it
-/// read a hostile verdict's sample as legitimate, say, and could not veto the
-/// findings behind it — the line opens with a dim `AI disagrees:`, so the
-/// contradiction is stated rather than left for the reader to puzzle out. A
+/// on dark terminals), the sparkle marking it as model-generated. The
+/// sentence is the LLM's own whether or not the verdict followed it: a
+/// review's agreement is the stamp's mark, not a rewording of this line. A
 /// failed interpretation renders dim instead — an error is not a finding.
 /// `None` when no interpretation ran.
 pub(crate) fn terminal_interpretation(
     interpretation: Option<&crate::interpret::Interpretation>,
-    verdict: Classification,
 ) -> Option<String> {
     let llm = interpretation?;
     let lead = rail(1, "\u{2728}", " \u{2728} ");
@@ -539,13 +611,10 @@ pub(crate) fn terminal_interpretation(
             format!("{lead}{}", fg(p.very_dim, "interpretation unavailable"))
         }
         crate::interpret::Interpretation::Graded(graded) => {
-            let text = fg_bold(p.path_name, &tty_text(&graded.interpretation));
-            let llm_benign = graded.grade == crate::interpret::LlmGrade::Benign;
-            if llm_benign == (verdict == Classification::Benign) {
-                format!("{lead}{text}")
-            } else {
-                format!("{lead}{}{text}", fg(p.dim, "AI disagrees: "))
-            }
+            format!(
+                "{lead}{}",
+                fg_bold(p.path_name, &tty_text(&graded.interpretation))
+            )
         }
     })
 }
@@ -651,12 +720,13 @@ pub(crate) fn terminal_trait_rows(traits: &[TerminalTrait], terminal_width: usiz
         .iter()
         .take(3)
         .map(|t| {
-            let description = elide(&t.description, description_width, Keep::Head);
             let (dots, dots_width) = severity_dots(t.criticality);
             let prefix = terminal_marker_prefix_with_width(1, &dots, dots_width);
+            // A row with no location has the location's columns to itself.
             if location_width == 0 || t.location.is_empty() {
-                return format!("{prefix}{description}");
+                return format!("{prefix}{}", elide(&t.description, available, Keep::Head));
             }
+            let description = elide(&t.description, description_width, Keep::Head);
             let location = elide(&t.location, location_width, Keep::Ends);
             let padding = " ".repeat(
                 description_width.saturating_sub(UnicodeWidthStr::width(description.as_str())),
@@ -725,13 +795,14 @@ pub(crate) fn terminal_rule(
     probability: f32,
     threshold: f32,
     level: Level,
+    review: Option<ReviewLabel>,
     note: Option<&str>,
     width: usize,
 ) -> String {
     /// Rule strokes kept on each side of a note.
     const MIN_FILL: usize = 2;
-    let (stamp, stamp_w) = terminal_badge(classification, probability, threshold, level);
-    let accent = class_color(classification);
+    let (stamp, stamp_w) = terminal_badge(classification, probability, threshold, level, review);
+    let (_, accent) = stamp_face(classification, review);
     let strokes = |n: usize| fg(accent, &"\u{2501}".repeat(n));
     // ` ` + `━━` + ` ` + stamp + ` ` + fill, with a 1-col right margin.
     let open = stamp_w + 7;
@@ -940,7 +1011,7 @@ pub(crate) fn terminal_card(
         let p = palette();
         let accent = class_color(classification);
         let bar = fg(accent, "\u{2502}"); // │
-        let stamp = stamp(accent, &format!(" {word} "));
+        let stamp = stamp(accent, STAMP_INK, &format!(" {word} "));
         let _ = writeln!(
             out,
             "{} {stamp} {} {}",
@@ -1278,7 +1349,7 @@ pub(crate) struct Remote<'a> {
 /// service said: the level, the digest it describes, when and by what it was
 /// analyzed, and its strongest findings. The terminal gets the same card a
 /// local analysis does, its hash line marked ⚡ for Uplink. The LLM-facing
-/// formats get one line, naming the first finding.
+/// formats get one line, naming a review's label and the first finding.
 ///
 /// # Errors
 /// Writing to `out` failed.
@@ -1327,12 +1398,16 @@ pub(crate) fn write_remote_verdict(
     let mark = bloom_mark
         .map(|mark| format!(" \u{b7} {}", mark.tiny_str()))
         .unwrap_or_default();
+    let reviewed = verdict
+        .reviewed
+        .map(|label| format!(" \u{b7} reviewed {}", label.as_str()))
+        .unwrap_or_default();
     writeln!(
         out,
         " {}  {} {}  {}",
         fg(color, icon),
         fg(color, &name),
-        fg(p.very_dim, &format!("Uplink{when}{why}{mark}")),
+        fg(p.very_dim, &format!("Uplink{when}{reviewed}{why}{mark}")),
         fg(p.header_path, &tty_text(label)),
     )
 }
@@ -1366,18 +1441,24 @@ fn remote_card(remote: Remote<'_>) -> String {
     let mut out = String::from("\n");
     // No model ran here: the level alone carries the confidence.
     let (probability, threshold) = (0.0, 1.0);
+    let review = verdict.reviewed;
+    // A cleared file the answer's own hostile rules contest: say who cleared it.
+    let contested = review
+        .is_some_and(|label| !review_agrees(label, class))
+        .then_some("cleared by review");
     if color_enabled() {
         out.push_str(&terminal_rule(
             class,
             probability,
             threshold,
             verdict.fires_at,
-            None,
+            review,
+            contested,
             cleave::output::terminal_width(),
         ));
         out.push('\n');
     } else {
-        out.push_str(&terminal_badge(class, probability, threshold, verdict.fires_at).0);
+        out.push_str(&terminal_badge(class, probability, threshold, verdict.fires_at, review).0);
         out.push(' ');
     }
     out.push_str(&terminal_artifact_line(
@@ -1386,6 +1467,12 @@ fn remote_card(remote: Remote<'_>) -> String {
         size,
         declared.is_archive(),
     ));
+    // Plain output has no rule to carry the note; it closes the artifact line.
+    if !color_enabled()
+        && let Some(note) = contested
+    {
+        let _ = write!(out, " \u{00b7} {note}");
+    }
     out.push('\n');
 
     let identity = purl
@@ -1416,18 +1503,35 @@ fn remote_card(remote: Remote<'_>) -> String {
         out.push('\n');
     }
 
+    // A cleared file lists only the severe findings that contest the ruling,
+    // as on a local card.
+    let floor = if review == Some(ReviewLabel::Good) {
+        4
+    } else {
+        3
+    };
     let traits: Vec<TerminalTrait> = verdict
         .findings
         .iter()
-        .map(|f| TerminalTrait {
-            criticality: match f.crit {
-                5 => cleave::Criticality::Hostile,
-                4 => cleave::Criticality::Suspicious,
-                3 => cleave::Criticality::Notable,
-                _ => cleave::Criticality::Baseline,
-            },
-            description: tty_text(f.desc.as_deref().unwrap_or(&f.id)).into_owned(),
-            location: String::new(),
+        .filter(|f| f.crit >= floor)
+        .map(|f| {
+            // The rule's own description when the answer carries it, beside
+            // the rule's path as on a local card; a citation has no path.
+            let (name, location) = rule_name(&tty_text(&f.id));
+            let description = f
+                .desc
+                .as_deref()
+                .map_or(name, |desc| tty_text(desc).into_owned());
+            TerminalTrait {
+                criticality: match f.crit {
+                    5 => cleave::Criticality::Hostile,
+                    4 => cleave::Criticality::Suspicious,
+                    3 => cleave::Criticality::Notable,
+                    _ => cleave::Criticality::Baseline,
+                },
+                description,
+                location,
+            }
         })
         .collect();
     let body = terminal_trait_rows(&traits, cleave::output::terminal_width());
@@ -1436,6 +1540,23 @@ fn remote_card(remote: Remote<'_>) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A trait id as a row a person reads, for a finding that arrived without its
+/// description: the rule's own name in words, and the taxonomy path it files
+/// under as the row's quiet right column.
+/// `objectives/evasion/timing::masked-dispatch-loader` reads `Masked dispatch
+/// loader` beside `objectives/evasion/timing`. An id that names no rule is
+/// shown as it is.
+fn rule_name(id: &str) -> (String, String) {
+    let Some((path, name)) = id.rsplit_once("::") else {
+        return (id.to_owned(), String::new());
+    };
+    let mut words = name.replace(['-', '_'], " ");
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    (words, path.to_owned())
 }
 
 /// An Uplink verdict's hash line: ⚡, the SHA-256, then `Uplink · analyzed
@@ -1477,7 +1598,10 @@ fn uplink_hash_line(
 pub(crate) fn print_summary(summary: &ScanSummary) {
     let p = palette();
     let ink = Ink::stderr();
-    let flagged = summary.hostile > 0 || summary.suspicious > 0 || summary.static_flags > 0;
+    let flagged = summary.hostile > 0
+        || summary.suspicious > 0
+        || summary.dual_use > 0
+        || summary.static_flags > 0;
     let bloom = crate::bloom_repo::counts();
 
     if flagged && ink.on() {
@@ -1554,6 +1678,7 @@ pub(crate) fn summary_status_line(summary: &ScanSummary) -> String {
     // states the grade.
     if summary.hostile == 0
         && summary.suspicious == 0
+        && summary.dual_use == 0
         && summary.errors == 0
         && summary.static_flags == 0
     {
@@ -1600,6 +1725,7 @@ fn summary_counts(summary: &ScanSummary, p: &Palette, ink: Ink) -> Vec<(String, 
         total_files,
         hostile,
         suspicious,
+        dual_use,
         benign,
         errors,
         static_flags,
@@ -1611,6 +1737,7 @@ fn summary_counts(summary: &ScanSummary, p: &Palette, ink: Ink) -> Vec<(String, 
     for (n, color, text) in [
         (hostile, p.hostile, format!("{hostile} hostile")),
         (suspicious, p.suspicious, format!("{suspicious} suspicious")),
+        (dual_use, p.dual_use, format!("{dual_use} dual-use")),
         (errors, p.header_path, format!("{errors} errors")),
         (
             static_flags,

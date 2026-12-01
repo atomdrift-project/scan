@@ -418,6 +418,58 @@ pub struct Record {
     /// Its strongest traits.
     #[serde(default)]
     pub findings: Vec<Finding>,
+    /// The review that settled these bytes, when one did.
+    #[serde(default)]
+    pub reviewed: Option<Review>,
+}
+
+/// A person's ruling on an artifact, as the wire carries it: the label, and
+/// nothing a reader has to parse out of a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Review {
+    /// What the review ruled.
+    pub label: ReviewLabel,
+}
+
+/// What a review ruled an artifact to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewLabel {
+    /// Cleared: not malicious.
+    Good,
+    /// Confirmed malicious.
+    Bad,
+    /// Legitimate, but capable of misuse.
+    DualUse,
+    /// A label this build does not know, which settles nothing here.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+impl ReviewLabel {
+    /// The wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Good => "good",
+            Self::Bad => "bad",
+            Self::DualUse => "dual-use",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The ruling behind one of the sentences a server put in `reason` before
+    /// the wire carried `reviewed`. Remove once no answer older than that is
+    /// served: Uplink holds one for at most 72 hours.
+    #[must_use]
+    pub fn from_legacy_reason(reason: &str) -> Option<Self> {
+        match reason.trim().trim_end_matches('.') {
+            "Cleared by review: not malicious" => Some(Self::Good),
+            "Confirmed malicious by review" => Some(Self::Bad),
+            "Reviewed as dual-use: legitimate, but capable of misuse" => Some(Self::DualUse),
+            _ => None,
+        }
+    }
 }
 
 impl Record {

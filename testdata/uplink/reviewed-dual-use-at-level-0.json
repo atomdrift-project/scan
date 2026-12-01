@@ -1,0 +1,16 @@
+{
+  "purl": "pkg:golang/github.com/v-t-v/reins@v0.0.0-20261130111021-031268cd0744",
+  "sha256": "d77c6c741c4158f0bf6b236a6db1b06fda9fb0dcacf7d6bc77b866c876e1e38e",
+  "severity": "hostile",
+  "fires_at": 0,
+  "reason": "Reviewed as dual-use: legitimate, but capable of misuse.",
+  "findings": [
+    {
+      "id": "micro-behaviors/process/interpreter/eval/powershell::powershell-eval-fetch-expression",
+      "crit": 4
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T13:02:27Z",
+  "status": "analyzed"
+}

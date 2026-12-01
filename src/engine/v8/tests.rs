@@ -543,6 +543,7 @@ fn free_text_is_cut_to_fit_on_a_character_boundary() {
         .map(|i| Finding {
             id: format!("objectives/{}::{i}", "x".repeat(150)),
             crit: 5,
+            desc: "Builds a reverse shell".to_string(),
         })
         .collect();
     let object = verdict_object(&judged, &top, &reason, Some(LlmGate::Required)).expect("fits");
@@ -552,6 +553,16 @@ fn free_text_is_cut_to_fit_on_a_character_boundary() {
     let kept = value["reason"].as_str().unwrap_or_default();
     assert!(kept.len() <= MAX_TEXT && kept.chars().all(|c| c == 'é'));
     assert_eq!(bounded("aé", 2), "a", "never splits a character");
+    assert!(
+        value["top"][0].get("desc").is_none(),
+        "descriptions give way before the reason is cut"
+    );
+
+    // A verdict with room for them names each finding in words.
+    let roomy = verdict_object(&judged, &top[..1], "short", None).expect("fits");
+    let value: serde_json::Value = serde_json::from_str(roomy.get()).unwrap();
+    assert_eq!(value["top"][0]["desc"], "Builds a reverse shell");
+    assert_eq!(value["reason"], "short");
 }
 
 #[test]
@@ -597,6 +608,44 @@ fn an_llm_that_moves_the_verdict_decides_it() {
     assert!(
         lines[2].get("llm").is_none(),
         "only the artifact carries the LLM"
+    );
+}
+
+/// An LLM that read a hostile file as benign and was overruled keeps its own
+/// sentence as the verdict's reason: nothing rewrites it to agree.
+#[test]
+fn an_overruled_llm_keeps_its_sentence() {
+    let mut doc = build(&package(), &package_members(), &[]);
+    doc.blend(|d| {
+        d.class = Classification::Hostile;
+        d.level = Level::At(0);
+        true
+    });
+    let llm = Interpretation::Graded(crate::interpret::Graded {
+        grade: crate::interpret::LlmGrade::Benign,
+        outcome: Classification::Hostile,
+        corroborated: true,
+        suspicious_finding: false,
+        readable: true,
+        may_soften: true,
+        blended: 0.9,
+        interpretation: "Legitimate file watcher library".to_string(),
+        model: "m".to_string(),
+        analyzer_directed: false,
+        cached: false,
+        before: crate::interpret::MlVerdict {
+            class: Classification::Hostile,
+            prob: 0.9,
+            lvl: Level::At(0),
+        },
+    });
+    let lines = lines(&doc, Some(&llm));
+    let root = &lines[1];
+    assert_eq!(root["verdict"]["class"], "hostile");
+    assert_eq!(root["verdict"]["reason"], "Legitimate file watcher library");
+    assert!(
+        lines[2]["verdict"].get("reason").is_none(),
+        "only the artifact carries the LLM's sentence"
     );
 }
 
@@ -978,6 +1027,8 @@ fn uplink_is_a_juror_in_shown_output_only() {
             traits_version: None,
             traits_at: None,
             feed: None,
+
+            reviewed: None,
         },
         moved_to: None,
     };
@@ -1037,6 +1088,8 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
             traits_version: Some("e9489".into()),
             traits_at: None,
             feed: None,
+
+            reviewed: None,
         },
         moved_to: Some((Classification::Hostile, Level::At(7))),
     };

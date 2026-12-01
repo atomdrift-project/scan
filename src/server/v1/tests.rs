@@ -519,7 +519,7 @@ fn every_decision_has_the_same_shape() {
         k
     };
     let expected = keys(&shapes[0]);
-    assert_eq!(expected.len(), 13, "the shape changed: {expected:?}");
+    assert_eq!(expected.len(), 14, "the shape changed: {expected:?}");
     for shape in &shapes[1..] {
         assert_eq!(
             keys(shape),
@@ -1022,4 +1022,47 @@ fn an_answer_carries_its_own_level_beside_the_cited_one() {
     let unjudged = serde_json::to_value(V1Decision::corpus(&Record::default(), None, None, 25))
         .expect("serializes");
     assert!(unjudged["own_fires_at"].is_null(), "{unjudged}");
+}
+
+/// A review passes through as its label, beside the analysis's own reason. A
+/// dual-use ruling is its own severity and never a block, whatever level the
+/// artifact's capabilities fire at; with no review the field is null.
+#[test]
+fn a_review_passes_through_as_its_label() {
+    let reviewed = |label: &str| -> crate::hopper::Record {
+        serde_json::from_value(serde_json::json!({
+            "sha256": "ab".repeat(32),
+            "fires_at": 0,
+            "reason": "Proxy with traffic obfuscation",
+            "reviewed": {"label": label, "source": "triage/batch-1"},
+        }))
+        .expect("parses")
+    };
+    let wire = |record: &crate::hopper::Record| {
+        serde_json::to_value(V1Decision::corpus(record, None, None, 25)).expect("serializes")
+    };
+
+    let dual = wire(&reviewed("dual-use"));
+    assert_eq!(dual["reviewed"], serde_json::json!({"label": "dual-use"}));
+    assert_eq!(dual["severity"], "dual-use");
+    assert_eq!(dual["decision"], "allow");
+    assert_eq!(dual["reason"], "Proxy with traffic obfuscation");
+
+    let bad = wire(&reviewed("bad"));
+    assert_eq!(bad["reviewed"], serde_json::json!({"label": "bad"}));
+    assert_eq!(bad["severity"], "hostile");
+    assert_eq!(bad["decision"], "block");
+
+    let unknown = wire(&reviewed("novel"));
+    assert!(
+        unknown["reviewed"].is_null(),
+        "an unknown label settles nothing"
+    );
+    assert_eq!(unknown["decision"], "block");
+
+    let none = wire(&crate::hopper::Record {
+        fires_at: crate::model::Level::At(0),
+        ..Default::default()
+    });
+    assert!(none["reviewed"].is_null());
 }

@@ -36,6 +36,7 @@ use super::{
 };
 use crate::explain::ShapImportance;
 use crate::features::{ExtractContext, ParsedReport, RawNeeds};
+use crate::hopper::ReviewLabel;
 use crate::interpret::{Admitted, Graded, Interpretation, LlmGrade};
 use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRoute};
 
@@ -271,16 +272,18 @@ pub(crate) fn classify_report(
     // and the stored report name the same ones.
     let installed = crate::corpus_precheck::installed_traits();
     let uplink_started = Instant::now();
-    let ml = scored.decision.level;
+    let (ml, hostile) = (scored.decision.level, hostile_rules(&prepared.typed));
     let (uplink, uplink_reason, shown) =
-        uplink_opinion(&sha256, &decision, ml, installed.as_ref(), &req);
+        uplink_opinion(&sha256, &decision, ml, hostile, installed.as_ref(), &req);
+    let review = uplink.as_ref().and_then(|opinion| opinion.verdict.reviewed);
 
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
         let card = CardHead {
             decision: &shown,
             own: scored.root.verdict.class,
-            raised_by: (shown.class > decision.class).then(|| "via Uplink".to_string()),
+            raised_by: uplink_note(review, shown.class, decision.class),
+            review,
             reasons: &scored.reasons,
             interpretation: llm.interpretation.as_ref(),
             uplink_reason: uplink_reason.as_deref(),
@@ -497,6 +500,37 @@ fn is_settled(
     settled
 }
 
+/// How many distinct hostile rules fired anywhere in `report`, members and
+/// fetched dependencies included: what a review that cleared the file has to
+/// answer to. One rule firing on a dozen members is one rule.
+fn hostile_rules(report: &AnalysisReport) -> usize {
+    report
+        .files
+        .iter()
+        .flat_map(|file| &file.findings)
+        .filter(|finding| finding.crit >= Criticality::Hostile)
+        .map(|finding| finding.id.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// What the card's banner says of Uplink's part in a verdict it moved from
+/// `local` to `shown`. A review's mark on the stamp already says who settled
+/// it, so only a cleared file the rules still contest is spelled out.
+fn uplink_note(
+    review: Option<ReviewLabel>,
+    shown: Classification,
+    local: Classification,
+) -> Option<String> {
+    match review {
+        Some(ReviewLabel::Good) if shown != Classification::Benign => {
+            Some("cleared by review".to_string())
+        }
+        Some(_) => None,
+        None => (shown > local).then(|| "via Uplink".to_string()),
+    }
+}
+
 /// The Uplink juror: what Atomdrift Uplink says of this file, weighed against
 /// `decision` under the installed rules `ours` ([`crate::remote::weigh`]).
 /// `ml` is where ML alone fired.
@@ -504,7 +538,10 @@ fn is_settled(
 /// A file this run flags (suspicious or hostile, or marked by the bloom
 /// filters) is asked about; any other is weighed only against an answer this
 /// run already holds, so its digest is not sent for nothing. Uplink lends the
-/// card its reason when it moved the verdict, or when no LLM was asked.
+/// card its reason when it moved the verdict, or when no LLM was asked. An
+/// answer a review settled is not weighed: the review's label decides, against
+/// the `hostile` distinct hostile rules that fired here
+/// ([`crate::remote::settle`], [`hostile_rules`]).
 ///
 /// Also returns the run's verdict: where the juror moved `decision`, beside
 /// the model's numbers, which `decision` keeps as the model and the LLM left
@@ -513,6 +550,7 @@ fn uplink_opinion(
     sha256: &str,
     decision: &Decision,
     ml: Level,
+    hostile: usize,
     ours: Option<&crate::corpus_precheck::InstalledTraits>,
     req: &ClassifyRequest<'_>,
 ) -> (Option<crate::remote::Opinion>, Option<String>, Decision) {
@@ -536,12 +574,18 @@ fn uplink_opinion(
         active: req.model.active_level(),
         grid_max: req.model.grid_max(),
     };
-    let moved_to = crate::remote::weigh((decision.class, decision.level), &verdict, ours, levels);
+    let local = (decision.class, decision.level);
+    let moved_to = match verdict.reviewed {
+        Some(label) => crate::remote::settle(local, label, hostile, levels),
+        None => crate::remote::weigh(local, &verdict, ours, levels),
+    };
     tracing::info!(
         path = req.label,
         sha256,
         local = ?decision.class,
         remote = ?verdict.fires_at,
+        reviewed = ?verdict.reviewed,
+        hostile_rules = hostile,
         theirs = verdict.traits_version.as_deref().unwrap_or_default(),
         theirs_at = verdict.traits_at.as_deref().unwrap_or_default(),
         theirs_feed = verdict.feed.as_deref().unwrap_or_default(),
@@ -976,7 +1020,19 @@ fn dependency_verdicts(
         .adopted
         .iter()
         .filter_map(|(sha, v)| {
-            let d = adopted_decision(v.fires_at, model.active_level(), model.grid_max())?;
+            let mut d = adopted_decision(v.fires_at, model.active_level(), model.grid_max())?;
+            // A review's ruling holds for a dependency as for the file itself:
+            // a dual-use one is held at suspicious, never passed up as hostile.
+            let levels = crate::interpret::LevelContext {
+                fired: d.level,
+                active: model.active_level(),
+                grid_max: model.grid_max(),
+            };
+            if let Some(label) = v.reviewed
+                && let Some(moved) = crate::remote::settle((d.class, d.level), label, 0, levels)
+            {
+                (d.class, d.level) = moved;
+            }
             Some((d, sha.as_str(), v))
         })
         .collect();
@@ -1510,7 +1566,8 @@ fn render(
             card.raised_by = raised_by(&card, members, fetched, index);
         }
         let mut rendered = render_terminal_context(&own, &card, members);
-        if let Some(account) = render_terminal_fetch_context(fetched, typed, index) {
+        if let Some(account) = render_terminal_fetch_context(fetched, typed, index, card.cleared())
+        {
             // The card ends flush; the account opens with its own blank line.
             if !rendered.ends_with('\n') {
                 rendered.push('\n');

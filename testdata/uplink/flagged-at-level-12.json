@@ -1,0 +1,24 @@
+{
+  "purl": "pkg:composer/raydis/raydis-log-viewer@v1.1.0",
+  "sha256": "9b09878c14b539b2b4951377ca3bf37936f72f42f6bbcf31e3c15d2ed02c9b5c",
+  "severity": "hostile",
+  "fires_at": 12,
+  "reason": "obfuscated JS payload execution",
+  "findings": [
+    {
+      "id": "objectives/impact/ui/manipulation/browser::bundled-sweetalert2-regional-sabotage",
+      "crit": 5
+    },
+    {
+      "id": "objectives/impact/ui/manipulation/browser::regional-pointer-events-audio-sabotage",
+      "crit": 5
+    },
+    {
+      "id": "objectives/supply-chain/trojanized/library/protestware::bundled-library-regional-browser-sabotage",
+      "crit": 5
+    }
+  ],
+  "engine_version": "3.0.0-beta.4",
+  "analyzed_at": "2026-11-30T15:03:16Z",
+  "status": "analyzed"
+}

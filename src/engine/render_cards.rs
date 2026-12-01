@@ -17,6 +17,7 @@ use super::{
     ARCHIVE_DELIMITER, EmbeddedFile, MemberEvals, Reason, ScanResult, archive_leaf, is_inside,
 };
 use crate::fetch::DependencyRegistry;
+use crate::hopper::ReviewLabel;
 use crate::interpret::Interpretation;
 use crate::model::{Classification, Decision, Level};
 use crate::output::{self, BloomMark, DependencyStatus, Ink, TerminalTrait};
@@ -130,6 +131,9 @@ pub(super) struct CardHead<'a> {
     pub(super) own: Classification,
     /// What raised `decision` above `own`, for the banner; see [`raised_by`].
     pub(super) raised_by: Option<String>,
+    /// What a review ruled these bytes to be, when Uplink said one did: the
+    /// stamp carries its mark in place of a confidence.
+    pub(super) review: Option<ReviewLabel>,
     pub(super) reasons: &'a [Reason],
     pub(super) interpretation: Option<&'a Interpretation>,
     /// Uplink's reason, when no LLM interpretation was asked for.
@@ -138,6 +142,13 @@ pub(super) struct CardHead<'a> {
     pub(super) label: &'a str,
     pub(super) bloom_mark: Option<BloomMark>,
     pub(super) provenance: CardProvenance,
+}
+
+impl CardHead<'_> {
+    /// Whether a review cleared the artifact and the rules left it there.
+    pub(super) fn cleared(&self) -> bool {
+        self.review == Some(ReviewLabel::Good) && self.decision.class == Classification::Benign
+    }
 }
 
 /// What the card claims this artifact *is*, in the row under its name: an
@@ -289,8 +300,21 @@ fn finding_is_native(file: &FileAnalysis, finding: &Finding) -> bool {
 /// the card's primary file: strongest severity first, shallower layers before
 /// deeper ones, one per behavioral family before a second from any. Nothing
 /// weaker than `floor` is listed (see [`row_floor`]), and a notable finding
-/// must be anchored ([`finding_is_anchored`]).
+/// must be anchored ([`finding_is_anchored`]). One hostile finding ends the
+/// list: it is sufficient for triage, and further rows only repeat support for
+/// a verdict the first already makes unambiguously.
 fn terminal_top_traits(files: &[&FileAnalysis], floor: Criticality) -> Vec<TerminalTrait> {
+    top_traits(files, floor, 1)
+}
+
+/// [`terminal_top_traits`], ending at `hostile_rows` hostile findings rather
+/// than one: a card whose verdict rests on several rules agreeing shows that
+/// many.
+fn top_traits(
+    files: &[&FileAnalysis],
+    floor: Criticality,
+    hostile_rows: usize,
+) -> Vec<TerminalTrait> {
     let by_id: HashMap<u32, &FileAnalysis> = files.iter().map(|f| (f.id, *f)).collect();
     let primary_id = files.first().map(|f| f.id);
     let mut deepest: HashMap<&str, u32> = HashMap::new();
@@ -372,10 +396,9 @@ fn terminal_top_traits(files: &[&FileAnalysis], floor: Criticality) -> Vec<Termi
                     description,
                     location: terminal_finding_location(&by_id, primary_id, file, finding),
                 });
-                // A hostile conclusion is sufficient for triage. Additional
-                // rows at the same or weaker severity only repeat support for
-                // a verdict the first row already makes unambiguously.
-                if criticality == Criticality::Hostile || selected.len() == 3 {
+                let hostile_enough =
+                    criticality == Criticality::Hostile && selected.len() >= hostile_rows;
+                if hostile_enough || selected.len() == 3 {
                     return selected;
                 }
             }
@@ -402,6 +425,7 @@ fn card_head(files: &[&FileAnalysis], head: &CardHead<'_>, is_container: bool) -
             decision.probability,
             decision.threshold,
             decision.level,
+            head.review,
             head.raised_by.as_deref(),
             terminal_width(),
         ));
@@ -412,6 +436,7 @@ fn card_head(files: &[&FileAnalysis], head: &CardHead<'_>, is_container: bool) -
             decision.probability,
             decision.threshold,
             decision.level,
+            head.review,
         );
         out.push_str(&stamp);
         out.push(' ');
@@ -459,32 +484,35 @@ pub(super) fn render_terminal_context(
     // far better as a stack of per-package verdict cards than as one inherited
     // verdict over a flat member list. When the archive holds two or more
     // packages that independently scored suspicious+, switch to that layout.
-    if is_container && let Some(cards) = render_archive_cards(files, head, members) {
+    // Not for an archive a review cleared: the ruling covers its members, so
+    // their own verdict cards would argue with the banner above them.
+    if is_container
+        && !head.cleared()
+        && let Some(cards) = render_archive_cards(files, head, members)
+    {
         return cards;
     }
 
     let mut out = card_head(files, head, is_container);
-    let explained = if let Some(interp) =
-        output::terminal_interpretation(head.interpretation, head.decision.class)
-            .or_else(|| head.uplink_reason.map(output::terminal_uplink_reason))
+    if let Some(interp) = output::terminal_interpretation(head.interpretation)
+        .or_else(|| head.uplink_reason.map(output::terminal_uplink_reason))
+        // Without an LLM, keep the model's compact explanation in the same slot.
+        .or_else(|| output::terminal_trailer(head.reasons))
     {
         out.push_str(&interp);
         out.push('\n');
-        true
-    } else if let Some(trailer) = output::terminal_trailer(head.reasons) {
-        // Without an LLM, keep the model's compact explanation in the same slot.
-        out.push_str(&trailer);
-        out.push('\n');
-        true
-    } else {
-        head.raised_by.is_some()
-    };
-
-    let traits = terminal_top_traits(files, row_floor(head.decision.class));
-    if !explained && let Some(reason) = model_only_reason(head.decision.class, &traits) {
-        out.push_str(&output::reason_line(reason));
-        out.push('\n');
     }
+
+    // A cleared file held at suspicious is held there by the hostile rules
+    // that contest the review, so the card lists as many as it takes.
+    let contested = head.review == Some(ReviewLabel::Good) && !head.cleared();
+    let hostile_rows = if contested {
+        crate::remote::CONTESTING_HOSTILE_RULES
+    } else {
+        1
+    };
+    let floor = row_floor(head.decision.class, head.review);
+    let traits = top_traits(files, floor, hostile_rows);
     let body = output::terminal_trait_rows(&traits, terminal_width());
     if !body.trim().is_empty() {
         out.push_str(&body);
@@ -499,25 +527,15 @@ pub(super) fn render_terminal_context(
 /// The weakest finding a card for `verdict` lists. A suspicious or hostile
 /// verdict may fill its rows with notable findings, hints at what the model
 /// weighed; on a benign card they are unremarkable by definition, so only the
-/// static findings that disagree with the verdict show.
-fn row_floor(verdict: Classification) -> Criticality {
-    if verdict >= Classification::Suspicious {
+/// static findings that disagree with the verdict show. A file a `review`
+/// cleared lists the same few even when the rules still contest it: what
+/// contests a person's ruling is a severe finding, never a hint.
+fn row_floor(verdict: Classification, review: Option<ReviewLabel>) -> Criticality {
+    if verdict >= Classification::Suspicious && review != Some(ReviewLabel::Good) {
         Criticality::Notable
     } else {
         Criticality::Suspicious
     }
-}
-
-/// The reason row for a suspicious or hostile verdict that no shown finding
-/// reaches — one the model reached without a rule at that severity — so the
-/// badge is never left standing over rows too weak to justify it.
-fn model_only_reason(verdict: Classification, traits: &[TerminalTrait]) -> Option<&'static str> {
-    let needed = match verdict {
-        Classification::Hostile => Criticality::Hostile,
-        Classification::Suspicious => Criticality::Suspicious,
-        Classification::Benign => return None,
-    };
-    (!traits.iter().any(|t| t.criticality >= needed)).then_some("model verdict alone")
 }
 
 /// What raised a card's verdict above the artifact's own reading, for its
@@ -620,7 +638,7 @@ fn member_grid(
     let mut traits = Vec::new();
     for pkg in notable.iter().take(3) {
         let file = *by_id.get(&pkg.id)?;
-        if let Some(mut finding) = terminal_top_traits(&[file], row_floor(pkg.decision.class))
+        if let Some(mut finding) = terminal_top_traits(&[file], row_floor(pkg.decision.class, None))
             .into_iter()
             .next()
         {
@@ -685,7 +703,7 @@ fn render_archive_cards(
 
     // ── Banner: verdict rule → 📦 name · TYPE · size → hash ──
     let mut out = card_head(files, head, true);
-    if let Some(interp) = output::terminal_interpretation(head.interpretation, head.decision.class)
+    if let Some(interp) = output::terminal_interpretation(head.interpretation)
         .or_else(|| head.uplink_reason.map(output::terminal_uplink_reason))
     {
         out.push_str(&interp);
@@ -751,7 +769,7 @@ fn render_archive_cards(
             .filter_map(|id| by_id.get(id).copied())
             .collect();
         let rows = output::terminal_trait_rows(
-            &terminal_top_traits(&package, row_floor(pkg.decision.class)),
+            &terminal_top_traits(&package, row_floor(pkg.decision.class, None)),
             terminal_width().saturating_sub(2),
         );
         if embedded_tree {
@@ -976,6 +994,7 @@ pub(super) fn render_terminal_fetch_context(
     fetched: Fetched<'_>,
     report: &cleave::AnalysisReport,
     index: &ReportIndex<'_>,
+    cleared: bool,
 ) -> Option<String> {
     let width = terminal_width().min(output::MAX_ROW_WIDTH);
     let rows_width = width.saturating_sub(output::BRANCH_STEM_WIDTH);
@@ -983,10 +1002,12 @@ pub(super) fn render_terminal_fetch_context(
 
     for subject in fetched_subjects(fetched, index) {
         // A severe static finding remains an issue even when the model grades
-        // these bytes benign. Merely notable dependencies stay out of this view.
+        // these bytes benign. Merely notable dependencies stay out of this view,
+        // and under a card a review `cleared` so does a verdict nothing severe
+        // backs: the ruling answered for what the artifact declares.
         let verdict = subject.verdict();
         if !subject.has_finding(index, Criticality::Suspicious)
-            && !verdict.is_some_and(|v| v.class >= Classification::Suspicious)
+            && (cleared || !verdict.is_some_and(|v| v.class >= Classification::Suspicious))
         {
             continue;
         }
@@ -999,16 +1020,22 @@ pub(super) fn render_terminal_fetch_context(
                     || subject.registry.is_some_and(|r| r.file_id == file.id)
             })
             .collect();
-        let floor = verdict.map_or(Criticality::Suspicious, |v| row_floor(v.class));
+        let floor = verdict.map_or(Criticality::Suspicious, |v| row_floor(v.class, None));
         let traits = terminal_top_traits(&view, floor);
         let mut body = String::new();
-        if let Some(verdict) = verdict
-            && let Some(alone) = model_only_reason(verdict.class, &traits)
+        // A suspicious or hostile branch whose listed findings all fall short
+        // of it names the member the model flagged, so the verdict points
+        // somewhere a reader can look.
+        let needed = match verdict.map(|v| v.class) {
+            Some(Classification::Hostile) => Some(Criticality::Hostile),
+            Some(Classification::Suspicious) => Some(Criticality::Suspicious),
+            Some(Classification::Benign) | None => None,
+        };
+        if let Some(needed) = needed
+            && !traits.iter().any(|t| t.criticality >= needed)
+            && let Some(member) = subject.deciding_member()
         {
-            let reason = subject.deciding_member().map_or_else(
-                || alone.to_string(),
-                |member| format!("model flags {}", member_display_path(&member.path)),
-            );
+            let reason = format!("model flags {}", member_display_path(&member.path));
             push_reason(&mut body, &reason, rows_width);
         }
         if let Some(origin) = unusual_origin(rec) {
@@ -1315,7 +1342,7 @@ mod tests {
 
         // A benign card lists only the findings that disagree with it.
         let files: Vec<_> = report.files.iter().collect();
-        let benign = terminal_top_traits(&files, row_floor(Classification::Benign));
+        let benign = terminal_top_traits(&files, row_floor(Classification::Benign, None));
         assert_eq!(benign.len(), 2);
         assert!(
             benign
@@ -1604,29 +1631,96 @@ mod tests {
         );
     }
 
-    /// A hostile badge over rows too weak to carry it says the model reached
-    /// it alone; a row at the verdict's severity, or a benign verdict, needs
-    /// no such line.
+    /// The whole local card for each way a review settles a file: the mark in
+    /// place of a confidence, the banner note only where the rules contest a
+    /// clearance, and hint rows only where the card is not a cleared one.
     #[test]
-    fn terminal_model_only_verdict_is_named() {
-        let row = |criticality| TerminalTrait {
-            criticality,
-            description: String::new(),
-            location: String::new(),
+    fn a_reviewed_card_carries_its_mark_and_the_rows_that_bear_on_it() {
+        let report = terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [{
+                "id": 0, "path": "tool.py", "depth": 0,
+                "file_type": "python", "sha256": "root", "size": 10,
+                "findings": [
+                    {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"},
+                    {"id": "objectives/exfil/creds::post", "desc": "Posts stored credentials", "conf": 0.9, "crit": "hostile"},
+                    {"id": "micro-behaviors/net/http::get", "desc": "Calls an HTTP GET", "conf": 0.9, "crit": "notable",
+                     "evidence": [{"method": "string", "source": "raw", "value": "requests.get", "offsets": [12]}]}
+                ]
+            }]
+        }));
+        let hints = terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [{
+                "id": 0, "path": "tool.py", "depth": 0,
+                "file_type": "python", "sha256": "root", "size": 10,
+                "findings": [
+                    {"id": "micro-behaviors/net/http::get", "desc": "Calls an HTTP GET", "conf": 0.9, "crit": "notable",
+                     "evidence": [{"method": "string", "source": "raw", "value": "requests.get", "offsets": [12]}]}
+                ]
+            }]
+        }));
+        let card = |report: &cleave::AnalysisReport, class, review, note: Option<&str>| {
+            let decision = Decision {
+                class,
+                probability: 0.9,
+                threshold: 0.5,
+                level: Level::At(0),
+            };
+            let head = CardHead {
+                decision: &decision,
+                own: class,
+                raised_by: note.map(str::to_owned),
+                review: Some(review),
+                reasons: &[],
+                interpretation: None,
+                uplink_reason: Some("Remote administration tool"),
+                sha256: "root",
+                label: "tool.py",
+                bloom_mark: None,
+                provenance: CardProvenance::default(),
+            };
+            let files: Vec<&FileAnalysis> = report.files.iter().collect();
+            output::strip_ansi(&render_terminal_context(&files, &head, &MemberEvals::new()))
         };
-        let notable = [row(Criticality::Notable)];
-        assert_eq!(
-            model_only_reason(Classification::Hostile, &notable),
-            Some("model verdict alone")
+
+        // Cleared, and two hostile rules contest it: held at suspicious.
+        let contested = card(
+            &report,
+            Classification::Suspicious,
+            ReviewLabel::Good,
+            Some("cleared by review"),
         );
-        assert_eq!(
-            model_only_reason(Classification::Hostile, &[row(Criticality::Suspicious)]),
-            Some("model verdict alone")
+        assert!(contested.contains("SUSPECT"), "{contested}");
+        assert!(contested.contains("cleared by review"), "{contested}");
+        assert!(!contested.contains('%'), "{contested}");
+        assert!(
+            contested.contains("Remote administration tool"),
+            "{contested}"
         );
-        assert_eq!(
-            model_only_reason(Classification::Suspicious, &[row(Criticality::Suspicious)]),
-            None
+        assert!(contested.contains("Builds a reverse shell"), "{contested}");
+        assert!(
+            contested.contains("Posts stored credentials"),
+            "{contested}"
         );
-        assert_eq!(model_only_reason(Classification::Benign, &notable), None);
+        assert!(!contested.contains("Calls an HTTP GET"), "{contested}");
+
+        // Cleared with nothing severe: no rows at all.
+        let cleared = card(&hints, Classification::Benign, ReviewLabel::Good, None);
+        assert!(cleared.contains("BENIGN"), "{cleared}");
+        assert!(!cleared.contains("Calls an HTTP GET"), "{cleared}");
+
+        // Convicted or dual-use with only hints to show: the hints show.
+        let convicted = card(&hints, Classification::Hostile, ReviewLabel::Bad, None);
+        assert!(convicted.contains("HOSTILE"), "{convicted}");
+        assert!(convicted.contains("Calls an HTTP GET"), "{convicted}");
+        let dual_use = card(
+            &hints,
+            Classification::Suspicious,
+            ReviewLabel::DualUse,
+            None,
+        );
+        assert!(dual_use.contains("DUAL-USE"), "{dual_use}");
+        assert!(dual_use.contains("Calls an HTTP GET"), "{dual_use}");
     }
 }

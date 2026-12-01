@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use crate::hopper::{Finding, Record, Status};
+use crate::hopper::{Finding, Record, ReviewLabel, Status};
 use crate::model::Level;
 
 /// Lookups attempted (a hit or a miss, but the wire was asked).
@@ -193,7 +193,7 @@ static HOPPER: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
 static UPLINK: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
 
 /// [`DEFAULT_MAX_AGE_DAYS`] as a duration.
-const DEFAULT_MAX_AGE: Duration =
+pub(crate) const DEFAULT_MAX_AGE: Duration =
     Duration::from_secs(DEFAULT_MAX_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs());
 
 /// Arm the precheck against Uplink's API, for a scan that asks it:
@@ -296,14 +296,28 @@ pub struct Verdict {
     /// from, when the answer said: together, whether they are newer than ours.
     pub traits_at: Option<String>,
     pub feed: Option<String>,
+    /// What a review ruled these bytes to be, when one settled them.
+    pub reviewed: Option<ReviewLabel>,
 }
 
 impl From<Record> for Verdict {
     fn from(rec: Record) -> Self {
+        // An older server spells the ruling as its reason; that sentence is
+        // the label, not an account of the artifact, so it is read and dropped.
+        let legacy = rec
+            .reason
+            .as_deref()
+            .and_then(ReviewLabel::from_legacy_reason);
+        let reviewed = rec
+            .reviewed
+            .map(|review| review.label)
+            .filter(|label| *label != ReviewLabel::Unknown)
+            .or(legacy);
         Self {
+            reviewed,
             fires_at: rec.fires_at,
             own_fires_at: rec.own_fires_at,
-            reason: rec.reason,
+            reason: rec.reason.filter(|_| legacy.is_none()),
             findings: rec.findings,
             analyzed_at: rec.analyzed_at,
             engine_version: rec.engine_version,
@@ -675,8 +689,8 @@ impl Precheck {
     /// own `sha256` and must name a digest that was asked, so an answer about
     /// other bytes can never stand in for this file. Also the digests the
     /// backend did answer for, with nothing that stands: what it does not know,
-    /// as opposed to what was never asked or never answered. Fail-open
-    /// everywhere; an open breaker stops the batch.
+    /// as opposed to what was never asked, never answered, or answered
+    /// `unavailable`. Fail-open everywhere; an open breaker stops the batch.
     pub(crate) fn shas(&self, shas: &[String]) -> (HashMap<String, Standing>, Vec<String>) {
         let (mut out, mut unknown) = (HashMap::new(), Vec::new());
         let Some(http) = self.http() else {
@@ -709,18 +723,21 @@ impl Precheck {
                 continue;
             }
             let before = out.len();
-            let read = match resp.bytes() {
+            let unanswered = match resp.bytes() {
                 Ok(body) => self.collect_sha_hits(chunk, &body, &mut out),
                 Err(e) => {
                     tracing::debug!(error = %e, "sha precheck: unreadable lookup answer");
-                    false
+                    None
                 }
             };
-            if read {
+            if let Some(unanswered) = unanswered {
                 unknown.extend(
                     chunk
                         .iter()
-                        .filter(|sha| !out.contains_key(&sha.to_ascii_lowercase()))
+                        .filter(|sha| {
+                            let sha = sha.to_ascii_lowercase();
+                            !out.contains_key(&sha) && !unanswered.contains(&sha)
+                        })
                         .cloned(),
                 );
             }
@@ -741,17 +758,20 @@ impl Precheck {
 
     /// Fold one digest batch answer into `out`, keyed by the answer's own
     /// `sha256`, which must be one that was asked.
-    /// Returns whether the answer could be read at all.
+    /// Returns the asked digests the backend said it could not answer for
+    /// (`unavailable`: an outage, not ignorance), or `None` when the answer
+    /// could not be read at all.
     fn collect_sha_hits(
         &self,
         asked: &[String],
         body: &[u8],
         out: &mut HashMap<String, Standing>,
-    ) -> bool {
+    ) -> Option<Vec<String>> {
         let Some(items) = answer_items(body) else {
             tracing::debug!("sha precheck: unreadable lookup answer");
-            return false;
+            return None;
         };
+        let mut unanswered = Vec::new();
         for item in items {
             let Ok(mut answer) = serde_json::from_str::<Record>(item.get()) else {
                 continue;
@@ -763,12 +783,16 @@ impl Precheck {
                 tracing::warn!(event = "remote.lookup", mismatched = %sha, "answer names a digest that was not asked; ignored");
                 continue;
             }
+            if answer.status == Some(Status::Unavailable) {
+                unanswered.push(sha);
+                continue;
+            }
             let standing = self.judge(answer, Lookup::DownloadedBytes);
             if standing.skips_analysis() {
                 out.insert(sha, standing);
             }
         }
-        true
+        Some(unanswered)
     }
 
     /// Batch PURL negotiation: which of these dependency PURLs does hopper hold a
@@ -891,7 +915,7 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
 /// scan asked for — except a clean one older than `max_age_s`, which is
 /// analyzed again rather than trusted past its freshness. Anything not
 /// `analyzed`, or with no level, is analyzed here.
-fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
+pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
     if rec.status != Some(Status::Analyzed) || rec.fires_at == Level::Manual {
         return Standing::Analyze;
     }
@@ -1266,6 +1290,42 @@ mod tests {
         assert_eq!(v.findings[1].desc.as_deref(), Some("cited by OSV"));
     }
 
+    /// A review reaches the verdict as its label, and the reason stays the
+    /// analysis's. An older server spelled the ruling as the reason: that
+    /// sentence is read as the label and not kept as an account of the file.
+    /// A label this build does not know settles nothing.
+    #[test]
+    fn a_review_arrives_as_its_label() {
+        let verdict =
+            |json: &str| -> Verdict { serde_json::from_str::<Record>(json).expect("parse").into() };
+        let labelled = verdict(
+            r#"{"fires_at":0,"reason":"Exfiltrates credentials",
+                "reviewed":{"label":"bad","source":"triage/batch-1"}}"#,
+        );
+        assert_eq!(labelled.reviewed, Some(ReviewLabel::Bad));
+        assert_eq!(labelled.reason.as_deref(), Some("Exfiltrates credentials"));
+
+        let dual = verdict(r#"{"fires_at":0,"reviewed":{"label":"dual-use"}}"#);
+        assert_eq!(dual.reviewed, Some(ReviewLabel::DualUse));
+
+        for (sentence, label) in [
+            ("Cleared by review: not malicious.", ReviewLabel::Good),
+            ("Confirmed malicious by review.", ReviewLabel::Bad),
+            (
+                "Reviewed as dual-use: legitimate, but capable of misuse.",
+                ReviewLabel::DualUse,
+            ),
+        ] {
+            let legacy = verdict(&format!(r#"{{"fires_at":0,"reason":"{sentence}"}}"#));
+            assert_eq!(legacy.reviewed, Some(label), "{sentence}");
+            assert_eq!(legacy.reason, None, "{sentence}");
+        }
+
+        let unknown = verdict(r#"{"fires_at":0,"reason":"why","reviewed":{"label":"novel"}}"#);
+        assert_eq!(unknown.reviewed, None);
+        assert_eq!(unknown.reason.as_deref(), Some("why"));
+    }
+
     #[test]
     fn downloaded_bytes_require_current_analyzer_even_when_corpus_is_fresh_and_clean() {
         let now = parse_rfc3339_epoch("2026-10-16T00:00:00Z").unwrap();
@@ -1421,9 +1481,26 @@ mod tests {
             a.to_uppercase()
         );
         let mut out = HashMap::new();
-        precheck.collect_sha_hits(&[a.clone(), b], body.as_bytes(), &mut out);
+        let unanswered = precheck.collect_sha_hits(&[a.clone(), b], body.as_bytes(), &mut out);
         assert_eq!(out.keys().collect::<Vec<_>>(), vec![&a]);
         assert!(matches!(&out[&a], Standing::Adopt(v) if v.fires_at == Level::At(3)));
+        assert_eq!(unanswered, Some(Vec::new()), "unanalyzed is an answer");
+    }
+
+    /// A digest the backend could not answer for is told apart from one it
+    /// does not know, so an outage is never remembered as ignorance.
+    #[test]
+    fn an_unavailable_answer_is_not_an_unknown_digest() {
+        let precheck = uplink();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let body = format!(
+            r#"[{{"status":"unavailable","sha256":"{a}","severity":"unknown","findings":[]}},
+                {{"status":"unanalyzed","sha256":"{b}"}}]"#
+        );
+        let mut out = HashMap::new();
+        let unanswered = precheck.collect_sha_hits(&[a.clone(), b], body.as_bytes(), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(unanswered, Some(vec![a]));
     }
 
     /// A held breaker lets nothing out before its time, one probe after it,

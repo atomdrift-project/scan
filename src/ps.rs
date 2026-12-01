@@ -124,6 +124,8 @@ impl Tally {
             total_files,
             hostile: load(&self.hostile),
             suspicious: load(&self.suspicious),
+            // A process scan asks no reviewer.
+            dual_use: 0,
             benign: load(&self.benign),
             errors: load(&self.errors),
             dependency_attention: crate::engine::DependencyAttention {

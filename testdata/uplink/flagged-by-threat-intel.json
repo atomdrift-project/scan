@@ -1,0 +1,24 @@
+{
+  "purl": "pkg:golang/litellm@1.107.0",
+  "sha256": "2befe2a79fb4fbbd9a543b5b40b530c8cffa8771bab22b8fb22b2e4ae3b1f819",
+  "severity": "hostile",
+  "fires_at": 1,
+  "findings": [
+    {
+      "id": "well-known/malware/stealer/teampcp::teampcp-litellm-107-sdist-maturin-cook-tamper",
+      "crit": 5
+    },
+    {
+      "id": "intel/feed/malicious",
+      "crit": 5,
+      "desc": "Cited as malicious by 9 independent threat intelligence sources."
+    },
+    {
+      "id": "metadata/build/maturin::maturin-cook-data-directory",
+      "crit": 4
+    }
+  ],
+  "engine_version": "2.13.0",
+  "analyzed_at": "2026-10-21T17:23:14Z",
+  "status": "analyzed"
+}

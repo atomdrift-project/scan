@@ -638,43 +638,6 @@ fn a_hostile_finding_vetoes_every_softening() {
 }
 
 #[test]
-fn decision_reason_explains_why_a_softer_grade_kept_a_block() {
-    let reason = |grade, ev| {
-        let Interpretation::Graded(graded) = blended(
-            "model".to_owned(),
-            Classification::Hostile,
-            0.6,
-            grade,
-            "Security test fixtures".to_owned(),
-            ev,
-            false,
-        ) else {
-            panic!("expected a grade");
-        };
-        assert_eq!(graded.outcome, Classification::Hostile);
-        assert_eq!(graded.interpretation, "Security test fixtures");
-        graded.decision_reason()
-    };
-    assert_eq!(
-        reason(LlmGrade::Suspicious, ev_at(Level::At(0))).as_deref(),
-        Some(
-            "Kept hostile despite a suspicious LLM grade because the initial verdict reached L0, the strictest calibrated level."
-        )
-    );
-    let hostile = Evidence {
-        hostile_finding: true,
-        suspicious_finding: true,
-        ..ev_at(Level::At(0))
-    };
-    assert_eq!(
-        reason(LlmGrade::Benign, hostile).as_deref(),
-        Some(
-            "Kept hostile despite a benign LLM grade because static analysis reported a hostile finding."
-        )
-    );
-}
-
-#[test]
 fn manual_threshold_mode_abstains_from_the_proximity_gate() {
     // With no level table there is no calibrated axis to measure against, so
     // the gate has nothing to say and the other guards carry the decision.

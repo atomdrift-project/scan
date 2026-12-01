@@ -42,6 +42,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::corpus_precheck::{InstalledTraits, Standing, Verdict};
+use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Level};
 
 /// Uplink's API for a subscriber. Fixed: an override would let any step of a
@@ -200,7 +201,78 @@ fn stands_in(
     }
 }
 
+/// How many distinct hostile rules contest a review that cleared a file. One
+/// may be a rule's mistake, and the review outranks it; two that agree are
+/// evidence a ruling does not erase.
+pub(crate) const CONTESTING_HOSTILE_RULES: usize = 2;
+
+/// The class a review's `label` gives a file measured as `class`, on which
+/// `hostile` distinct hostile rules fired. A file is called what it was
+/// labelled: convicted is hostile, cleared is benign, and dual-use, which no
+/// analysis grades, is held where suspicious is: shown, and never a block.
+/// A cleared file that [`CONTESTING_HOSTILE_RULES`] or more contest is held at
+/// suspicious at worst: the review and the rules disagree, and neither is
+/// dropped.
+pub(crate) fn reviewed_class(
+    label: ReviewLabel,
+    class: Classification,
+    hostile: usize,
+) -> Classification {
+    match label {
+        ReviewLabel::Bad => Classification::Hostile,
+        ReviewLabel::DualUse => Classification::Suspicious,
+        ReviewLabel::Good if hostile < CONTESTING_HOSTILE_RULES => Classification::Benign,
+        ReviewLabel::Good => class.min(Classification::Suspicious),
+        ReviewLabel::Unknown => class,
+    }
+}
+
+/// The class Uplink's answer gives a file nothing analyzed here: its level
+/// graded at `level`, then settled by its review, when it has one, against
+/// the hostile rules the answer names and the class it measured. `None` for
+/// an answer with no level.
+pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Classification> {
+    let class = classification(verdict.fires_at, level)?;
+    let Some(label) = verdict.reviewed else {
+        return Some(class);
+    };
+    let measured = verdict
+        .own_fires_at
+        .and_then(|own| classification(own, level))
+        .unwrap_or(class);
+    let hostile = verdict
+        .findings
+        .iter()
+        .filter(|f| f.crit >= STRONG_INTEL_CRIT && !f.id.starts_with(INTEL_PREFIX))
+        .count();
+    Some(reviewed_class(label, measured, hostile))
+}
+
+/// The local verdict `local` after a review labelled these bytes `label`, or
+/// `None` when it stays: a person's ruling on the bytes outranks both
+/// analyses, so it settles the verdict where the juror only weighs
+/// ([`reviewed_class`], against the `hostile` distinct hostile rules that
+/// fired here). The level is the reached class's: convicted and cleared as
+/// hopper spells them, and the weakest suspicious one.
+pub(crate) fn settle(
+    local: (Classification, Level),
+    label: ReviewLabel,
+    hostile: usize,
+    ml: crate::interpret::LevelContext,
+) -> Option<(Classification, Level)> {
+    let class = reviewed_class(label, local.0, hostile);
+    let level = match class {
+        Classification::Hostile => Level::At(0),
+        Classification::Benign => Level::Clean,
+        Classification::Suspicious => ml.active.map_or(local.1, |active| {
+            Level::At(crate::model::suspicious_ceiling(active, ml.grid_max))
+        }),
+    };
+    (class != local.0).then_some((class, level))
+}
+
 /// The local verdict `local` after the Uplink juror, or `None` when it stays.
+/// A reviewed answer is not weighed but settled ([`settle`]).
 ///
 /// First Uplink's rules verdict: its own level, or, from a server that does not
 /// say, the answer's when no citation folded into it. Under the same rules it
@@ -338,19 +410,18 @@ pub(crate) fn second_opinion(sha: &str) -> Option<Verdict> {
     if recently_unknown(cache, sha) {
         return None;
     }
-    match precheck.standing(sha) {
-        Standing::Adopt(verdict) => {
-            remember(sha, &verdict);
-            Some(verdict)
-        }
-        _ => {
-            if let Some(cache) = cache {
-                let at = crate::civil::now_secs();
-                cache.write(&unknown_key(sha), &Unknown { at });
-            }
-            None
-        }
+    // Asked as a batch of one, which tells "does not know" from "could not
+    // answer": only the first is worth remembering.
+    let (mut known, unknown) = precheck.shas(&[sha.to_string()]);
+    if let Some(Standing::Adopt(verdict)) = known.remove(&sha.to_ascii_lowercase()) {
+        remember(sha, &verdict);
+        return Some(verdict);
     }
+    if let Some(cache) = cache.filter(|_| !unknown.is_empty()) {
+        let at = crate::civil::now_secs();
+        cache.write(&unknown_key(sha), &Unknown { at });
+    }
+    None
 }
 
 /// The process's client for Uplink: TLS only, and no redirects, so a
@@ -434,6 +505,20 @@ pub(crate) fn classification(fires_at: Level, level: Option<u16>) -> Option<Clas
     }
 }
 
+/// Whether `verdict` says something a reader can use: it clears the file, or
+/// it carries a review, a reason or a finding. One that flags a file and says
+/// none of that is weighed against an analysis here, which has findings to
+/// show, rather than shown alone.
+fn explained(verdict: &Verdict) -> bool {
+    verdict.fires_at == Level::Clean
+        || verdict.reviewed.is_some()
+        || verdict
+            .reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+        || !verdict.findings.is_empty()
+}
+
 /// The local files Uplink already judges, by path, and the files left to
 /// analyze here, in their original order.
 ///
@@ -512,19 +597,23 @@ pub(crate) fn answer_known(
             && let Some(Standing::Adopt(verdict)) = known.get(&sha)
         {
             remember(&sha, verdict);
-            if stands_in(
-                verdict,
-                ours.as_ref(),
-                uploading,
-                known_bad(&sha),
-                current(verdict),
-            ) {
+            let explained = explained(verdict);
+            if explained
+                && stands_in(
+                    verdict,
+                    ours.as_ref(),
+                    uploading,
+                    known_bad(&sha),
+                    current(verdict),
+                )
+            {
                 answered.push((path, sha, verdict.clone()));
             } else {
                 tracing::debug!(
                     path = %path.display(),
                     sha,
                     uploading,
+                    explained,
                     theirs = verdict.traits_version.as_deref().unwrap_or_default(),
                     mine = ours.as_ref().map_or("", |ours| ours.commit.as_str()),
                     analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
@@ -617,6 +706,9 @@ pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod uplink_cases;
 
 #[cfg(test)]
 mod tests {
@@ -1079,6 +1171,98 @@ mod tests {
                 near
             ),
             None
+        );
+    }
+
+    /// A review settles what the juror only weighs: a file is called what it
+    /// was labelled, and a cleared one that two hostile rules contest is held
+    /// at suspicious, where neither the review nor the rules is dropped.
+    #[test]
+    fn a_review_settles_the_verdict_by_its_label() {
+        use ReviewLabel::{Bad, DualUse, Good};
+        let ml = crate::interpret::LevelContext {
+            fired: Level::At(30),
+            active: Some(25),
+            grid_max: 25000,
+        };
+        let benign = (Classification::Benign, Level::Clean);
+        let hostile = (Classification::Hostile, Level::At(5));
+        let convicted = Some((Classification::Hostile, Level::At(0)));
+        let cleared = Some((Classification::Benign, Level::Clean));
+        let held = Some((
+            Classification::Suspicious,
+            Level::At(crate::model::suspicious_ceiling(25, 25000)),
+        ));
+
+        assert_eq!(settle(benign, Bad, 0, ml), convicted);
+        assert_eq!(settle(hostile, Bad, 3, ml), None, "already hostile");
+
+        assert_eq!(settle(hostile, Good, 0, ml), cleared);
+        assert_eq!(settle(hostile, Good, 1, ml), cleared, "one rule may err");
+        assert_eq!(settle(hostile, Good, 2, ml), held, "two contest it");
+        assert_eq!(settle(benign, Good, 2, ml), None, "never raised by a clear");
+
+        assert_eq!(settle(hostile, DualUse, 5, ml), held);
+        assert_eq!(settle(benign, DualUse, 0, ml), held);
+    }
+
+    /// An answer nothing here analyzed is graded by its own level, then by its
+    /// review against the class it measured and the hostile rules it names;
+    /// a citation is not a rule.
+    #[test]
+    fn an_adopted_answer_is_graded_by_its_review() {
+        let rule = |id: &str| crate::hopper::Finding {
+            id: id.into(),
+            crit: 5,
+            desc: None,
+        };
+        let reviewed = |label, fires_at, own, findings: Vec<crate::hopper::Finding>| Verdict {
+            fires_at,
+            own_fires_at: own,
+            findings,
+            reviewed: Some(label),
+            ..Verdict::default()
+        };
+        let class = |verdict: &Verdict| adopted_class(verdict, Some(25));
+
+        assert_eq!(
+            class(&answer(Level::At(0), None, &[])),
+            Some(Classification::Hostile),
+            "no review: the level's class"
+        );
+        assert_eq!(
+            class(&reviewed(ReviewLabel::DualUse, Level::At(0), None, vec![])),
+            Some(Classification::Suspicious)
+        );
+        assert_eq!(
+            class(&reviewed(ReviewLabel::Bad, Level::At(0), None, vec![])),
+            Some(Classification::Hostile)
+        );
+        let two = || vec![rule("objectives/a::x"), rule("objectives/b::y")];
+        assert_eq!(
+            class(&reviewed(
+                ReviewLabel::Good,
+                Level::Clean,
+                Some(Level::At(0)),
+                two()
+            )),
+            Some(Classification::Suspicious),
+            "measured hostile, cleared, two rules contest"
+        );
+        assert_eq!(
+            class(&reviewed(
+                ReviewLabel::Good,
+                Level::Clean,
+                Some(Level::At(0)),
+                vec![rule("objectives/a::x"), rule("intel/feed/malicious")]
+            )),
+            Some(Classification::Benign),
+            "one rule and a citation do not"
+        );
+        assert_eq!(
+            class(&reviewed(ReviewLabel::Good, Level::Manual, None, two())),
+            None,
+            "no level, no class"
         );
     }
 }
