@@ -19,6 +19,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::locate::{CorpusSource, Reached};
 use super::lock;
 use crate::hopper::Record;
 
@@ -48,29 +49,6 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// every lookup, short enough that a recovered address takes the load back
 /// without an operator doing anything.
 const REST: Duration = Duration::from_secs(10);
-
-/// What hopper said about an artifact.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Reached {
-    /// The corpus holds a record for it.
-    Record(Box<Record>),
-    /// The corpus answered and holds nothing, or holds bytes nobody has
-    /// analyzed. Either way there is no verdict — and nothing is wrong.
-    Nothing,
-    /// No endpoint could be reached, or the one that answered sent nothing
-    /// readable. Says nothing about the artifact, which is the whole reason it
-    /// is distinct from [`Self::Nothing`].
-    Unreachable,
-}
-
-/// Where a reachable corpus answer was served. Hopper supplies this header so
-/// a replica relay can distinguish its local database from the primary it
-/// contacted for a `fresh=1` read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CorpusSource {
-    Replica,
-    Primary,
-}
 
 /// Why hopper could not serve a sample. The messages name internal
 /// addresses: log them, do not serve them.
@@ -411,6 +389,17 @@ impl Corpus {
             };
         }
         None
+    }
+}
+
+impl super::locate::Corpus for Corpus {
+    fn known(
+        &self,
+        sha: Option<&str>,
+        purl: Option<&str>,
+        fresh: bool,
+    ) -> impl std::future::Future<Output = (Reached, Option<CorpusSource>)> + Send {
+        self.known_with_source(sha, purl, fresh)
     }
 }
 

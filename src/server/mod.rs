@@ -16,11 +16,12 @@ mod acl;
 mod analyze;
 mod config;
 mod corpus;
-pub(crate) mod decision;
+pub mod decision;
 mod error;
 mod flight;
 mod input;
 mod local;
+pub mod locate;
 mod tasks;
 mod v1;
 

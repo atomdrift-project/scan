@@ -114,7 +114,7 @@ async fn malformed_path_requests_are_refused_by_name() -> Result<()> {
 
     let with_purl = format!("{}&purl=npm%2Fa%401.0.0", uri(&file));
     let (status, body) = post(serving(&dir).await?, &with_purl, "").await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(code(&body), "multiple_locators");
     Ok(())
 }

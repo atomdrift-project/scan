@@ -14,18 +14,15 @@ use std::time::{Duration, Instant};
 
 use super::AppState;
 use super::access::{RequestId, Subject, with_subject};
-use super::analyze::{self, Job, RequestFollow, index_query};
-use super::corpus::Reached;
+use super::analyze::{self, Job, RequestFollow};
 use super::decision::{self, V1Decision};
 use super::error::ApiError;
 use super::flight::{Artifact, Attachment, FlightKey, Outcome};
-use super::input::{normalize_pkg_purl, sanitize_upload_filename, valid_http_url};
+use super::input::sanitize_upload_filename;
+use super::locate::{
+    Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, valid_http_url,
+};
 use crate::upload::Origin;
-
-mod lookup;
-
-pub(super) use lookup::v1_lookup;
-use lookup::{Key, Source, corpus_source, decide};
 
 /// Query for `GET /v1/lookup` and `POST /v1/analyze`. `purl`, `url` and
 /// `sha256` repeat; one `sha256` names one artifact, and only a lookup takes
@@ -251,9 +248,13 @@ impl V1Analyze {
             + usize::from(!q.sha256.is_empty())
             + usize::from(!q.path.is_empty());
         if locators > 1 || q.sha256.len() > 1 || q.path.len() > 1 {
-            return Err(reject(
-                "multiple_locators",
-                "Use one of ?purl=, ?url=, ?sha256= or ?path=.",
+            return Err(Box::new(
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "multiple_locators",
+                    "Use one of ?purl=, ?url=, ?sha256= or ?path=.",
+                )
+                .response(),
             ));
         }
         // Refused before anything looks at the path, so a server that does not
@@ -575,12 +576,12 @@ async fn analyze_bytes(
     // these bytes, which is why the caller sent them, and `unavailable` means
     // we could not find out — turning either into an answer would report on
     // work never done.
-    if !req.q.force && !req.q.refresh {
-        let key = Key {
-            sha: Some(sha.clone()),
-            ..Key::default()
-        };
-        let (decided, source) = decide(state, &key, req.budget, req.q.fresh).await;
+    if !req.q.force
+        && !req.q.refresh
+        && let Ok(key) = Key::parse(Some(&sha), None, None)
+    {
+        let (decided, source) =
+            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
         let decided = decided.asked_about(asked);
         if decided.is_answerable() {
             tracing::info!(
@@ -771,7 +772,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
             .flatten();
         if crate::corpus_precheck::same_analyzer(&record, local.as_deref()) {
             let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
-            let mut resp = answered(decided, corpus_source(source), req.elapsed_ms());
+            let mut resp = answered(decided, Source::from(source), req.elapsed_ms());
             insert_follow(
                 resp.headers_mut(),
                 req.follow.policy.follow_name().as_deref(),
@@ -826,12 +827,12 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
 /// still answer for it (see `analyze_purl`, whose rule this follows).
 async fn analyze_url(state: &Arc<AppState>, req: &V1Analyze, url: String) -> Response {
     let request_id = req.request_id;
-    if !req.q.force && !req.q.refresh {
-        let key = Key {
-            url: Some(url.clone()),
-            ..Key::default()
-        };
-        let (decided, source) = decide(state, &key, req.budget, req.q.fresh).await;
+    if !req.q.force
+        && !req.q.refresh
+        && let Ok(key) = Key::parse(None, None, Some(&url))
+    {
+        let (decided, source) =
+            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
         let decided = decided.with_url(Some(&url));
         if decided.is_answerable() {
             tracing::info!(
@@ -894,12 +895,12 @@ async fn analyze_purl(
     // answer short-circuits: `unanalyzed` is the whole reason the caller is
     // here, and `unavailable` means we could not find out — turning that into
     // a refusal to work would make a corpus outage look like an answer.
-    if !req.q.force && !req.q.refresh {
-        let key = Key {
-            purl: Some(purl.clone()),
-            ..Key::default()
-        };
-        let (decided, source) = decide(state, &key, req.budget, req.q.fresh).await;
+    if !req.q.force
+        && !req.q.refresh
+        && let Ok(key) = Key::parse(None, Some(&asked), None)
+    {
+        let (decided, source) =
+            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
         let decided = decided.asked_about(Some(&asked));
         if decided.is_answerable() {
             tracing::info!(
@@ -1406,6 +1407,33 @@ impl futures_core::Stream for ChannelStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         self.0.poll_recv(cx)
+    }
+}
+
+/// GET /v1/lookup — what we know, at the caller's threshold. Never analyzes.
+///
+/// Answers a single object when one package is named and an array when `purl`
+/// repeats, so the shape follows the shape of the question rather than the data:
+/// a caller that always asks about one always gets one, and a caller that always
+/// asks about many always gets many. Neither ever has to branch on what came
+/// back.
+pub(super) async fn v1_lookup(
+    State(state): State<Arc<AppState>>,
+    raw: axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let q = V1Query::parse(raw.0.as_deref()).with_fresh_header(&headers);
+    let asked = q
+        .budget(state.config.level)
+        .and_then(|budget| Ok((Ask::parse(&q.sha256, &q.purl, &q.url)?, budget)));
+    match asked {
+        Ok((ask, budget)) => {
+            let (answer, source) = ask.answer(state.corpus.as_ref(), budget, q.fresh).await;
+            let mut resp = Json(answer).into_response();
+            resp.headers_mut().insert("X-Scan-Source", source.into());
+            resp
+        }
+        Err(refusal) => refusal.response(),
     }
 }
 

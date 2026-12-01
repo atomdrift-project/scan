@@ -592,14 +592,12 @@ fn update_rules_installs_models_and_traits() {
             .filter_map(Result::ok)
             .any(|entry| entry.path().extension().is_some_and(|ext| ext == "onnx"))
     );
+    // Installed rules are a single file, not a tree of rule files: the
+    // published `rules.compiled` when this build can load it, else
+    // `rules.source`.
     assert!(
-        walkdir::WalkDir::new(&fixture.traits)
-            .into_iter()
-            .filter_map(Result::ok)
-            .any(|entry| matches!(
-                entry.path().extension().and_then(|e| e.to_str()),
-                Some("yaml" | "yml")
-            ))
+        fixture.traits.join("rules.source").is_file()
+            || fixture.traits.join("rules.compiled").is_file()
     );
 
     // A second run finds everything current and reinstalls nothing.

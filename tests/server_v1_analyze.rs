@@ -66,7 +66,7 @@ async fn an_exact_url_is_validated_and_cannot_mix_with_a_purl() -> Result<()> {
         "",
     )
     .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "multiple_locators");
     Ok(())
 }

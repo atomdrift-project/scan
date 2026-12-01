@@ -201,6 +201,13 @@ impl ApiError {
     }
 }
 
+impl From<super::locate::Refusal> for ApiError {
+    fn from(refusal: super::locate::Refusal) -> Self {
+        let (status, code, message) = refusal.into_parts();
+        Self::new(status, code, message)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         self.response()

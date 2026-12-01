@@ -1,7 +1,7 @@
-use super::lookup::{decide_many, held};
 use super::*;
 use crate::model::Level;
 use crate::server::decision::V1Finding;
+use crate::server::locate::{Answer, Ask, Key, Source, held};
 
 #[tokio::test]
 async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::Result<()> {
@@ -55,11 +55,16 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         held(index, &key, false).is_some(),
         "standalone workers retain local lookups"
     );
-    let (single, _) = decide(&state, &key, 25, false).await;
+    let (single, _) = decide(state.corpus.as_deref(), &key, 25, false).await;
     assert_eq!(single.fires_at, Level::At(0));
     assert_eq!(single.sha256.as_deref(), Some(critical_sha.as_str()));
-    let batch = decide_many(&state, vec![key.clone(), key], 25, false).await;
-    for (decision, _) in batch {
+    let (Answer::Many(batch), _) = Ask::Many(vec![key.clone(), key])
+        .answer(state.corpus.as_ref(), 25, false)
+        .await
+    else {
+        panic!("two keys answer with a list");
+    };
+    for decision in batch {
         assert_eq!(decision.fires_at, Level::At(0));
         assert_eq!(decision.sha256.as_deref(), Some(critical_sha.as_str()));
     }
@@ -69,7 +74,7 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         "single and batch lookups must reach the corpus"
     );
     let exact = Key::parse(Some(&clean_sha), Some(purl), None).expect("valid keys");
-    let (decision, _) = decide(&state, &exact, 25, false).await;
+    let (decision, _) = decide(state.corpus.as_deref(), &exact, 25, false).await;
     assert_eq!(decision.fires_at, Level::Clean);
     assert_eq!(decision.sha256.as_deref(), Some(clean_sha.as_str()));
     assert_eq!(
@@ -79,25 +84,6 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
     );
     task.abort();
     Ok(())
-}
-
-#[test]
-fn only_versioned_purl_only_keys_require_corpus_selection() {
-    for (sha, purl, expected) in [
-        (None, Some("pkg:pypi/litellm@1.107.0"), true),
-        (None, Some("pkg:npm/%40scope/name@1.0"), true),
-        (None, Some("pkg:pypi/litellm"), false),
-        (None, Some("pkg:npm/%40scope/name"), false),
-        (
-            Some("a".repeat(64)),
-            Some("pkg:pypi/litellm@1.107.0"),
-            false,
-        ),
-    ] {
-        let key = Key::parse(sha.as_deref(), purl, None).expect("valid keys");
-        assert_eq!(key.needs_corpus(true), expected, "{key:?}");
-        assert!(!key.needs_corpus(false));
-    }
 }
 
 /// A pending analysis must send progress before it has an outcome. Use a
@@ -933,22 +919,6 @@ fn a_streamed_uploads_progress_carries_its_phase() {
     assert_eq!(frame["sha256"], sha, "an upload is named by its digest");
 }
 
-/// A batch reports its most expensive row. A row that
-/// reached nothing must not mask one that was answered, and work is never
-/// claimed by rows that only read a layer.
-#[test]
-fn a_batch_reports_its_deepest_source() {
-    let deepest = |rows: &[Source]| rows.iter().copied().max().unwrap_or(Source::None);
-    assert_eq!(
-        deepest(&[Source::Index, Source::None, Source::Primary, Source::Bloom]),
-        Source::Primary
-    );
-    assert_eq!(deepest(&[Source::None, Source::Index]), Source::Index);
-    assert_eq!(deepest(&[Source::None, Source::None]), Source::None);
-    assert!(Source::Bloom < Source::Replica && Source::Primary < Source::Analysis);
-    assert_eq!(HeaderValue::from(Source::Replica), "scan:replica");
-}
-
 /// A URL's lookup answers from the bytes it last served, through the same
 /// `decide` the analyze preflight uses: a registry tarball (an immutable PURL)
 /// and an ordinary URL alike, while fresh. Unseen URLs stay `unanalyzed`.
@@ -977,14 +947,14 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
     ] {
         index.alias_url(url, &sha);
         let key = Key::parse(None, None, Some(url)).expect("valid url");
-        let (decided, source) = decide(&state, &key, 25, false).await;
+        let (decided, source) = decide(state.corpus.as_deref(), &key, 25, false).await;
         assert!(decided.is_answerable(), "{url}: answered from the index");
         assert_eq!(decided.sha256.as_deref(), Some(sha.as_str()), "{url}");
         assert_eq!(source, Source::Index, "{url}");
     }
     let unseen =
         Key::parse(None, None, Some("https://example.com/never-analyzed.tgz")).expect("valid url");
-    let (decided, _) = decide(&state, &unseen, 25, false).await;
+    let (decided, _) = decide(state.corpus.as_deref(), &unseen, 25, false).await;
     assert!(
         !decided.is_answerable(),
         "an unseen URL is analyzed, not guessed"
@@ -1009,4 +979,47 @@ async fn a_body_is_bounded_and_hashed_as_it_arrives() {
         sha,
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
+}
+
+/// A reader weighing an answer against its own analysis compares like with
+/// like: the analysis's own level reaches the wire beside the one citations
+/// tightened, and is `null` where nothing analyzed the bytes.
+#[test]
+fn an_answer_carries_its_own_level_beside_the_cited_one() {
+    use crate::hopper::Record;
+    use crate::lookup::Verdict;
+
+    let stored = Verdict {
+        sha256: "a".repeat(64),
+        lvl: Level::At(25),
+        eng: "3.0.0".into(),
+        at: "2026-11-29T00:00:00Z".into(),
+        purl: None,
+        why: None,
+        traits: None,
+        traits_at: None,
+        feed: None,
+        hits: Vec::new(),
+    };
+    let wire = serde_json::to_value(V1Decision::stored(&stored, None, 25)).expect("serializes");
+    assert_eq!(wire["own_fires_at"], 25);
+
+    // Cited down from its own L2000 to L3: the reader sees both.
+    let cited = Record {
+        sha256: Some("a".repeat(64)),
+        fires_at: Level::At(3),
+        own_fires_at: Some(Level::At(2000)),
+        engine_version: Some("3.0.0".into()),
+        ..Record::default()
+    };
+    let wire =
+        serde_json::to_value(V1Decision::corpus(&cited, None, None, 25)).expect("serializes");
+    assert_eq!(
+        (wire["fires_at"].as_i64(), wire["own_fires_at"].as_i64()),
+        (Some(3), Some(2000))
+    );
+
+    let unjudged = serde_json::to_value(V1Decision::corpus(&Record::default(), None, None, 25))
+        .expect("serializes");
+    assert!(unjudged["own_fires_at"].is_null(), "{unjudged}");
 }

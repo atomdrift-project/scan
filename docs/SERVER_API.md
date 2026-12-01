@@ -89,7 +89,9 @@ hopper it answers from the index alone.
     }
 
 One artifact answers with one object; repeated keys answer with a list, in
-the order asked.
+the order asked. A request names artifacts one way — `purl`, `sha256` or
+`url`, never two — and naming two kinds is a `409 multiple_locators`. More
+than 50, or more than one `url`, is a `413 too_many_packages`.
 
 A digest names its bytes forever. A name does only when it cannot come to
 mean other bytes: a published npm, crates.io, Go, NuGet or Maven release, or a
@@ -203,8 +205,9 @@ upload of the same bytes would get.
 | ---- | ----- |
 | 400  | Malformed request: a bad locator or budget, a `follow` wider than the server's, or more than one artifact named. |
 | 401  | Missing or wrong bearer token. |
+| 409  | Two kinds of locator in one request (`multiple_locators`). |
 | 403  | Peer not allowed, or a `?path=` refused. |
-| 413  | Artifact larger than `--max-size-mb`. |
+| 413  | Artifact larger than `--max-size-mb`, or a lookup naming more than 50. |
 | 415  | Unsupported file, archive or compression format. |
 | 422  | The artifact is corrupt, truncated, encrypted, or past a depth or count limit, or could not be retrieved. |
 | 429  | At capacity. `Retry-After` says when to try again. |

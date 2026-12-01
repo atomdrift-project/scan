@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use tokio::runtime::Handle;
 
-use super::corpus::{Corpus, Reached};
+use super::corpus::Corpus;
 use super::error::ApiError;
 use super::flight::{Flight, FlightKey, Outcome};
+use super::locate::Reached;
 use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestGuard};
 use crate::analysis::{Analysis, ModelResources, RequestPhase};
 use crate::engine::{HopperRoute, ScanResult};
@@ -384,20 +385,6 @@ pub(super) fn index_verdict(
     // After the verdict, so the alias never points at a record not yet there.
     if let Some(url) = url {
         index.alias_url(url, &result.sha256);
-    }
-}
-
-/// Query the verdict index on a blocking thread: its getters read files.
-/// `None` when this process has no index.
-pub(super) async fn index_query<T: Send + 'static>(
-    query: impl FnOnce(&crate::lookup::Index) -> T + Send + 'static,
-) -> Option<T> {
-    match tokio::task::spawn_blocking(move || crate::lookup::global().map(query)).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::error!(error = %e, "verdict index query panicked");
-            None
-        }
     }
 }
 

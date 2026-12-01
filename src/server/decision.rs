@@ -7,7 +7,7 @@
 //!
 //! The mapping is deliberately a pure function of the stored verdict and the
 //! caller's threshold. A verdict's `lvl` is a property of the file and the model,
-//! not of anyone's policy (see [`crate::model::verdict_for_level`]), which is
+//! not of anyone's policy (see `model::verdict_for_level`), which is
 //! what lets one cached envelope serve every caller whatever threshold they set.
 //! Nothing here may consult server state, or that stops being true.
 
@@ -28,7 +28,8 @@ use crate::model::Level;
 /// `None` is manual-threshold mode, where no level table applies at all; the
 /// fallback const stands in so the parameter still has a meaning, though
 /// [`decide`] answers `Unanalyzed` for such verdicts regardless.
-pub(super) fn default_budget(server_level: Option<u16>) -> u16 {
+#[must_use]
+pub fn default_budget(server_level: Option<u16>) -> u16 {
     server_level.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
 }
 
@@ -43,7 +44,7 @@ const GRID_MAX: u16 = 25_000;
 /// What a caller should do about this package.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Decision {
+pub enum Decision {
     /// Analyzed, and not hostile at the caller's threshold.
     Allow,
     /// Analyzed, and hostile at the caller's threshold.
@@ -73,7 +74,7 @@ impl Severity {
 /// How bad the artifact is, independent of anyone's threshold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Severity {
+pub enum Severity {
     /// Fires at no level, or only above the suspicious ceiling.
     Benign,
     /// Fires, but only under a budget looser than the ceiling.
@@ -99,7 +100,8 @@ pub(crate) enum Severity {
 /// [`Level::Manual`] answers [`Decision::Unanalyzed`] rather than guessing: no
 /// level table applies to such a verdict, so no budget can be evaluated against
 /// it, and saying so is honest where allowing it would not.
-pub(super) fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
+#[must_use]
+pub fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
     match fires_at {
         Level::Manual => (Decision::Unanalyzed, Severity::Benign),
         Level::At(lvl) if lvl <= budget => (Decision::Block, Severity::Hostile),
@@ -116,8 +118,8 @@ pub(super) fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
 /// and a list that is empty is `[]`, never absent — a caller writes one code path against
 /// a shape that does not move, and a generated type has no optionals to unwrap
 /// that are really just "we had nothing to say".
-#[derive(serde::Serialize)]
-pub(crate) struct V1Decision {
+#[derive(Debug, serde::Serialize)]
+pub struct V1Decision {
     pub(super) decision: Decision,
     pub(super) purl: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,14 +170,16 @@ pub(crate) struct V1Decision {
 impl V1Decision {
     /// Nobody has analyzed this artifact. Nothing is wrong; there is simply no
     /// answer, and what a caller does about that is their policy to set.
-    pub(super) fn unanalyzed(sha: Option<&str>, purl: Option<&str>) -> Self {
+    #[must_use]
+    pub fn unanalyzed(sha: Option<&str>, purl: Option<&str>) -> Self {
         Self::empty(Decision::Unanalyzed, sha, purl)
     }
 
     /// We could not answer. Deliberately carries no severity, no level and no
     /// findings: this decision is about us, not about the artifact, and a
     /// caller must not be able to read anything into it.
-    pub(super) fn unavailable(sha: Option<&str>, purl: Option<&str>) -> Self {
+    #[must_use]
+    pub fn unavailable(sha: Option<&str>, purl: Option<&str>) -> Self {
         Self::empty(Decision::Unavailable, sha, purl)
     }
 
@@ -263,7 +267,8 @@ impl V1Decision {
     /// learns nothing, and the gap the derived level papers over stays open for
     /// good. An engine is exactly what separates a measurement from a citation,
     /// so an engine is what is asked for.
-    pub(super) fn is_verdict(&self) -> bool {
+    #[must_use]
+    pub fn is_verdict(&self) -> bool {
         !matches!(self.decision, Decision::Unanalyzed | Decision::Unavailable)
             && self.engine_version.is_some()
     }
@@ -286,7 +291,8 @@ impl V1Decision {
     ///
     /// `unanalyzed` and `unavailable` are excluded exactly as before: the first is
     /// what `/v1/analyze` exists to fix, the second is a statement about us.
-    pub(super) fn is_answerable(&self) -> bool {
+    #[must_use]
+    pub fn is_answerable(&self) -> bool {
         !matches!(self.decision, Decision::Unanalyzed | Decision::Unavailable)
             && !self.fires_at.is_manual()
     }
@@ -295,7 +301,8 @@ impl V1Decision {
     ///
     /// Takes no digest: a stored verdict always carries its own, and it is the
     /// artifact's identity rather than whatever the caller happened to type.
-    pub(super) fn stored(v: &crate::lookup::Verdict, purl: Option<&str>, budget: u16) -> Self {
+    #[must_use]
+    pub fn stored(v: &crate::lookup::Verdict, purl: Option<&str>, budget: u16) -> Self {
         let (decided, severity) = decide(v.lvl, budget);
         Self {
             decision: decided,
@@ -325,7 +332,8 @@ impl V1Decision {
     /// what an artifact is, and turning that into allow or block is policy this
     /// server owns, so the same budget produces the same answer whichever side
     /// of the index the record came from.
-    pub(super) fn corpus(
+    #[must_use]
+    pub fn corpus(
         r: &crate::hopper::Record,
         sha: Option<&str>,
         purl: Option<&str>,
@@ -469,7 +477,8 @@ impl V1Decision {
 
     /// Attach the reason an `unavailable` came about. `None` leaves the
     /// decision exactly as it was, so the common outage keeps its bare shape.
-    pub(super) fn because(mut self, reason: Option<&'static str>) -> Self {
+    #[must_use]
+    pub fn because(mut self, reason: Option<&'static str>) -> Self {
         if let Some(reason) = reason {
             self.reason = Some(reason.to_owned());
         }
@@ -494,14 +503,16 @@ impl V1Decision {
     /// So the field answers "the package you asked about" and the caller's
     /// bytes are returned unaltered. `sha256` remains the identity, and it is
     /// the field to compare when two spellings must be proven to be one thing.
-    pub(super) fn asked_about(mut self, asked: Option<&str>) -> Self {
+    #[must_use]
+    pub fn asked_about(mut self, asked: Option<&str>) -> Self {
         if let Some(asked) = asked {
             self.purl = Some(asked.to_owned());
         }
         self
     }
 
-    pub(super) fn with_url(mut self, url: Option<&str>) -> Self {
+    #[must_use]
+    pub fn with_url(mut self, url: Option<&str>) -> Self {
         if let Some(url) = url {
             self.url = Some(url.to_owned());
         }
@@ -526,7 +537,7 @@ impl V1Decision {
 /// from, four nulls per corpus finding is most of the object, and a reader
 /// checking `desc` has to handle absence anyway.
 #[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct V1Finding {
+pub struct V1Finding {
     pub(super) id: String,
     pub(super) crit: u8,
     #[serde(skip_serializing_if = "Option::is_none")]

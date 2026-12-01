@@ -2,6 +2,22 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0-rc.1 (2026-11-30)
+
+### Security
+
+- A `/v1/lookup` pairing a digest with a PURL or URL was answered by one and labelled as the other.
+
+### Features
+
+- breaking: a request names its artifact one way; mixing sha256, purl and url is a 409 `multiple_locators`.
+- breaking: more than 50 lookups, or a second url, is a 413 `too_many_packages`, not a 400.
+
+### Fixes
+
+- Published npm packages no longer inherit dependency verdicts from bundled development lockfiles.
+- PURLs carrying raw control characters or bidi overrides are refused, not logged and echoed in a response header.
+
 ## 3.0.0-beta.5 (2026-11-29)
 
 ### Features
@@ -19,7 +35,6 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 ### Fixes
 
-- Published npm packages no longer inherit dependency verdicts from bundled development lockfiles.
 - Purl lookups and the corpus precheck ask the primary, never a lagging replica that reports a fresh verdict absent.
 - An Uplink verdict analyzed recently under older or open-source rules no longer overrides analysis under your newer ones.
 - Same-rules checks compare the full traits commit, not its first five characters.

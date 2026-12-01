@@ -161,19 +161,29 @@ async fn repeated_sha256_answers_with_a_list() -> Result<()> {
     Ok(())
 }
 
-/// One digest pairs with a PURL naming the same bytes; several cannot, because
-/// there is no saying which of them the PURL describes.
+/// A lookup names its artifact one way. Each pairing used to be answered by
+/// one key and labelled with the other: a benign digest under a hostile
+/// package's name (pentest F-1), a digest's verdict under a URL nobody fetched
+/// it from (F-2), one digest's verdict for every package in a batch (F-3).
 #[tokio::test]
-async fn several_sha256_cannot_pair_with_a_purl() -> Result<()> {
-    let uri = format!(
-        "/v1/lookup?sha256={}&sha256={}&purl={}",
-        "1".repeat(64),
-        "2".repeat(64),
-        encoded_purl(UNKNOWN)
-    );
-    let (status, body) = get(&uri).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "multiple_locators");
+async fn naming_two_kinds_of_locator_conflicts() -> Result<()> {
+    let (a, b) = ("1".repeat(64), "2".repeat(64));
+    let purl = encoded_purl(UNKNOWN);
+    let url = "https%3A%2F%2Fcdn.example.test%2Fapp.tgz";
+    for uri in [
+        format!("/v1/lookup?sha256={a}&purl={purl}"),
+        format!("/v1/lookup?sha256={a}&url={url}"),
+        format!(
+            "/v1/lookup?sha256={a}&purl={purl}&purl={}",
+            encoded_purl("pkg:npm/other@1.0.0")
+        ),
+        format!("/v1/lookup?sha256={a}&sha256={b}&purl={purl}"),
+        format!("/v1/lookup?purl={purl}&url={url}"),
+    ] {
+        let (status, body) = get(&uri).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+        assert_eq!(body["error"]["code"], "multiple_locators", "{uri}");
+    }
     Ok(())
 }
 
@@ -187,7 +197,7 @@ async fn too_many_packages_is_refused_by_name() -> Result<()> {
         .collect::<Vec<_>>()
         .join("&");
     let (status, body) = get(&format!("/v1/lookup?{many}")).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["error"]["code"], "too_many_packages");
     assert!(
         body["error"]["message"]
@@ -224,7 +234,7 @@ async fn an_exact_url_is_validated_and_cannot_mix_with_a_purl() -> Result<()> {
     let (status, body) =
         get("/v1/lookup?url=https%3A%2F%2Fcdn.example.test%2Fapp.tgz&purl=npm%2Fapp%401.0.0")
             .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "multiple_locators");
     Ok(())
 }
