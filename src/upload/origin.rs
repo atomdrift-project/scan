@@ -2,11 +2,13 @@
 //!
 //! Hopper files every `/v1/intake/upload` under the source `upload`, and
 //! records who asked for it as `upload:<origin>`. A sample usually reaches
-//! hopper through relays — poppy asks beamline, beamline asks a scan worker,
-//! the worker uploads — so hopper's own view of the caller is only the last
-//! hop's User-Agent. The first atomdrift service a request reaches names the
+//! hopper through relays — a client asks a gateway, the gateway asks a scan
+//! worker, the worker uploads — so hopper's own view of the caller is only the
+//! last hop's User-Agent. The first service a request reaches names the
 //! caller in [`ORIGIN_HEADER`]; each relay passes it on unchanged, and the
-//! uploader sends it with every artifact the request causes it to file.
+//! uploader sends it with every artifact the request causes it to file. A
+//! server believes the header only from a caller holding its token
+//! ([`Origin::from_caller`] otherwise).
 
 use serde::{Deserialize, Serialize};
 
@@ -45,8 +47,8 @@ impl Origin {
     /// `/` or space — except that every browser is `website`. `None` when
     /// neither names anything.
     ///
-    /// Beamline applies the same rule (`originOf` in beamline.js) before the
-    /// request reaches a worker; the two must agree.
+    /// A gateway in front applies the same rule before the request reaches a
+    /// worker; the two must agree.
     #[must_use]
     pub fn from_request(header: Option<&str>, user_agent: Option<&str>) -> Option<Self> {
         header
@@ -63,6 +65,16 @@ impl Origin {
             header(ORIGIN_HEADER),
             header(reqwest::header::USER_AGENT.as_str()),
         )
+    }
+
+    /// The origin of a request from a caller nothing vouches for: named by its
+    /// own User-Agent, whatever [`ORIGIN_HEADER`] claims.
+    #[must_use]
+    pub fn from_caller(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        headers
+            .get(reqwest::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .and_then(Self::from_user_agent)
     }
 
     fn from_user_agent(user_agent: &str) -> Option<Self> {
@@ -118,11 +130,11 @@ mod tests {
 
     #[test]
     fn a_first_hop_is_named_by_its_user_agent() {
-        let poppy = Some("poppy/1 (+https://github.com/atomdrift-project/poppy)");
-        assert_eq!(named(None, poppy).as_deref(), Some("poppy"));
-        assert_eq!(named(None, Some("Poppy/0.3.1")).as_deref(), Some("poppy"));
-        assert_eq!(named(None, Some("beamline/1")).as_deref(), Some("beamline"));
-        assert_eq!(named(None, Some("postdoc")).as_deref(), Some("postdoc"));
+        let desk = Some("desk/1 (+https://example.test/desk)");
+        assert_eq!(named(None, desk).as_deref(), Some("desk"));
+        assert_eq!(named(None, Some("Desk/0.3.1")).as_deref(), Some("desk"));
+        assert_eq!(named(None, Some("gateway/1")).as_deref(), Some("gateway"));
+        assert_eq!(named(None, Some("worker")).as_deref(), Some("worker"));
         assert_eq!(
             named(None, Some("my-tool (+https://example.test)")).as_deref(),
             Some("my-tool"),
@@ -140,18 +152,18 @@ mod tests {
     #[test]
     fn a_relayed_origin_is_passed_through() {
         assert_eq!(
-            named(Some("poppy"), Some("beamline/1")).as_deref(),
-            Some("poppy")
+            named(Some("desk"), Some("gateway/1")).as_deref(),
+            Some("desk")
         );
         assert_eq!(
-            named(Some("Website"), Some("beamline/1")).as_deref(),
+            named(Some("Website"), Some("gateway/1")).as_deref(),
             Some("website")
         );
     }
 
     #[test]
     fn junk_is_sanitized_and_bounded() {
-        assert_eq!(named(Some("Po_ppy!é"), None).as_deref(), Some("poppy"));
+        assert_eq!(named(Some("De_sk!é"), None).as_deref(), Some("desk"));
         assert_eq!(
             named(Some(&"a".repeat(40)), None),
             Some("a".repeat(MAX_LEN))
@@ -182,21 +194,26 @@ mod tests {
         use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
         let mut headers = HeaderMap::new();
         assert_eq!(Origin::from_headers(&headers), None);
-        headers.insert(USER_AGENT, HeaderValue::from_static("beamline/1"));
+        headers.insert(USER_AGENT, HeaderValue::from_static("gateway/1"));
         assert_eq!(
             Origin::from_headers(&headers).map(String::from).as_deref(),
-            Some("beamline")
+            Some("gateway")
         );
-        headers.insert("atomdrift-origin", HeaderValue::from_static("Poppy"));
+        headers.insert("atomdrift-origin", HeaderValue::from_static("Desk"));
         assert_eq!(
             Origin::from_headers(&headers).map(String::from).as_deref(),
-            Some("poppy")
+            Some("desk")
         );
-        let opaque = HeaderValue::from_bytes(b"\xffpoppy").expect("opaque value");
+        assert_eq!(
+            Origin::from_caller(&headers).map(String::from).as_deref(),
+            Some("gateway"),
+            "a caller nothing vouches for is its own User-Agent"
+        );
+        let opaque = HeaderValue::from_bytes(b"\xffdesk").expect("opaque value");
         headers.insert("atomdrift-origin", opaque);
         assert_eq!(
             Origin::from_headers(&headers).map(String::from).as_deref(),
-            Some("beamline"),
+            Some("gateway"),
             "an unreadable header falls back to the User-Agent"
         );
     }
@@ -205,13 +222,13 @@ mod tests {
     /// it to the same rule as a header.
     #[test]
     fn an_origin_serializes_as_its_name() {
-        let origin = Origin::new("poppy").expect("valid");
+        let origin = Origin::new("desk").expect("valid");
         assert_eq!(
             serde_json::to_string(&origin).expect("serialize"),
-            r#""poppy""#
+            r#""desk""#
         );
         assert_eq!(
-            serde_json::from_str::<Origin>(r#""poppy""#).expect("deserialize"),
+            serde_json::from_str::<Origin>(r#""desk""#).expect("deserialize"),
             origin
         );
         assert!(serde_json::from_str::<Origin>(r#""!!""#).is_err());

@@ -445,21 +445,18 @@ fn band_crossing_requires_ml_to_be_near_the_boundary() {
 
 #[test]
 fn readability_is_judged_per_member_not_per_line() {
-    // A wheel of readable source that also ships one binary: the binary's hex
-    // rows outnumber every source line put together, which is exactly how
-    // `PyAutoIt` — a legitimate AutoIt wrapper — read as opaque and had its
-    // clear discarded.
+    // A wheel of readable source that also ships one binary: the binary's byte
+    // rows outnumber every source row put together, which is how a
+    // legitimate scripting-language wrapper shipping its runtime's DLLs read
+    // as opaque and had its clear discarded.
     let mut render = String::from("pkg.whl\twhl 900KB 3\n");
     for i in 0..4 {
         render.push_str(&format!("  pkg.whl/mod{i}.py\tpython 2KB 1\n"));
-        render.push_str("  def handler(request):\n      return process(request)\n");
+        render.push_str("  | def handler(request):\n  |     return process(request)\n");
     }
     render.push_str("  pkg.whl/lib/native.dll\tpe 400KB 9\n");
     for _ in 0..80 {
-        render.push_str(concat!(
-            r"  0000: MZ\x90\x00\x03\x00\x00\x00\x04\x00\xff\xff",
-            "\n"
-        ));
+        render.push_str("  0: MZ This program cannot be run in DOS mode\n");
     }
     assert!(
         render_mostly_readable(&render),
@@ -469,10 +466,7 @@ fn readability_is_judged_per_member_not_per_line() {
     // A sample that really is one packed binary still has nothing to read.
     let mut packed = String::from("dropper.exe\tpe 400KB 9\n");
     for _ in 0..80 {
-        packed.push_str(concat!(
-            r"  0000: MZ\x90\x00\x03\x00\x00\x00\x04\x00\xff\xff",
-            "\n"
-        ));
+        packed.push_str("  0: MZ This program cannot be run in DOS mode\n");
     }
     assert!(!render_mostly_readable(&packed));
 
@@ -481,7 +475,7 @@ fn readability_is_judged_per_member_not_per_line() {
     let mut padded = packed.clone();
     for i in 0..2 {
         padded.push_str(&format!(
-            "  stub{i}/__init__.py\tpython 1KB 1\n  import os\n"
+            "  stub{i}/__init__.py\tpython 1KB 1\n  | import os\n"
         ));
     }
     assert!(!render_mostly_readable(&padded));

@@ -115,7 +115,11 @@ fn build_listed(
         root_skip: &[],
         members,
         kept,
-        every: !listed.is_empty(),
+        listing: if listed.is_empty() {
+            Members::Kept
+        } else {
+            Members::All
+        },
         listed,
         records,
         root_purl: None,
@@ -193,7 +197,7 @@ fn the_header_names_installed_traits_in_full() {
             root_skip: &[],
             members: &members,
             kept: &kept,
-            every: false,
+            listing: Members::Kept,
             listed: &[],
             records: &[],
             root_purl: None,
@@ -796,7 +800,7 @@ fn listed_members_get_lines_only_when_every_member_is_asked_for() {
     };
     let body = |every: bool| {
         let bytes = if every {
-            doc.encode_shown(&sha('a'), None, None, &stamp, true)
+            doc.encode_shown(&sha('a'), None, None, &stamp, Members::All)
         } else {
             doc.encode(&sha('a'), None, &stamp)
         };
@@ -1019,7 +1023,6 @@ fn uplink_is_a_juror_in_shown_output_only() {
     let opinion = crate::remote::Opinion {
         verdict: crate::corpus_precheck::Verdict {
             fires_at: Level::At(25),
-            own_fires_at: None,
             reason: Some("packed coinminer\0 with C2".into()),
             findings: Vec::new(),
             analyzed_at: Some("2026-08-23T17:23:02Z".into()),
@@ -1029,6 +1032,7 @@ fn uplink_is_a_juror_in_shown_output_only() {
             feed: None,
 
             reviewed: None,
+            schema: 2,
         },
         moved_to: None,
     };
@@ -1045,7 +1049,7 @@ fn uplink_is_a_juror_in_shown_output_only() {
             .collect::<Vec<_>>()
     };
     let shown = parse(
-        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, false)
+        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, Members::Kept)
             .unwrap(),
     );
     assert_eq!(
@@ -1078,7 +1082,6 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
     let opinion = crate::remote::Opinion {
         verdict: crate::corpus_precheck::Verdict {
             fires_at: Level::At(7),
-            own_fires_at: None,
             reason: None,
             findings: ["intel/feed/malicious", "b", "c", "d"]
                 .map(finding)
@@ -1090,6 +1093,7 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
             feed: None,
 
             reviewed: None,
+            schema: 2,
         },
         moved_to: Some((Classification::Hostile, Level::At(7))),
     };
@@ -1112,7 +1116,7 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
     );
 
     let shown = parse(
-        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, false)
+        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, Members::Kept)
             .unwrap(),
     );
     assert_eq!(shown[1]["verdict"]["class"], "hostile");

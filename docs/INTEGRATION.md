@@ -59,6 +59,7 @@ atomscan ./package/ || echo "flagged — block this upload"
 | `3`  | An error occurred, nothing hostile or suspicious. |
 | `4`  | The rule set was incomplete — see below.          |
 | `130`| Interrupted (Ctrl-C) before every file was analyzed. |
+| `141`| Stdout closed before every file was analyzed, with nothing reached flagged. |
 
 The most severe verdict wins: one hostile file in a tree returns `1` no
 matter what else is in it. A typical policy blocks on `1`, sends `2` to a
@@ -201,7 +202,7 @@ in turn. Each further level follows one more step: `2` reaches a dependency's
 own dependencies and a downloaded script's second stage, and a script that
 pulls a loader that runs a `curl | bash` dropper needs `3` to be caught as one
 chain. Each level multiplies the registry lookups and downloads. A service that
-answers for other hosts (`atomscan serve`, postdoc) defaults to `2`.
+answers for other hosts (`atomscan serve`) defaults to `2`.
 
 ```bash
 atomscan --follow=dependencies ./pkg/             # manifests and lockfiles only

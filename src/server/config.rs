@@ -112,15 +112,23 @@ impl ServerConfig {
         if self.workers == 0 {
             anyhow::bail!("workers must be >= 1");
         }
-        // Reading local files is for a caller on this host, or for remote
-        // callers the operator has both named and credentialed. Anything else
-        // would hand a file-reading primitive to whoever reaches the socket.
-        let loopback = self.bind.ip() == std::net::Ipv4Addr::LOCALHOST;
-        let vetted = !self.allow_cidrs.is_empty() && self.auth_digest.is_some();
-        if !self.local_paths.is_empty() && !loopback && !vetted {
-            anyhow::bail!(
-                "--allow-local-paths requires --bind 127.0.0.1, or both --allow-cidr and --token-file"
-            );
+        // Reading local files is for callers the operator has credentialed,
+        // on this host or in named networks. A loopback bind alone is not
+        // enough: a tunnel delivers remote callers over loopback too, and
+        // without a token nothing tells them apart.
+        // Only a Unix open can refuse a link planted after the check and say
+        // where the handle really points; elsewhere the read could be
+        // redirected out of the allowed directories.
+        if !self.local_paths.is_empty() && cfg!(not(unix)) {
+            anyhow::bail!("--allow-local-paths is not supported on this platform");
+        }
+        if !self.local_paths.is_empty() {
+            let reachable = self.bind.ip().is_loopback() || !self.allow_cidrs.is_empty();
+            if self.auth_digest.is_none() || !reachable {
+                anyhow::bail!(
+                    "--allow-local-paths requires --token-file, and a loopback --bind or --allow-cidr"
+                );
+            }
         }
         Ok(())
     }

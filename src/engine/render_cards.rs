@@ -1,5 +1,5 @@
-//! The terminal result card, the `--format tiny` and `--extra` writers, and
-//! the human-facing account of fetched dependencies.
+//! The terminal result card, the `--format tiny` writer, and the
+//! human-facing account of fetched dependencies.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -81,14 +81,13 @@ fn format_llm_line(llm: &Interpretation, ink: Ink) -> String {
     )
 }
 
+/// `text` from a sample on one card line: runs of whitespace (newlines and
+/// tabs included) become one space, and every other character a terminal
+/// would act on is shown escaped ([`output::tty_text`]), never dropped, so an
+/// escape sequence or a bidi override in a name stays visible as evidence.
 fn terminal_safe_text(text: &str) -> String {
-    output::strip_ansi(text)
-        .chars()
-        .filter(|&c| !output::tty_hostile(c))
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    output::tty_text(&collapsed).into_owned()
 }
 
 fn terminal_identity_tokens(text: &str) -> Vec<String> {
@@ -287,11 +286,9 @@ fn finding_is_anchored(file: &FileAnalysis, finding: &Finding) -> bool {
 /// located in a member below and that member will report it — but a cross-file
 /// composite carries source provenance too (`composite_sources` records the
 /// members it drew from) while being native to no member at all: it exists only
-/// on the container. Filtering on `src.is_none()` therefore dropped every
-/// container-scope conclusion from this summary, so localstack-core's
-/// `aws-instance-launch-with-user-data` was absent from the terminal view while
-/// sitting in the JSON. cleave's `select_ids` and `compact.rs` draw the same
-/// distinction.
+/// on the container. Filtering on `src.is_none()` alone would drop every
+/// container-scope conclusion from the card while the JSON keeps it. cleave's
+/// `select_ids` and `compact.rs` draw the same distinction.
 fn finding_is_native(file: &FileAnalysis, finding: &Finding) -> bool {
     finding.src.is_none() || file.composite_sources.contains_key(finding.id.as_str())
 }
@@ -417,41 +414,18 @@ fn card_head(files: &[&FileAnalysis], head: &CardHead<'_>, is_container: bool) -
     // Each card *leads* with its blank separator (setting it off from the
     // banner or the previous card) and ends flush — the footer brings its own
     // spacing — so a clean scan's quiet summary still hugs the banner.
-    let mut out = String::from("\n");
-    let color = output::color_enabled();
-    if color {
-        out.push_str(&output::terminal_rule(
-            decision.class,
-            decision.probability,
-            decision.threshold,
-            decision.level,
-            head.review,
-            head.raised_by.as_deref(),
-            terminal_width(),
-        ));
-        out.push('\n');
-    } else {
-        let (stamp, _) = output::terminal_badge(
-            decision.class,
-            decision.probability,
-            decision.threshold,
-            decision.level,
-            head.review,
-        );
-        out.push_str(&stamp);
-        out.push(' ');
-    }
-    out.push_str(&output::terminal_artifact_line(
-        head.label,
+    let mut out = output::card_top(&output::CardTop {
+        class: decision.class,
+        probability: decision.probability,
+        threshold: decision.threshold,
+        level: decision.level,
+        review: head.review,
+        note: head.raised_by.as_deref(),
+        label: head.label,
         file_type,
         size,
-        is_container,
-    ));
-    // Plain output has no rule to carry the note; it closes the artifact line.
-    if !color && let Some(note) = &head.raised_by {
-        let _ = write!(out, " \u{00b7} {}", output::tty_text(note));
-    }
-    out.push('\n');
+        container: is_container,
+    });
     let rows = [
         root.and_then(|root| terminal_identity_summary(root, head.label))
             .as_deref()
@@ -1268,6 +1242,19 @@ fn push_rows(out: &mut String, traits: &[TerminalTrait], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name from a sample keeps its hostile characters visible, escaped:
+    /// an OSC 8 hyperlink and a bidi override are evidence, never dropped and
+    /// never acted on.
+    #[test]
+    fn hostile_characters_in_a_name_are_escaped_not_dropped() {
+        let name = "\x1b]8;;https://evil.test\x07setup\u{202e}gpj.exe\x1b]8;;\x07";
+        let shown = terminal_safe_text(name);
+        assert!(!shown.contains('\x1b') && !shown.contains('\u{202e}'));
+        assert!(shown.contains("\\u{1b}]8;;https://evil.test"), "{shown}");
+        assert!(shown.contains("\\u{202e}"), "{shown}");
+        assert_eq!(terminal_safe_text("a\n\tb  c"), "a b c");
+    }
 
     fn terminal_report(value: serde_json::Value) -> cleave::AnalysisReport {
         serde_json::from_value(value).expect("valid terminal report fixture")

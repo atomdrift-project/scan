@@ -14,14 +14,16 @@ use crate::model::{Classification, Decision, Level, RouteScore, SkippedRoute};
 /// every scanned item is emitted as a `ScanResult`.
 #[derive(Debug, Clone)]
 pub struct ScanResult {
-    /// Model classification outcome.
+    /// The verdict: the local analysis's, or where an Uplink juror or a
+    /// review moved it (`uplink`), where it was moved to.
     pub classification: Classification,
     /// Dependency attention counts retained even when the report is dropped.
     pub dependency_attention: super::DependencyAttention,
-    /// Probability the verdict was decided on.
+    /// The local model's probability. Not moved with [`Self::classification`]:
+    /// a remote opinion carries a level, never a probability.
     pub probability: f32,
-    /// Cutoff defining the verdict band — the same value `probability` was
-    /// compared against to produce `classification`.
+    /// The local model's cutoff, the value `probability` was compared against.
+    /// With no remote move, that comparison produced `classification`.
     pub threshold: f32,
     /// Level-independent envelope marker (`ml.lvl`): the lowest false-positive
     /// level (pool-adjusted FP scale) at which this file's hostile decision fires.
@@ -135,19 +137,19 @@ pub struct ScanResult {
 }
 
 /// See [`ScanResult::hopper_route`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum HopperRoute {
     /// Post the verdict under this result's own `sha256`, as always.
     #[default]
     Normal,
-    /// Post the verdict under this sha256 instead of the result's own —
-    /// hopper already holds real content for the requested coordinate under
-    /// a different, stable sha256, and the registry-metadata verdict backs
-    /// onto that row rather than minting a new one.
-    Redirect(String),
+    /// Post no verdict: the result judged a registry's metadata standing in
+    /// for an artifact that could not be fetched. Its provenance was offered
+    /// onto the real content hopper holds under this sha256; the verdict is
+    /// never posted there, since it judged other bytes.
+    Backfilled(String),
     /// Post nothing to hopper for this result. Hopper has never seen real
     /// content for the requested coordinate, so there is nothing to attach
-    /// a verdict to that would not just be more of the same churn.
+    /// its provenance to.
     Suppress,
 }
 
@@ -377,11 +379,10 @@ impl EmbeddedFile {
 impl ScanResult {
     /// The full result: the version 8 body as it is uploaded, but naming no
     /// worker, and with Uplink's opinion as the `uplink` juror when it was
-    /// asked. With `every`, it names every member the document holds
-    /// (`--all-members`). `None` when the result was not classified for upload
-    /// or its body cannot be written.
+    /// asked, naming the archive `members` asked for. `None` when the result
+    /// was not classified for upload or its body cannot be written.
     #[must_use]
-    pub fn full_body(&self, every: bool) -> Option<Vec<u8>> {
+    pub fn full_body(&self, members: super::Members) -> Option<Vec<u8>> {
         let doc = self.upload.as_ref()?;
         let at = super::analyzed_at(&self.analyzed_at);
         let stamp = super::UploadStamp {
@@ -391,7 +392,7 @@ impl ScanResult {
             ms: None,
         };
         let llm = self.interpretation.as_ref();
-        doc.encode_shown(&self.sha256, llm, self.uplink.as_ref(), &stamp, every)
+        doc.encode_shown(&self.sha256, llm, self.uplink.as_ref(), &stamp, members)
     }
 
     /// What a review ruled this file to be, when Uplink reported one.

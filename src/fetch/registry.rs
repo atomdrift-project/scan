@@ -16,7 +16,7 @@ use super::age_gate::Lookup;
 use super::imports::is_package_import;
 use super::merge::{Graft, apply_package_composites, merge_registry, payload_name, sub_findings};
 use super::render::{
-    LABEL, LIVE, delivered_bytes, failure_detail, fetch_rows, fetch_target, gone_status,
+    delivered_bytes, failure_detail, fetch_rows, fetch_target, gone_status, label, live,
 };
 use super::{Resources, SECS_PER_DAY, locator, shared_resources};
 
@@ -153,9 +153,7 @@ pub fn fetch_one(
     locator: RefLocator,
     progress: bool,
 ) -> anyhow::Result<(Vec<u8>, String, FetchRecord)> {
-    let Some(res) = shared_resources() else {
-        anyhow::bail!("fetch unavailable: HTTP client or blob cache could not be initialized");
-    };
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
     let kind = match &locator {
         RefLocator::Purl(_) => RefKind::Dependency,
         RefLocator::Url(_) => RefKind::UrlFetch,
@@ -165,7 +163,11 @@ pub fn fetch_one(
     let reference = Reference::new(locator, kind, "cli", "");
     let rec = fetch_one_record(&reference, &*res.net, &res.cache);
     if progress {
-        eprintln!("\n  {}  {}", fg(LIVE, "\u{2b07}"), fg(LABEL, "fetching"));
+        eprintln!(
+            "\n  {}  {}",
+            fg(live(), "\u{2b07}"),
+            fg(label(), "fetching")
+        );
         eprint!("{}", fetch_rows(&rec));
     }
     if !delivered_bytes(&rec) {
@@ -197,8 +199,12 @@ pub fn registry_document(reg: &Registry) -> Option<(String, Vec<u8>)> {
 /// dependency scans; fletch's blob cache prevents a network refetch.
 #[must_use]
 pub fn registry_with_sources(locator: &RefLocator) -> (Option<Registry>, Vec<RecordedSource>) {
-    let Some(res) = shared_resources() else {
-        return (None, Vec::new());
+    let res = match shared_resources() {
+        Ok(res) => res,
+        Err(why) => {
+            tracing::warn!(error = why, "registry lookup skipped: fetch unavailable");
+            return (None, Vec::new());
+        }
     };
     let (record, sources) = fletch::registry::lookup_recorded(locator, &*res.net, &res.cache);
     (
@@ -320,11 +326,10 @@ impl Memoized {
 }
 
 /// How long an unavailable registry's miss is remembered. Without it every
-/// file naming the dependency asked again: on 2026-11-26 a rate-limited
-/// registry drew ~7,600 refusals a day, up to 108 in one second, the same
-/// locator up to 300 times — each a log line and a round trip (or a refusal
-/// from the transport's per-host hold). Short, because the answer may come
-/// back at any moment: it is a pause, not a verdict.
+/// file naming the dependency asks again, and a rate-limited registry is
+/// asked for the same locator hundreds of times — each a log line and a round
+/// trip. Short, because the answer may come back at any moment: it is a
+/// pause, not a verdict.
 pub(super) const UNAVAILABLE_MEMO_TTL_SECS: u64 = 5 * 60;
 
 /// How long a memo entry stands in for the blob cache. The memo exists to

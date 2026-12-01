@@ -20,7 +20,6 @@
 //! `SCAN_NO_ANALYSIS_CACHE=1` to disable it entirely.
 
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -145,19 +144,8 @@ impl AnalysisCache {
                 return;
             }
         };
-        // Write to a unique temp file, then rename into place — a reader never
-        // sees a half-written entry, and concurrent writers (in any process)
-        // don't collide. Another process may have pruned this namespace as
-        // idle (`prune_stale_versions`); recreate it rather than stop caching.
-        let stored = compressed.and_then(|compressed| {
-            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir).or_else(|_| {
-                std::fs::create_dir_all(&self.dir)?;
-                tempfile::NamedTempFile::new_in(&self.dir)
-            })?;
-            tmp.write_all(&compressed)?;
-            tmp.persist(self.path(key)).map_err(|e| e.error)?;
-            Ok(())
-        });
+        let stored = compressed
+            .and_then(|compressed| crate::write_atomic(&self.path(key), &compressed, true));
         if let Err(error) = stored {
             tracing::debug!(key, %error, "analysis cache: cannot write entry; not stored");
         }
@@ -183,24 +171,33 @@ pub(crate) fn entry_key(content_sha: &str, name: &str) -> String {
 }
 
 /// Whether `report` or any file in it is missing results a later run may
-/// produce; see [`unfinished`].
-/// Caching it would serve the shortfall to every later scan of the same bytes.
-/// cleave's own cache makes the same call.
+/// produce; see [`unfinished`]. Caching it would serve the shortfall to every
+/// later scan of the same bytes.
 fn incomplete(report: &AnalysisReport) -> bool {
-    unfinished(&report.analysis_gaps) || report.files.iter().any(|f| unfinished(&f.analysis_gaps))
+    cleave::yara_engine::yara_degradation().is_some()
+        || unfinished(&report.analysis_gaps)
+        || report.files.iter().any(|f| unfinished(&f.analysis_gaps))
 }
 
-/// Whether `gaps` name a shortfall of this run rather than of the input: rule
-/// evaluation ran out of time (findings depend on how loaded the machine was)
-/// or a source parse was cut short.
+/// The gaps that name a shortfall of this run rather than of the input: rule
+/// evaluation ran out of time (findings depend on how loaded the machine was),
+/// a source parse was cut short, decoding stopped at a nesting limit that
+/// counts from where this analysis started, a YARA scan failed, a temporary
+/// file could not be written, or an external tool was missing. The same set
+/// cleave's own analysis cache refuses to keep.
+const TRANSIENT_GAPS: [cleave::types::AnalysisGap; 6] = [
+    cleave::types::AnalysisGap::EvaluationDeadline,
+    cleave::types::AnalysisGap::SourceParseIncomplete,
+    cleave::types::AnalysisGap::NestingLimit,
+    cleave::types::AnalysisGap::YaraIncomplete,
+    cleave::types::AnalysisGap::IoFailure,
+    cleave::types::AnalysisGap::ToolMissing,
+];
+
+/// Whether `gaps` name a shortfall of this run rather than of the input; see
+/// [`TRANSIENT_GAPS`].
 pub(crate) fn unfinished(gaps: &cleave::types::AnalysisGaps) -> bool {
-    use cleave::types::AnalysisGap;
-    [
-        AnalysisGap::EvaluationDeadline,
-        AnalysisGap::SourceParseIncomplete,
-    ]
-    .into_iter()
-    .any(|gap| gaps.contains(gap))
+    TRANSIENT_GAPS.into_iter().any(|gap| gaps.contains(gap))
 }
 
 /// A token identifying the analysis-producing detector, so a rules, model, or

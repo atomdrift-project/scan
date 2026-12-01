@@ -27,10 +27,17 @@ In scope:
   outside the allowed directories, and denial of service past the documented
   limits.
 - **The update and bundle path** — anything that lets a party other than the
-  project get rules, models or filters installed by `atomscan update-rules`
+  project get rules, models or filters installed by `atomscan rules update`
   or the automatic refresh, or makes a tampered or downgraded bundle load.
 - **Release artifacts and CI** — a way to alter what the release workflows
   build, sign or publish.
+
+Known trade-off: the signed macOS binary carries the
+`com.apple.security.cs.allow-unsigned-executable-memory` entitlement
+(`.github/macos-entitlements.plist`), because the YARA engine compiles rules
+to native code at run time. A memory-corruption bug in the scanner therefore
+has writable-executable memory available to it, which is one more reason
+parser bugs are in scope.
 
 Out of scope: detection quality. A missed sample or a false positive is a
 bug, not a vulnerability; report it as a regular issue.

@@ -19,6 +19,16 @@ JSON list of cases:
   the five keyword sources, over the nine reports in
   `extended_keyword_parity.json`.
 
-The `expected` vectors come from the Python reference extractor that trains
-the models. Regenerate them there whenever extraction changes; never edit
-them by hand to make a test pass.
+The `expected` vectors come from the Python reference extractor in the
+model-training repository,
+[collimator](https://github.com/atomdrift-project/collimator). Regenerate
+them there whenever extraction changes, from a collimator checkout beside this
+one:
+
+```sh
+python scripts/keyword_parity_fixture.py ../scan/testdata/features/keyword_parity.json
+python scripts/extended_keyword_parity_fixture.py ../scan/testdata/features/extended_keyword_parity.json
+python scripts/keyword_combination_parity_fixture.py ../scan/testdata/features/keyword_combinations_parity.json
+```
+
+Never edit them by hand to make a test pass.

@@ -6,6 +6,9 @@ use cleave::types::{Criticality, FileAnalysis};
 
 use super::{format_size, tiny_field, tiny_path};
 
+/// Contact addresses shown per file; a file can list hundreds.
+const MAX_EMAILS: usize = 4;
+
 /// The `path\ttype size score[\theadline]` line that opens a file's block.
 pub(super) fn header(out: &mut String, file: &FileAnalysis) {
     out.push_str(&tiny_field(&tiny_path(&file.path)));
@@ -206,7 +209,13 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
         out.push_str(&format!("  {}  {}\n", "build", truncate_mid(&bp.value, 72)));
     }
     if !id.emails.is_empty() {
-        out.push_str(&format!("  {}  {}\n", "contact", id.emails.join(", ")));
+        let emails: Vec<String> = id
+            .emails
+            .iter()
+            .take(MAX_EMAILS)
+            .map(|e| truncate_end(e, 48))
+            .collect();
+        out.push_str(&format!("  {}  {}\n", "contact", emails.join(", ")));
     }
     if !id.unique_ids.is_empty() {
         let ids: Vec<String> = id
@@ -369,11 +378,14 @@ fn trust_text(id: &filefacts::Identity) -> String {
     }
 }
 
-/// Truncate keeping head and tail (for paths): `/home/user/…/main.rs`.
+/// A claim value cut to `max` characters keeping head and tail (for paths:
+/// `/home/user/…/main.rs`), with the sample's controls and invisible
+/// characters made visible first (see [`sample_text`]).
 fn truncate_mid(s: &str, max: usize) -> String {
+    let s = sample_text(s);
     let chars: Vec<char> = s.chars().collect();
     if chars.len() <= max {
-        return s.to_string();
+        return s.into_owned();
     }
     let head = max.saturating_sub(1) / 2;
     let tail = max.saturating_sub(1) - head;

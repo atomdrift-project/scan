@@ -287,7 +287,7 @@ fn dependency_upload_grades_every_member() {
         root_skip: &graded.skip,
         members: &graded.members,
         kept: &kept,
-        every: false,
+        listing: Members::Kept,
         listed: &[],
         records: &[],
         root_purl: None,
@@ -652,100 +652,58 @@ fn clean_report_has_zero_integrity_counts() {
     assert_eq!(integ, super::ReportIntegrity::default());
 }
 
-/// A benign second opinion as `interpret::blend` hands it over: `outcome` is
-/// the class the blend decided, `suspicious`/`hostile` what cleave found.
-fn benign_read(
-    outcome: Classification,
-    ml: Classification,
-    fired: Level,
-    suspicious: bool,
-    hostile: bool,
-) -> Graded {
-    Graded {
-        grade: LlmGrade::Benign,
-        outcome,
-        corroborated: hostile,
-        suspicious_finding: suspicious || hostile,
-        readable: true,
-        may_soften: !hostile,
-        blended: 0.4,
-        interpretation: "Legitimate Kubernetes source code".to_owned(),
-        model: "m".to_owned(),
-        analyzer_directed: false,
-        cached: false,
-        before: crate::interpret::MlVerdict {
-            class: ml,
-            prob: 0.47,
-            lvl: fired,
-        },
-    }
-}
-
-/// Fold `graded` into a verdict ML reached at `fired`, on the shipped `-l 25`.
-fn fold(
-    graded: &Graded,
-    ml: Classification,
-    fired: Level,
-) -> (Classification, Level, Option<Blend>) {
-    let (mut class, mut prob, mut lvl) = (ml, 0.47, fired);
-    let moved = blend(Some(25), 25_000, graded, &mut class, &mut prob, &mut lvl);
-    (class, lvl, moved)
-}
-
-/// The k8s.io/kubernetes v1.27.3 case and its neighbours: nothing suspicious
-/// from cleave, so a benign read clears to just past the suspicious band, by
-/// ML's own level.
+/// The hostile rules a review must answer to are counted from the compact
+/// report, which every output format keeps: one rule on two members is one
+/// rule, and lesser findings do not count.
 #[test]
-fn a_clean_benign_read_lands_past_the_suspicious_band_by_ml_level() {
-    use Classification::{Benign, Hostile, Suspicious};
-    for (ml, fired, want) in [
-        (Hostile, Level::At(0), 2501),
-        (Hostile, Level::At(12), 2513),
-        (Suspicious, Level::At(500), 3001),
-    ] {
-        let read = benign_read(Benign, ml, fired, false, false);
-        let (class, lvl, moved) = fold(&read, ml, fired);
-        assert_eq!((class, lvl), (Benign, Level::At(want)), "{ml:?} at {fired}");
-        assert!(matches!(moved, Some(Blend::Shifted { from }) if from == ml));
-    }
+fn hostile_rules_count_distinct_hostile_ids_in_the_compact_report() {
+    let report: cleave::types::CompactReport = serde_json::from_value(serde_json::json!({"files": [
+        {"id": 0, "size": 1, "type": "npm", "sha": "r".repeat(64), "path": "pkg.tgz",
+         "traits": [{"id": "objectives/a::x", "crit": 5}, {"id": "anti-static/b", "crit": 4}]},
+        {"id": 1, "size": 1, "depth": 1, "type": "js", "sha": "s".repeat(64), "path": "pkg.tgz!!a.js",
+         "traits": [{"id": "objectives/a::x", "crit": 5}, {"id": "objectives/c::y", "crit": 5}]},
+    ]}))
+    .unwrap();
+    assert_eq!(hostile_rules(&report), 2);
 }
 
-/// With a suspicious finding, a benign read clears an L0 one rung, a quarter of
-/// the way into the suspicious band; a cleared suspicious keeps the clean rung.
+/// A member the model fails on stays in the verdict, unanalyzed rather than
+/// clean, and marked so the result is not settled.
 #[test]
-fn a_suspicious_finding_keeps_a_benign_read_to_one_rung() {
-    use Classification::{Benign, Hostile, Suspicious};
-    let read = benign_read(Suspicious, Hostile, Level::At(0), true, false);
-    let (class, lvl, _) = fold(&read, Hostile, Level::At(0));
-    assert_eq!((class, lvl), (Suspicious, Level::At(81)));
-
-    let read = benign_read(Benign, Suspicious, Level::At(500), true, false);
-    let (class, lvl, _) = fold(&read, Suspicious, Level::At(500));
-    assert_eq!((class, lvl), (Benign, Level::Clean));
+fn a_member_the_model_fails_on_is_unanalyzed_and_owed() {
+    let (decision, scores, skipped) = unscored_reading();
+    assert_eq!(decision.level, Level::Manual);
+    assert!(scores.is_empty());
+    assert!(skipped.iter().any(|s| s.reason == MODEL_FAILED));
+    assert!(!any_unscored(&MemberEvals::new()));
 }
 
-/// With a hostile finding, a credible benign read costs an L0 its depth and
-/// nothing more; an untrusted one costs it nothing.
+/// Top findings are ranked, not taken in report order: a hostile finding
+/// listed fourth still leads, and a rule's siblings count once.
 #[test]
-fn a_hostile_finding_keeps_a_benign_read_l0_on_the_deploy_level() {
-    use Classification::Hostile;
-    let read = benign_read(Hostile, Hostile, Level::At(0), true, true);
-    let (class, lvl, moved) = fold(&read, Hostile, Level::At(0));
-    assert_eq!((class, lvl), (Hostile, Level::At(25)));
-    assert!(matches!(moved, Some(Blend::Held { to: Level::At(25) })));
-
-    for untrusted in [
-        Graded {
-            readable: false,
-            ..read.clone()
-        },
-        Graded {
-            analyzer_directed: true,
-            ..read.clone()
-        },
-    ] {
-        let (class, lvl, moved) = fold(&untrusted, Hostile, Level::At(0));
-        assert_eq!((class, lvl), (Hostile, Level::At(0)));
-        assert!(moved.is_none());
-    }
+fn top_findings_are_ranked_and_one_per_rule() {
+    let finding = |id: &str, crit: u8| cleave::types::CompactTrait {
+        id: id.to_owned(),
+        criticality: crit,
+        ..cleave::types::CompactTrait::default()
+    };
+    let findings = [
+        finding("anti-static/a::x", 4),
+        finding("anti-static/a::y", 4),
+        finding("anti-static/b::x", 4),
+        finding("objectives/c2::beacon", 5),
+        finding("anti-static/d::x", 3),
+    ];
+    let ids: Vec<&str> = ranked_findings(&findings, Criticality::Suspicious, 3)
+        .into_iter()
+        .map(|f| f.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "objectives/c2::beacon",
+            "anti-static/a::x",
+            "anti-static/b::x"
+        ]
+    );
 }

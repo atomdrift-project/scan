@@ -411,7 +411,14 @@ pub(super) async fn v1_analyze(
     body: axum::body::Body,
 ) -> Response {
     let q = V1Query::parse(raw.0.as_deref()).with_fresh_header(&headers);
-    let req = match V1Analyze::parse(&state, request_id, q, Origin::from_headers(&headers)) {
+    // A relay's word on whom it relays for is believed only from a caller
+    // holding the token; anyone else is named by its own User-Agent.
+    let origin = if state.config.auth_digest.is_some() {
+        Origin::from_headers(&headers)
+    } else {
+        Origin::from_caller(&headers)
+    };
+    let req = match V1Analyze::parse(&state, request_id, q, origin) {
         Ok(req) => req,
         Err(rejected) => return *rejected,
     };
@@ -531,9 +538,11 @@ async fn read_body(
 /// Analyze the bytes a caller sent, rather than a package they named.
 ///
 /// The digest is the identity, so two callers uploading the same artifact share
-/// one analysis exactly as two callers naming one PURL do. `?purl=` may still
-/// accompany the bytes: scan grafts the registry provenance onto the report,
-/// and it is echoed in each finding's `pkg`.
+/// one analysis exactly as two callers naming one PURL do. A `?purl=` sent with
+/// the bytes is a claim nobody checked, so the answer never repeats it: not in
+/// `purl`, not in `X-Scan-Purl`. Bytes are named by their digest alone, or a
+/// caching caller would file an analysis of arbitrary bytes under a reputable
+/// package's name.
 async fn analyze_bytes(
     state: &Arc<AppState>,
     req: &V1Analyze,
@@ -551,8 +560,6 @@ async fn analyze_bytes(
         // and with it every request sharing this flight.
         .filter(|name| !name.is_empty() && name != ".")
         .unwrap_or_else(|| format!("upload-{request_id}"));
-    let asked = req.purl.as_ref().map(|(asked, _)| asked.as_str());
-    let purl = req.purl.as_ref().map(|(_, purl)| purl.clone());
 
     // Already answered? The digest is in hand before any temp file exists, so
     // this costs one index probe against the very artifact the caller sent;
@@ -582,7 +589,6 @@ async fn analyze_bytes(
     {
         let (decided, source) =
             decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
-        let decided = decided.asked_about(asked);
         if decided.is_answerable() {
             tracing::info!(
                 id = request_id,
@@ -598,10 +604,7 @@ async fn analyze_bytes(
             // answer can repair a missing hopper row without another analysis.
             repair(state, req, &filename, &sha, bytes);
             let mut resp = answered(decided, source, req.elapsed_ms());
-            resp.extensions_mut().insert(match purl.as_deref() {
-                Some(named) => Subject::purl(named, Some(&sha)),
-                None => Subject::sha256(&sha),
-            });
+            resp.extensions_mut().insert(Subject::sha256(&sha));
             return resp;
         }
         tracing::info!(
@@ -633,15 +636,7 @@ async fn analyze_bytes(
     } else {
         tracing::info!(id = request_id, sha256 = %sha, "--> POST /v1/analyze (bytes; joined a run already in flight)");
     }
-    // The digest labels the request in logs; it is never the locator.
-    let named = match &req.purl {
-        Some((asked, key)) => Named::Purl {
-            key: key.clone(),
-            asked: asked.clone(),
-        },
-        None => Named::Upload { sha256: sha },
-    };
-    answer(req, attachment, named).await
+    answer(req, attachment, Named::Upload { sha256: sha }).await
 }
 
 /// Analyze a file on this host, as an upload of the bytes read from it.
@@ -703,16 +698,20 @@ fn repair(state: &AppState, req: &V1Analyze, filename: &str, sha: &str, bytes: b
             .next() else {
                 return;
             };
-            if let Err(error) =
-                uploader.submit_artifact_bytes_durable(artifact, &bytes, origin.as_ref())
-            {
-                tracing::error!(
+            match uploader.submit_artifact_bytes_durable(artifact, &bytes, origin.as_ref()) {
+                Ok(()) => {}
+                // A repair is opportunistic: with staging full, it waits for
+                // the next request.
+                Err(crate::upload::StageError::Full) => {
+                    tracing::debug!(id = request_id, sha256 = %sha, "repair skipped: staging is full");
+                }
+                Err(error) => tracing::error!(
                     id = request_id,
                     sha256 = %sha,
                     origin = origin.as_ref().map(Origin::as_str),
                     %error,
                     "upload: could not stage cached artifact for hopper"
-                );
+                ),
             }
         })
         .await;
@@ -990,8 +989,8 @@ enum Named {
     Purl { key: String, asked: String },
     /// An exact URL, keyed and answered as given.
     Url(String),
-    /// Bytes uploaded with no coordinate, labeled by their digest, which is
-    /// never a locator.
+    /// Uploaded bytes, labeled by their digest, which is never a locator. A
+    /// coordinate sent with them is not echoed (see `analyze_bytes`).
     Upload { sha256: String },
 }
 
@@ -1120,7 +1119,7 @@ fn full_result(
     named: &Named,
     request_id: u64,
 ) -> Result<Vec<u8>, ApiError> {
-    result.full_body(false).ok_or_else(|| {
+    result.full_body(crate::engine::Members::Kept).ok_or_else(|| {
         tracing::error!(id = request_id, subject = %named.subject(), "full result could not be written");
         ApiError::internal()
     })
@@ -1386,9 +1385,15 @@ async fn v1_send<T: serde::Serialize>(
 ) -> bool {
     let mut line = match serde_json::to_vec(frame) {
         Ok(line) => line,
+        // Not skipped: a caller missing a frame, the decision above all, would
+        // wait on an answer that never comes. The stream ends in an error, so
+        // the caller sees a cut-short answer rather than a quiet one.
         Err(error) => {
-            tracing::error!(%error, "v1 stream frame did not serialize; dropped");
-            return true;
+            tracing::error!(%error, "v1 stream frame did not serialize; ending the stream");
+            let _ = tx
+                .send(Err(std::io::Error::other("frame did not serialize")))
+                .await;
+            return false;
         }
     };
     line.push(b'\n');

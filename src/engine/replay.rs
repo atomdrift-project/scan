@@ -93,7 +93,7 @@ pub(super) struct Replay {
     label: String,
     pub(super) class: Classification,
     /// Whether a review ruled the file dual-use, which is tallied as that.
-    #[serde(default)]
+    /// A replay stored before this was kept does not decode, and is a miss.
     pub(super) dual_use: bool,
     /// Whether it carried suspicious or hostile static findings.
     pub(super) severe: bool,
@@ -342,7 +342,7 @@ fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> St
         format!(
             "{role:?}|{}|{:?}|{}|{}|{}|{}|{}",
             crate::remote::asking(),
-            crate::settings::get(),
+            crate::settings::current(),
             cleave::output::terminal_width(),
             crate::output::color_enabled(),
             std::io::stdout().is_terminal(),
@@ -796,5 +796,19 @@ mod tests {
         assert_ne!(name, key(&sha256, Some("b/label"), Role::Alone, &config));
         assert_ne!(name, key(&sha256, None, Role::Alone, &config));
         assert_ne!(name, key(&sha256, Some("a/label"), Role::Found, &config));
+    }
+
+    /// A replay stored before a field existed is a miss, not a replay with
+    /// that field guessed.
+    #[test]
+    fn a_replay_missing_a_field_does_not_decode() {
+        let old = serde_json::json!({
+            "at": 1, "expires": false, "label": "a", "class": 0, "severe": false,
+            "flagged_candidates": 0, "notes": "", "output": null,
+        });
+        assert!(serde_json::from_value::<Replay>(old.clone()).is_err());
+        let mut current = old;
+        current["dual_use"] = false.into();
+        assert!(serde_json::from_value::<Replay>(current).is_ok());
     }
 }

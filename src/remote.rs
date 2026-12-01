@@ -26,7 +26,7 @@
 //! Never a URL, a path or a file name, and never a file's contents.
 //!
 //! An answer asked for before analysis stands in for it under the same or
-//! newer rules (`stands_in`), reported as a `"source": "uplink"` record. Any
+//! newer rules (`adopts`), reported as a `"source": "uplink"` record. Any
 //! other answer is a juror after floor, ML and the LLM (`weigh`), shown beside
 //! the local analysis. A run that files to a hopper never lets an answer stand
 //! in, and uploads only its own verdict: hopper is where Uplink's answers come
@@ -63,11 +63,6 @@ pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// rather than being handed it.
 static ASKING: OnceLock<bool> = OnceLock::new();
 
-/// When the traits this run analyzes with were committed, Unix seconds; set by
-/// [`resolve`]. `None` for a git checkout, whose working tree may be newer than
-/// any commit, so no remote verdict is [`current`] for it.
-static TRAITS_COMMITTED: OnceLock<Option<u64>> = OnceLock::new();
-
 /// The verdicts Uplink answered with in this process, by digest, so a file
 /// asked about before analysis is not asked again after it.
 static ANSWERED: Mutex<Option<HashMap<String, Verdict>>> = Mutex::new(None);
@@ -95,14 +90,11 @@ pub fn resolve(local: bool, paid: bool, rules: Option<&Path>) -> Result<()> {
         };
         crate::corpus_precheck::configure_uplink(token);
     }
-    let committed = rules.and_then(cleave::rule_update::committed_at);
-    let _ = TRAITS_COMMITTED.set(committed);
     tracing::info!(
         event = "remote.mode",
         asking = ask,
         local,
         paid,
-        traits_committed = committed,
         rules = %rules.map(Path::display).map(|d| d.to_string()).unwrap_or_default(),
     );
     // Once per process. A second resolve keeps the first answer, which every
@@ -178,28 +170,29 @@ fn rules_of(verdict: &Verdict, ours: Option<&InstalledTraits>) -> Rules {
     }
 }
 
-/// Whether Uplink's answer may stand in for analyzing a file here: never in a
-/// run that files to a hopper, which owes it its own analysis; under the same
-/// or newer rules; and, from a server that names no rules, as answers always
-/// did — any verdict, a known-bad file's only when `current`. That fallback
-/// goes once every Uplink server names its rules: beamline holds an answer
-/// that does not for at most 72 hours.
-fn stands_in(
-    verdict: &Verdict,
-    ours: Option<&InstalledTraits>,
-    uploading: bool,
-    known_bad: bool,
-    current: bool,
-) -> bool {
-    if uploading {
+/// Whether Uplink's answer may stand in for analyzing a file here. Never in a
+/// run that files to a hopper, which owes it its own analysis, and only for an
+/// answer that explains itself. Then: a review, a person's ruling on the bytes,
+/// whatever rules it met; an answer reached under the same or newer rules; or,
+/// from a server that names no rules, one that flags the file. Such an answer
+/// never clears one: unchecked rules may only raise, so a clean answer is
+/// weighed after a local analysis instead.
+fn adopts(verdict: &Verdict, ours: Option<&InstalledTraits>, uploading: bool) -> bool {
+    if uploading || !explained(verdict) {
         return false;
     }
-    match rules_of(verdict, ours) {
-        Rules::Same | Rules::Newer => true,
-        Rules::Other if verdict.traits_version.is_some() => false,
-        Rules::Other => !known_bad || current,
-    }
+    verdict.reviewed.is_some()
+        || match rules_of(verdict, ours) {
+            Rules::Same | Rules::Newer => true,
+            Rules::Other => {
+                verdict.traits_version.is_none() && matches!(verdict.fires_at, Level::At(_))
+            }
+        }
 }
+
+/// The first answer schema that lists outside evidence as `intel/` findings
+/// rather than folding it into the level unannounced.
+const SCHEMA_NAMING_EVIDENCE: u16 = 2;
 
 /// How many distinct hostile rules contest a review that cleared a file. One
 /// may be a rule's mistake, and the review outranks it; two that agree are
@@ -229,23 +222,33 @@ pub(crate) fn reviewed_class(
 
 /// The class Uplink's answer gives a file nothing analyzed here: its level
 /// graded at `level`, then settled by its review, when it has one, against
-/// the hostile rules the answer names and the class it measured. `None` for
-/// an answer with no level.
+/// the hostile rules the answer names. `None` for an answer with no level.
 pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Classification> {
     let class = classification(verdict.fires_at, level)?;
-    let Some(label) = verdict.reviewed else {
+    let Some(label) = verdict.reviewed.filter(|l| *l != ReviewLabel::Unknown) else {
         return Some(class);
     };
-    let measured = verdict
-        .own_fires_at
-        .and_then(|own| classification(own, level))
-        .unwrap_or(class);
-    let hostile = verdict
-        .findings
+    // The level a review set says nothing of what was measured; the hostile
+    // rules the answer names do, and only they can contest a clearing.
+    Some(reviewed_class(
+        label,
+        Classification::Hostile,
+        hostile_rules(&verdict.findings),
+    ))
+}
+
+/// How many distinct hostile rules `findings` name: what a review that
+/// cleared the bytes has to answer to. An `intel/` finding is outside
+/// evidence, not a rule, and one rule named twice is one rule.
+pub(crate) fn hostile_rules(findings: &[crate::hopper::Finding]) -> usize {
+    let mut ids: Vec<&str> = findings
         .iter()
         .filter(|f| f.crit >= STRONG_INTEL_CRIT && !f.id.starts_with(INTEL_PREFIX))
-        .count();
-    Some(reviewed_class(label, measured, hostile))
+        .map(|f| f.id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
 }
 
 /// The local verdict `local` after a review labelled these bytes `label`, or
@@ -274,28 +277,45 @@ pub(crate) fn settle(
 /// The local verdict `local` after the Uplink juror, or `None` when it stays.
 /// A reviewed answer is not weighed but settled ([`settle`]).
 ///
-/// First Uplink's rules verdict: its own level, or, from a server that does not
-/// say, the answer's when no citation folded into it. Under the same rules it
-/// adds nothing; under newer ones it stands, lower included; under any other it
-/// raises one step. Then threat-feed citations (`intel/` findings) raise toward
-/// the answer's level one step, or two when one is strong and ML fired near the
-/// hostile cutoff (`ml`).
+/// First Uplink's rules verdict: the answer's level, when no outside evidence
+/// (an `intel/` finding: a threat-feed citation, or a hostile thing it points
+/// at or holds) folded into it. Under the same rules it adds nothing; under
+/// newer ones it stands, lower included; under any other it raises one step.
+/// Then outside evidence raises toward the answer's level one step, or two
+/// when one is strong and ML fired near the hostile cutoff (`ml`). A lowering
+/// stops at suspicious when `hostile` local rules contest it.
 pub(crate) fn weigh(
     local: (Classification, Level),
     verdict: &Verdict,
     ours: Option<&InstalledTraits>,
+    hostile: usize,
     ml: crate::interpret::LevelContext,
 ) -> Option<(Classification, Level)> {
     let intel = |f: &&crate::hopper::Finding| f.id.starts_with(INTEL_PREFIX);
     let cited = verdict.findings.iter().any(|f| intel(&f));
     let graded = |level: Level| classification(level, ml.active).map(|class| (class, level));
-    let own = verdict
-        .own_fires_at
-        .or((!cited).then_some(verdict.fires_at))
-        .and_then(graded);
+    let own = (!cited).then_some(verdict.fires_at).and_then(graded);
     let mut moved = local;
     match (rules_of(verdict, ours), own) {
-        (Rules::Newer, Some(own)) if own.0 != local.0 => moved = own,
+        (Rules::Newer, Some(own)) if own.0 > local.0 => moved = own,
+        // Newer rules may lower a verdict, but not past what the rules that
+        // fired here still say: two hostile rules that agree hold it at
+        // suspicious, as they hold a review's clearing.
+        // Only an answer that names its outside evidence lowers: before
+        // schema 2 a citation could sit in `fires_at` unannounced, and its
+        // level is not the rules' alone.
+        (Rules::Newer, Some(own))
+            if own.0 < local.0 && verdict.schema >= SCHEMA_NAMING_EVIDENCE =>
+        {
+            moved = if hostile >= CONTESTING_HOSTILE_RULES && own.0 < Classification::Suspicious {
+                let weakest = ml.active.map_or(local.1, |active| {
+                    Level::At(crate::model::suspicious_ceiling(active, ml.grid_max))
+                });
+                (Classification::Suspicious, weakest)
+            } else {
+                own
+            };
+        }
         (Rules::Other, Some(own)) if own.0 > local.0 => moved = toward(local, own, 1, ml),
         _ => {}
     }
@@ -348,25 +368,6 @@ const fn worse_level(a: Level, b: Level) -> Level {
         (Level::At(_), _) | (Level::Clean | Level::Manual, Level::Clean | Level::Manual) => a,
         (_, Level::At(_)) => b,
     }
-}
-
-/// Whether Uplink reached `verdict` under traits at least as new as this
-/// run's: analyzed no earlier than they were committed. Never for a verdict
-/// with no date, or for traits with no commit time (a git checkout).
-#[must_use]
-pub(crate) fn current(verdict: &Verdict) -> bool {
-    let traits = TRAITS_COMMITTED.get().copied().flatten();
-    let analyzed = verdict
-        .analyzed_at
-        .as_deref()
-        .and_then(crate::corpus_precheck::parse_rfc3339_epoch);
-    is_current(analyzed, traits)
-}
-
-fn is_current(analyzed: Option<u64>, traits: Option<u64>) -> bool {
-    analyzed
-        .zip(traits)
-        .is_some_and(|(at, traits)| at >= traits)
 }
 
 /// Remember that Uplink answered `sha` with `verdict`.
@@ -529,7 +530,7 @@ fn explained(verdict: &Verdict) -> bool {
 /// says this machine already vouches for (by path and digest).
 /// A digest in `known` is used as it is; any other is hashed by streaming the
 /// file — bounded memory, never a second resident copy — and the digests go
-/// out in batches. A file whose answer [`stands_in`] for its analysis is
+/// out in batches. A file whose answer stands in ([`adopts`]) for its analysis is
 /// answered; everything else, including every file when lookups are off or
 /// the API is unreachable, is analyzed, and every answer is remembered for the
 /// juror that weighs it after.
@@ -597,23 +598,14 @@ pub(crate) fn answer_known(
             && let Some(Standing::Adopt(verdict)) = known.get(&sha)
         {
             remember(&sha, verdict);
-            let explained = explained(verdict);
-            if explained
-                && stands_in(
-                    verdict,
-                    ours.as_ref(),
-                    uploading,
-                    known_bad(&sha),
-                    current(verdict),
-                )
-            {
+            if adopts(verdict, ours.as_ref(), uploading) {
                 answered.push((path, sha, verdict.clone()));
             } else {
                 tracing::debug!(
                     path = %path.display(),
                     sha,
                     uploading,
-                    explained,
+                    explained = explained(verdict),
                     theirs = verdict.traits_version.as_deref().unwrap_or_default(),
                     mine = ours.as_ref().map_or("", |ours| ours.commit.as_str()),
                     analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
@@ -653,6 +645,12 @@ fn unknown_key(sha256: &str) -> String {
     format!("{sha256}-uplink-unknown")
 }
 
+/// The traits this run analyzes with, which an answer must match or follow
+/// to stand in for an analysis.
+fn installed() -> Option<InstalledTraits> {
+    crate::corpus_precheck::installed_traits()
+}
+
 /// The verdict Uplink holds for a fetched artifact's bytes, when asking.
 ///
 /// Never in a run that files to a hopper, which owes it its own analysis.
@@ -663,7 +661,9 @@ pub(crate) fn known_bytes(bytes: &[u8]) -> Option<(String, Verdict)> {
     let precheck = crate::corpus_precheck::uplink()?;
     let sha = crate::digest::hex(&Sha256::digest(bytes));
     match precheck.standing(&sha) {
-        Standing::Adopt(verdict) => Some((sha, verdict)),
+        Standing::Adopt(verdict) if adopts(&verdict, installed().as_ref(), false) => {
+            Some((sha, verdict))
+        }
         _ => None,
     }
 }
@@ -702,7 +702,9 @@ pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
     let mut hits = precheck.purls(&[purl.to_string()]);
     let hit = hits.remove(purl)?;
     match hit.standing {
-        Standing::Adopt(verdict) => Some((hit.sha, verdict)),
+        Standing::Adopt(verdict) if adopts(&verdict, installed().as_ref(), false) => {
+            Some((hit.sha, verdict))
+        }
         _ => None,
     }
 }
@@ -831,17 +833,6 @@ mod tests {
         );
     }
 
-    /// A verdict is current when reached no earlier than the traits were
-    /// committed; with either time unknown, it is not.
-    #[test]
-    fn a_verdict_is_current_only_when_no_older_than_the_traits() {
-        assert!(is_current(Some(200), Some(100)));
-        assert!(is_current(Some(100), Some(100)));
-        assert!(!is_current(Some(99), Some(100)));
-        assert!(!is_current(None, Some(100)), "an undated verdict");
-        assert!(!is_current(Some(200), None), "a git checkout");
-    }
-
     #[test]
     fn nothing_is_asked_when_lookups_are_off() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -870,6 +861,7 @@ mod tests {
                 })
                 .collect(),
             traits_version: traits.map(str::to_owned),
+            schema: SCHEMA_NAMING_EVIDENCE,
             ..Verdict::default()
         }
     }
@@ -964,36 +956,91 @@ mod tests {
         );
     }
 
-    /// An answer stands in for an analysis only when its rules are this run's
-    /// or newer, never in a run that files to a hopper, and — when an older
-    /// server names no rules — as answers always did.
+    /// An answer stands in for an analysis only when it explains itself and
+    /// the run files to no hopper: a review always, the same or newer rules,
+    /// and unnamed rules only to flag.
     #[test]
     fn an_answer_stands_in_only_for_the_same_or_newer_rules() {
-        let same = answer(Level::At(25), Some("e9489"), &[]);
-        let newer = dated(answer(Level::At(25), Some("d16ff"), &[]), LATER, "zero-day");
-        let other = answer(Level::At(25), Some("d16ff"), &[]);
-        let unnamed = answer(Level::At(25), None, &[]);
+        let same = answer(Level::At(25), Some("e9489"), &[4]);
+        let newer = dated(
+            answer(Level::At(25), Some("d16ff"), &[4]),
+            LATER,
+            "zero-day",
+        );
+        let other = answer(Level::At(25), Some("d16ff"), &[4]);
+        let unnamed = answer(Level::At(25), None, &[4]);
+        let unnamed_clean = answer(Level::Clean, None, &[]);
+        let silent = answer(Level::At(25), Some("e9489"), &[]);
+        let reviewed = Verdict {
+            reviewed: Some(ReviewLabel::Good),
+            ..answer(Level::Clean, Some("d16ff"), &[])
+        };
 
-        assert!(stands_in(&same, Some(&*OURS), false, false, false));
-        assert!(stands_in(&newer, Some(&*OURS), false, true, false));
+        assert!(adopts(&same, Some(&*OURS), false));
+        assert!(adopts(&newer, Some(&*OURS), false));
         assert!(
-            !stands_in(&same, Some(&*OURS), true, false, true),
+            adopts(&reviewed, Some(&*OURS), false),
+            "a review outranks rules"
+        );
+        assert!(
+            adopts(&unnamed, Some(&*OURS), false),
+            "unnamed rules may raise"
+        );
+        assert!(
+            !adopts(&same, Some(&*OURS), true),
             "an uploading run analyzes"
         );
         assert!(
-            !stands_in(&newer, Some(&*OURS), true, false, true),
-            "an uploading run analyzes"
-        );
-        assert!(
-            !stands_in(&other, Some(&*OURS), false, false, true),
+            !adopts(&other, Some(&*OURS), false),
             "other rules are weighed"
         );
+        assert!(
+            !adopts(&unnamed_clean, Some(&*OURS), false),
+            "unnamed rules never clear"
+        );
+        assert!(
+            !adopts(&silent, Some(&*OURS), false),
+            "an unexplained flag is weighed"
+        );
+    }
 
-        // An older server: today's rule.
-        assert!(stands_in(&unnamed, Some(&*OURS), false, false, false));
-        assert!(stands_in(&unnamed, Some(&*OURS), false, true, true));
-        assert!(!stands_in(&unnamed, Some(&*OURS), false, true, false));
-        assert!(!stands_in(&unnamed, Some(&*OURS), true, false, true));
+    /// An answer from before outside evidence was named never lowers: its
+    /// level may hold a citation, not the rules alone.
+    #[test]
+    fn an_answer_that_hides_its_evidence_does_not_lower() {
+        let ml = crate::interpret::LevelContext {
+            fired: Level::At(5),
+            active: Some(25),
+            grid_max: 25000,
+        };
+        let hostile = (Classification::Hostile, Level::At(5));
+        let mut clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER, "zero-day");
+        clean.schema = 1;
+        assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, ml), None);
+    }
+
+    /// Newer rules may lower a verdict, but two local hostile rules that agree
+    /// hold it at suspicious.
+    #[test]
+    fn newer_rules_lower_no_further_than_contesting_rules_allow() {
+        let ml = crate::interpret::LevelContext {
+            fired: Level::At(5),
+            active: Some(25),
+            grid_max: 25000,
+        };
+        let hostile = (Classification::Hostile, Level::At(5));
+        let clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER, "zero-day");
+        assert_eq!(
+            weigh(hostile, &clean, Some(&*OURS), 1, ml),
+            Some((Classification::Benign, Level::Clean))
+        );
+        assert_eq!(
+            weigh(hostile, &clean, Some(&*OURS), CONTESTING_HOSTILE_RULES, ml),
+            Some((
+                Classification::Suspicious,
+                Level::At(crate::model::suspicious_ceiling(25, 25000))
+            ))
+        );
     }
 
     /// The juror raises within its bounds; same rules add nothing; other or
@@ -1024,6 +1071,7 @@ mod tests {
                 hostile,
                 &answer(Level::Clean, None, &[]),
                 Some(&*OURS),
+                0,
                 near
             ),
             None
@@ -1033,6 +1081,7 @@ mod tests {
                 hostile,
                 &answer(Level::Clean, Some("d16ff"), &[]),
                 Some(&*OURS),
+                0,
                 near
             ),
             None
@@ -1043,6 +1092,7 @@ mod tests {
                 local,
                 &answer(Level::At(200), None, &[5]),
                 Some(&*OURS),
+                0,
                 near
             ),
             None
@@ -1050,68 +1100,54 @@ mod tests {
 
         // Newer rules stand either way: lower, or higher in full.
         assert_eq!(
-            weigh(hostile, &newer(Level::Clean, &[]), Some(&*OURS), near),
+            weigh(hostile, &newer(Level::Clean, &[]), Some(&*OURS), 0, near),
             Some((Classification::Benign, Level::Clean))
         );
         assert_eq!(
-            weigh(benign, &newer(Level::At(3), &[]), Some(&*OURS), far),
+            weigh(benign, &newer(Level::At(3), &[]), Some(&*OURS), 0, far),
             Some((Classification::Hostile, Level::At(3)))
         );
         assert_eq!(
-            weigh(hostile, &newer(Level::At(2), &[]), Some(&*OURS), far),
+            weigh(hostile, &newer(Level::At(2), &[]), Some(&*OURS), 0, far),
             None,
             "same class"
         );
-        // Citations folded into a newer answer: its own level stands, and the
-        // citations raise from there only as they alone could. Without its own
-        // level the rules cannot be told from the citations, and only the
-        // citations count.
-        let own = |mut verdict: Verdict, level| {
-            verdict.own_fires_at = Some(level);
-            verdict
-        };
+        // Outside evidence folded into a newer answer: the analysis cannot be
+        // told from it, so only the evidence counts, and it only raises.
         assert_eq!(
-            weigh(
-                hostile,
-                &own(newer(Level::At(100), &[4]), Level::Clean),
-                Some(&*OURS),
-                far
-            ),
-            Some((Classification::Suspicious, Level::At(100)))
-        );
-        assert_eq!(
-            weigh(hostile, &newer(Level::At(100), &[4]), Some(&*OURS), far),
+            weigh(hostile, &newer(Level::At(100), &[4]), Some(&*OURS), 0, far),
             None
         );
         assert_eq!(
-            weigh(benign, &newer(Level::At(25), &[5]), Some(&*OURS), far),
+            weigh(benign, &newer(Level::At(25), &[5]), Some(&*OURS), 0, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
-        // Other rules' own level and a citation are two kinds of evidence, and
-        // each raises a step: together they reach hostile wherever ML fired.
-        let other = own(answer(Level::At(0), Some("d16ff"), &[4]), Level::At(0));
+        // Other rules raise a step, and so does a citation; an answer that
+        // folds a citation in counts as the citation alone, since its analysis
+        // cannot be told from it.
+        let cited = answer(Level::At(0), Some("d16ff"), &[4]);
         assert_eq!(
-            weigh(benign, &other, Some(&*OURS), far),
-            Some((Classification::Hostile, Level::At(0)))
+            weigh(benign, &cited, Some(&*OURS), 0, far),
+            Some((Classification::Suspicious, weakest_suspicious))
         );
-        let uncited = own(answer(Level::At(0), Some("d16ff"), &[]), Level::At(0));
+        let uncited = answer(Level::At(0), Some("d16ff"), &[]);
         assert_eq!(
-            weigh(benign, &uncited, Some(&*OURS), far),
+            weigh(benign, &uncited, Some(&*OURS), 0, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
 
         // The same rules reached the same verdict; only a citation adds to it.
         let same = |fires_at, cited: &[u8]| answer(fires_at, Some("e9489"), cited);
         assert_eq!(
-            weigh(benign, &same(Level::At(10), &[]), Some(&*OURS), near),
+            weigh(benign, &same(Level::At(10), &[]), Some(&*OURS), 0, near),
             None
         );
         assert_eq!(
-            weigh(hostile, &same(Level::Clean, &[]), Some(&*OURS), near),
+            weigh(hostile, &same(Level::Clean, &[]), Some(&*OURS), 0, near),
             None
         );
         assert_eq!(
-            weigh(benign, &same(Level::At(10), &[4]), Some(&*OURS), far),
+            weigh(benign, &same(Level::At(10), &[4]), Some(&*OURS), 0, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
 
@@ -1123,6 +1159,7 @@ mod tests {
                     benign,
                     &answer(Level::At(0), theirs, &[]),
                     Some(&*OURS),
+                    0,
                     near
                 ),
                 Some((Classification::Suspicious, weakest_suspicious)),
@@ -1134,6 +1171,7 @@ mod tests {
                     local,
                     &answer(Level::At(10), theirs, &[]),
                     Some(&*OURS),
+                    0,
                     near
                 ),
                 Some((Classification::Hostile, Level::At(10))),
@@ -1144,11 +1182,11 @@ mod tests {
         // A strong citation carries two steps only where ML is near the cutoff.
         let cited = answer(Level::At(25), None, &[5]);
         assert_eq!(
-            weigh(benign, &cited, Some(&*OURS), near),
+            weigh(benign, &cited, Some(&*OURS), 0, near),
             Some((Classification::Hostile, Level::At(25)))
         );
         assert_eq!(
-            weigh(benign, &cited, Some(&*OURS), far),
+            weigh(benign, &cited, Some(&*OURS), 0, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
         assert_eq!(
@@ -1156,6 +1194,7 @@ mod tests {
                 benign,
                 &answer(Level::At(25), None, &[4]),
                 Some(&*OURS),
+                0,
                 near
             ),
             Some((Classification::Suspicious, weakest_suspicious)),
@@ -1168,6 +1207,7 @@ mod tests {
                 benign,
                 &answer(Level::Manual, None, &[5]),
                 Some(&*OURS),
+                0,
                 near
             ),
             None
@@ -1207,8 +1247,7 @@ mod tests {
     }
 
     /// An answer nothing here analyzed is graded by its own level, then by its
-    /// review against the class it measured and the hostile rules it names;
-    /// a citation is not a rule.
+    /// review against the hostile rules it names; a citation is not a rule.
     #[test]
     fn an_adopted_answer_is_graded_by_its_review() {
         let rule = |id: &str| crate::hopper::Finding {
@@ -1216,9 +1255,8 @@ mod tests {
             crit: 5,
             desc: None,
         };
-        let reviewed = |label, fires_at, own, findings: Vec<crate::hopper::Finding>| Verdict {
+        let reviewed = |label, fires_at, findings: Vec<crate::hopper::Finding>| Verdict {
             fires_at,
-            own_fires_at: own,
             findings,
             reviewed: Some(label),
             ..Verdict::default()
@@ -1231,36 +1269,39 @@ mod tests {
             "no review: the level's class"
         );
         assert_eq!(
-            class(&reviewed(ReviewLabel::DualUse, Level::At(0), None, vec![])),
+            class(&reviewed(ReviewLabel::DualUse, Level::At(0), vec![])),
             Some(Classification::Suspicious)
         );
         assert_eq!(
-            class(&reviewed(ReviewLabel::Bad, Level::At(0), None, vec![])),
+            class(&reviewed(ReviewLabel::Bad, Level::At(0), vec![])),
             Some(Classification::Hostile)
         );
         let two = || vec![rule("objectives/a::x"), rule("objectives/b::y")];
         assert_eq!(
-            class(&reviewed(
-                ReviewLabel::Good,
-                Level::Clean,
-                Some(Level::At(0)),
-                two()
-            )),
+            class(&reviewed(ReviewLabel::Good, Level::Clean, two())),
             Some(Classification::Suspicious),
-            "measured hostile, cleared, two rules contest"
+            "cleared, and two rules contest it"
         );
         assert_eq!(
             class(&reviewed(
                 ReviewLabel::Good,
                 Level::Clean,
-                Some(Level::At(0)),
                 vec![rule("objectives/a::x"), rule("intel/feed/malicious")]
             )),
             Some(Classification::Benign),
             "one rule and a citation do not"
         );
         assert_eq!(
-            class(&reviewed(ReviewLabel::Good, Level::Manual, None, two())),
+            class(&reviewed(
+                ReviewLabel::Good,
+                Level::Clean,
+                vec![rule("objectives/a::x"), rule("objectives/a::x")]
+            )),
+            Some(Classification::Benign),
+            "one rule named twice is one rule"
+        );
+        assert_eq!(
+            class(&reviewed(ReviewLabel::Good, Level::Manual, two())),
             None,
             "no level, no class"
         );

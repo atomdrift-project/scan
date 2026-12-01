@@ -49,25 +49,36 @@ impl InFlight {
         }
     }
 
-    /// Wait for a slot under `caller`'s limit: `max` for a foreground caller,
-    /// [`background_cap`] of it for background work.
+    /// Wait up to `patience` for a slot under `caller`'s limit: `max` for a
+    /// foreground caller, [`background_cap`] of it for background work.
+    /// `None` when none came free in time: every permit is held by a call
+    /// that is itself waiting on a saturated endpoint, and queueing behind
+    /// them without end would hold a serve request indefinitely.
     pub(super) fn acquire(
         &self,
         max: NonZeroUsize,
         background: Option<NonZeroUsize>,
         caller: LlmCaller,
-    ) -> Permit<'_> {
+        patience: Duration,
+    ) -> Option<Permit<'_>> {
         let limit = match caller {
             LlmCaller::Foreground => max.get(),
             LlmCaller::Background => background_cap(max.get(), background),
         };
-        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        while *count >= limit {
-            count = self.cv.wait(count).unwrap_or_else(PoisonError::into_inner);
+        let (mut count, waited) = self
+            .cv
+            .wait_timeout_while(
+                self.count.lock().unwrap_or_else(PoisonError::into_inner),
+                patience,
+                |count| *count >= limit,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() && *count >= limit {
+            return None;
         }
         *count += 1;
         drop(count);
-        Permit(self)
+        Some(Permit(self))
     }
 }
 

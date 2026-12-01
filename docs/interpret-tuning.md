@@ -77,11 +77,8 @@ sample is sent when any of these holds:
 - the scan's own class is non-benign — a container elevated by a member must
   reach the LLM even when its own score is low.
 
-There is no size veto. Until 2026-11-27 a benign sample with more than 300
-notable findings was not sent unless a hostile finding or one of
-`LLM_GATE_STRONG_PREFIXES` was present; it was removed because skipping large
-packages is not a trade worth making — a compromised release can sit inside
-one.
+There is no size veto: skipping large packages is not a trade worth making,
+because a compromised release can sit inside one.
 
 Trait selectors can cover a whole family, a specific leaf (`family::leaf`),
 or a leaf anywhere in a family subtree (`family/**::leaf`). Leaf names can
@@ -155,12 +152,13 @@ a failure, not a near miss; dual-use tooling and malware emulation grade
 suspicious; adware that hijacks the browser grades hostile.
 
 First run `tests/llm_fixtures.rs` (`make test-llm`; it is `#[ignore]`d so
-`make test` never reaches the live endpoint). It grades `testdata/llm/` — at
-least 20 hostile and 20 benign small samples across the formats gauntlet sees,
-labelled in
-`testdata/llm/MANIFEST.tsv` — through the live render and endpoint, and prints
-each sample's grades and prompt bytes. It needs `~/.tok/llm` and skips without
-it. `SCAN_LLM_SYSTEM_PROMPT_FILE` grades with a candidate prompt and
+`make test` never reaches the live endpoint). It grades the `scan/llm/` fixtures
+of the test corpus — at least 20 hostile and 20 benign small samples across
+the formats scan sees, labelled in `scan/llm/MANIFEST.tsv` — through the live
+render and endpoint, and prints each sample's grades and prompt bytes. The
+corpus holds live malware, so it is kept outside this repository: point
+`HOSTILE_CORPUS` at it (default `../hostile-corpus`). The test needs
+`~/.tok/llm` and the corpus, and skips without either. `SCAN_LLM_SYSTEM_PROMPT_FILE` grades with a candidate prompt and
 `SCAN_LLM_FIXTURES_DIR` grades a held-out set in the same layout; tune on the
 fixtures, then confirm on a held-out set, and run each arm twice, since a
 borderline sample can be stably wrong in one direction under one prompt.
@@ -177,7 +175,7 @@ For a larger change, also run the corpus procedure below.
    render carries the sample path, and a directory named for the set tells
    the model which set it is grading. Supply registry identity with
    `--registry-map` rather than live fetches, so every run sees the same input.
-3. **Grade the captured renders** with `scripts/hacks/interpret-tune/tune.py`,
+3. **Grade the captured renders** with the corpus's `scan/tools/interpret-tune/tune.py`,
    which sends each render with each candidate prompt to the endpoint and
    scores exact matches and acceptable ones. Use `--templates described
    --candidate-prompt FILE` to compare prompts over the same production renders.

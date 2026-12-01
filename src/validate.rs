@@ -270,8 +270,8 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            // Only the object store: `.github/` holds real fixtures.
-            if entry.file_name() == ".git" {
+            // The walk a scan takes: only a git object store is passed over.
+            if crate::engine::git_object_store(&path) {
                 continue;
             }
             walk_files(&path, out)?;

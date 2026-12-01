@@ -1,0 +1,353 @@
+//! The LLM's part of a classification: the render it reads, its opinion,
+//! and how that opinion moves the verdict, inline or deferred to a caller
+//! that runs it after posting the ML verdict.
+
+use std::time::{Duration, Instant};
+
+use cleave::AnalysisReport;
+
+use super::ScanResult;
+use super::pipeline::ClassifyRequest;
+use super::render_context::{Fetched, Primary, ReportIndex, render_interpret_context};
+use super::v8::{LlmGate, UploadDoc};
+use super::verdict::{cleared_level, interpreted_level, softened_level};
+use crate::interpret::{Admitted, Graded, Interpretation, LlmGrade};
+use crate::model::{Classification, Decision, Level, Model};
+
+/// The LLM's part: the render it reads, and its opinion — run inline, or left
+/// for the caller to run once it has posted the ML verdict.
+pub(super) struct Interpreted {
+    /// The sanitized render, when anything reads it.
+    pub(super) context: Option<String>,
+    pub(super) interpretation: Option<Interpretation>,
+    pub(super) pending: Option<PendingLlm>,
+    /// What the gate decided, whether or not the LLM then ran; `None` when
+    /// no gate ran.
+    pub(super) gate: Option<LlmGate>,
+    pub(super) elapsed: Duration,
+}
+
+/// Build the LLM render and, when `--llm` is on, get its opinion of the
+/// verdict reached so far. Returns the caller's CPU admission before the
+/// network round trip.
+pub(super) fn interpret(
+    typed: &AnalysisReport,
+    index: &ReportIndex<'_>,
+    fetched: Fetched<'_>,
+    sha256: &str,
+    decision: Decision,
+    req: &ClassifyRequest<'_>,
+    cpu_lease: Option<CpuLease>,
+) -> Interpreted {
+    let (label, model) = (req.label, req.model);
+    // A caller that gave a lease owns the tail: it posts the ML verdict now
+    // and runs the LLM step from `pending` afterwards. Without an interpreter
+    // of its own it still gets `pending`, gated on the default configuration,
+    // so it can hand the step to a host that has one.
+    let owner_runs_llm = cpu_lease.is_some();
+    let gate = req
+        .interpret
+        .or_else(|| owner_runs_llm.then(|| &*DEFAULT_GATE));
+    let levels = crate::interpret::LevelContext {
+        fired: decision.level,
+        active: model.active_level(),
+        grid_max: model.grid_max(),
+    };
+    let admitted = gate.and_then(|cfg| {
+        // cleave's own verdict, read from the structured report rather than
+        // re-parsed out of the render it produced. See `FindingSeverity`.
+        let findings = crate::interpret::FindingSeverity::from_report(typed);
+        crate::interpret::admit(
+            cfg,
+            decision.class,
+            decision.probability,
+            levels,
+            findings,
+            label,
+        )
+    });
+    let context =
+        (req.interpret.is_some() || req.needs.llm_view || admitted.is_some()).then(|| {
+            let primary = Primary {
+                label,
+                sha256,
+                fetch: req.root_fetch,
+                registry: req.root_registry,
+            };
+            let rendered = render_interpret_context(&primary, fetched, typed, index);
+            crate::interpret::sanitize_context(&rendered)
+        });
+    // CPU work is done: featurized, scored, dependencies graded. What follows
+    // is a network wait (the LLM) and light rendering. Give the admission
+    // permit back now so the pool is not idle for the round trip.
+    if let Some(release) = cpu_lease {
+        release();
+    }
+    let started = Instant::now();
+    let mut pending = None;
+    let mut interpretation = None;
+    if let (Some(admitted), Some(ctx)) = (admitted, context.as_deref()) {
+        if owner_runs_llm {
+            pending = Some(PendingLlm {
+                ctx: ctx.to_string(),
+                admitted,
+            });
+        } else if let Some(cfg) = req.interpret {
+            // Census label for the round trip; without it the wait read as
+            // "features+model", hiding that the pool was idle for the network.
+            if let Some(p) = req.phase {
+                p.set("interpret");
+            }
+            // Inline means a caller is waiting (a serve request or an
+            // interactive scan), so it never queues behind background work.
+            interpretation = crate::interpret::interpret_admitted(
+                cfg,
+                &admitted,
+                ctx,
+                crate::interpret::LlmCaller::Foreground,
+                label,
+                sha256,
+            );
+            if let Some(Interpretation::Graded(graded)) = &interpretation {
+                log_interpretation(label, sha256, graded);
+            }
+        }
+    }
+    Interpreted {
+        context,
+        interpretation,
+        pending,
+        gate: gate.map(|_| LlmGate::from(admitted.map(|a| a.tier))),
+        // The LLM round trip (queue wait + generation) against a shared
+        // endpoint: the usual suspect for a slow run.
+        elapsed: started.elapsed(),
+    }
+}
+
+/// Fold an LLM interpretation into the verdict, logging how it moved. Shared
+/// by the inline path in `classify_report` and the deferred one in
+/// [`apply_pending_interpretation`], so both land on the same answer.
+pub(super) fn blend_interpretation(
+    label: &str,
+    model: &Model,
+    graded: &Graded,
+    decision: &mut Decision,
+) {
+    // INFO, not WARN: an LLM override of the ML verdict is normal operation,
+    // not a fault.
+    match blend(model.active_level(), model.grid_max(), graded, decision) {
+        Some(Blend::Shifted { from }) => tracing::info!(
+            path = %label,
+            ml = ?from,
+            outcome = ?graded.outcome,
+            grade = graded.grade.as_str(),
+            conf = format!("{:.4}", graded.blended),
+            reason = %graded.interpretation,
+            "LLM interpretation shifted the verdict",
+        ),
+        Some(Blend::Held { to }) => tracing::info!(
+            path = %label,
+            from = 0,
+            to = %to,
+            reason = %graded.interpretation,
+            "benign LLM grade moved an L0 verdict to the weakest hostile level",
+        ),
+        Some(Blend::Deepened { from, to }) => tracing::info!(
+            path = %label,
+            from,
+            to,
+            "both detectors agree hostile — verdict moved deeper into the band",
+        ),
+        None => {}
+    }
+}
+
+/// The same blend on the verdict an upload carries, which leaves dependencies
+/// out and so can differ from the one the terminal shows. Not logged again:
+/// [`blend_interpretation`] has already said what the opinion was.
+pub(super) fn blend_upload(doc: &mut UploadDoc, model: &Model, graded: &Graded) {
+    doc.blend(|d| blend(model.active_level(), model.grid_max(), graded, d).is_some());
+}
+
+/// How an LLM opinion moved a verdict.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Blend {
+    /// It changed the class, which was `from`.
+    Shifted { from: Classification },
+    /// It cleared an L0 hostile cleave flagged hostile, which stays hostile on
+    /// rung `to`.
+    Held { to: Level },
+    /// It agreed hostile, which moved the verdict deeper into the band.
+    Deepened { from: u16, to: u16 },
+}
+
+/// The three ways a second opinion may move a decision's class, probability
+/// and level on a deploy at `active_level` over a grid reaching `grid_max`.
+/// `None` when it moves nothing.
+pub(super) fn blend(
+    active_level: Option<u16>,
+    grid_max: u16,
+    graded: &Graded,
+    decision: &mut Decision,
+) -> Option<Blend> {
+    let Decision {
+        class,
+        probability,
+        level: lvl,
+        ..
+    } = decision;
+    // Adopt the blended verdict as the effective one when the LLM out-read ML
+    // (escalating a missed threat, or clearing an ML false positive). The `ml`
+    // section reflects scan's final answer; the LLM's raw grade + rationale
+    // stay in the `llm` section. A clean clearing lands past the suspicious
+    // band by ML's own level (`cleared_level`), a cleared hostile inside it by
+    // depth (`softened_level`), and anything else on its band's loosest rung
+    // (`interpreted_level`).
+    if graded.outcome != *class {
+        let from = *class;
+        let ml_level = *lvl;
+        *class = graded.outcome;
+        *probability = graded.blended;
+        *lvl = if graded.outcome == Classification::Benign && !graded.suspicious_finding {
+            cleared_level(ml_level, active_level, grid_max)
+        } else if from == Classification::Hostile && graded.outcome == Classification::Suspicious {
+            // A cleared hostile is placed by how deep ML fired, not pinned to the
+            // band's edge: the level ML reached is the budget for how far one
+            // contrary opinion may move it.
+            softened_level(ml_level, active_level, grid_max)
+        } else {
+            interpreted_level(active_level, grid_max, graded.outcome, graded.corroborated)
+        };
+        return Some(Blend::Shifted { from });
+    }
+    if graded.grade == LlmGrade::Benign
+        && graded.corroborated
+        && graded.readable
+        && !graded.analyzer_directed
+        && *class == Classification::Hostile
+        && *lvl == Level::At(0)
+    {
+        // A hostile finding keeps a benign read from clearing L0, and that
+        // stands, but a credible disagreement is still evidence: the verdict
+        // gives up the depth it cannot justify and sits on the weakest hostile
+        // rung instead. Still blocked, still reviewed.
+        let to = active_level.map_or(Level::Manual, Level::At);
+        *lvl = to;
+        return Some(Blend::Held { to });
+    }
+    if graded.grade == LlmGrade::Hostile
+        && *class == Classification::Hostile
+        && let Level::At(level) = *lvl
+        && level > 0
+    {
+        // Both detectors independently said hostile, so the class does not move —
+        // but agreement is still evidence, and leaving the verdict on the rung ML
+        // happened to stop at understates it. Halve the level: deeper into the
+        // hostile band, bounded at 0, and never out of it.
+        //
+        // What it refines is usually already an assertion rather than a
+        // measurement: a floor-driven hostile is pinned to the *weakest* hostile
+        // rung by `interpreted_level`, which is why such a verdict carries a
+        // floor probability (0.98/0.99) rather than a model one. On a genuinely
+        // swept level it does overwrite measured data, and a
+        // stricter deploy than this one will read the halved value as hostile
+        // where the sweep alone would have said suspicious.
+        let to = level / 2;
+        *lvl = Level::At(to);
+        return Some(Blend::Deepened { from: level, to });
+    }
+    None
+}
+
+/// The INFO line for a graded second opinion, inline or deferred.
+fn log_interpretation(file: &str, sha256: &str, graded: &Graded) {
+    tracing::info!(
+        file = %file,
+        sha256 = %sha256,
+        grade = graded.grade.as_str(),
+        outcome = %graded.outcome,
+        conf = format!("{:.4}", graded.blended),
+        cached = graded.cached,
+        interpretation = %graded.interpretation,
+        "LLM interpretation",
+    );
+}
+
+/// Hands the caller's CPU admission back before the LLM round trip.
+///
+/// A caller such as a hosted worker admits an analysis through a gate sized
+/// for the Rayon pool and holds that permit on the blocking thread for the
+/// whole classify. The LLM second opinion at the end of `classify_report` is
+/// a 2-8 s network wait that needs no CPU, and it can be most of a permit's
+/// lifetime, leaving cores idle while every permit is held. Calling the lease
+/// there lets the next analysis start its CPU work while this one waits on the
+/// endpoint. `None` for callers with no gate.
+pub type CpuLease = Box<dyn FnOnce() + Send>;
+
+/// The gate a caller that owns the LLM step but has no interpreter admits
+/// samples by: the default configuration, the one an interpreter starts from.
+static DEFAULT_GATE: std::sync::LazyLock<crate::interpret::InterpretConfig> =
+    std::sync::LazyLock::new(crate::interpret::InterpretConfig::default);
+
+/// An LLM second opinion the caller has agreed to run itself, after the
+/// analysis has been posted with its ML verdict. Produced by
+/// `classify_report` instead of calling the model when a `CpuLease` is
+/// given: that caller owns the post-CPU tail and can post the ML result now
+/// and the LLM's amendment later (`apply_pending_interpretation`), so the
+/// endpoint's latency stops sitting on the completion path. Produced with or
+/// without an interpreter: a caller that cannot run the step persists it with
+/// [`LlmInput::encode`](super::LlmInput::encode) for a host that can.
+#[derive(Debug, Clone)]
+pub struct PendingLlm {
+    /// The sanitized render the model reads.
+    pub ctx: String,
+    /// The gate's verdict, and the ML reading it was made on.
+    pub admitted: Admitted,
+}
+
+/// Run a deferred second opinion and fold it into `result` exactly as
+/// `classify_report` would have inline. Returns whether anything changed
+/// and therefore needs re-posting: the LLM section itself is new information,
+/// so any interpretation counts. `false` when nothing was pending or the
+/// render was empty.
+pub fn apply_pending_interpretation(
+    result: &mut ScanResult,
+    cfg: &crate::interpret::InterpretConfig,
+    model: &Model,
+) -> bool {
+    let Some(pending) = result.pending_llm.take() else {
+        return false;
+    };
+    // Deferred means nobody is on the line: the caller has already posted the
+    // ML verdict. It takes its permit behind foreground callers.
+    let Some(interp) = crate::interpret::interpret_admitted(
+        cfg,
+        &pending.admitted,
+        &pending.ctx,
+        crate::interpret::LlmCaller::Background,
+        &result.path,
+        &result.sha256,
+    ) else {
+        return false;
+    };
+    if let Interpretation::Graded(graded) = &interp {
+        log_interpretation(&result.path, &result.sha256, graded);
+        let mut decision = Decision {
+            class: result.classification,
+            probability: result.probability,
+            threshold: result.threshold,
+            level: result.level,
+        };
+        blend_interpretation(&result.path, model, graded, &mut decision);
+        (result.classification, result.probability, result.level) =
+            (decision.class, decision.probability, decision.level);
+        if let Some(doc) = &mut result.upload {
+            blend_upload(doc, model, graded);
+        }
+    }
+    result.interpretation = Some(interp);
+    true
+}
+
+#[cfg(test)]
+mod tests;

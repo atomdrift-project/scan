@@ -180,15 +180,7 @@ fn resolve_endpoint(
             crate::interpret::read_token_file(file.as_deref()?)
         });
     if api_key.is_some()
-        && let Ok(url) = reqwest::Url::parse(&base_url)
-        && url.scheme() == "http"
-        && !url.host_str().is_some_and(|host| {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
+        && reqwest::Url::parse(&base_url).is_ok_and(|url| crate::hopper::is_cleartext(&url))
     {
         tracing::warn!(
             llm = %base_url,

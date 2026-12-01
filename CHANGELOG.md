@@ -2,6 +2,29 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Release and repository
+
+- Release archives carry THIRD_PARTY_LICENSES (with the UnRAR license) beside LICENSE again.
+- Pre-release versions (`-beta`, `-rc`) are published as GitHub pre-releases, never as "Latest".
+- CI checks advisories, licenses and dependency sources with `cargo deny` (deny.toml).
+- The `tstromberg/*` crate forks are pinned by commit, each with a note on what it changes.
+- The LLM grading samples moved out of the repository into a separate corpus (`HOSTILE_CORPUS`).
+- Benchmark targets moved to bench.mk and need an explicit `BENCHMARK_ROOT`.
+- Test environment: `SCAN_ENSEMBLE_BUNDLE` replaces `AZOTH_DIR`; the `KEYWORD_BUNDLE_CASES` alias and the `../collimator/out` fallback are gone.
+
+### Command line
+
+- breaking: the hidden `update-rules` command is gone; use `atomscan rules update`.
+- breaking: `--upload` is gone; use `--hopper`.
+- breaking: `purl` answers to `pkg` alone; `package` and `pkgs` are gone.
+- breaking: a scan whose stdout closes before every file is analyzed exits 141, not 0, unless something reached decides the exit.
+
+### Terminal output
+
+- Escape sequences and bidi overrides in names from a sample are shown escaped on cards, never dropped; OSC sequences (hyperlinks) are recognized.
+
 ## 3.0.0-rc.1 (2026-11-30)
 
 ### Security

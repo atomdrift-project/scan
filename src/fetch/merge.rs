@@ -219,7 +219,7 @@ impl Payloads<'_> {
                     size_bytes,
                     files = sub.files.len(),
                     known_good,
-                    elapsed_ms = started.elapsed().as_millis(),
+                    elapsed_ms = crate::duration_ms(started.elapsed()),
                     "fetched payload analyzed"
                 );
                 Some(sub)

@@ -10,7 +10,7 @@
 use fletch::Registry;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// The sidecar schema version hopper validates against ([`hopper.SidecarSchemaVersion`]).
 const SCHEMA_VERSION: &str = "1.0";
@@ -363,7 +363,6 @@ enum ProvenanceDocument {
 struct CompressedProvenance {
     encoded: Vec<u8>,
     decoded_len: usize,
-    decoded: OnceLock<Vec<u8>>,
     raw_exceeds_upload_cap: bool,
 }
 
@@ -396,30 +395,19 @@ impl ProvenanceDocument {
             return Self::Compressed(Arc::new(CompressedProvenance {
                 encoded,
                 decoded_len: document.len(),
-                decoded: OnceLock::new(),
                 raw_exceeds_upload_cap,
             }));
         }
         Self::Plain(document.into())
     }
 
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Plain(bytes) => bytes,
-            Self::Compressed(document) => document.decoded.get_or_init(|| document.decode()),
-        }
-    }
-
-    /// Consumers returning owned values need the decoded bytes only for the
-    /// duration of that read. Do not retain whole packuments after producing
-    /// a URL list or the capped upload sidecar.
+    /// Read the document. A compressed one is decompressed for the duration
+    /// of the read and released after it, so a whole packument is never
+    /// retained once a URL list or the capped upload sidecar is produced.
     fn with_bytes<T>(&self, read: impl FnOnce(&[u8]) -> T) -> T {
         match self {
             Self::Plain(bytes) => read(bytes),
-            Self::Compressed(document) => match document.decoded.get() {
-                Some(bytes) => read(bytes),
-                None => read(&document.decode()),
-            },
+            Self::Compressed(document) => read(&document.decode()),
         }
     }
 }
@@ -503,10 +491,14 @@ impl RegistryProvenance {
         }
     }
 
-    /// The complete provenance JSON as received or created at the boundary.
+    /// The complete provenance JSON as received or created at the boundary:
+    /// borrowed when stored plain, decompressed into a copy otherwise.
     #[must_use]
-    pub fn document(&self) -> &[u8] {
-        self.document.bytes()
+    pub fn document(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.document {
+            ProvenanceDocument::Plain(bytes) => std::borrow::Cow::Borrowed(bytes),
+            ProvenanceDocument::Compressed(document) => std::borrow::Cow::Owned(document.decode()),
+        }
     }
 
     /// Parse the complete document on demand.
@@ -799,26 +791,18 @@ mod tests {
         };
         assert!(storage.encoded.len() < body.len() / 4);
         assert_eq!(storage.encoded.capacity(), storage.encoded.len());
-        assert!(storage.decoded.get().is_none());
         assert_eq!(provenance.record.name, "left-pad");
         let cloned = provenance.clone();
         let super::ProvenanceDocument::Compressed(cloned_storage) = &cloned.document else {
             panic!("clone should share compressed storage");
         };
         assert!(std::sync::Arc::ptr_eq(storage, cloned_storage));
-        assert!(storage.decoded.get().is_none());
         assert_eq!(
             provenance.raw().unwrap()[0]["body"],
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()
         );
         assert!(
-            storage.decoded.get().is_none(),
-            "owned reads must release decoded storage"
-        );
-        assert!(storage.decoded.get().is_none());
-        assert_eq!(provenance.document().as_ptr(), cloned.document().as_ptr());
-        assert!(
-            std::str::from_utf8(provenance.document())
+            std::str::from_utf8(&provenance.document())
                 .unwrap()
                 .contains(std::str::from_utf8(&body).unwrap())
         );
@@ -833,10 +817,10 @@ mod tests {
         .into_bytes();
         let compact = super::ProvenanceDocument::compact(document.clone(), false);
         assert!(matches!(&compact, super::ProvenanceDocument::Compressed(_)));
-        assert_eq!(compact.bytes(), document);
+        assert_eq!(compact.with_bytes(<[u8]>::to_vec), document);
         let small = super::ProvenanceDocument::compact(b"small".to_vec(), false);
         assert!(matches!(&small, super::ProvenanceDocument::Plain(_)));
-        assert_eq!(small.bytes(), b"small");
+        assert_eq!(small.with_bytes(<[u8]>::to_vec), b"small");
     }
 
     #[test]
@@ -862,14 +846,10 @@ mod tests {
             purl: Some("pkg:npm/large@1"),
         };
         let sidecar = upload.sidecar_from_provenance(&provenance).unwrap();
-        let super::ProvenanceDocument::Compressed(storage) = &provenance.document else {
+        let super::ProvenanceDocument::Compressed(_) = &provenance.document else {
             panic!("large live source should be compressed");
         };
-        assert!(
-            storage.decoded.get().is_none(),
-            "capped upload must not decode raw bodies"
-        );
-        let original = super::RegistryProvenance::from_json(provenance.document()).unwrap();
+        let original = super::RegistryProvenance::from_json(&provenance.document()).unwrap();
         assert_eq!(sidecar, upload.sidecar_from_provenance(&original).unwrap());
         let sidecar: serde_json::Value = serde_json::from_slice(&sidecar).unwrap();
         assert_eq!(sidecar["registry"]["status"], "partial");

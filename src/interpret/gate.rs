@@ -488,9 +488,8 @@ pub fn admit(
     }
     let placed = levels.ml_admits(cfg.min_level);
     // No size veto: a large sample that admitted itself is read like any
-    // other. The veto (an ML-benign sample with no hostile finding and over
-    // 300 notable findings was not sent) was removed 2026-11-27; it rejected
-    // exactly the big packages a compromised release hides in.
+    // other. Refusing big ML-benign samples would reject exactly the large
+    // packages a compromised release hides in.
     let decision = if !reasons.is_empty() {
         Some(LlmAdmission::Required)
     } else if placed {

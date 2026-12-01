@@ -509,7 +509,7 @@ mod tests {
     /// for the life of the process.
     #[test]
     fn token_digest_rejects_unusable_tokens() {
-        assert!(TokenDigest::new("x-isotope-scan").is_err(), "14 bytes");
+        assert!(TokenDigest::new("x-short-tokens").is_err(), "14 bytes");
         assert!(
             TokenDigest::new("has a space in it and is long enough").is_err(),
             "space",
@@ -590,8 +590,8 @@ mod tests {
     /// compare a 401 against the token file they hold.
     #[test]
     fn fingerprint_is_the_sha256_prefix() {
-        let rendered = fingerprint(b"x-isotope-scan").to_string();
-        let expected: String = crate::digest::hex(&Sha256::digest(b"x-isotope-scan"))
+        let rendered = fingerprint(b"x-short-tokens").to_string();
+        let expected: String = crate::digest::hex(&Sha256::digest(b"x-short-tokens"))
             .chars()
             .take(8)
             .collect();

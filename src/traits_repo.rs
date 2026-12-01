@@ -54,14 +54,26 @@ fn looks_like_traits(path: &Path) -> bool {
 /// with `--feed` falls the run back to another feed's tree, and it is that
 /// tree's commit that then answers.
 pub fn update(force: bool, quiet: bool) -> Result<bool> {
+    update_with(force, quiet, crate::rules::Prepare::All)
+}
+
+/// [`update`], preparing as much as `prepare` asks.
+pub(crate) fn update_with(
+    force: bool,
+    quiet: bool,
+    prepare: crate::rules::Prepare,
+) -> Result<bool> {
     prepare_runtime_env();
     let commit =
         || cleave::rule_update::installed(&cleave::traits_repo::install_target()).map(|i| i.commit);
     let before = commit();
+    let refresh = match prepare {
+        crate::rules::Prepare::All => cleave::rule_update::refresh,
+        crate::rules::Prepare::ForScan => cleave::rule_update::refresh_for_run,
+    };
     // Kept as the source, not flattened into text: auto-update tells a refused
     // feed (an error) from an unreachable bucket (not one) by it.
-    cleave::rule_update::refresh(force, quiet)
-        .map_err(|e| anyhow::Error::new(e).context("traits update failed"))?;
+    refresh(force, quiet).map_err(|e| anyhow::Error::new(e).context("traits update failed"))?;
     Ok(before != commit())
 }
 

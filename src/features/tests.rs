@@ -1022,3 +1022,40 @@ fn only_verified_empty_content_skips_model_scoring() {
     assert!(!is_empty_file(vec![unverified_empty]));
     assert!(!is_empty_file(vec![empty, nonempty]));
 }
+
+/// Which trait categories feed the `crit:` n-grams is the trainer's choice,
+/// read from the spec's crit vocabularies: a token they never name forms no
+/// feature and takes no part in the n-grams.
+#[test]
+fn crit_tokens_come_from_the_spec_vocabularies() -> Result<()> {
+    let names = vec![
+        "crit:h:objectives".to_string(),
+        "critbi:h:objectives + h:objectives/c2".to_string(),
+    ];
+    let mut spec = anchor_spec(vec![], vec![], vec![], names);
+    spec.crit_unigram_vocab = vec!["h:objectives".into()];
+    spec.crit_bigram_vocab = vec!["h:objectives + h:objectives/c2".into()];
+    let ctx = ExtractContext::new(&spec);
+    assert_eq!(
+        ctx.crit_tokens,
+        std::collections::HashSet::from([
+            "h:objectives".to_string(),
+            "h:objectives/c2".to_string()
+        ])
+    );
+
+    let report: cleave::types::CompactReport =
+        serde_json::from_value(serde_json::json!({"files": [
+            {"id": 0, "size": 1, "type": "js", "sha": "a".repeat(64), "path": "a.js", "traits": [
+                {"id": "objectives/c2/beacon", "crit": 5, "conf": 1.0},
+                {"id": "micro-behaviors/fs/write", "crit": 5, "conf": 1.0},
+            ]},
+        ]}))?;
+    let features = ctx.extract(&report);
+    assert_eq!(
+        features,
+        vec![1.0, 1.0],
+        "an unnamed category changes nothing"
+    );
+    Ok(())
+}

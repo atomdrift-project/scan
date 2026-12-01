@@ -9,10 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Published v* release tag to test.
+        description: Published v* release tag to test (e.g. v3.0.0).
         type: string
         required: true
-        default: v2.5.0
       platform:
         description: Run all probes or retry one platform.
         type: choice

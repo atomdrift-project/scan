@@ -91,14 +91,20 @@ fn cache_path() -> Option<PathBuf> {
     Some(crate::cache_dir()?.join("update-check.toml"))
 }
 
-/// Persist the notice cache (best-effort; failures are non-fatal).
+/// Persist the notice cache. Best-effort: a failure only means the next run
+/// checks again, so it is logged at debug and the run goes on.
 fn write_cache(cache: &Cache) {
     let Some(path) = cache_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = toml::to_string(cache) {
-        let _ = std::fs::write(&path, text);
+    let written = toml::to_string(cache)
+        .map_err(std::io::Error::other)
+        .and_then(|text| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, text)
+        });
+    if let Err(error) = written {
+        tracing::debug!(path = %path.display(), %error, "update check: notice cache not written");
     }
 }
 

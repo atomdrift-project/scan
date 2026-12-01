@@ -4,7 +4,7 @@
 //! Like the other v1 tests these run against an empty model directory, so no
 //! request reaches a real analysis. What they check is the gate in front of it:
 //! the feature is off unless configured, refusals do not reveal which paths
-//! exist, and a server that could be reached remotely refuses to start with it.
+//! exist, and a server refuses to start with it unless callers need a token.
 
 mod common;
 
@@ -19,11 +19,15 @@ use common::{encoded_purl, loopback, unready_config};
 use scan::server::{Cidr, ServerConfig, TokenDigest, build_app};
 use tower::ServiceExt;
 
+/// The token a local-path server is configured with.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
 async fn post(app: Router, uri: &str, body: &str) -> Result<(StatusCode, Vec<u8>)> {
     let req = loopback(
         Request::builder()
             .method("POST")
             .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
             .body(Body::from(body.to_owned()))?,
     );
     let res = app.oneshot(req).await?;
@@ -47,6 +51,7 @@ fn uri(path: &std::path::Path) -> String {
 async fn serving(dir: &tempfile::TempDir) -> Result<Router> {
     build_app(&ServerConfig {
         local_paths: vec![dir.path().canonicalize()?],
+        auth_digest: Some(TokenDigest::new(TOKEN).map_err(anyhow::Error::msg)?),
         ..unready_config()
     })
     .await
@@ -119,10 +124,11 @@ async fn malformed_path_requests_are_refused_by_name() -> Result<()> {
     Ok(())
 }
 
-/// Local paths are for this host's callers, or for remote callers the operator
-/// has both named and credentialed.
+/// Local paths are only for callers holding a token: on this host, or in
+/// networks the operator named. A loopback bind alone is not enough, since a
+/// tunnel delivers remote callers over loopback too.
 #[tokio::test]
-async fn a_server_reachable_remotely_refuses_to_start_without_both_gates() -> Result<()> {
+async fn a_server_refuses_local_paths_without_a_token() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let local_paths: Vec<PathBuf> = vec![dir.path().canonicalize()?];
     let config = |bind: [u8; 4], cidrs: bool, token: bool| -> Result<ServerConfig> {
@@ -145,11 +151,13 @@ async fn a_server_reachable_remotely_refuses_to_start_without_both_gates() -> Re
             ..unready_config()
         })
     };
-    assert!(
-        build_app(&config([127, 0, 0, 1], false, false)?)
-            .await
-            .is_ok()
-    );
+    for bind in [[127, 0, 0, 1], [127, 0, 0, 2]] {
+        assert!(build_app(&config(bind, false, true)?).await.is_ok());
+        assert!(
+            build_app(&config(bind, false, false)?).await.is_err(),
+            "loopback without a token must be refused"
+        );
+    }
     assert!(build_app(&config([0, 0, 0, 0], true, true)?).await.is_ok());
     for (cidrs, token) in [(false, false), (true, false), (false, true)] {
         assert!(
@@ -159,11 +167,5 @@ async fn a_server_reachable_remotely_refuses_to_start_without_both_gates() -> Re
             "0.0.0.0 with cidrs={cidrs} token={token} must be refused"
         );
     }
-    // Loopback in name only: any other 127/8 address is still not 127.0.0.1.
-    assert!(
-        build_app(&config([127, 0, 0, 2], false, false)?)
-            .await
-            .is_err()
-    );
     Ok(())
 }

@@ -436,7 +436,7 @@ impl Progress {
 
     pub(crate) fn increment(&self) {
         self.inner.analyzed.fetch_add(1, Ordering::Relaxed);
-        let ms = u64::try_from(self.inner.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ms = crate::duration_ms(self.inner.start.elapsed());
         self.inner.last_advance_ms.store(ms, Ordering::Relaxed);
         self.inner.draw();
     }

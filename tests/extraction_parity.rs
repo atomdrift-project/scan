@@ -1,4 +1,5 @@
-//! End-to-end parity tests between scan (Rust) and collimator (Python).
+//! End-to-end parity tests between scan (Rust) and the Python training
+//! pipeline (collimator, which trains the deployed models).
 //!
 //! Tests the full pipeline: cleave JSON → feature extraction → standardization
 //! → model prediction → threshold classification. Catches any divergence in
@@ -12,12 +13,11 @@
 use scan::features::{ExtractContext, FeatureSpec};
 use scan::model::Model;
 
-/// Resolve the model directory: SCAN_MODELS_DIR env var, or fallback to
-/// ../collimator/out (co-located development layout).
+/// The model directory, from SCAN_MODELS_DIR. These tests are `#[ignore]`d,
+/// so running one without it is a mistake worth a clear failure.
 fn model_dir() -> std::path::PathBuf {
-    scan::env::path(scan::env::SCAN_MODELS_DIR).unwrap_or_else(|| {
-        std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../collimator/out"))
-    })
+    scan::env::path(scan::env::SCAN_MODELS_DIR)
+        .unwrap_or_else(|| panic!("SCAN_MODELS_DIR is not set ({NEEDS_FIXTURE})"))
 }
 
 #[derive(serde::Deserialize)]
@@ -41,8 +41,7 @@ struct ExtractionSample {
 }
 
 /// Reason the parity tests are ignored: they need collimator's artifacts.
-const NEEDS_FIXTURE: &str =
-    "needs SCAN_MODELS_DIR (or ../collimator/out) with extraction_fixture.json";
+const NEEDS_FIXTURE: &str = "needs SCAN_MODELS_DIR with extraction_fixture.json";
 
 /// The collimator extraction fixture. These tests are `#[ignore]`d, so
 /// running one means the fixture is expected: a missing, stale or invalid
@@ -68,7 +67,7 @@ fn load_spec() -> FeatureSpec {
 
 /// Test 1: raw feature extraction parity.
 #[test]
-#[ignore = "needs SCAN_MODELS_DIR (or ../collimator/out) with extraction_fixture.json"]
+#[ignore = "needs SCAN_MODELS_DIR with extraction_fixture.json"]
 fn feature_extraction_matches_collimator() {
     let fixture = load_fixture();
     let spec = load_spec();
@@ -147,7 +146,7 @@ fn feature_extraction_matches_collimator() {
 /// Test 2: full pipeline parity (extract → standardize → predict → classify),
 /// predicting through `Model::predict_report`, the path a scan takes.
 #[test]
-#[ignore = "needs SCAN_MODELS_DIR (or ../collimator/out) with extraction_fixture.json"]
+#[ignore = "needs SCAN_MODELS_DIR with extraction_fixture.json"]
 fn full_pipeline_matches_collimator() {
     let fixture = load_fixture();
     assert!(

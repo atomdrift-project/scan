@@ -216,7 +216,9 @@ async fn a_pending_full_result_streams_progress_then_its_body() -> anyhow::Resul
         "files": [{"id": 0, "path": "x.tgz", "type": "npm", "sha": "a".repeat(64), "size": 1, "traits": []}]
     }))?;
     let result = crate::engine::fixture_result(&"a".repeat(64), &report);
-    let expected = result.full_body(false).context("fixture writes a body")?;
+    let expected = result
+        .full_body(crate::engine::Members::Kept)
+        .context("fixture writes a body")?;
     publisher.publish(Outcome::Report(Box::new(result)));
     let rest = next().await.context("no full result")?.context("ended")??;
     assert_eq!(
@@ -520,6 +522,13 @@ fn every_decision_has_the_same_shape() {
     };
     let expected = keys(&shapes[0]);
     assert_eq!(expected.len(), 14, "the shape changed: {expected:?}");
+    for shape in &shapes {
+        assert_eq!(
+            serde_json::to_value(shape).expect("serializes")["schema"],
+            crate::server::decision::SCHEMA,
+            "every decision names its schema"
+        );
+    }
     for shape in &shapes[1..] {
         assert_eq!(
             keys(shape),
@@ -981,47 +990,40 @@ async fn a_body_is_bounded_and_hashed_as_it_arrives() {
     );
 }
 
-/// A reader weighing an answer against its own analysis compares like with
-/// like: the analysis's own level reaches the wire beside the one citations
-/// tightened, and is `null` where nothing analyzed the bytes.
+/// What raised an artifact's level reaches the wire as findings a person can
+/// read, ahead of its own so the limit never cuts the reason for `fires_at`.
 #[test]
-fn an_answer_carries_its_own_level_beside_the_cited_one() {
-    use crate::hopper::Record;
-    use crate::lookup::Verdict;
-
-    let stored = Verdict {
-        sha256: "a".repeat(64),
-        lvl: Level::At(25),
-        eng: "3.0.0".into(),
-        at: "2026-11-29T00:00:00Z".into(),
-        purl: None,
-        why: None,
-        traits: None,
-        traits_at: None,
-        feed: None,
-        hits: Vec::new(),
-    };
-    let wire = serde_json::to_value(V1Decision::stored(&stored, None, 25)).expect("serializes");
-    assert_eq!(wire["own_fires_at"], 25);
-
-    // Cited down from its own L2000 to L3: the reader sees both.
-    let cited = Record {
-        sha256: Some("a".repeat(64)),
-        fires_at: Level::At(3),
-        own_fires_at: Some(Level::At(2000)),
-        engine_version: Some("3.0.0".into()),
-        ..Record::default()
-    };
+fn what_raised_the_level_is_a_finding() {
+    let record: crate::hopper::Record = serde_json::from_value(serde_json::json!({
+        "sha256": "a".repeat(64),
+        "fires_at": 0,
+        "own_fires_at": 2000,
+        "engine_version": "3.0.0",
+        "findings": [
+            {"id": "objectives/a::x", "crit": 5},
+            {"id": "objectives/b::y", "crit": 5},
+            {"id": "objectives/c::z", "crit": 5},
+        ],
+        "raised_by": [
+            {"kind": "dependency", "name": "pkg:npm/evil", "version": "1.0.0", "why": "detected", "fires_at": 0},
+            {"kind": "member", "sha256": "b".repeat(64), "why": "corroborated", "fires_at": 0},
+        ],
+    }))
+    .expect("parses");
     let wire =
-        serde_json::to_value(V1Decision::corpus(&cited, None, None, 25)).expect("serializes");
+        serde_json::to_value(V1Decision::corpus(&record, None, None, 25)).expect("serializes");
+    assert_eq!(wire["fires_at"], 0);
+    assert!(wire.get("own_fires_at").is_none(), "{wire}");
     assert_eq!(
-        (wire["fires_at"].as_i64(), wire["own_fires_at"].as_i64()),
-        (Some(3), Some(2000))
+        wire["findings"],
+        serde_json::json!([
+            {"id": "intel/reference/dependency", "crit": 5,
+             "desc": "Depends on pkg:npm/evil@1.0.0, which atomscan holds hostile."},
+            {"id": "intel/reference/member", "crit": 5,
+             "desc": format!("Contains {}, which threat intelligence convicts.", "b".repeat(64))},
+            {"id": "objectives/a::x", "crit": 5},
+        ])
     );
-
-    let unjudged = serde_json::to_value(V1Decision::corpus(&Record::default(), None, None, 25))
-        .expect("serializes");
-    assert!(unjudged["own_fires_at"].is_null(), "{unjudged}");
 }
 
 /// A review passes through as its label, beside the analysis's own reason. A
@@ -1029,6 +1031,8 @@ fn an_answer_carries_its_own_level_beside_the_cited_one() {
 /// artifact's capabilities fire at; with no review the field is null.
 #[test]
 fn a_review_passes_through_as_its_label() {
+    // Hopper's lookup carries the review as an object naming its source;
+    // the decision carries the label alone, whichever spelling arrived.
     let reviewed = |label: &str| -> crate::hopper::Record {
         serde_json::from_value(serde_json::json!({
             "sha256": "ab".repeat(32),
@@ -1043,19 +1047,19 @@ fn a_review_passes_through_as_its_label() {
     };
 
     let dual = wire(&reviewed("dual-use"));
-    assert_eq!(dual["reviewed"], serde_json::json!({"label": "dual-use"}));
+    assert_eq!(dual["label"], "dual-use");
     assert_eq!(dual["severity"], "dual-use");
     assert_eq!(dual["decision"], "allow");
     assert_eq!(dual["reason"], "Proxy with traffic obfuscation");
 
     let bad = wire(&reviewed("bad"));
-    assert_eq!(bad["reviewed"], serde_json::json!({"label": "bad"}));
+    assert_eq!(bad["label"], "bad");
     assert_eq!(bad["severity"], "hostile");
     assert_eq!(bad["decision"], "block");
 
     let unknown = wire(&reviewed("novel"));
     assert!(
-        unknown["reviewed"].is_null(),
+        unknown["label"].is_null(),
         "an unknown label settles nothing"
     );
     assert_eq!(unknown["decision"], "block");
@@ -1064,5 +1068,53 @@ fn a_review_passes_through_as_its_label() {
         fires_at: crate::model::Level::At(0),
         ..Default::default()
     });
-    assert!(none["reviewed"].is_null());
+    assert!(none["label"].is_null());
+
+    // A decision relayed from another server spells it as this one does.
+    let relayed: crate::hopper::Record = serde_json::from_value(serde_json::json!({
+        "sha256": "ab".repeat(32),
+        "fires_at": 0,
+        "label": "dual-use",
+    }))
+    .expect("parses");
+    assert_eq!(wire(&relayed)["label"], "dual-use");
+}
+
+/// A clearing two hostile rules contest is held at suspicious on the server
+/// as in the CLI: the corpus stores the cleared level, the rules still stand.
+#[test]
+fn a_contested_clearing_is_suspicious() {
+    let cleared = |rules: &[&str]| -> crate::hopper::Record {
+        crate::hopper::Record {
+            fires_at: crate::model::Level::Clean,
+            findings: rules
+                .iter()
+                .map(|id| crate::hopper::Finding {
+                    id: (*id).into(),
+                    crit: 5,
+                    desc: None,
+                })
+                .collect(),
+            label: Some(crate::hopper::ReviewLabel::Good),
+            ..Default::default()
+        }
+    };
+    let wire = |record: &crate::hopper::Record| {
+        serde_json::to_value(V1Decision::corpus(record, None, None, 25)).expect("serializes")
+    };
+
+    let one = wire(&cleared(&["objectives/a::x"]));
+    assert_eq!(one["severity"], "benign", "one rule does not contest");
+    let repeated = wire(&cleared(&["objectives/a::x", "objectives/a::x"]));
+    assert_eq!(
+        repeated["severity"], "benign",
+        "one rule named twice is one"
+    );
+    let cited = wire(&cleared(&["objectives/a::x", "intel/reference/member"]));
+    assert_eq!(cited["severity"], "benign", "a citation is not a rule");
+
+    let two = wire(&cleared(&["objectives/a::x", "objectives/b::y"]));
+    assert_eq!(two["severity"], "suspicious");
+    assert_eq!(two["decision"], "allow");
+    assert_eq!(two["label"], "good");
 }

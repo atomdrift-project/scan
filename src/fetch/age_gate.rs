@@ -276,30 +276,44 @@ pub(super) enum Priority {
     Development,
 }
 
-/// [`Priority`] of `reference`.
+/// [`Priority`] of `reference`: from the scope its declaring file gave it,
+/// or else from the manifest section its source path names.
 pub(super) fn dependency_execution_priority(reference: &Reference) -> Priority {
-    if reference
+    let scope = reference
         .context
         .as_ref()
-        .is_some_and(|c| c.has_install_script || c.scope == filefacts::DependencyScope::Build)
-        || reference.source.starts_with("npm.scripts.")
-        || reference.source.contains("build-dependencies")
-        || reference.source.contains("build-system.requires")
-        || reference.source.contains("proc-macro")
+        .map(|c| (c.scope, c.has_install_script));
+    let section = |key: &str| names_section(&reference.source, key);
+    if matches!(
+        scope,
+        Some((filefacts::DependencyScope::Build, _) | (_, true))
+    ) || reference.source.starts_with("npm.scripts.")
+        || ["build-dependencies", "build-system.requires", "proc-macro"]
+            .into_iter()
+            .any(section)
     {
         Priority::Build
     } else if reference.kind == RefKind::Command {
         Priority::Command
-    } else if reference
-        .context
-        .as_ref()
-        .is_some_and(|c| c.scope == filefacts::DependencyScope::Development)
-        || reference.source.contains("dev-dependencies")
+    } else if matches!(scope, Some((filefacts::DependencyScope::Development, _)))
+        || section("dev-dependencies")
     {
         Priority::Development
     } else {
         Priority::Runtime
     }
+}
+
+/// Whether the source path `source` (`Cargo.toml:build-dependencies`,
+/// `pyproject.toml:build-system.requires`) names the section `key`: whole
+/// `:`- or `.`-separated segments only, so a name that merely contains the
+/// word is not mistaken for the section.
+fn names_section(source: &str, key: &str) -> bool {
+    source.match_indices(key).any(|(at, _)| {
+        let before = source.get(..at).and_then(|s| s.chars().next_back());
+        let after = source.get(at + key.len()..).and_then(|s| s.chars().next());
+        matches!(before, None | Some('.' | ':')) && matches!(after, None | Some('.' | ':'))
+    })
 }
 
 /// Lenient, numeric-aware version ordering: the string splits into components
@@ -372,13 +386,13 @@ pub(super) fn age_gate(
     res: &Resources,
     now: u64,
     bloom: Option<&crate::bloom_repo::Lookup>,
-) -> (Vec<Reference>, Vec<Gated>) {
+) -> (Vec<Reference>, Vec<Gated>, Vec<Settled>) {
     let (selected, mut unresolved) = resolve_ranges(selected, res);
     // `None` ceiling (a `max_dep_age_days` of 0) gates nothing, but registry
     // records are still looked up and materialized.
     let max_age =
         (policy.max_dep_age_days > 0).then(|| u64::from(policy.max_dep_age_days) * SECS_PER_DAY);
-    let mut selected = settle_locally(selected, max_age, now, bloom);
+    let (mut selected, settled) = settle_locally(selected, max_age, now, bloom);
     // The network round-trips run concurrently up front; the gate decision below
     // is then pure, so it stays deterministic in `selected` order.
     if selected.len() > MAX_REGISTRY_LOOKUPS {
@@ -418,7 +432,7 @@ pub(super) fn age_gate(
         });
     }
     keep.extend(unresolved);
-    (keep, registries)
+    (keep, registries, settled)
 }
 
 /// Pin each declared range to the exact release it resolves to, so a
@@ -488,13 +502,17 @@ fn resolve_ranges(selected: Vec<Reference>, res: &Resources) -> (Vec<Reference>,
 /// ([`must_rescan`] needs the record this skips), and no `*.registry.json`
 /// node is materialized for it, so its registry metadata contributes no
 /// findings. Both apply *only* to bloom-vouched coordinates.
+///
+/// Neither is silent: each one settled comes back with why, for the caller to
+/// record, because neither leaves a registry record behind to say so.
 fn settle_locally(
     selected: Vec<Reference>,
     max_age: Option<u64>,
     now: u64,
     bloom: Option<&crate::bloom_repo::Lookup>,
-) -> Vec<Reference> {
+) -> (Vec<Reference>, Vec<Settled>) {
     let mut kept = Vec::with_capacity(selected.len());
+    let mut settled = Vec::new();
     for r in selected {
         // Purl-keyed, so the bloom vouches for the coordinate, not the exact
         // bytes; a mutable coordinate is never vouched for by name.
@@ -504,10 +522,11 @@ fn settle_locally(
         if vouched {
             crate::bloom_repo::record(crate::bloom_repo::Decision::Skip, false);
             crate::bloom_repo::met(Gate::ReleaseKnownGood);
-            tracing::debug!(
+            tracing::info!(
                 package = %locator(&r),
                 "known-good coordinate (bloom); registry lookup and fetch both skipped"
             );
+            settled.push((r, KNOWN_GOOD_BY_NAME));
             continue;
         }
         let self_dated = match (&r.locator, max_age) {
@@ -517,16 +536,28 @@ fn settle_locally(
         };
         if self_dated {
             crate::bloom_repo::met(Gate::ReleaseAgedOut);
-            tracing::debug!(
+            tracing::info!(
                 package = %locator(&r),
                 "go pseudo-version dates itself past the dependency age limit; registry lookup skipped"
             );
+            settled.push((r, SELF_DATED_PAST_AGE));
             continue;
         }
         kept.push(r);
     }
-    kept
+    (kept, settled)
 }
+
+/// A reference [`settle_locally`] decided without a registry record, and why.
+pub(super) type Settled = (Reference, &'static str);
+
+/// Why a bloom-vouched coordinate was neither looked up nor fetched.
+const KNOWN_GOOD_BY_NAME: &str = "known-good coordinate (bloom); not fetched";
+
+/// Why a Go pseudo-version past the age limit was neither looked up nor
+/// fetched. Its date is the commit time, which the module's author sets.
+const SELF_DATED_PAST_AGE: &str =
+    "go pseudo-version past the age limit by its own commit time; not fetched";
 
 /// Why a dependency with a registry record is not fetched, if it is not. A
 /// version the registry already removed has no fetchable artifact, so the

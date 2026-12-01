@@ -14,6 +14,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether `s` is a SHA-256 digest as hex: 64 hex digits, either case.
+pub(crate) fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A writer that hashes what is written to it, for a serializer to feed.
 pub(crate) struct Hashing<'a>(pub(crate) &'a mut Sha256);
 

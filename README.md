@@ -16,12 +16,12 @@ Rather than waiting for someone to report a sample and publish its signature or 
 How does Atomdrift get such great results? First, it covers more ground than any other scanner:
 
 - 100+ supported file formats: from C source to ELF to PDF
-- 125,000+ detection rules covering malware on every platform from AIX to iOS to Windows
-- 15,000,000+ hashes for known good/badware
+- Detection rules covering malware on every platform from AIX to iOS to Windows
+- Millions of hashes of known-good and known-bad files, including the NSRL allowlist
 - Integrated AST analysis using [tree-sitter](https://tree-sitter.github.io/)
 - Automated binary reverse engineering via [binform](https://github.com/atomdrift-project/binform)
 
-Most importantly, rules are constantly refreshed using reinforcement learning against new samples, blogs, and technical articles, resulting in ~1000 updated rules daily.
+Most importantly, the rules are refreshed continuously from new samples and threat research, and `atomscan` picks up new rules every day.
 
 ## Install
 
@@ -35,6 +35,21 @@ If you are on Windows:
 
 ```powershell
 irm https://install.atomdrift.org/scan.ps1 | iex
+```
+
+To check a download yourself instead, fetch an archive, `SHA256SUMS` and
+`SHA256SUMS.sigstore.json` from the
+[releases page](https://github.com/atomdrift-project/scan/releases), then:
+
+```bash
+# Provenance: these exact bytes were built by this repository's release workflow.
+gh attestation verify atomscan-<version>-<target>.tar.gz --repo atomdrift-project/scan
+
+# Or, without gh: verify the signed checksum list, then the archive against it.
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github.com/atomdrift-project/scan/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --ignore-missing -c SHA256SUMS
 ```
 
 Or, if you have [Rust](https://rust-lang.org/) installed and just want to build it from source:
@@ -86,6 +101,7 @@ Exit codes make CI integration trivial:
 - `4`: the rule set was incomplete — the scan ran with fewer rules than the
   trait set defines, so anything short of hostile proves nothing. Re-run it.
 - `130`: interrupted (Ctrl-C) before every file was analyzed
+- `141`: stdout closed (`| head`) before every file was analyzed and nothing reached was flagged
 
 ## How it works
 
@@ -94,7 +110,7 @@ Exit codes make CI integration trivial:
 1. [stng](https://github.com/atomdrift-project/stng) extracts content, even if obfuscated
 2. [cleave](https://github.com/atomdrift-project/cleave) unpacks containers and extracts capabilities
 3. The report is converted into a standardized feature vector, standardized across file types.
-4. [azoth](https://github.com/atomdrift-project/azoth) LightGBM model ensembles score the sample.
+4. LightGBM model ensembles (the [azoth](https://github.com/atomdrift-project/azoth) model bundle) score the sample.
 
 ### Networking and privacy
 
@@ -123,11 +139,9 @@ Use `-l` to choose a pool-adjusted false-positive level:
   benign files (approximately “one plus 25 per 100 million”).
 - `-l1000`: one FP plus an estimated additional 999 per 100 million benign files.
 
-For a pool of `N` benign files, L0 allows zero observed false positives. Every positive level `L` has a continuous allowance of `1 + (L - 1) * N / 100_000_000`; an integer FP-count budget rounds this down. L1 allows one FP. L25 means one FP plus an estimated additional 24 per 100 million benign files (approximately “one plus 25 per 100 million”). The initial FP belongs to the decision pool, not to each component model or each scan invocation.
-
-These are calibration targets, not guaranteed future rates. Small pools need interpolation or extrapolation to estimate finer rate differences; observed counts, estimated rates, and uncertainty must remain separate. L0 means zero observed calibration FPs, not zero future risk.
-
-The shared definition is in [Collimator’s level contract](https://github.com/atomdrift-project/collimator/blob/main/LEVELS.md).
+Levels are calibration targets measured on a benign pool, not guaranteed
+future rates. The full definition is in the
+[integration guide](docs/INTEGRATION.md#set-the-false-positive-level).
 
 ### Optional local LLM (interpretation)
 
@@ -152,8 +166,6 @@ atomscan --llm openrouter --llm-model qwen/qwen3.8-27b ./project
 
 `--llm openrouter` talks to `https://openrouter.ai/api/v1`. The key comes from `SCAN_LLM_KEY` or `~/.tok/openrouter` (first non-empty line). `--llm-model` defaults to `openrouter/auto` (OpenRouter's own auto-router) if omitted — the rest of the catalog is not auto-selected.
 
-Linux `make deploy` accepts the same names: `LLM=openrouter` (or `LLM_URL=openrouter`), and `LLM_MODEL=qwen/qwen3.8-27b` only to pin a model instead of `openrouter/auto`. The unit cannot read the operator home (`ProtectHome=true`), so the deploy script copies `~/.tok/openrouter` into the service state dir.
-
 ## Coverage
 
 The scanner recognizes more than 100 file and container types. Representative
@@ -172,9 +184,11 @@ The rule set includes platform-specific behaviors for Linux, macOS, Windows,
 Android, iOS, the BSDs, AIX, Solaris, QNX, z/OS, ESXi, OpenWrt, VxWorks,
 RouterOS, FortiOS, PAN-OS, IOS-XE, Junos, NetScaler, and Ivanti appliances.
 
-The default build matrix covers Linux, macOS, FreeBSD, OpenBSD, NetBSD, illumos, and Windows on 64-bit CPUs. Test depth
-varies by target; see the [build workflow](.github/workflows/build.yml) for the
-current matrix.
+Release binaries are published for Linux (x86_64, arm64, LoongArch, POWER,
+RISC-V and s390x; glibc and musl), macOS (arm64 and x86_64), Windows
+(x86_64), FreeBSD (x86_64) and illumos (x86_64). Other BSDs are built on a
+best-effort basis. Test depth varies by target; see the
+[build workflow](.github/workflows/build.yml) for the current matrix.
 
 ## Rule feeds
 
@@ -226,9 +240,10 @@ needs a good match. Slow mode continues to analyze all inputs.
 
 - [cleave](https://github.com/atomdrift-project/cleave) — capability extraction
   and static analysis
-- [azoth](https://github.com/atomdrift-project/azoth) — model weights,
-  thresholds, and feature specification
-- [hopper](https://github.com/atomdrift-project/hopper) — distributed work queue
+- [azoth](https://github.com/atomdrift-project/azoth) — the trained model
+  bundle: weights, thresholds, and feature specification
+- [hopper](https://github.com/atomdrift-project/hopper) — the sample store and
+  work queue scan can upload results to
 - [Atomdrift Lab](https://lab.atomdrift.org/) — free sample analysis
 
 ## License

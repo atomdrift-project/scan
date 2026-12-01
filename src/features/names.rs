@@ -646,9 +646,9 @@ pub(super) static METRIC_EQUIVALENTS: LazyLock<Vec<Vec<MetricAliasKey>>> = LazyL
     groups
 });
 
-/// Signature findings cleave renamed (2026-11, `metadata/signed/` to
+/// Signature findings cleave renamed (`metadata/signed/` to
 /// `metadata/signature/<trust state>/`), spelled as the deployed model was
-/// trained to read them. Keep in sync with collimator's
+/// trained to read them. Keep in sync with the training pipeline's
 /// `legacy_finding_id`; drop both at the next retrain on new reports.
 const LEGACY_SIGNATURE_IDS: &[(&str, &str)] = &[
     (

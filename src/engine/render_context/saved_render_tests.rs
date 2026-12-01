@@ -97,5 +97,6 @@ fn saved_interpret_sanitizes_like_the_live_path() {
     .unwrap();
     let loaded = cleave::report_input::decode(&serde_json::to_vec(&report).unwrap()).unwrap();
     let rendered = render_saved_interpret(&loaded).unwrap();
-    assert!(!rendered.contains("!!"), "{rendered}");
+    // The sample's own `!!` is code, kept verbatim behind the source gutter.
+    assert!(rendered.contains("| eval(!!flag)"), "{rendered}");
 }

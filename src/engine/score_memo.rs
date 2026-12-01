@@ -116,7 +116,7 @@ impl ScoreTable {
     /// report has no content hash to name the table by.
     pub(super) fn open(root_sha: &str, model: &Model, needs: RawNeeds) -> Option<Self> {
         // The sha names a file: nothing but hex digits may reach the path.
-        if root_sha.len() != 64 || !root_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !crate::digest::is_sha256(root_sha) {
             return None;
         }
         let cache = AnalysisCache::shared()?;

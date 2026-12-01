@@ -551,21 +551,10 @@ fn tier_prefix(crit: u32) -> &'static str {
     }
 }
 
-/// Categories whose notable-or-above paths feed the `crit:` n-grams.
-const CRIT_CATEGORIES: &[&str] = &[
-    "objectives",
-    "well-known",
-    "supply-chain",
-    "anti-analysis",
-    "anti-static",
-    "command-and-control",
-    "evasion",
-    "execution",
-    "exfiltration",
-];
-
-/// Sorted `tier:category[/sub]` tokens: each notable-or-above sample path in
-/// a [`CRIT_CATEGORIES`] category, cut to two levels, at its highest tier.
+/// Sorted `tier:category[/sub]` tokens: each notable-or-above sample path,
+/// cut to two levels, at its highest tier. Which of them count is the
+/// model's: only those its crit vocabularies name reach a feature
+/// (`ExtractContext::crit_tokens`).
 pub(super) fn crit_category_tokens(summary: &FindingSummary) -> Vec<String> {
     // Keyed by `(category, sub)`: the path cut to two levels.
     let mut max_crit: HashMap<(&str, Option<&str>), u32> = HashMap::new();
@@ -574,7 +563,7 @@ pub(super) fn crit_category_tokens(summary: &FindingSummary) -> Vec<String> {
             continue;
         }
         let mut parts = path.split('/');
-        let Some(category) = parts.next().filter(|c| CRIT_CATEGORIES.contains(c)) else {
+        let Some(category) = parts.next().filter(|c| !c.is_empty()) else {
             continue;
         };
         let e = max_crit.entry((category, parts.next())).or_insert(0);

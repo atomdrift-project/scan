@@ -9,7 +9,7 @@ use cleave::types::{
 
 use super::{
     LOW_TIER_FILL, MAX_WINDOWS, TOP_N, WINDOW_BYTES, WINDOWS_PER_FINDING, composite_atoms,
-    tiny_should_show,
+    composite_refs, tiny_should_show,
 };
 
 /// Per file id, the evidence the LLM/tiny view must render in that file: each
@@ -74,14 +74,21 @@ pub(super) fn evidence_legs(files: &[FileAnalysis]) -> HashMap<u32, BTreeSet<&st
                     continue;
                 }
                 let homes = native.get(id).map_or(&[][..], Vec::as_slice);
-                let inner: Vec<&FileAnalysis> =
+                let mut inner: Vec<&FileAnalysis> =
                     homes.iter().copied().filter(|d| below(d, f)).collect();
                 // Only the deepest: a nested container re-carries its members'.
-                let mut deeper: Vec<&FileAnalysis> = inner
-                    .iter()
-                    .copied()
-                    .filter(|d| !inner.iter().any(|e| below(e, d)))
-                    .collect();
+                // Sorted by path, a file's members follow every path that
+                // sorts before `path!!`, so one search per file finds them.
+                inner.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                let has_member = |d: &FileAnalysis| {
+                    let prefix = format!("{}{ARCHIVE_DELIMITER}", d.path);
+                    let at = inner.partition_point(|e| e.path.as_str() < prefix.as_str());
+                    inner
+                        .get(at)
+                        .is_some_and(|e| e.path.len() > prefix.len() && e.path.starts_with(&prefix))
+                };
+                let mut deeper: Vec<&FileAnalysis> =
+                    inner.iter().copied().filter(|d| !has_member(d)).collect();
                 if deeper.iter().any(|d| sources.contains(&d.id)) {
                     deeper.retain(|d| sources.contains(&d.id));
                 }
@@ -483,6 +490,12 @@ pub(super) fn relabel_composite_notes(
     // own evidence spans.
     type Legs<'a> = Vec<(&'a Finding, Vec<[u64; 2]>)>;
     let mut legs: HashMap<&str, Legs<'_>> = HashMap::new();
+    let refs_of = composite_refs(file);
+    // The first native finding per id: what a leg hands its note to.
+    let mut native: HashMap<&str, &Finding> = HashMap::new();
+    for g in file.findings.iter().filter(|g| g.src.is_none()) {
+        native.entry(g.id.as_str()).or_insert(g);
+    }
     for f in &file.findings {
         // A composite that is itself selected — a leg of a wider composite,
         // guaranteed by `select_ids` — keeps its own note: it is shown, so
@@ -490,14 +503,10 @@ pub(super) fn relabel_composite_notes(
         if f.trait_refs.is_empty() || sel.contains(f.id.as_str()) {
             continue;
         }
-        let mine: Legs<'_> = composite_atoms(file, [f])
+        let mine: Legs<'_> = composite_atoms(&refs_of, [f])
             .into_iter()
             .filter(|r| sel.contains(r) && !located.contains(r))
-            .filter_map(|r| {
-                file.findings
-                    .iter()
-                    .find(|g| g.src.is_none() && g.id.as_str() == r)
-            })
+            .filter_map(|r| native.get(r).copied())
             .map(|g| (g, finding_spans(g)))
             .collect();
         if !mine.is_empty() {
@@ -568,7 +577,13 @@ pub(super) fn relabel_composite_notes(
 /// still convey what the program *does*, so a file wrongly graded hostile can
 /// be talked back down.
 pub(super) fn select_ids(file: &FileAnalysis) -> Vec<&str> {
-    let composite_legs: BTreeSet<&str> = composite_atoms(file, file.findings.iter());
+    let refs_of = composite_refs(file);
+    let composite_legs: BTreeSet<&str> = composite_atoms(&refs_of, file.findings.iter());
+    let referenced: HashSet<&str> = file
+        .findings
+        .iter()
+        .flat_map(|f| f.trait_refs.iter().map(Istr::as_str))
+        .collect();
 
     // Per id, keep the best score and the highest criticality seen — the
     // latter decides whether the id bypasses the cap.
@@ -584,7 +599,7 @@ pub(super) fn select_ids(file: &FileAnalysis) -> Vec<&str> {
         // selection; referenced component traits stay. (Both tiers re-enter
         // below as fill candidates.)
         if inherited_copy
-            || !tiny_should_show(f, file)
+            || !tiny_should_show(f, &referenced)
             || !f.trait_refs.is_empty()
             || f.crit < Criticality::Component
             || f.crit == Criticality::Baseline

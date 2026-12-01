@@ -377,7 +377,9 @@ pub(crate) fn index_base() -> Option<PathBuf> {
 }
 
 /// The process-wide index, opened once. `None` when disabled or unusable, in
-/// which case every lookup answers "unknown".
+/// which case every lookup answers "unknown". Opened once because the ruleset
+/// it is namespaced by changes only between processes: rules, models and
+/// filters are refreshed before a scan or a server starts, never during one.
 pub fn global() -> Option<&'static Index> {
     static GLOBAL: OnceLock<Option<Index>> = OnceLock::new();
     GLOBAL
@@ -473,7 +475,7 @@ impl Index {
             return;
         };
         let line = alias_line(&sha, crate::civil::now_secs());
-        if let Err(e) = self.write_atomic(&self.url_alias_path(url), line.as_bytes()) {
+        if let Err(e) = crate::write_atomic(&self.url_alias_path(url), line.as_bytes(), true) {
             tracing::debug!(sha256 = %sha, error = %e, "verdict index url alias write failed");
         }
     }
@@ -526,7 +528,9 @@ impl Index {
             let Ok(json) = serde_json::to_vec(verdict) else {
                 return;
             };
-            if let Err(e) = self.write_atomic(&self.verdict_path(&sha), &json) {
+            // Without `overwrite` the first verdict filed stands, even against
+            // a concurrent writer that also found none.
+            if let Err(e) = crate::write_atomic(&self.verdict_path(&sha), &json, overwrite) {
                 tracing::debug!(sha256 = %sha, error = %e, "verdict index write failed");
                 return;
             }
@@ -545,9 +549,10 @@ impl Index {
             && fletch::purl::normalize(purl)
                 .is_some_and(|full| fletch::purl::identity(purl).is_some_and(|bare| bare == full))
             && let Some(key) = purl_key(purl)
-            && let Err(e) = self.write_atomic(
+            && let Err(e) = crate::write_atomic(
                 &self.alias_path(&key),
                 alias_line(&sha, crate::civil::now_secs()).as_bytes(),
+                true,
             )
         {
             tracing::debug!(sha256 = %sha, error = %e, "verdict index alias write failed");
@@ -574,18 +579,6 @@ impl Index {
             crate::digest::hex(&Sha256::digest(url.trim().as_bytes()))
         ))
     }
-
-    /// Write via a uniquely named temp file and rename, so a reader never sees
-    /// a half-written entry and concurrent writers — in this process or another
-    /// sharing the cache directory — never collide. A failed write removes its
-    /// temp file.
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        tmp.write_all(bytes)?;
-        tmp.persist(path)?;
-        Ok(())
-    }
 }
 
 /// An alias file's contents: the digest it resolves to, and when (Unix
@@ -597,7 +590,7 @@ fn alias_line(sha: &str, now: u64) -> String {
 /// Lowercased digest, or `None` when the input is not 64 hex characters.
 fn normalize_sha(raw: &str) -> Option<String> {
     let sha = raw.trim().to_ascii_lowercase();
-    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+    crate::digest::is_sha256(&sha).then_some(sha)
 }
 
 /// Filename for a PURL's alias: the digest of its identity form, so scoped

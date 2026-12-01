@@ -1,7 +1,5 @@
 [workspace]
-# resolver 3 is MSRV-aware: it will not select a dependency version whose
-# rust-version exceeds ours, so `cargo update` stays buildable on our
-# rust-version.
+# MSRV-aware: `cargo update` never selects a dependency newer than rust-version.
 resolver = "3"
 
 [workspace.lints.rust]
@@ -17,8 +15,7 @@ missing_docs = "warn"
 noop_method_call = "warn"
 
 [workspace.lints.clippy]
-# Groups first (lowest priority), so the narrower settings below override
-# them: everything denies except style/complexity/perf, which warn.
+# Groups first (lowest priority) so the narrower settings below override them.
 all = { level = "deny", priority = -2 }
 style = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
@@ -55,173 +52,111 @@ name = "atomdrift-scan"
 version = "3.0.0-rc.1"
 default-run = "atomscan"
 edition = "2024"
-# Build on any rustc within ~2 releases of current stable. Drives the
-# MSRV-aware resolver above; raise deliberately, not by accident.
+# Raise deliberately: it drives the MSRV-aware resolver.
 rust-version = "1.97"
 authors = ["The Atomdrift Project"]
 description = "ML-powered malware classification using cleave static analysis"
 license = "Apache-2.0"
 repository = "https://github.com/atomdrift-project/scan"
-# Git dependencies make a crates.io publish impossible anyway; say so.
+# Git dependencies make a crates.io publish impossible.
 publish = false
 
 [dependencies]
-# The atomdrift crates below carry no `rev`/`tag`/`branch`: each tracks its
-# repository's default branch, so `cargo update -p <crate>` re-pins to HEAD on
-# demand. Cargo.lock holds the exact revision in use — read it, not this file,
-# to answer "which commit are we on?". Cross-repository dependencies must use
-# Git sources; publish dependency changes before updating their consumers.
-
-# Default features stay ON. Cleave's only default is `jemalloc`, which gates
-# `memory_tracker::{configure_jemalloc_low_memory, jemalloc_stats}` for returning
-# freed pages to the OS across a long process lifetime and reporting allocator
-# stats. `default-features
-# = false` does not remove jemalloc: scan declares its own tikv-jemalloc* below
-# and owns the `#[global_allocator]` in main.rs, and cleave's own is in its
-# binary, never linked here. It only blinds cleave to the allocator already
-# linked, and does it silently — the gated functions still compile, they just
-# stop doing anything and cleave logs `allocator="system"`. Do not add it.
+# The atomdrift crates track their default branch; Cargo.lock pins the exact
+# commit, and `cargo update -p <crate>` moves it.
+#
+# Keep cleave's default `jemalloc` feature: without it cleave silently stops
+# tuning and reporting the jemalloc allocator scan links (see main.rs).
 cleave = { git = "https://github.com/atomdrift-project/cleave.git" }
-# fletch finds and fetches the external references cleave surfaces, so scan can
-# pull staged payloads and supply-chain dependencies into the same report.
+# Fetches the external references (dependencies, staged payloads) cleave finds.
 fletch = { git = "https://github.com/atomdrift-project/fletch.git" }
-# The bloom allow/deny bundle format and its decision rule. Split out of scan so
-# the "worst pool wins" rule lives in one auditable place.
+# The bloom allow/deny bundle format and its decision rule.
 burton = { git = "https://github.com/atomdrift-project/burton.git" }
 proclist = { git = "https://github.com/atomdrift-project/proclist.git" }
-# Direct handle on filefacts types shared by cleave and fletch.
+# File facts types shared by cleave and fletch.
 filefacts = { git = "https://github.com/atomdrift-project/filefacts.git" }
 clap = { version = "4", features = ["derive", "env"] }
-# `rc`: a stored cleave report is an `Arc<RawValue>`, shared by every clone of
-# a result and serialized verbatim into its envelope.
+# `rc`: a stored cleave report is a shared `Arc<RawValue>`.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-# Use Cleave's YAML parser to check that gate selectors match rule declarations.
+# cleave's YAML parser; checks LLM gate selectors against rule declarations.
 serde-saphyr = "1.3"
-# Compresses result POST bodies to hopper. Cleave reports are large, highly
-# repetitive JSON; zstd cuts them 3-5x on the wire. Already present transitively
-# in the lock graph, so this only promotes it to a direct dependency.
+# Compresses result bodies sent to hopper (already in the graph).
 zstd = "0.13"
 toml = "1"
 semver = "1"
 anyhow = "1"
 dirs = "6.0"
-# Pure-Rust ONNX inference (no FFI) — the only model backend. Loads the
-# .onnx route models emitted by the training pipeline; tract
-# handles the TreeEnsembleClassifier op LightGBM models compile down to
-# with onnxmltools.
+# Pure-Rust ONNX inference for the LightGBM route models.
 tract-onnx = { version = "0.21", default-features = false }
 tract-linalg = "0.21"
 sha2 = "0.11"
-# Encodes non-JSON raw registry documents in an upload's provenance sidecar.
-# Already present transitively (reqwest/rustls), so this only promotes it to a
-# direct dependency.
+# Encodes non-JSON registry documents in an upload's provenance (already in the graph).
 base64 = "0.22"
 terminal-colorsaurus = "0.4"
 axum = "0.8"
-# The accept loop `serve` runs instead of `axum::serve`, which sets no header
-# read timeout and no connection cap. Both are already in the graph via axum.
+# `serve`'s own accept loop: axum::serve has no header timeout or connection cap.
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "service"] }
 # Repeated query keys (?purl=a&purl=b) need sequence-aware decoding.
 form_urlencoded = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "signal"] }
 tower = { version = "0.5", features = ["limit"] }
-# Stream trait for the heartbeat response body on /v1/analyze.
+# Stream trait for /v1/analyze's heartbeat body.
 futures-core = "0.3"
-# Same terminal-color crate cleave uses, so scan's verdict line and cleave's
-# context body gate (tty / NO_COLOR) and color identically.
+# Same color crate as cleave, so both gate on tty / NO_COLOR alike.
 colored = "3.1"
 unicode-width = "0.2"
 tempfile = "3"
 dashmap = "6"
-# Bounded LRU for the verdict index's decision memos. Already in the lock graph
-# (via other crates); this only promotes it so we can name the type.
+# Bounded memo for the verdict index (already in the graph).
 lru = "0.18"
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking", "multipart"], default-features = false }
-# Same `Bytes` type reqwest yields, threaded into cleave's zero-copy
-# `analyze_bytes_shared` so a downloaded sample is analyzed without a Vec copy.
+# reqwest's `Bytes`, handed to cleave without a copy.
 bytes = "1"
 hostname = "0.4"
 rayon = "1"
 ctrlc = { version = "3", features = ["termination"] }
-# Cheap structural pre-walk to count files before a directory scan, so the
-# progress bar has a denominator: cleave streams its own walk and reports the
-# total only after it finishes. Already in the lock graph via cleave; this just
-# promotes it to a direct dependency.
+# Directory walk for scan inputs and the progress total (already in the graph).
 walkdir = "2.5"
 
 tracing = "0.1"
-# Drop the `tracing-log` default feature: that bridge installs a global `log`
-# facade that funnels every upstream `log!()` through the tracing dispatcher
-# and env-filter. Goblin's ELF note parser warns per malformed note, and on
-# pathological inputs that turns into a CPU livelock spending 100% in
-# tracing's directive memcmp/TLS lookups. Without the bridge, those calls
-# are no-ops at the `log!` macro site.
-#
-# `default-features = false` here is NOT sufficient on its own: cleave and stng
-# both depend on `tracing-subscriber` with default features, and Cargo unifies
-# features across the graph, so `tracing-log/log-tracer` comes back and
-# `SubscriberInitExt::init()` installs the bridge anyway — and goblin's
-# per-entry `warn!` in its permissive PE import walker can then spend most of an
-# analysis in `LogTracer::log`. `main` closes that hole at runtime with
-# `log::set_max_level(Off)`; see `init_logging`.
+# No `tracing-log`: bridging goblin's per-entry `log::warn!` into tracing can
+# livelock on hostile inputs. Feature unification re-enables it through
+# cleave/stng, so `init_logging` also sets `log::set_max_level(Off)`.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi", "smallvec", "std"] }
-# Direct handle on the `log` facade (already in the graph via reqwest and
-# goblin) purely so `main` can silence the `log` -> `tracing` bridge that
-# feature unification re-arms. Never used to emit.
+# Only to silence the `log` facade (see above); never used to emit.
 log = "0.4"
 tar = "0.4.46"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# In-process all-thread backtraces for the SIGUSR1 wedge dump (ptrace-free, so
-# it works in FreeBSD jails where lldb/gdb cannot attach). Keep this target list
-# in lockstep with the `cfg` on `mod capture` in src/thread_dump.rs: the other
-# unix targets have no per-thread signalling and never call into the crate.
+# In-process backtraces for the SIGUSR1 thread dump. Keep this target list in
+# lockstep with the `cfg` on `mod capture` in src/thread_dump.rs.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 backtrace = "0.3"
 
-# Use jemalloc on unix systems where it isn't already the system allocator.
-# FreeBSD/DragonFlyBSD/NetBSD ship jemalloc as the default (NetBSD's libc
-# malloc is jemalloc-derived); bundling a second copy causes TSD assertion
-# failures in jails, and on NetBSD tikv-jemalloc-sys's configure script fails
-# outright. OpenBSD's jemalloc version string format is incompatible with that
-# same configure script. illumos and Solaris ship libumem (a comparable arena
-# allocator) and tikv-jemalloc-sys bundles a pre-illumos config.sub that fails
-# to recognize the host triple.
-#
-# Windows: the CRT heap convoys under many-way archive-member analysis, so
-# mimalloc is the Windows counterpart of the jemalloc routing below. Keep in
-# lockstep with the Windows `mod allocator` in src/main.rs.
+# Windows uses mimalloc: the CRT heap convoys under parallel archive analysis.
+# Keep in lockstep with the Windows `mod allocator` in src/main.rs.
 [target.'cfg(windows)'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
-# `extended` exposes `mi_calloc`, which the tree-sitter allocator in
-# src/main.rs routes through.
+# `extended` exposes `mi_calloc` for the tree-sitter allocator.
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 tree-sitter = "0.28"
 # Symbol names for the `heap-sample` profiler's reports.
 backtrace = { version = "0.3", optional = true }
 
-# Keep this target list in lockstep with the `cfg` on the jemalloc
-# `mod allocator` in src/main.rs, with its negation on the fallback one, and
-# with the `tree_sitter_allocator!` macro's `cfg`.
+# jemalloc everywhere it is not already the system allocator (the BSDs ship
+# it; illumos has libumem and tikv-jemalloc-sys fails to configure there).
+# Keep in lockstep with the jemalloc `mod allocator` and the
+# `tree_sitter_allocator!` cfg in src/main.rs.
 [target.'cfg(all(unix, not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", target_os = "illumos", target_os = "solaris"))))'.dependencies]
 tikv-jemallocator = "0.7"
-# Already in the graph beneath tikv-jemallocator; named directly only for its
-# malloc/calloc/realloc/free declarations, which carry the correct C signatures
-# and the `_rjem_` link_name prefix its own build script decides on. Declaring
-# them by hand instead would hardcode that prefix and duplicate the signatures.
+# For its malloc/calloc/realloc/free declarations (with the right link prefix).
 tikv-jemalloc-sys = "0.7"
-# Direct handle on tree-sitter (already in the graph via filefacts) purely to
-# call `set_allocator` at startup: tree-sitter's C core otherwise allocates
-# through the system malloc, invisible to jemalloc's budgets, and on macOS the
-# default small-object zone keeps freed pages resident. Routing it through
-# jemalloc puts parse trees under the same decay policies as everything else.
-# The version must
-# stay in lockstep with filefacts's; `links = "tree-sitter-language"` makes
-# any divergence a loud resolve error rather than a silent dual copy.
+# Only for `set_allocator`, so tree-sitter's C heap uses the same allocator.
+# Must match filefacts's version (`links` makes a mismatch a resolve error).
 tree-sitter = "0.28"
 
 [dev-dependencies]
@@ -245,21 +180,14 @@ heap-sample = ["dep:backtrace"]
 # bloom bundle from a directory of their choosing.
 test-support = []
 
-# Thin LTO + cu=16 keeps most of fat LTO's runtime gain at roughly a
-# third of the link time — the right default for everyday `cargo build
-# --release`. Use the `release-lto` profile for container/distribution
-# builds where the extra link minutes are acceptable.
+# Thin LTO keeps most of fat LTO's gain at a third of the link time.
 [profile.release]
 strip = "debuginfo"
 lto = "thin"
 codegen-units = 16
 
-# Distribution profile: thin LTO + one codegen unit per crate. Used by
-# `make release-lto` and the release workflow (which adds PGO). Measured
-# 2026-11-27 with PGO on a cold ~/Downloads scan (Apple silicon): 3.3% fewer
-# instructions than `release`, and level with fat LTO + one codegen unit,
-# whose instrumented build took 2.8x as long and peaked at 23 GB in one
-# rustc (10.7 GB here) -- more than three times a GitHub macOS runner's RAM.
+# Distribution profile (`make release-lto`, release CI with PGO). Fat LTO is
+# no faster and needs more RAM than a hosted runner has.
 [profile.release-lto]
 inherits = "release"
 codegen-units = 1
@@ -274,20 +202,12 @@ debug = 2
 lto = "off"
 debug = "line-tables-only"
 
-# Dependencies at opt-level 1 in dev builds. Two reasons, one of them a hard
-# limit: an unoptimized debug binary emits so much DWARF unwind data that
-# `__eh_frame` crosses ld64's 16 MiB compact-unwind ceiling and every link
-# warns; and `target/debug/atomscan` is what `make lint` and the pre-commit
-# hook run fixtures through, so unoptimized dependency code makes those
-# measurably slower. The explicit per-package entries below still win over
-# this glob.
+# Unoptimized dependencies overflow ld64's 16 MiB compact-unwind limit and make
+# fixture tests slow. The per-package entries below override this glob.
 [profile.dev.package."*"]
 opt-level = 1
 
-# Match cleave's dev-profile tuning for the heavy analysis stack. `scan`
-# frequently gets profiled and validated from `target/debug`; without these
-# overrides, cleave/YARA/regex code runs unoptimized and small fixture scans can
-# look tens of seconds slower than the release binary.
+# The analysis stack at full speed in dev builds, as in cleave.
 [profile.dev.package.cleave]
 opt-level = 3
 
@@ -306,11 +226,7 @@ opt-level = 3
 [profile.dev.package.aho-corasick]
 opt-level = 3
 
-# wasmtime/cranelift at O2, not O3: O3's extra compile minutes on these two are
-# the single largest cold-build cost, and the runtime difference is single-digit
-# percent on scan's workload (YARA rules, not JIT throughput — the JIT compiles
-# rules to native code once, and cranelift optimizes that output at its own
-# settings regardless of how cranelift itself was built).
+# O2: O3 here is the largest cold-build cost for little runtime gain.
 [profile.dev.package.wasmtime]
 opt-level = 2
 
@@ -330,36 +246,28 @@ workspace = true
 name = "scan"
 path = "src/lib.rs"
 
-# Atomdrift Scan — the product. The package is `atomdrift-scan` and the
-# library is imported as `scan`, but the CLI command is `atomscan`: a unique,
-# collision-free name (avast ships its own `/usr/bin/scan`). The product name
-# stays "Atomdrift Scan"; only the invocation is `atomscan`.
+# The command is `atomscan`: avast already ships a `/usr/bin/scan`.
 [[bin]]
 name = "atomscan"
 path = "src/main.rs"
 
-# Bloom filter producer: builds known-good/known-bad filters from a labelled
-# pool export and writes a bundle ready to upload to the update bucket.
+# Builds known-good/known-bad bloom filter bundles from a labelled export.
 [[bin]]
 name = "scan-bloom-build"
 path = "src/bin/bloom_build.rs"
 test = false
 
+# Forks of upstream crates, pinned by commit. [patch] applies only in the
+# root crate, so cleave and filefacts repeat this block for their own builds.
 [patch.crates-io]
-# Inherited from a sibling by update-deps: [patch] applies only in the root.
-regex-syntax = { git = "https://github.com/tstromberg/regex" }
-# [patch] applies only in the root, so the sibling crates' patches are
-# repeated here.
-tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
-# illumos support for tree-sitter's vendored endian.h. Its only illumos arm
-# tests __illumos__, which illumos-gcc predefines but cross-rs's
-# x86_64-unknown-illumos-gcc does not, so the build hits "#error platform not
-# supported". Upstream added a __sun arm over <sys/byteorder.h> in 77cb23fc;
-# __sun is predefined by every compiler targeting illumos or Solaris.
-#
-# Both crates must come from the same source: tree-sitter uses its in-tree
-# tree-sitter-language, and `links = "tree-sitter-language"` permits only one
-# copy in the graph. cleave and filefacts carry an identical block for their
-# own standalone builds. Remove all three once a release carries the fix.
-tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
-tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
+# Visits only mapped code points when case-folding Unicode classes (faster
+# compilation of large `(?i)` trait regexes).
+regex-syntax = { git = "https://github.com/tstromberg/regex", rev = "16bee32d661786cdb78dd8dc167fcdacadf4d563" }
+# Fixes a crash on non-ASCII text inside brace expansions.
+tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash", rev = "b672c98bad245e1cc41ff698782afe12b9a2718c" }
+# Hardening and speed for parsing hostile source: per-pattern query state caps,
+# cursor and stack limits, compiled `#match?` predicates, saved query analysis,
+# two parse fixes, and the illumos endian.h fix. Both crates must come from
+# the same source (`links = "tree-sitter-language"`).
+tree-sitter = { git = "https://github.com/tstromberg/tree-sitter", rev = "3d9fee3dac907a906af41068b6573e5c9fc2856c" }
+tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter", rev = "3d9fee3dac907a906af41068b6573e5c9fc2856c" }

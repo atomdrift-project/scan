@@ -5,10 +5,10 @@
 //! server's `/v1` decision.
 //!
 //! The bodies under `testdata/uplink/` are the open API's answers verbatim,
-//! fetched 2026-12-01. They predate the `reviewed` field and still spell a
-//! review as a sentence, so each reviewed case is also run in the shape a
-//! current server sends for the same row: the label in `reviewed`, the
-//! sentence gone. The two must blend and render identically.
+//! fetched 2026-12-01. They are schema 1 and spell a review as a sentence,
+//! so each reviewed case is also run in the shape a schema 2 server sends for
+//! the same row: the review in `label`, the sentence gone. The two must blend
+//! and render identically.
 
 use super::*;
 use crate::OutputFormat;
@@ -149,7 +149,7 @@ fn adopted(body: &serde_json::Value) -> Option<Verdict> {
 /// Whether `verdict` is shown in place of an analysis here, for a run that
 /// files to no hopper and a file no bloom filter convicts.
 fn shown_alone(verdict: &Verdict) -> bool {
-    explained(verdict) && stands_in(verdict, None, false, false, false)
+    adopts(verdict, None, false)
 }
 
 /// The plain terminal card for `verdict`, graded `class`.
@@ -188,8 +188,8 @@ fn decision(
     .expect("serializes")
 }
 
-/// `body` as a current server sends the same row: a legacy review sentence
-/// becomes the `reviewed` label and leaves `reason`.
+/// `body` as a schema 2 server sends the same row: a legacy review sentence
+/// becomes `label` and leaves `reason`.
 fn labelled(body: &serde_json::Value) -> Option<serde_json::Value> {
     let label = body["reason"]
         .as_str()
@@ -197,10 +197,8 @@ fn labelled(body: &serde_json::Value) -> Option<serde_json::Value> {
     let mut current = body.clone();
     let row = current.as_object_mut()?;
     row.remove("reason");
-    row.insert(
-        "reviewed".to_owned(),
-        serde_json::json!({"label": label.as_str()}),
-    );
+    row.insert("label".to_owned(), label.as_str().into());
+    row.insert("schema".to_owned(), crate::server::decision::SCHEMA.into());
     Some(current)
 }
 
@@ -246,7 +244,7 @@ fn captured_answers_blend_into_the_card_and_decision_they_should() {
             assert_eq!(wire["severity"], case.severity, "{at}: severity");
             assert_eq!(wire["decision"], case.decision, "{at}: decision");
             assert_eq!(
-                wire["reviewed"]["label"].as_str(),
+                wire["label"].as_str(),
                 case.reviewed,
                 "{at}: reviewed on the wire"
             );
@@ -294,11 +292,17 @@ fn an_unexplained_flag_is_weighed_against_an_analysis() {
         active: Some(crate::model::DEFAULT_SEVERITY_LEVEL),
         grid_max: 25000,
     };
-    let raised = weigh((Classification::Benign, Level::Clean), &verdict, None, ml);
+    let raised = weigh(
+        (Classification::Benign, Level::Clean),
+        &verdict,
+        None,
+        0,
+        ml,
+    );
     assert_eq!(
         raised.map(|(class, _)| class),
         Some(Classification::Suspicious)
     );
     let hostile = (Classification::Hostile, Level::At(0));
-    assert_eq!(weigh(hostile, &verdict, None, ml), None);
+    assert_eq!(weigh(hostile, &verdict, None, 0, ml), None);
 }

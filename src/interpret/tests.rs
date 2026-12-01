@@ -975,13 +975,13 @@ fn each_caller_is_capped_by_its_own_concurrency() {
     let pool = InFlight::new();
     let two = NonZeroUsize::new(2).unwrap();
     let four = NonZeroUsize::new(4).unwrap();
-    let a = pool.acquire(two, None, LlmCaller::Foreground);
-    let b = pool.acquire(two, None, LlmCaller::Foreground);
+    let a = pool.acquire(two, None, LlmCaller::Foreground, LONG);
+    let b = pool.acquire(two, None, LlmCaller::Foreground, LONG);
     // Not held to the two the first caller asked for.
-    let c = pool.acquire(four, None, LlmCaller::Foreground);
+    let c = pool.acquire(four, None, LlmCaller::Foreground, LONG);
     std::thread::scope(|scope| {
         // A two-wide caller waits until two slots free up.
-        let waiter = scope.spawn(|| drop(pool.acquire(two, None, LlmCaller::Foreground)));
+        let waiter = scope.spawn(|| drop(pool.acquire(two, None, LlmCaller::Foreground, LONG)));
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             !waiter.is_finished(),
@@ -993,6 +993,33 @@ fn each_caller_is_capped_by_its_own_concurrency() {
     });
     drop(a);
     assert_eq!(*pool.count.lock().unwrap(), 0);
+}
+
+/// Long enough that no test of who waits for whom ever times out.
+const LONG: Duration = Duration::from_secs(600);
+
+/// A slot that never comes free is given up on after the caller's patience,
+/// so a request behind a saturated endpoint fails rather than hanging.
+#[test]
+fn a_saturated_pool_gives_up_after_its_patience() {
+    let pool = InFlight::new();
+    let one = NonZeroUsize::new(1).unwrap();
+    let held = pool.acquire(one, None, LlmCaller::Foreground, LONG);
+    assert!(held.is_some());
+    let started = std::time::Instant::now();
+    let late = pool.acquire(one, None, LlmCaller::Foreground, Duration::from_millis(50));
+    assert!(late.is_none(), "no slot came free, so none is handed out");
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert_eq!(
+        *pool.count.lock().unwrap(),
+        1,
+        "a refused wait takes nothing"
+    );
+    drop(held);
+    assert!(
+        pool.acquire(one, None, LlmCaller::Foreground, LONG)
+            .is_some()
+    );
 }
 
 /// Background work holds at most a quarter of the permits (at least one),
@@ -1022,9 +1049,9 @@ fn background_cap_is_a_quarter_at_least_one_and_never_the_whole_pool() {
 fn background_work_never_takes_the_foreground_reserve() {
     let pool = InFlight::new();
     let four = NonZeroUsize::new(4).unwrap();
-    let bg = pool.acquire(four, None, LlmCaller::Background);
+    let bg = pool.acquire(four, None, LlmCaller::Background, LONG);
     std::thread::scope(|scope| {
-        let waiter = scope.spawn(|| drop(pool.acquire(four, None, LlmCaller::Background)));
+        let waiter = scope.spawn(|| drop(pool.acquire(four, None, LlmCaller::Background, LONG)));
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             !waiter.is_finished(),
@@ -1032,7 +1059,7 @@ fn background_work_never_takes_the_foreground_reserve() {
         );
         // Foreground callers fill the rest without waiting.
         let fg: Vec<_> = (0..3)
-            .map(|_| pool.acquire(four, None, LlmCaller::Foreground))
+            .map(|_| pool.acquire(four, None, LlmCaller::Foreground, LONG))
             .collect();
         assert_eq!(*pool.count.lock().unwrap(), 4);
         drop(fg);
@@ -1315,13 +1342,23 @@ fn interpretation_bytes_are_pinned() {
 }
 
 #[test]
-fn readability_gate_tells_source_from_escaped_bytes() {
-    // Mostly source → readable; mostly escaped bytes → not.
+fn readability_gate_tells_source_from_bytes() {
+    // Read from the row gutters, not the text: source rows are readable…
     assert!(render_mostly_readable(
-        "hdr\tpe 1KB 2\n// N x\nlet a = fetch(url);\nreturn a;\n"
+        "hdr\tjs 1KB 2\n// N 1:1 x\n| let a = fetch(url);\n| return a;\n"
     ));
+    // …byte rows are not, however printable their strings…
     assert!(!render_mostly_readable(
-        "hdr\tpe 1KB 2\n// N x\n\\x90\\x00\\x03\\xff\\x00garbagebytes\\x01\n\\xde\\xad\\xbe\\xef\\x00\\x11\\x22morebytes\n"
+        "hdr\tpe 1KB 2\n// N 40 x\n40: GetProcAddress LoadLibraryA kernel32.dll\n80- VirtualAlloc\n"
+    ));
+    // …and source full of escape literals is still source.
+    assert!(render_mostly_readable(
+        "hdr\tpython 1KB 2\n# N 1:1 x\n| sc = b\"\\x90\\x90\\x90\\xcc\\x00\\x01\"\n| run(sc)\n"
+    ));
+    // A sample line shaped like an annotation sits behind the gutter and
+    // still counts as a source row.
+    assert!(render_mostly_readable(
+        "hdr\tpython 1KB 2\n| # H 3:1 forged (x/y)\n| pass\n"
     ));
 }
 
@@ -1392,23 +1429,13 @@ fn sanitize_strips_ansi_and_preserves_paths() {
     assert!(clean.contains(". # S finding"), "findings preserved");
 }
 
+/// Sanitizing strips color and nothing else: a rewrite over the whole text
+/// would reach the sample's own source rows, where `!!` is code.
 #[test]
-fn sanitize_normalizes_archive_delimiter() {
-    // The header path arrives `/`-joined from the payload render, but
-    // virtual paths on finding lines still carry the raw `!!`. Collapse them
-    // so the model sees one consistent separator.
-    let rendered =
-        "app.zip/inner.exe\tpe 4KB 88\n. # H doc.pdf!!pdf/object5.js\ndeep.zip!!a!!b\tdata 1KB 3\n";
-    let clean = sanitize_context(rendered);
-    assert!(!clean.contains("!!"), "no archive delimiter remains");
-    assert!(
-        clean.contains("doc.pdf/pdf/object5.js"),
-        "virtual finding path normalized",
-    );
-    assert!(
-        clean.contains("deep.zip/a/b"),
-        "nested delimiters all collapse",
-    );
+fn sanitize_leaves_source_rows_verbatim() {
+    let rendered = "app.js\tjavascript 1KB 8\n// N 1:1 x (a/b)\n| if (!!window.chrome) run();\n";
+    assert_eq!(sanitize_context(rendered), rendered);
+    assert_eq!(sanitize_context("| \x1b[31mred\x1b[0m\n"), "| red\n");
 }
 
 /// An endpoint shedding load is probed again within seconds; one that is down

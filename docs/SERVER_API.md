@@ -127,14 +127,27 @@ this server's `--level`. `decision` is `block` when `fires_at` is at or below
 the budget. `severity` is `benign`, `suspicious` or `hostile`, independent of
 the budget.
 
-`reviewed` is a person's ruling on these exact bytes, by its label, and `null`
-when no review settled them: `{"label": "good"}` (cleared, `fires_at` `-1`),
-`{"label": "bad"}` (confirmed malicious, `fires_at` `0`) or
-`{"label": "dual-use"}` (legitimate, but capable of misuse). A dual-use
+`label` is a person's ruling on these exact bytes, and `null` when no review
+settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
+`fires_at` `0`) or `dual-use` (legitimate, but capable of misuse). A dual-use
 artifact keeps its measured `fires_at`, answers `severity: "dual-use"` and is
 never a `block`: whether to run such a tool is the caller's policy, which can
-read the label. `reason`, `own_fires_at` and `findings` stay the analysis's,
+read the label. `reason` and `findings` stay the analysis's,
 so a ruling that confirms the analysis can be told from one that overturns it.
+
+#### schema
+
+Every decision carries `schema`, the version of its shape: `2` today. It rises
+when what a decision says changes, and from 2 on only by adding a field or a
+value, so a reader written against an earlier schema still reads a later one. A cache in
+front of this server serves a stored answer only to a caller whose
+`min_schema` it meets, and asks again for one that does not. An answer with no
+`schema` is `1`.
+
+| `schema` | Since |
+| -------- | ----- |
+| `1` | The original shape. |
+| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` is gone. |
 
 Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
 

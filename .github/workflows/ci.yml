@@ -18,8 +18,10 @@
 #     and the Developer ID identity is reachable only from release.yml.
 #   * Every cargo invocation is `--locked`. Without it a drifting git dep or a
 #     compromised registry could swap a dependency out from under a release
-#     build, and Cargo.lock is the only thing pinning cleave/fletch/filefacts/
-#     stng/proclist to reviewed revisions.
+#     build, and Cargo.lock is the only thing pinning the git dependencies to
+#     reviewed revisions.
+#   * `cargo deny` (deny.toml) fails on a known vulnerability, an unaccepted
+#     license, or a dependency from an unlisted registry or git host.
 #
 # `guard` and `test` run the same `make lint` and `make test` a contributor
 # runs, on the toolchain build.yml pins, so a clean local run is a clean CI run.
@@ -46,10 +48,9 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  # Cheapest job, highest value. This repo routinely carries temporary
-  # `[patch]` entries pointing at ../cleave while a cross-repo change is in
-  # flight (see the comment block at the bottom of Cargo.toml). Shipping one
-  # would build a release nobody else can reproduce. Mirrors scripts/pre-commit.
+  # Cheapest job, highest value. A cross-repo change in flight is tested with
+  # local path overrides of sibling crates; shipping one would build a release
+  # nobody else can reproduce. Mirrors scripts/pre-commit.
   guard:
     name: guard
     runs-on: ubuntu-24.04
@@ -67,9 +68,9 @@ jobs:
       - name: Cache cargo home
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Registry + git checkouts only, never target/. The five git deps are
-          # large and re-cloned on every miss; target/ dirs for this graph run
-          # to tens of GB and would blow the 10 GB per-repo cache budget.
+          # Registry + git checkouts only, never target/. The git dependencies
+          # are large and re-cloned on every miss; target/ dirs for this graph
+          # run to tens of GB and would blow the 10 GB per-repo cache budget.
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
@@ -85,13 +86,20 @@ jobs:
 
       - run: make lint LOCKED=--locked
 
+      - name: Dependency policy (cargo deny)
+        env:
+          CARGO_DENY_VERSION: "0.20.2"
+        run: |
+          cargo install --locked "cargo-deny@$CARGO_DENY_VERSION"
+          cargo deny --locked check advisories bans licenses sources
+
       # A `--locked` build fails outright on a stale lockfile, but this catches
       # the subtler case of a lockfile that resolves but wasn't committed.
       - name: Cargo.lock unchanged
         run: git diff --exit-code Cargo.lock
 
-  # Every test, unit and integration. A few reach the update bucket over the
-  # network, as build.yml's CLI tests already do.
+  # Every test, unit and integration. `make test` sends no network traffic;
+  # the live-update CLI tests are `#[ignore]`d and run by build.yml.
   test:
     name: test
     runs-on: ubuntu-24.04

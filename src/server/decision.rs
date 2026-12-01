@@ -87,7 +87,7 @@ pub enum Severity {
     /// `agrees_with_the_model_grid` holds the two together.
     Hostile,
     /// A review ruled it dual-use: legitimate, but capable of misuse. No
-    /// level says this; it is a person's label, carried in `reviewed`, and
+    /// level says this; it is a person's label, carried in `label`, and
     /// it is never a block.
     #[serde(rename = "dual-use")]
     DualUse,
@@ -104,6 +104,25 @@ fn reviewed_as(
     match (decided.0, review) {
         (Decision::Allow | Decision::Block, Some(crate::hopper::ReviewLabel::DualUse)) => {
             (Decision::Allow, Severity::DualUse)
+        }
+        _ => decided,
+    }
+}
+
+/// `decided` for a record a review cleared while `hostile` distinct hostile
+/// rules contest it: held at suspicious, as the CLI holds it
+/// ([`crate::remote::reviewed_class`]). Two rules that agree are evidence a
+/// ruling does not erase; the corpus stores the cleared level regardless.
+fn contested(
+    decided: (Decision, Severity),
+    review: Option<crate::hopper::ReviewLabel>,
+    hostile: usize,
+) -> (Decision, Severity) {
+    match (review, decided.1) {
+        (Some(crate::hopper::ReviewLabel::Good), Severity::Benign)
+            if hostile >= crate::remote::CONTESTING_HOSTILE_RULES =>
+        {
+            (Decision::Allow, Severity::Suspicious)
         }
         _ => decided,
     }
@@ -148,6 +167,17 @@ pub fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
     }
 }
 
+/// The version of the decision's shape, sent as `schema` with every one. It
+/// rises when what a decision says changes, and from 2 on only by adding: a
+/// reader of an earlier schema still reads a later one. A cache in front of
+/// us serves an answer only to callers whose `min_schema` it meets. An answer
+/// with no `schema` is 1.
+///
+/// 2: `fires_at` is the level, and `label` and `findings` say why. A review
+/// is `label`, never a sentence in `reason`; outside evidence is an `intel/`
+/// finding (`intel/feed/…`, `intel/reference/…`); `own_fires_at` is gone.
+pub const SCHEMA: u8 = 2;
+
 /// One decision, as it goes on the wire.
 ///
 /// Every field but `url` is always present. A key that is unknown is `null`
@@ -183,16 +213,11 @@ pub struct V1Decision {
     /// `false_positive_budget` that it is compared against. Present so a caller
     /// can tune that budget against real numbers; `null` when there is none.
     pub(super) fires_at: Level,
-    /// The analysis's own level, before threat-feed citations or the artifacts
-    /// it points at tightened it into `fires_at`; `null` when nothing analyzed
-    /// the bytes.
-    pub(super) own_fires_at: Level,
     pub(super) reason: Option<String>,
-    /// A person's ruling on these bytes, by its label: `good`, `bad` or
-    /// `dual-use`. It outranks what was measured, and `reason`,
-    /// `own_fires_at` and `findings` still say what that was. `null` when no
-    /// review settled them.
-    pub(super) reviewed: Option<crate::hopper::Review>,
+    /// A person's ruling on these bytes: `good`, `bad` or `dual-use`. It
+    /// outranks what was measured, and `reason` and `findings` still say what
+    /// that was. `null` when no review settled them.
+    pub(super) label: Option<crate::hopper::ReviewLabel>,
     pub(super) findings: Vec<V1Finding>,
     pub(super) engine_version: Option<String>,
     /// The traits revision the verdict was reached under: equal to a reader's
@@ -206,6 +231,8 @@ pub struct V1Decision {
     pub(super) traits_at: Option<String>,
     pub(super) feed: Option<String>,
     pub(super) analyzed_at: Option<String>,
+    /// [`SCHEMA`].
+    pub(super) schema: u8,
 }
 
 impl V1Decision {
@@ -255,9 +282,8 @@ impl V1Decision {
             sha256: sha.map(str::to_owned),
             severity: Some(severity),
             fires_at,
-            own_fires_at: Level::Manual,
             reason: claim.finding.as_ref().map(|f| f.desc.to_owned()),
-            reviewed: None,
+            label: None,
             findings: claim
                 .finding
                 .as_ref()
@@ -269,6 +295,7 @@ impl V1Decision {
             traits_at: None,
             feed: None,
             analyzed_at: None,
+            schema: SCHEMA,
         })
     }
 
@@ -284,15 +311,15 @@ impl V1Decision {
             sha256: sha.map(str::to_owned),
             severity: None,
             fires_at: Level::Manual,
-            own_fires_at: Level::Manual,
             reason: None,
-            reviewed: None,
+            label: None,
             findings: Vec::new(),
             engine_version: None,
             traits_version: None,
             traits_at: None,
             feed: None,
             analyzed_at: None,
+            schema: SCHEMA,
         }
     }
 
@@ -360,15 +387,15 @@ impl V1Decision {
             sha256: Some(v.sha256.clone()),
             severity: Some(severity),
             fires_at: v.lvl,
-            own_fires_at: v.lvl,
             reason: v.why.clone(),
-            reviewed: None,
+            label: None,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(v.eng.clone()),
             traits_version: v.traits.clone(),
             traits_at: v.traits_at.clone(),
             feed: v.feed.clone(),
             analyzed_at: Some(v.at.clone()),
+            schema: SCHEMA,
         }
     }
 
@@ -383,13 +410,13 @@ impl V1Decision {
         purl: Option<&str>,
         budget: u16,
     ) -> Self {
-        let reviewed = r
-            .reviewed
-            .filter(|review| review.label != crate::hopper::ReviewLabel::Unknown);
-        let (decided, severity) = reviewed_as(
+        let review = r.review_label();
+        let decided = contested(
             decide(r.fires_at, budget),
-            reviewed.map(|review| review.label),
+            review,
+            crate::remote::hostile_rules(&r.findings),
         );
+        let (decided, severity) = reviewed_as(decided, review);
         Self {
             decision: decided,
             purl: r.purl.clone().or_else(|| purl.map(str::to_owned)),
@@ -411,15 +438,19 @@ impl V1Decision {
                 .or_else(|| sha.map(str::to_owned)),
             severity: Some(severity),
             fires_at: r.fires_at,
-            own_fires_at: r.own_fires_at.unwrap_or(Level::Manual),
             reason: r.reason.clone(),
-            reviewed,
-            findings: V1Finding::worth_reporting(r.findings.iter().map(V1Finding::from_corpus)),
+            label: review,
+            // What raised the level comes first: when anything did, it is
+            // the reason for `fires_at`, and the limit must not cut it.
+            findings: V1Finding::worth_reporting(
+                r.findings_and_raisers().iter().map(V1Finding::from_corpus),
+            ),
             engine_version: r.engine_version.clone(),
             traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
             traits_at: r.traits_at.clone(),
             feed: r.feed.clone(),
             analyzed_at: r.analyzed_at.clone(),
+            schema: SCHEMA,
         }
     }
 
@@ -431,11 +462,11 @@ impl V1Decision {
     /// thresholds, where no budget applies, this still has the class.
     pub(crate) fn scanned(result: &crate::engine::ScanResult, path: &str) -> Self {
         let verdict = crate::lookup::Verdict::from_scan(result, None);
-        let reviewed = result
+        let review = result
             .uplink
             .as_ref()
             .and_then(|opinion| opinion.verdict.reviewed);
-        let (decision, severity) = graded_as(result.classification, reviewed);
+        let (decision, severity) = graded_as(result.classification, review);
         Self {
             decision,
             purl: verdict.purl,
@@ -447,15 +478,15 @@ impl V1Decision {
             sha256: Some(verdict.sha256),
             severity: Some(severity),
             fires_at: verdict.lvl,
-            own_fires_at: verdict.lvl,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
-            reviewed: reviewed.map(|label| crate::hopper::Review { label }),
+            label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
             feed: verdict.feed,
             analyzed_at: Some(verdict.at),
+            schema: SCHEMA,
         }
     }
 
@@ -501,11 +532,8 @@ impl V1Decision {
             sha256: Some(sha256.to_owned()),
             severity: Some(severity),
             fires_at: verdict.fires_at,
-            own_fires_at: verdict.own_fires_at.unwrap_or(Level::Manual),
             reason: verdict.reason.clone(),
-            reviewed: verdict
-                .reviewed
-                .map(|label| crate::hopper::Review { label }),
+            label: verdict.reviewed,
             findings: V1Finding::worth_reporting(
                 verdict.findings.iter().map(V1Finding::from_corpus),
             ),
@@ -514,6 +542,7 @@ impl V1Decision {
             traits_at: verdict.traits_at.clone(),
             feed: verdict.feed.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
+            schema: SCHEMA,
         }
     }
 

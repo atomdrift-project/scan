@@ -25,8 +25,8 @@ pub(super) fn render_windows(
 }
 
 /// Render binary context: each run of matched bytes as
-/// ASCII-forward rows — printable bytes verbatim, non-printables as C-string
-/// escapes — preceded by one `{marker} SEV OFFSET desc` line per detection in
+/// ASCII-forward rows — printable bytes verbatim, every other run of bytes a
+/// single space (see [`ascii_printable`]) — preceded by one `{marker} SEV OFFSET desc` line per detection in
 /// that run, so the detections describe the bytes that follow. Every row opens
 /// with an xxd-style gutter (the absolute byte offset of its first byte in
 /// unpadded hex), `:` when a detection matched inside the row and `-` when it is
@@ -151,15 +151,12 @@ const UTF16_RUN: usize = 4;
 ///
 /// What the model reads in a window is the strings: a path, a method name, a
 /// key, an import. Machine-code bytes between them are not evidence it can
-/// use, but rendered as `\xNN` escapes they cost three to four tokens each,
-/// and a 54 MB ELF's 107 windows came to 40k tokens. Measured on
-/// 32 benchmark renders graded by a model, five runs each: this
-/// projection cut the prompts 21% overall (a binary-heavy render 41.5k →
-/// 27.6k tokens) with every grade unchanged, where dropping the context rows
-/// or collapsing runs to a `.{n}` marker each flipped a known-bad .NET
-/// sample. The string boundaries stay visible (each non-printable run is a
-/// space), which is what kept `get_Threshold set_Threshold …` readable as
-/// separate names.
+/// use, but rendered as `\xNN` escapes they cost three to four tokens each.
+/// This projection keeps grades unchanged at a fraction of the tokens, where
+/// dropping the context rows or collapsing runs to a `.{n}` marker each
+/// flipped a known-bad sample. The string boundaries stay visible (each
+/// non-printable run is a space), which is what keeps `get_Threshold
+/// set_Threshold …` readable as separate names.
 pub(super) fn ascii_printable(data: &[u8]) -> String {
     let printable = |b: u8| (0x20..=0x7e).contains(&b);
     let mut s = String::with_capacity(data.len());
@@ -345,10 +342,21 @@ fn render_text_chunks(
             .filter(|(_, n)| !n.is_empty())
             .map(|(i, _)| i)
             .collect();
-        let leading = leading_comment_rows(chunk, &rows, layout.marker);
-        let near_hit = |idx: usize| {
-            hits.is_empty() || leading[idx] || hits.iter().any(|&h| idx.abs_diff(h) <= CONTEXT_ROWS)
-        };
+        // The leading comment draws without a hit, so it is held to the same
+        // byte cap capture puts on it: a file that is one long comment must
+        // not buy itself unbounded room in the prompt.
+        let mut doc_bytes = 0usize;
+        let doc_rows: Vec<bool> = leading_comment_rows(chunk, &rows, layout.marker)
+            .into_iter()
+            .zip(&rows)
+            .map(|(leading, row)| {
+                let doc = leading || hits.is_empty();
+                doc_bytes += if doc { row.end - row.start } else { 0 };
+                doc && doc_bytes <= LEADING_COMMENT_BYTES
+            })
+            .collect();
+        let near_hit =
+            |idx: usize| doc_rows[idx] || hits.iter().any(|&h| idx.abs_diff(h) <= CONTEXT_ROWS);
         for (idx, row) in rows.iter().enumerate() {
             let bytes = &chunk.data[row.start..row.end];
             let notes = &row_notes[idx];
@@ -430,18 +438,21 @@ fn leading_comment_rows(chunk: &ContextLine, rows: &[ChunkRow], marker: &str) ->
 ///
 /// A match can land on an empty source line, and a block that opens or closes on
 /// one reads — next to the blank line separating blocks — as a gap twice the
-/// size of the real one. Trimming is by rendered text, so a terminal row that is
-/// blank apart from its line-number gutter is content and stays. A block that is
-/// nothing but blank rows appends nothing, so it can never leave a stray
-/// separator behind.
+/// size of the real one. Trimming is by rendered text past the gutter. A block
+/// that is nothing but blank rows appends nothing, so it can never leave a
+/// stray separator behind.
 fn push_source_block(out: &mut String, block: &mut String) {
-    let mut lines: Vec<&str> = block.lines().collect();
-    while lines.first().is_some_and(|l| l.trim().is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
+    // A row is blank when nothing but its gutter shows.
+    let blank = |l: &&str| {
+        l.strip_prefix(SOURCE_GUTTER.trim_end())
+            .unwrap_or(l)
+            .trim()
+            .is_empty()
+    };
+    let all: Vec<&str> = block.lines().collect();
+    let first = all.iter().position(|l| !blank(l)).unwrap_or(all.len());
+    let last = all.iter().rposition(|l| !blank(l)).map_or(first, |i| i + 1);
+    let lines = &all[first..last];
     if !lines.is_empty() {
         if !out.is_empty() && !out.ends_with("\n\n") {
             if !out.ends_with('\n') {
@@ -494,6 +505,11 @@ fn source_window(
     content_width: usize,
     match_byte: Option<usize>,
 ) -> (usize, usize, bool, bool) {
+    // Most rows fit, and a row no longer in bytes than the width fits in
+    // chars too: only a long row pays for the char index.
+    if text.len() <= content_width {
+        return (0, text.len(), false, false);
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     if n <= content_width {
@@ -549,9 +565,9 @@ struct SourceLayout<'a> {
 /// Render one physical source row (a slice of a textual chunk): the code
 /// verbatim, windowed to a fixed width with `...` marking any trim, preceded —
 /// when it carries a finding — by a `{marker} SEV LINE:COL DESC` annotation
-/// line. Keeping the code clear of annotation columns lets the model read it
-/// as the file's own source; the preceding comment line marks the detection
-/// as the analyzer's, not text from the file. COL is the 1-based column of
+/// line. The row opens with [`SOURCE_GUTTER`] and nothing else, so the model
+/// reads the code as the file's own source and no line of it can pass for the
+/// analyzer's annotation above. COL is the 1-based column of
 /// the match, offset by the row's own starting column (a mid-line slice of a
 /// long line starts past column 1). Context and component rows carry no
 /// annotation and render as bare source.
@@ -618,12 +634,13 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
     let (b0, b1, win_lead, win_trail) = source_window(&display, content_width, match_disp);
     let (lead, trail) = (win_lead || cut_left, win_trail || cut_right);
     // A bare context row that starts mid-line (a slice of an ultra-long line)
-    // is a fragment with neither a finding nor the line's start; dropping
-    // these cut the LLM prompt ~12% with every fixture grade unchanged.
+    // is a fragment with neither a finding nor the line's start: it costs
+    // prompt bytes and no fixture grade depends on it.
     if lead && announced_none {
         return;
     }
     let slice = display.get(b0..b1).unwrap_or("");
+    out.push_str(SOURCE_GUTTER);
     if lead {
         out.push_str("...");
     }
@@ -633,6 +650,40 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
     }
     out.push('\n');
 }
+
+/// Opens every source row, so no line of the sample's own text can pass for a
+/// line the analyzer wrote: an annotation, a member header, a section marker
+/// or a provenance line all start at the margin, and a sample row never does.
+/// Binary rows carry their hex-offset gutter instead.
+pub(crate) const SOURCE_GUTTER: &str = "| ";
+
+/// A row the payload drew from a sample, by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// A row of source text, behind [`SOURCE_GUTTER`].
+    Source,
+    /// A row of a binary's printable bytes, behind its hex offset.
+    Bytes,
+}
+
+/// The kind of sample row `line` is, read from its gutter, or `None` for a
+/// line the analyzer wrote (a header, an annotation, an identity line). A
+/// member's indent is ignored. Neither gutter can be produced by the other
+/// kind of row, so a sample cannot make its bytes count as source or its
+/// source count as bytes.
+pub(crate) fn row_kind(line: &str) -> Option<Row> {
+    let line = line.trim_start();
+    if line.starts_with(SOURCE_GUTTER.trim_end()) {
+        return Some(Row::Source);
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_hexdigit).count();
+    let rest = line.as_bytes().get(digits..)?;
+    (digits > 0 && matches!(rest, [b':' | b'-', b' ', ..])).then_some(Row::Bytes)
+}
+
+/// Bytes of a file's leading comment drawn without a finding of their own:
+/// the same cap cleave's capture puts on that window.
+const LEADING_COMMENT_BYTES: usize = 2048;
 
 /// Spaces a tab expands to in a source row.
 const TAB_WIDTH: usize = 2;

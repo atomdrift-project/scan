@@ -234,10 +234,11 @@ fn sanitize(raw: &str, max_len: usize) -> String {
 
 /// The originating client address a fronting proxy reported, if any.
 ///
-/// Behind a Cloudflare tunnel every peer is loopback, so the socket address
-/// says nothing about who is calling. This is advisory — it is never used for
-/// access control — and it is parsed as an [`IpAddr`] before it is logged, so
-/// a forged header can only ever produce a well-formed address.
+/// Behind a tunnel every peer is loopback, so the socket address says nothing
+/// about who is calling. Read only for a loopback peer, since a direct caller
+/// could put anything here. This is advisory — it is never used for access
+/// control — and it is parsed as an [`IpAddr`] before it is logged, so a
+/// forged header can only ever produce a well-formed address.
 fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
     const HEADERS: [&str; 3] = ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"];
     HEADERS.iter().find_map(|name| {
@@ -282,7 +283,11 @@ pub(super) async fn access_log(
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
-    let fwd = forwarded_for(req.headers());
+    // Only a proxy on this host reports the caller behind it; a header from
+    // a peer that reached the socket directly would name whoever it liked.
+    let fwd = peer
+        .filter(IpAddr::is_loopback)
+        .and_then(|_| forwarded_for(req.headers()));
     let req_bytes = content_length(req.headers());
     // A caller propagating its own correlation id gets it echoed into the
     // line, which is what joins the two services' logs.
@@ -470,10 +475,10 @@ mod tests {
     /// logged, so a hostile client cannot shape the record.
     #[test]
     fn user_agent_is_bounded_and_stripped() {
-        let h = headers(&[("user-agent", "beam\tline/0.3")]);
+        let h = headers(&[("user-agent", "gate\tway/0.3")]);
         assert_eq!(
             loggable(&h, header::USER_AGENT, USER_AGENT_MAX).as_deref(),
-            Some("beamline/0.3")
+            Some("gateway/0.3")
         );
 
         let long = "x".repeat(500);

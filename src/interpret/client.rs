@@ -108,11 +108,10 @@ struct Choice {
 #[derive(Deserialize)]
 struct RespMessage {
     /// `null` when the model returned only chain-of-thought; tolerate it.
+    /// `reasoning_content` is never read: a grade is the model's answer, not
+    /// a line of its deliberation over attacker-written text.
     #[serde(default)]
     content: Option<String>,
-    /// Fallback used by "thinking" models that put the answer here.
-    #[serde(default)]
-    reasoning_content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -388,7 +387,7 @@ fn chat_once(
         prompt_bytes,
         prompt_tokens = usage.map(|u| u.prompt_tokens),
         completion_tokens = usage.map(|u| u.completion_tokens),
-        latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        latency_ms = crate::duration_ms(started.elapsed()),
         outcome,
         "LLM call"
     );
@@ -492,22 +491,15 @@ fn post(
         // A vLLM not started with `--scheduling-policy priority` refuses any
         // non-zero priority outright. That is a deployment mismatch, not a
         // reason to give up on the sample — and certainly not one to fall
-        // over to a paid endpoint for — so the request goes again without
-        // it. Any other 400 is the usual bad request.
-        let raw = resp.text().unwrap_or_default();
-        if !raw.contains("priority") {
-            return Err((
-                CallError::BadReply(anyhow!(
-                    "LLM endpoint returned 400 Bad Request: {:?}",
-                    body_snippet(raw.trim())
-                )),
-                "http-400".to_owned(),
-            ));
-        }
+        // over to a paid endpoint for — so the request goes once more without
+        // it. Which field a 400 objects to is the server's prose, so any 400
+        // earns the retry; a second one is the usual bad request.
+        let raw = read_capped(resp, ERROR_BODY_BYTES).unwrap_or_default();
         tracing::warn!(
             endpoint = %at.base_url,
-            "LLM endpoint refused the request priority (not running \
-             --scheduling-policy priority); resending without it"
+            body = %body_snippet(raw.trim()),
+            "LLM endpoint refused a request carrying a queue priority; \
+             resending without it"
         );
         body.priority = None;
         resp = send(body)?;
@@ -519,7 +511,7 @@ fn post(
     // On a 4xx the body is the whole diagnosis — an over-budget prompt, an
     // unknown model and a rejected key all arrive as a bare 400/404/401, and
     // the endpoint explained which in the body.
-    let raw = resp.text().unwrap_or_default();
+    let raw = read_capped(resp, ERROR_BODY_BYTES).unwrap_or_default();
     let e = anyhow!(
         "LLM endpoint returned {status}: {:?}",
         body_snippet(raw.trim())
@@ -571,8 +563,7 @@ fn decode(resp: Response, url: &str) -> std::result::Result<(String, Option<Usag
     // show what the endpoint actually sent (empty body, an SSE stream, a
     // proxy's HTML error page, a "model loading" notice) instead of a bare
     // serde position. A read failure is a dropped connection.
-    let raw = resp
-        .text()
+    let raw = read_capped(resp, REPLY_BYTES)
         .with_context(|| format!("reading response body from {url}"))
         .map_err(transport)?;
     // A 200 carrying an HTML page means the base URL points at a web UI (a
@@ -593,18 +584,11 @@ fn decode(resp: Response, url: &str) -> std::result::Result<(String, Option<Usag
             body_snippet(&raw),
         ))
     })?;
-    // The answer is `content`; a thinking model that left it empty may have
-    // put the answer in `reasoning_content` instead.
     let content = parsed
         .choices
         .into_iter()
         .next()
-        .and_then(|c| {
-            c.message
-                .content
-                .filter(|s| !s.trim().is_empty())
-                .or(c.message.reasoning_content)
-        })
+        .and_then(|c| c.message.content)
         .unwrap_or_default();
     Ok((content, parsed.usage))
 }
@@ -640,8 +624,9 @@ pub fn discover_model(base_url: &str, api_key: Option<&str>) -> Result<String> {
             status_hint(status, base_url, key.is_some())
         ));
     }
-    let list: ModelList = resp
-        .json()
+    let list: ModelList = read_capped(resp, MODEL_LIST_BYTES)
+        .map_err(anyhow::Error::from)
+        .and_then(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from))
         .map_err(|e| anyhow!("GET {url} did not answer with an OpenAI model list ({e})"))?;
     // Only replace on a strictly larger inferred size, so equal-size models keep
     // the endpoint's listing order (first wins).
@@ -795,29 +780,52 @@ pub(super) fn cached_verdict(
             return (Some(path), None);
         }
     };
+    // The reason goes through the same clean-up a live reply does: the cache
+    // is a file on disk, not a promise that what is in it was ever sanitized.
     let hit = serde_json::from_slice::<CachedVerdict>(&bytes)
         .ok()
-        .and_then(|v| Some((LlmGrade::parse(&v.grade)?, v.reason)));
+        .and_then(|v| Some((LlmGrade::parse(&v.grade)?, clean_reason(&v.reason))));
     if hit.is_none() {
         tracing::debug!(path = %path.display(), "LLM verdict cache entry is malformed; re-querying");
     }
     (Some(path), hit)
 }
 
-/// Atomic cache write (temp file + rename).
+/// Store a verdict in the cache, atomically ([`crate::write_atomic`]).
 pub(super) fn cache_put(path: &Path, grade: LlmGrade, reason: &str) -> Result<()> {
-    use std::io::Write;
-    let parent = path.parent().context("cache path has no directory")?;
-    std::fs::create_dir_all(parent).context("creating the cache directory")?;
     let verdict = CachedVerdict {
         grade: grade.as_str().to_string(),
         reason: reason.to_string(),
     };
     let json = serde_json::to_vec(&verdict).context("serializing the verdict")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("creating a temporary file")?;
-    tmp.write_all(&json).context("writing the verdict")?;
-    tmp.persist(path).context("moving the verdict into place")?;
-    Ok(())
+    crate::write_atomic(path, &json, true).context("storing the verdict")
+}
+
+/// The most of a chat reply read. The reply is one line of JSON; anything near
+/// this is not an answer, and reading it whole would let an endpoint (or
+/// whatever sits on the path to it) make the process allocate at will.
+const REPLY_BYTES: u64 = 256 * 1024;
+
+/// The most of an error body read: only its first [`BODY_SNIPPET`] bytes are
+/// ever shown.
+const ERROR_BODY_BYTES: u64 = 16 * 1024;
+
+/// The most of a `{base}/models` listing read. A hosted catalog lists several
+/// hundred models with their metadata.
+const MODEL_LIST_BYTES: u64 = 8 * 1024 * 1024;
+
+/// `resp`'s body as text, refusing one longer than `limit` bytes. Invalid
+/// UTF-8 is replaced, as `Response::text` does.
+fn read_capped(resp: Response, limit: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    resp.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(std::io::Error::other(format!(
+            "response body is over {limit} bytes"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Longest body prefix included verbatim when a reply fails to decode — enough
@@ -847,11 +855,17 @@ pub(super) fn parse_grade_reason(content: &str) -> Option<(LlmGrade, String)> {
     let slice = content.get(start..=end)?;
     let gr: GradeReason = serde_json::from_str(slice).ok()?;
     let grade = LlmGrade::parse(&gr.grade)?;
-    let mut reason = strip_ansi(gr.reason.trim());
+    Some((grade, clean_reason(&gr.reason)))
+}
+
+/// A model's reason made safe to print: ANSI escapes and other controls
+/// removed, clamped to [`MAX_REASON_CHARS`].
+fn clean_reason(reason: &str) -> String {
+    let mut reason = strip_ansi(reason.trim());
     reason.retain(|c| c == '\t' || !c.is_control());
     if let Some((cut, _)) = reason.char_indices().nth(MAX_REASON_CHARS) {
         reason.truncate(cut);
     }
     reason.truncate(reason.trim_end().len());
-    Some((grade, reason))
+    reason
 }

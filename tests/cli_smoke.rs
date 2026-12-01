@@ -664,7 +664,7 @@ fn offline_refuses_what_needs_the_network() {
     for args in [
         &["--offline", "url", "https://example.com/x.js"][..],
         &["--offline", "purl", "pkg:npm/left-pad@1.3.0"],
-        &["--offline", "update-rules"],
+        &["--offline", "rules", "update"],
         &["--offline", "login"],
     ] {
         let output = fixture.smoke(args, 1);

@@ -69,6 +69,10 @@ pub struct ExtractContext {
     pub(super) suspicious_ngram_counts: bool,
     pub(super) optional_finding_features: bool,
     pub(super) tiered_slots: Vec<(usize, Vec<String>)>,
+    /// Every `crit:` token the spec's crit vocabularies name, alone or inside
+    /// a pair or triple: the only ones that can reach a feature. Read from the
+    /// bundle, so which trait categories count is the trainer's choice alone.
+    pub(super) crit_tokens: HashSet<String>,
 
     // Optimized bigram/trigram lookups
     pub(super) path_to_id: HashMap<String, u32>,
@@ -126,6 +130,14 @@ impl ExtractContext {
         let trigram_slots = family_slots("trigram:", &spec.trigram_vocab);
         let unsigned_bigram_slots = family_slots("unsigned_bigram:", &spec.bigram_vocab);
 
+        let crit_tokens: HashSet<String> = spec
+            .crit_unigram_vocab
+            .iter()
+            .chain(&spec.crit_bigram_vocab)
+            .chain(&spec.crit_trigram_vocab)
+            .flat_map(|entry| entry.split(" + "))
+            .map(str::to_owned)
+            .collect();
         let has_prefix = |prefix: &str| spec.feature_names.iter().any(|n| n.starts_with(prefix));
         let has_name = |name: &str| absolute_lookup.contains_key(name);
         Self {
@@ -157,6 +169,7 @@ impl ExtractContext {
             symbol_bigrams: has_prefix("symbol_bi:"),
             symbol_trigrams: has_prefix("symbol_tri:"),
             tiered_slots: tiered_slots(spec),
+            crit_tokens,
             optional_finding_features: has_prefix("mbc:")
                 || has_prefix("agg:docobf_")
                 || [
@@ -240,7 +253,15 @@ impl ExtractContext {
         if self.optional_finding_features {
             write_optional_finding_features(parsed, w);
         }
-        write_crit_ngrams(&parsed.crit_tokens, w);
+        // Only tokens the vocabularies name: any other forms no feature, and
+        // left in, it would count toward the n-gram size caps.
+        let crit: Vec<String> = parsed
+            .crit_tokens
+            .iter()
+            .filter(|t| self.crit_tokens.contains(t.as_str()))
+            .cloned()
+            .collect();
+        write_crit_ngrams(&crit, w);
         write_ngrams(w, &parsed.attack_codes, "atkbi:", "atktri:", "ATT&CK");
         write_ngrams(w, &parsed.mbc_codes, "mbcbi:", "mbctri:", "MBC");
         write_external_summary_features(combined, w); // G4

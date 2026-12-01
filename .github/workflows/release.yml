@@ -165,10 +165,9 @@ jobs:
           fi
 
   # Check both Apple credential sets within minutes, beside the build matrix
-  # rather than ahead of it: no build waits for it. It needs a macOS runner,
-  # and a 2026-11-27 dry run held every platform for 32 minutes waiting for
-  # one. A failure here (v3.0.0-beta.2: an expired Apple developer agreement)
-  # means the macOS jobs will fail at signing; every other platform still
+  # rather than ahead of it: no build waits for it, since a macOS runner can
+  # take half an hour to arrive. A failure here (an expired Apple developer
+  # agreement, say) means the macOS jobs will fail at signing; every other platform still
   # publishes, and the macOS targets can be recovered with `-f target=` once
   # the credentials are fixed. This job deliberately checks out no repository
   # code: the signing key only enters a short-lived keychain used for a tiny

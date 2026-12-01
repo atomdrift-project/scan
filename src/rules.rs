@@ -78,6 +78,17 @@ pub struct Rules {
     pub zip_passwords: crate::ArchivePasswords,
 }
 
+/// How much a refresh prepares beyond installing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prepare {
+    /// Everything, YARA included: for `rules update`, or a server about to
+    /// serve any file type.
+    All,
+    /// What a scan about to start needs; YARA compiles as it meets file
+    /// types, a few of ~100 sets rather than all of them.
+    ForScan,
+}
+
 /// One source of the rules a scan runs with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -113,9 +124,15 @@ impl Source {
         matches!(self, Self::Bloom | Self::Nsrl)
     }
 
-    fn update(self, models_dir: Option<&Path>, force: bool, quiet: bool) -> Result<bool> {
+    fn update(
+        self,
+        models_dir: Option<&Path>,
+        force: bool,
+        quiet: bool,
+        prepare: Prepare,
+    ) -> Result<bool> {
         match self {
-            Self::Traits => crate::traits_repo::update(force, quiet),
+            Self::Traits => crate::traits_repo::update_with(force, quiet, prepare),
             Self::Models => match models_dir {
                 Some(dir) => crate::model_update::update(dir, force, quiet),
                 None => crate::model_update::update(
@@ -171,6 +188,18 @@ pub fn refresh(
     force: bool,
     quiet: bool,
 ) -> Refreshed {
+    refresh_with(sources, models_dir, force, quiet, Prepare::All)
+}
+
+/// [`refresh`], preparing as much as `prepare` asks.
+#[must_use]
+pub(crate) fn refresh_with(
+    sources: &[Source],
+    models_dir: Option<&Path>,
+    force: bool,
+    quiet: bool,
+    prepare: Prepare,
+) -> Refreshed {
     let results = std::thread::scope(|s| {
         // Collected so every update is spawned before the first join; a lazy
         // chain would run them one after another.
@@ -179,7 +208,7 @@ pub fn refresh(
             .map(|&source| {
                 (
                     source,
-                    s.spawn(move || source.update(models_dir, force, quiet)),
+                    s.spawn(move || source.update(models_dir, force, quiet, prepare)),
                 )
             })
             .collect();

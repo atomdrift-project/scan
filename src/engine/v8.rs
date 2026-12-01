@@ -1,5 +1,6 @@
-//! The version 8 result upload (`JSON_PLAN.md`): one zstd stream of JSON
-//! lines, a header, one line per distinct file, then one line per report.
+//! The version 8 result upload (`--format json-full`, see `docs/JSON.md`): one
+//! zstd stream of JSON lines, a header, one line per distinct file, then one
+//! line per report.
 //!
 //! An [`UploadDoc`] is built in two steps. [`UploadDoc::new`] reads the
 //! complete report while it still lists every node: which files the artifact
@@ -13,7 +14,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cleave::Criticality;
 use cleave::types::{CompactFile, CompactReport, CompactTrait};
-use filefacts::RefKind;
 use fletch::fetch::{FetchRecord, Outcome};
 use fletch::purl::Purl;
 use serde::{Deserialize, Serialize};
@@ -23,15 +23,15 @@ use sha2::{Digest, Sha256};
 
 use super::retention::{MAX_KEPT_MEMBERS, own_nodes, parents};
 use super::verdict::decision_outranks;
-use super::{ARCHIVE_DELIMITER, ENGINE_VERSION, EmbeddedFile, FloorDecision, MemberEvals};
+use super::{ARCHIVE_DELIMITER, ENGINE_VERSION, EmbeddedFile, FloorDecision, MemberEvals, Members};
 use crate::interpret::{Interpretation, LlmAdmission};
 use crate::model::{Classification, Decision, Level, RouteScore, SkippedRoute};
 
 /// The body version this module writes.
 const VERSION: u8 = 8;
 
-// Hopper's limits on a body (`../hopper/internal/store/v8.go`). It rejects the
-// whole upload when one is exceeded, so each is held here.
+// Hopper's limits on a body. It rejects the whole upload when one is
+// exceeded, so each is held here.
 
 /// A verdict or juror object, as serialized.
 const MAX_OBJECT: usize = 900;
@@ -49,6 +49,10 @@ const MAX_MEMBERS: usize = MAX_KEPT_MEMBERS;
 const MAX_PATH: usize = 4096;
 /// An `ident` object, as serialized.
 const MAX_IDENT: usize = 8192;
+/// What one [`shorten`] step is counted on to remove when an identity over
+/// [`MAX_IDENT`] is cut: a pass takes the excess over this many steps, and
+/// a step that removes less only costs another pass.
+const IDENT_STEP_BYTES: usize = 256;
 /// A ref's `name`.
 const MAX_NAME: usize = 2048;
 /// A ref's `version` and `requested`.
@@ -109,7 +113,7 @@ pub(super) struct Inputs<'a> {
     /// Name every own member too, kept or not (`--all-members`). Such lines
     /// are extras: only [`UploadDoc::encode`] asked for every member writes
     /// them, never an upload.
-    pub every: bool,
+    pub listing: Members,
     /// Members cleave listed, analyzed or not, each to get an extra line
     /// (`--all-members`). Empty otherwise.
     pub listed: &'a [Listed],
@@ -148,11 +152,8 @@ pub struct UploadDoc {
     level: Option<u16>,
     ruleset: String,
     /// When the ruleset's traits were committed (Unix seconds) and the feed
-    /// they came from, when the install says: how new the rules are. Defaulted
-    /// so an LLM input stored before they existed still decodes.
-    #[serde(default)]
+    /// they came from, when the install says: how new the rules are.
     committed: Option<u64>,
-    #[serde(default)]
     feed: Option<String>,
     /// File lines; the artifact is first.
     files: Vec<FileEntry>,
@@ -172,9 +173,7 @@ pub struct UploadDoc {
     /// ([`Self::set_scanner`]).
     scanners: BTreeMap<Scanner, Box<RawValue>>,
     /// What the LLM gate decided of the artifact ([`Self::set_llm_gate`]);
-    /// `None` when no gate ran. Defaulted so an LLM input stored before it
-    /// existed still decodes.
-    #[serde(default)]
+    /// `None` when no gate ran.
     llm_gate: Option<LlmGate>,
 }
 
@@ -441,8 +440,7 @@ struct Contents {
 /// Something the artifact points at.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Ref {
-    #[serde(deserialize_with = "ref_kind")]
-    kind: StaticStr,
+    kind: RefKind,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
@@ -538,7 +536,7 @@ impl UploadDoc {
             i == 0
                 || (own[i]
                     && !nodes[i].sha.is_empty()
-                    && (inputs.every || inputs.kept.contains(&nodes[i].id)))
+                    && (inputs.listing == Members::All || inputs.kept.contains(&nodes[i].id)))
         });
         for i in named {
             let node = &nodes[i];
@@ -604,7 +602,21 @@ impl UploadDoc {
             );
         }
 
-        let mut edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); doc.files.len()];
+        doc.link_members(nodes, &parents, &line_of, listed_edges);
+        Some(doc)
+    }
+
+    /// Give each line its members, as (path, line) pairs sorted by path:
+    /// `listed_edges` from the listing, and every other kept node under the
+    /// line of the node that contains it.
+    fn link_members(
+        &mut self,
+        nodes: &[CompactFile],
+        parents: &[Option<usize>],
+        line_of: &[Option<usize>],
+        listed_edges: Vec<(usize, String, usize)>,
+    ) {
+        let mut edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); self.files.len()];
         for (parent, path, child) in listed_edges {
             edges[parent].push((path, child));
         }
@@ -624,12 +636,11 @@ impl UploadDoc {
             list.sort_by(|(a, x), (b, y)| {
                 a.as_bytes()
                     .cmp(b.as_bytes())
-                    .then_with(|| doc.files[*x].sha256.cmp(&doc.files[*y].sha256))
+                    .then_with(|| self.files[*x].sha256.cmp(&self.files[*y].sha256))
             });
             list.dedup();
-            doc.files[line].members = list;
+            self.files[line].members = list;
         }
-        Some(doc)
     }
 
     /// Give each listed member a line, under the container its path names,
@@ -827,12 +838,12 @@ impl UploadDoc {
             llm,
             ..Opinions::default()
         };
-        self.encode_with(sha256, opinions, stamp, false)
+        self.encode_with(sha256, opinions, stamp, Members::Kept)
     }
 
     /// [`Self::encode`] as it is shown rather than uploaded: with `uplink`
-    /// as the artifact's Uplink juror, and, with `every`, naming every member
-    /// the document holds, kept or not (`--all-members`). Never uploaded:
+    /// as the artifact's Uplink juror, naming the `members` asked for: with
+    /// [`Members::All`], every one the document holds (`--all-members`). Never uploaded:
     /// hopper is where Uplink's verdicts come from.
     ///
     /// When the Uplink juror moved the verdict, the artifact's verdict is shown
@@ -844,7 +855,7 @@ impl UploadDoc {
         llm: Option<&Interpretation>,
         uplink: Option<&crate::remote::Opinion>,
         stamp: &Stamp<'_>,
-        every: bool,
+        members: Members,
     ) -> Option<Vec<u8>> {
         let object = uplink.and_then(|opinion| uplink_object(opinion, self.level));
         let opinions = Opinions {
@@ -852,17 +863,19 @@ impl UploadDoc {
             uplink: object.as_deref(),
             moved: uplink.and_then(|opinion| opinion.moved_to),
         };
-        self.encode_with(sha256, opinions, stamp, every)
+        self.encode_with(sha256, opinions, stamp, members)
     }
 
+    /// The body, without its reports when it would not fit in [`MAX_BODY`]
+    /// with them; `None` when it cannot be written, or fits in neither form.
     fn encode_with(
         &self,
         sha256: &str,
         opinions: Opinions<'_>,
         stamp: &Stamp<'_>,
-        every: bool,
+        members: Members,
     ) -> Option<Vec<u8>> {
-        let body = self.write(sha256, opinions, stamp, every, true)?;
+        let body = self.write(sha256, opinions, stamp, members, true)?;
         if body.len() <= MAX_BODY {
             return Some(body);
         }
@@ -873,7 +886,17 @@ impl UploadDoc {
             "upload: result body too large; sending it without reports",
         );
         drop(body);
-        self.write(sha256, opinions, stamp, every, false)
+        let body = self.write(sha256, opinions, stamp, members, false)?;
+        if body.len() > MAX_BODY {
+            tracing::error!(
+                sha256,
+                bytes = body.len(),
+                limit = MAX_BODY,
+                "upload: result body too large even without reports; not sent",
+            );
+            return None;
+        }
+        Some(body)
     }
 
     fn write(
@@ -881,7 +904,7 @@ impl UploadDoc {
         sha256: &str,
         opinions: Opinions<'_>,
         stamp: &Stamp<'_>,
-        every: bool,
+        members: Members,
         with_reports: bool,
     ) -> Option<Vec<u8>> {
         // Each written file's line number in this body; extras are left out
@@ -889,7 +912,7 @@ impl UploadDoc {
         let mut at = vec![None; self.files.len()];
         let mut written = 0usize;
         for (i, file) in self.files.iter().enumerate() {
-            if every || !file.extra {
+            if members == Members::All || !file.extra {
                 at[i] = Some(written);
                 written += 1;
             }
@@ -1116,9 +1139,15 @@ fn identity(node: &CompactFile) -> Option<Box<RawValue>> {
     strip_nul(&mut value);
     let mut json = serde_json::to_string(&value).ok()?;
     while json.len() > MAX_IDENT {
-        if !shorten(&mut value) {
-            tracing::warn!(sha256 = %node.sha, bytes = json.len(), "upload: identity cannot be shortened to fit");
-            return None;
+        // Several steps per serialization (see `IDENT_STEP_BYTES`), so a long
+        // list costs a few passes rather than one per entry. It may land a
+        // little under the limit.
+        let steps = (json.len() - MAX_IDENT).div_ceil(IDENT_STEP_BYTES);
+        for _ in 0..steps {
+            if !shorten(&mut value) {
+                tracing::warn!(sha256 = %node.sha, bytes = json.len(), "upload: identity cannot be shortened to fit");
+                return None;
+            }
         }
         json = serde_json::to_string(&value).ok()?;
     }
@@ -1223,26 +1252,22 @@ fn relative<'a>(child: &'a str, parent: &str) -> &'a str {
     }
 }
 
-/// At most three of a file's findings at crit 5, then crit 4, in report
-/// order. A dependency's verdict pinned onto the file is not one of its own.
+/// At most three of a file's findings at crit 4 or above, ranked
+/// ([`super::ranked_findings`]). A dependency's verdict pinned onto the file
+/// is not one of its own.
 fn top(findings: &[CompactTrait]) -> Vec<Finding> {
-    let mut top = Vec::new();
-    for crit in [Criticality::Hostile, Criticality::Suspicious] {
-        for finding in findings
-            .iter()
-            .filter(|f| f.dep.is_none() && super::compact_crit(f) == crit)
-        {
-            if top.len() == 3 {
-                return top;
-            }
-            top.push(Finding {
-                id: finding.id.clone(),
-                crit: crit.rank(),
-                desc: bounded(&without_nul(&finding.description), MAX_DESC).to_owned(),
-            });
-        }
-    }
-    top
+    super::ranked_findings(
+        findings.iter().filter(|f| f.dep.is_none()),
+        Criticality::Suspicious,
+        3,
+    )
+    .into_iter()
+    .map(|finding| Finding {
+        id: finding.id.clone(),
+        crit: super::compact_crit(finding).rank(),
+        desc: bounded(&without_nul(&finding.description), MAX_DESC).to_owned(),
+    })
+    .collect()
 }
 
 /// The artifact's references: the union of what its own files declare, one
@@ -1256,10 +1281,11 @@ fn refs(
     let Some(root) = nodes.first() else {
         return Vec::new();
     };
-    let mut at: HashMap<(&str, &'static str, u64), &FetchRecord> = HashMap::new();
-    let mut named: HashMap<(&str, &'static str, String), &FetchRecord> = HashMap::new();
+    let mut at: HashMap<(&str, RefKind, u64), &FetchRecord> = HashMap::new();
+    let mut named: HashMap<(&str, RefKind, String), &FetchRecord> = HashMap::new();
     for record in records {
-        let (Some(source), Some(kind)) = (record.source_sha256.as_deref(), kind_name(record.kind))
+        let (Some(source), Some(kind)) =
+            (record.source_sha256.as_deref(), RefKind::of(record.kind))
         else {
             continue;
         };
@@ -1276,12 +1302,7 @@ fn refs(
         .filter(|(_, own)| **own)
         .flat_map(|(node, _)| node.refs.iter().map(move |r| (node, r)))
         .filter_map(|(node, declared)| {
-            let kind = match declared.kind.as_str() {
-                "dependency" => "dependency",
-                "command" => "command",
-                "url_fetch" => "url_fetch",
-                _ => return None,
-            };
+            let kind = RefKind::named(&declared.kind)?;
             let name = bare_name(&declared.locator)?;
             let cited = declared
                 .offset
@@ -1290,7 +1311,7 @@ fn refs(
             let resolved = cited.filter(|r| bare_name(&r.locator).as_ref() == Some(&name));
             let record = cited.or_else(|| named.get(&(node.sha.as_str(), kind, name)).copied());
             let resolved = resolved.or_else(|| record.filter(|r| r.locator == declared.locator));
-            if kind == "dependency"
+            if kind == RefKind::Dependency
                 && self_dependency(&declared.locator, &root.sha, root_purl, resolved)
             {
                 return None;
@@ -1328,7 +1349,7 @@ fn self_dependency(
 
 /// One reference, or `None` when it names neither a package nor a URL or
 /// does not fit hopper's limits.
-fn reference(kind: &'static str, locator: &str, record: Option<&FetchRecord>) -> Option<Ref> {
+fn reference(kind: RefKind, locator: &str, record: Option<&FetchRecord>) -> Option<Ref> {
     let r = if locator.starts_with("https://") || locator.starts_with("http://") {
         Ref {
             kind,
@@ -1336,7 +1357,7 @@ fn reference(kind: &'static str, locator: &str, record: Option<&FetchRecord>) ->
             version: None,
             requested: None,
             sha256: record
-                .filter(|_| kind == "url_fetch")
+                .filter(|_| kind == RefKind::UrlFetch)
                 .and_then(|r| r.content_sha256.clone()),
         }
     } else {
@@ -1392,30 +1413,37 @@ fn bare_name(locator: &str) -> Option<String> {
         .and_then(|p| bare(&p))
 }
 
-fn kind_name(kind: RefKind) -> Option<&'static str> {
-    match kind {
-        RefKind::Dependency => Some(REF_KINDS[0]),
-        RefKind::Command => Some(REF_KINDS[1]),
-        RefKind::UrlFetch => Some(REF_KINDS[2]),
-        _ => None,
-    }
+/// What a reference is, as a stored verdict names it: the kinds hopper keeps.
+/// Declared in the order their names sort, which is the order refs are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RefKind {
+    Command,
+    Dependency,
+    UrlFetch,
 }
 
-/// `&'static str` under a name serde's derive does not take for a borrow
-/// from the input, which would tie every document holding a [`Ref`] to
-/// `'static` input. [`ref_kind`] reads the stored value back instead.
-type StaticStr = &'static str;
+impl RefKind {
+    /// The kind of a fetch, when it is one a verdict keeps.
+    fn of(kind: filefacts::RefKind) -> Option<Self> {
+        match kind {
+            filefacts::RefKind::Dependency => Some(Self::Dependency),
+            filefacts::RefKind::Command => Some(Self::Command),
+            filefacts::RefKind::UrlFetch => Some(Self::UrlFetch),
+            _ => None,
+        }
+    }
 
-/// Every [`Ref::kind`] [`kind_name`] gives.
-const REF_KINDS: [&str; 3] = ["dependency", "command", "url_fetch"];
-
-/// A stored [`Ref::kind`] read back: one of [`REF_KINDS`].
-fn ref_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<&'static str, D::Error> {
-    let kind = String::deserialize(deserializer)?;
-    REF_KINDS
-        .into_iter()
-        .find(|known| *known == kind)
-        .ok_or_else(|| serde::de::Error::unknown_variant(&kind, &REF_KINDS))
+    /// The kind of a reference a compact report declares, which names it
+    /// as text, when it is one a verdict keeps.
+    fn named(kind: &str) -> Option<Self> {
+        match kind {
+            "dependency" => Some(Self::Dependency),
+            "command" => Some(Self::Command),
+            "url_fetch" => Some(Self::UrlFetch),
+            _ => None,
+        }
+    }
 }
 
 /// A file's report: its findings and facts, with nothing that says where it
@@ -1665,14 +1693,11 @@ struct Opinions<'a> {
 struct UplinkObject<'a> {
     class: &'static str,
     fires_at: Level,
-    /// Uplink's own level, before citations tightened `fires_at`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    own_fires_at: Option<Level>,
     #[serde(skip_serializing_if = "str::is_empty")]
     reason: &'a str,
     /// What a review ruled the bytes to be, when one settled them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    reviewed: Option<crate::hopper::ReviewLabel>,
+    label: Option<crate::hopper::ReviewLabel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analyzed_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1697,9 +1722,8 @@ fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option
     fit(&reason, |reason| UplinkObject {
         class: class_word(class),
         fires_at: verdict.fires_at,
-        own_fires_at: verdict.own_fires_at,
         reason,
-        reviewed: verdict.reviewed,
+        label: verdict.reviewed,
         analyzed_at: verdict.analyzed_at.as_deref(),
         engine: verdict.engine_version.as_deref(),
         ruleset: verdict.traits_version.as_deref(),
@@ -1840,7 +1864,7 @@ pub(crate) fn fixture_result(sha256: &str, report: &CompactReport) -> super::Sca
         root_skip: &[],
         members: &members,
         kept: &kept,
-        every: false,
+        listing: Members::Kept,
         listed: &[],
         records: &[],
         root_purl: None,

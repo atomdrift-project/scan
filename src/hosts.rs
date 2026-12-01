@@ -123,10 +123,10 @@ const THIRD_PARTY: &[&str] = &[
 /// exceptions only; they do not change [`publisher_controlled`] or explicit
 /// `scan url` behavior.
 ///
-/// Each entry covers its subdomains too, deliberately: these services spread
-/// the same documentation and endpoints over regional and per-project hosts,
-/// and an exception only stops automatic discovery — a subdomain someone else
-/// controls can still be analyzed by name with `scan url`.
+/// Each entry names exactly one host, never its subdomains: a subdomain of a
+/// documentation site can be somebody else's (a per-user `github.io` page, a
+/// project web on a shared host), and an exception that reached it would hide
+/// whatever that somebody serves.
 const DISCOVERY_DOMAINS: &[&str] = &[
     "ajax.googleapis.com",
     "bibnum.bnf.fr",
@@ -152,6 +152,7 @@ const DISCOVERY_DOMAINS: &[&str] = &[
     "icanhazip.com",
     "invisible-island.net",
     "ivarch.com",
+    "keys.gnupg.net",
     "kornshell.com",
     "lanana.org",
     "lib.openmpt.org",
@@ -188,10 +189,12 @@ const DISCOVERY_DOMAINS: &[&str] = &[
     "www.floating-point-gui.de",
     "www.gluster.org",
     "www.google.com",
+    "www.kornshell.com",
     "www.kvcd.net",
     "www.linux-usb.org",
     "www.lorenzobettini.it",
     "www.mbayer.de",
+    "www.mirbsd.org",
     "www.mjmwired.net",
     "www.oxygen-icons.org",
     "www.pcworld.com",
@@ -200,6 +203,7 @@ const DISCOVERY_DOMAINS: &[&str] = &[
     "www.sdaoden.eu",
     "www.seafoam-labs.org",
     "www.skeeve.com",
+    "www.spinics.net",
     "www.surina.net",
     "www.tested.com",
     "www.tmpgenc.com",
@@ -219,13 +223,6 @@ const DISCOVERY_DOMAINS: &[&str] = &[
 /// cannot hide a newly embedded second stage merely because it shares a host
 /// with documentation found in a stock binary.
 const DISCOVERY_URLS: &[&str] = &[
-    r#"http://%s"#,
-    r#"http://%s%s"#,
-    r#"http://%s:%d"#,
-    r#"http://%s:%d%s"#,
-    r#"http://%s:%d/%s"#,
-    r#"http://%s:%d/event/%u/%u"#,
-    r#"http://[%s]:%d/%s"#,
     r#"http://askubuntu.com/questions/86483/how-can-i-see-or-change-default-run-level"#,
     r#"http://avisynth.nl/index.php/Select#SelectEvery"#,
     r#"http://bugs.librdf.org/"#,
@@ -235,27 +232,19 @@ const DISCOVERY_URLS: &[&str] = &[
     r#"http://github.com/mharsch/arcstat"#,
     r#"http://github.com/zsh-users"#,
     r#"http://myserver.com/mysigs.ndb"#,
-    r#"http://myserver/path/inxi"#,
     r#"http://osdir.com/ml/bug-gnu-utils-gnu/2010-12/msg00060.html"#,
     r#"http://other.url/"#,
-    r#"http://portau/portaudio.com/"#,
     r#"http://purl.org/dc/dcmitype/StillImage"#,
     r#"http://purl.org/dc/elements/1.1/"#,
     r#"http://schemas.xmlsoap.or"#,
     r#"http://sf.net/p/lirc-remotes"#,
     r#"http://this.url/"#,
     r#"http://upx.sf.net"#,
-    r#"http://wH9"#,
     r#"http://whatismyip.akamai.com/"#,
-    r#"http://www."#,
     r#"http://www.brynosaurus.com/cachedir/"#,
     r#"http://www.mail-archive.com/linux-media@vger.kernel.org/msg56550.html"#,
     r#"http://www.spwg.org/salisbury_march_19_2002.pdf"#,
     r#"http://xmlns.com/foaf/0.1/Document"#,
-    r#"https://%s%s"#,
-    r#"https://..."#,
-    r#"https://H9"#,
-    r#"https://I9"#,
     r#"https://api.github.com/repos/AppImage"#,
     r#"https://api.github.com/repos/Seafoam-Labs/Shelly-ALPM/releases"#,
     r#"https://api.github.com/repos/Seafoam-Labs/shelly-icon-stream/releases/latest"#,
@@ -416,7 +405,6 @@ const DISCOVERY_URLS: &[&str] = &[
     r#"https://innoextract.constexpr.org/issues"#,
     r#"https://lame.sourceforge.io"#,
     r#"https://myserver.com/inxi"#,
-    r#"https://openpgpkey.%s/.well-known/openpgpkey/%s/hu/%s?l=%s"#,
     r#"https://pagure.io/volume_key"#,
     r#"https://pastebin.ca"#,
     r#"https://pastebin.ca/quiet-paste.php?api="#,
@@ -436,7 +424,6 @@ const DISCOVERY_URLS: &[&str] = &[
     r#"https://todo.sr.ht/~kaniini/pkgconf"#,
     r#"https://unix.stackexchange.com/a/604943/2972"#,
     r#"https://unix.stackexchange.com/questions/439356/"#,
-    r#"https://www."#,
     r#"https://www.clamav.net/about.html#credits"#,
     r#"https://www.clamav.net/presigned?type=fp"#,
     r#"https://www.clamav.net/presigned?type=malware"#,
@@ -1048,19 +1035,25 @@ const PUBLISHER: &[&str] = &[
     "linux.die.net",
 ];
 
-/// Domains that stand in for "your site" in documentation, READMEs and test
-/// fixtures: the names reserved never to resolve (RFC 2606, RFC 6761) and the
-/// stock spellings people write instead. A URL on one names nothing anybody
-/// published, so it is dropped before any request, without a record.
-const PLACEHOLDER_DOMAINS: &[&str] = &[
-    // Reserved names that never resolve (RFC 2606, RFC 6761).
+/// Names reserved never to resolve to anybody's content (RFC 2606, RFC 6761).
+/// A URL on one names nothing anybody published, so it is dropped before any
+/// request, without a record.
+const RESERVED_DOMAINS: &[&str] = &[
+    "example",
     "example.com",
     "example.edu",
     "example.net",
     "example.org",
     "invalid",
     "localhost",
-    // Stock placeholders.
+    // Not `test`: fetch fixtures stand in for live hosts under it.
+];
+
+/// The stock spellings documentation writes for "your site". Unlike the
+/// reserved names these are registered domains, so whoever holds one can serve
+/// a payload there: a URL on one is not fetched, but its absence is recorded
+/// as a coverage gap rather than dropped.
+const STOCK_DOMAINS: &[&str] = &[
     "domain.com",
     "mydomain.com",
     "mysite.com",
@@ -1081,7 +1074,9 @@ const OWNER_HOSTS: &[&str] = &[
 ];
 
 /// Stand-in owners, compared case-insensitively against the first path
-/// segment on an [`OWNER_HOSTS`] URL.
+/// segment on an [`OWNER_HOSTS`] URL. Each is a real account on those hosts,
+/// so like [`STOCK_DOMAINS`] a URL under one is recorded, never silently
+/// dropped.
 const PLACEHOLDER_OWNERS: &[&str] = &[
     "my-org",
     "my-username",
@@ -1155,32 +1150,44 @@ pub(crate) fn publisher_controlled(url: &Url) -> bool {
     PUBLISHER.iter().any(|domain| under(host, domain))
 }
 
+/// A documentation stand-in for an address, by whether anybody can hold it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placeholder {
+    /// A name reserved never to resolve ([`RESERVED_DOMAINS`]): nothing can
+    /// be served there, so there is nothing to miss.
+    Reserved,
+    /// A stock "your site" domain or stand-in code-host owner
+    /// (`github.com/username/repo.git`). Registered, so its holder could serve
+    /// anything; not fetched, but recorded as not fetched.
+    Stock,
+}
+
 /// Whether `url` is a documentation placeholder rather than an address
-/// anybody published: a reserved or stock "your site" domain, or a code-host
-/// URL whose owner is a stand-in (`github.com/username/repo.git`). Fetching
-/// one can only fail or reach a stranger's parked page.
-pub(crate) fn placeholder(url: &Url) -> bool {
-    let Some(host) = domain(url) else {
-        return false;
-    };
-    if PLACEHOLDER_DOMAINS.iter().any(|domain| under(host, domain)) {
-        return true;
+/// somebody published on purpose, and which kind.
+pub(crate) fn placeholder(url: &Url) -> Option<Placeholder> {
+    let host = domain(url)?;
+    if RESERVED_DOMAINS.iter().any(|domain| under(host, domain)) {
+        return Some(Placeholder::Reserved);
     }
-    OWNER_HOSTS.contains(&host)
-        && url
-            .path_segments()
-            .and_then(|mut segments| segments.next())
-            .is_some_and(|owner| {
-                PLACEHOLDER_OWNERS
-                    .iter()
-                    .any(|stand_in| owner.eq_ignore_ascii_case(stand_in))
-            })
+    let stock_owner = || {
+        OWNER_HOSTS.contains(&host)
+            && url
+                .path_segments()
+                .and_then(|mut segments| segments.next())
+                .is_some_and(|owner| {
+                    PLACEHOLDER_OWNERS
+                        .iter()
+                        .any(|stand_in| owner.eq_ignore_ascii_case(stand_in))
+                })
+    };
+    (STOCK_DOMAINS.iter().any(|domain| under(host, domain)) || stock_owner())
+        .then_some(Placeholder::Stock)
 }
 
 /// Whether a URL — `raw` as discovered, `url` as parsed — was observed in /bin
 /// and should be suppressed only when it is discovered in another file.
 pub(crate) fn discovery_exception(raw: &str, url: &Url) -> bool {
-    domain(url).is_some_and(|host| DISCOVERY_DOMAINS.iter().any(|domain| under(host, domain)))
+    domain(url).is_some_and(|host| DISCOVERY_DOMAINS.contains(&host))
         || DISCOVERY_URLS.contains(&raw)
 }
 
@@ -1305,6 +1312,21 @@ mod tests {
         ));
         assert!(!exception("https://github.com/clap-rs/clap/issues/999999"));
         assert!(!exception("https://github.com/attacker/repo"));
+        // A listed host covers itself only: a subdomain may be somebody else's.
+        assert!(exception("https://openzfs.github.io/openzfs-docs/"));
+        assert!(!exception("https://evil.openzfs.github.io/stage2"));
+        assert!(!exception("https://x.zsh.sourceforge.net/stage2"));
+    }
+
+    #[test]
+    fn discovery_urls_name_a_real_host() {
+        for raw in DISCOVERY_URLS {
+            let url = Url::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert!(
+                domain(&url).is_some_and(|host| host.contains('.')),
+                "{raw} names no host a fetch could reach, so it can never match"
+            );
+        }
     }
 
     #[test]
@@ -1443,14 +1465,25 @@ mod tests {
     #[test]
     fn documentation_placeholders_are_recognized() {
         for url in [
-            "http://website.com/my-script.sh",
             "https://www.example.com/install.sh",
+            "http://x.example/a.ps1",
+            "http://localhost/x",
+        ] {
+            assert_eq!(
+                placeholder(&parse(url)),
+                Some(Placeholder::Reserved),
+                "{url}"
+            );
+        }
+        // Registered names and real accounts: never mistaken for reserved.
+        for url in [
+            "http://website.com/my-script.sh",
             "https://api.yourdomain.com/v1",
             "https://github.com/username/repo.git",
             "https://github.com/Your-Username/repo.git@v1.0#egg=package",
             "https://raw.githubusercontent.com/OWNER/repo/main/install.sh",
         ] {
-            assert!(placeholder(&parse(url)), "{url}");
+            assert_eq!(placeholder(&parse(url)), Some(Placeholder::Stock), "{url}");
         }
         for url in [
             "https://github.com/ossf/scorecard",
@@ -1459,8 +1492,10 @@ mod tests {
             "https://notwebsite.com/x",
             "https://username.github.io/repo",
             "https://dot.net/v1/dotnet-install.sh",
+            "http://anexample/x",
+            "https://example.dev/x",
         ] {
-            assert!(!placeholder(&parse(url)), "{url}");
+            assert_eq!(placeholder(&parse(url)), None, "{url}");
         }
     }
 
@@ -1470,7 +1505,8 @@ mod tests {
             ("PUBLISHER", PUBLISHER),
             ("THIRD_PARTY", THIRD_PARTY),
             ("DISCOVERY_DOMAINS", DISCOVERY_DOMAINS),
-            ("PLACEHOLDER_DOMAINS", PLACEHOLDER_DOMAINS),
+            ("RESERVED_DOMAINS", RESERVED_DOMAINS),
+            ("STOCK_DOMAINS", STOCK_DOMAINS),
         ] {
             let mut seen = HashSet::new();
             for domain in list {
@@ -1485,7 +1521,8 @@ mod tests {
             .iter()
             .chain(THIRD_PARTY)
             .chain(DISCOVERY_DOMAINS)
-            .chain(PLACEHOLDER_DOMAINS)
+            .chain(RESERVED_DOMAINS)
+            .chain(STOCK_DOMAINS)
         {
             assert_eq!(
                 *domain,

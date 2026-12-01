@@ -17,6 +17,8 @@ pub use crate::lookup::Hit;
 
 mod envelope;
 mod hopper;
+mod juror;
+mod llm;
 mod llm_input;
 mod pipeline;
 mod progress;
@@ -45,7 +47,9 @@ pub use self::verdict::{FloorArm, FloorDecision, level_confidence, synthesized_l
 
 pub(crate) use self::hopper::artifact_filename;
 #[doc(hidden)]
-pub use self::hopper::{collect_upload_artifacts, registry_fallback_artifact, upload_collector};
+pub use self::hopper::{
+    collect_upload_artifacts, registry_backfill, registry_fallback_artifact, upload_collector,
+};
 pub(crate) use self::pipeline::{ClassifiedReport, ClassifyRequest, OutputNeeds, classify_report};
 #[doc(hidden)]
 pub use self::pipeline::{CpuLease, apply_pending_interpretation};
@@ -54,10 +58,10 @@ pub(crate) use self::progress::{
     PROGRESS_TICK, Progress, SPINNER, bar_active, external_fetch_finished, external_fetch_started,
     format_eta, print_above_bar,
 };
-pub(crate) use self::render_context::{interpret_user_message, split_annotation};
+pub(crate) use self::render_context::interpret_user_message;
 pub(crate) use self::run::{
     DetectionCounts, bloom_gate_fresh, detection_counts, detection_counts_from, emit_result,
-    scan_bytes, scan_file, wants_terminal_card,
+    git_object_store, scan_bytes, scan_file, wants_terminal_card,
 };
 
 /// Terminal display policy for scan verdicts and severe static findings.
@@ -134,7 +138,18 @@ pub struct ScanConfig {
     mode: crate::Mode,
     bloom: Option<Arc<Lookup>>,
     sidecars: bool,
-    all_members: bool,
+    members: Members,
+}
+
+/// Which archive members a full result names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Members {
+    /// The ones an upload keeps: those that carry a verdict worth filing.
+    #[default]
+    Kept,
+    /// Every member, kept or not (`--all-members`), for a coverage reader.
+    /// An upload never names them.
+    All,
 }
 
 pub(crate) fn add_zip_passwords(options: &mut cleave::AnalysisOptions, passwords: &[String]) {
@@ -171,11 +186,11 @@ impl ScanConfig {
             mode,
             bloom,
             sidecars,
-            all_members,
+            members,
         } = self;
         format!(
             "{model_dir:?}|{format:?}|{thresholds:?}|{filter:?}|{slow_rule_ms}|{extra}|{level:?}|\
-             {interpret:?}|{fetch:?}|{hopper:?}|{no_upload}|{:?}|{mode:?}|{}|{sidecars}|{all_members}",
+             {interpret:?}|{fetch:?}|{hopper:?}|{no_upload}|{:?}|{mode:?}|{}|{sidecars}|{members:?}",
             zip_passwords.as_slice(),
             bloom.is_some(),
         )
@@ -225,7 +240,7 @@ impl ScanConfig {
             mode: crate::Mode::Slow,
             bloom: None,
             sidecars: false,
-            all_members: false,
+            members: Members::Kept,
         })
     }
 
@@ -271,14 +286,14 @@ impl ScanConfig {
         if all && self.format != OutputFormat::JsonFull {
             anyhow::bail!("--all-members needs --format json-full");
         }
-        self.all_members = all;
+        self.members = if all { Members::All } else { Members::Kept };
         Ok(self)
     }
 
-    /// Whether `--format json-full` output names every archive member.
+    /// Which archive members `--format json-full` output names.
     #[must_use]
-    pub const fn all_members(&self) -> bool {
-        self.all_members
+    pub const fn members(&self) -> Members {
+        self.members
     }
 
     /// Add passwords to try when cleave encounters encrypted archives.
@@ -322,7 +337,7 @@ impl ScanConfig {
             deps_for_upload: self.upload_hopper().is_some(),
             // The full JSON format is the upload body, written to stdout.
             upload: self.upload_hopper().is_some() || format == OutputFormat::JsonFull,
-            all_members: self.all_members,
+            members: self.members,
         }
     }
 
@@ -570,7 +585,7 @@ pub(crate) const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The criticality a [`cleave::Criticality::rank`] encodes, or `None` for a
 /// byte no rank produces. Decoded through `rank` itself, so the two cannot
 /// disagree; `Exception` shares rank 0 with `Filtered` and reads back as it.
-fn crit_from_rank(rank: u8) -> Option<cleave::Criticality> {
+pub(crate) fn crit_from_rank(rank: u8) -> Option<cleave::Criticality> {
     use cleave::Criticality;
     [
         Criticality::Filtered,
@@ -589,6 +604,26 @@ fn crit_from_rank(rank: u8) -> Option<cleave::Criticality> {
 /// report — carries no signal, so it reads as `Filtered`, never as a verdict.
 fn compact_crit(finding: &cleave::types::CompactTrait) -> cleave::Criticality {
     crit_from_rank(finding.criticality).unwrap_or(cleave::Criticality::Filtered)
+}
+
+/// The `count` strongest of `findings` at `floor` or above: gravest first,
+/// report order breaking ties, one per base rule id (keeping the strongest of
+/// a rule's siblings). Every "top findings" list a result shows is chosen
+/// here, so a card, a member's `--show` filter and a stored verdict agree.
+pub(crate) fn ranked_findings<'a>(
+    findings: impl IntoIterator<Item = &'a cleave::types::CompactTrait>,
+    floor: cleave::Criticality,
+    count: usize,
+) -> Vec<&'a cleave::types::CompactTrait> {
+    let mut relevant: Vec<_> = findings
+        .into_iter()
+        .filter(|f| compact_crit(f) >= floor)
+        .collect();
+    relevant.sort_by_key(|f| std::cmp::Reverse(compact_crit(f)));
+    let mut seen = std::collections::HashSet::new();
+    relevant.retain(|f| seen.insert(crate::features::trait_path(&f.id)));
+    relevant.truncate(count);
+    relevant
 }
 
 /// The delimiter cleave writes between archive layers in a report path

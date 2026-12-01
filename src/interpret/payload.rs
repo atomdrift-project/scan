@@ -5,13 +5,16 @@
 //! ```text
 //! evil.sh<TAB>shell 4KB 142
 //! # H 20:1 Decodes and runs a base64 payload (exec/decode-exec-base64)
-//! exec(base64.b64decode(p))
+//! | exec(base64.b64decode(p))
 //! ```
 //!
 //! The header is `path<TAB>type size score`, then the identity headline when
 //! the file has one. An annotation is `{marker} SEV LINE:COL desc (id)` for
 //! source and `{marker} SEV OFFSET desc (id)` for binaries, `SEV` one of
-//! `H`/`S`/`N`/`C`/`B`. Only the top-ranked files render, and only as code:
+//! `H`/`S`/`N`/`C`/`B`/`F`. Every row drawn from the sample opens with a
+//! gutter — `| ` for source, the hex offset for bytes — so the sample's own
+//! text never starts at the margin where the analyzer's lines do (see
+//! [`row_kind`]). Only the top-ranked files render, and only as code:
 //! a finding with no drawn window is not shown. Source windows keep the rows
 //! beside each finding and the file's leading comment, nothing wider.
 //!
@@ -23,12 +26,14 @@ mod identity;
 mod select;
 mod windows;
 
+pub(crate) use self::windows::{Row, row_kind};
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cleave::output::{sample_text, sanitize_terminal_output};
 use cleave::types::{
-    AnalysisGap, AnalysisReport, Criticality, ENCODING_DELIMITER, FileAnalysis, Finding, Istr,
-    Note, Rel,
+    ARCHIVE_DELIMITER, AnalysisGap, AnalysisReport, Criticality, ENCODING_DELIMITER, FileAnalysis,
+    Finding, Istr, Note, Rel,
 };
 
 use self::select::{
@@ -37,7 +42,7 @@ use self::select::{
 };
 
 /// Files that draw context, highest ranked first. Four lost two benign
-/// samples on the LLM fixtures once rendered for real (2026-11-23).
+/// samples on the LLM fixtures.
 const MAX_CONTEXT_FILES: usize = 5;
 
 /// Findings shown per file, ranked by `crit × conf`. Suspicious and hostile
@@ -50,9 +55,8 @@ const TOP_N: usize = 250;
 const LOW_TIER_FILL: usize = 15;
 
 /// Windows drawn per finding id in a file, in file order: a trait's second and
-/// third location repeat the evidence its first already showed, and over a
-/// 96-sample corpus the repeats were 11% of the render with no grade that
-/// depended on them.
+/// third location repeat the evidence its first already showed, and no LLM
+/// fixture grade depended on them.
 const WINDOWS_PER_FINDING: usize = 1;
 
 /// Context windows drawn per file — highest criticality first, counting a
@@ -62,23 +66,19 @@ const MAX_WINDOWS: usize = 64;
 
 /// Bytes of window content drawn per file, strongest windows first. A byte
 /// budget rather than a count because windows differ in weight: a flat count
-/// of 16 took a 63 MB installer's 100+ windows (30k tokens) down to the
-/// sixteen that carried its grade, but also cut a 28 KB minified extension's
-/// 68 line windows to 16 and lost its grade. 12 KiB is ~40 byte windows or
-/// ~80 source windows.
+/// small enough for a large installer's hundred windows cuts a small minified
+/// file's line windows below what carries its grade. 12 KiB is ~40 byte
+/// windows or ~80 source windows.
 const WINDOW_BYTES: usize = 12 * 1024;
 
-/// Columns of a source row shown, centred on its match. In a sweep of ten
-/// widths from 104 to 200, the widths that held every LLM fixture grade were
-/// 120, 168, 184 and 200; each one between lost a sample, and not the same
-/// one, so a loss is where the clip happens to land rather than a threshold.
-/// 200 is the narrowest width with nothing failing above it, plus a margin of
-/// 16 (2026-11-27).
+/// Columns of a source row shown, centred on its match: the narrowest width
+/// that held every LLM fixture grade with nothing failing above it, plus a
+/// margin. Narrower widths lose samples where the clip happens to land rather
+/// than at a threshold, so re-measure any change against the fixtures.
 const SOURCE_WIDTH: usize = 200;
 
-/// Source rows kept on each side of a row a finding matched in. None lost
-/// three fixture grades and more than one changed none, so one it is; rows
-/// before only, or after only, each lost grades too (2026-11-27).
+/// Source rows kept on each side of a row a finding matched in. None, or rows
+/// on one side only, lost fixture grades; more than one gained nothing.
 const CONTEXT_ROWS: usize = 1;
 
 /// Hook scripts a package installer runs on its own at install, upgrade or
@@ -301,7 +301,9 @@ struct Entry<'a> {
 /// Byte-identical copies take one slot between them (a package that ships its
 /// modules twice), and so do a package's per-architecture builds of one
 /// program (`x64/zalocli`, `arm64/zalocli`), which differ in SHA-256 but show
-/// the same code.
+/// the same code. Only an architecture may tell those paths apart: two
+/// executables that merely share a name (`bin/helper`, `payload/helper`) each
+/// keep their own slot, so a decoy cannot take the payload's.
 fn context_files(
     files: &[&FileAnalysis],
     container_paths: &HashSet<&str>,
@@ -340,13 +342,13 @@ fn context_files(
         ))
     });
     let mut seen_sha = HashSet::new();
-    let mut seen_executable: HashSet<&str> = HashSet::new();
+    let mut seen_executable: HashSet<String> = HashSet::new();
     ranked
         .iter()
         .filter(|f| f.sha256.is_empty() || seen_sha.insert(f.sha256.as_str()))
         .filter(|f| {
             !matches!(f.file_type.as_str(), "macho" | "elf" | "pe")
-                || seen_executable.insert(base_name(&f.path))
+                || seen_executable.insert(architecture_free(&f.path))
         })
         .take(MAX_CONTEXT_FILES)
         .map(|f| f.id)
@@ -368,9 +370,57 @@ fn fetched_root_of(file: &FileAnalysis, by_id: &HashMap<u32, &FileAnalysis>) -> 
     None
 }
 
+/// Path components and name parts that only say which architecture a build
+/// is for.
+const ARCHITECTURES: &[&str] = &[
+    "aarch64",
+    "amd64",
+    "arm",
+    "arm64",
+    "armhf",
+    "armv7",
+    "i386",
+    "i686",
+    "ia32",
+    "mips",
+    "ppc64le",
+    "riscv64",
+    "s390x",
+    "universal",
+    "win32",
+    "win64",
+    "x64",
+    "x86",
+    "x86_64",
+];
+
+/// `path` with every architecture token dropped from its components (split
+/// on `-`, `_` and `.`), so the builds of one program for different
+/// architectures share a key and nothing else does.
+fn architecture_free(path: &str) -> String {
+    path.split(['/', '!'])
+        .map(|component| {
+            component
+                .split(['-', '_', '.'])
+                .filter(|part| {
+                    !ARCHITECTURES
+                        .iter()
+                        .any(|arch| part.eq_ignore_ascii_case(arch))
+                })
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// A path's last component, past both `/` and the archive delimiter.
 fn base_name(path: &str) -> &str {
-    path.rsplit(['/', '!']).next().unwrap_or(path)
+    path.rsplit_once(ARCHIVE_DELIMITER)
+        .map_or(path, |(_, member)| member)
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
 }
 
 /// Whether `path` names an installer hook script ([`INSTALL_HOOKS`]).
@@ -379,19 +429,24 @@ fn is_install_hook(path: &str) -> bool {
     INSTALL_HOOKS.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
-/// The atoms `roots`' composites rest on within `file`: an id some finding
-/// here composes from `trait_refs` is expanded, every other id is an atom.
-/// A `BTreeSet` so every consumer iterates in one stable order.
-fn composite_atoms<'a>(
-    file: &'a FileAnalysis,
-    roots: impl IntoIterator<Item = &'a Finding>,
-) -> BTreeSet<&'a str> {
-    let refs_of: HashMap<&str, &[Istr]> = file
-        .findings
+/// Each composite in `file` by id, with the ids it composes from: built once
+/// per file and handed to [`composite_atoms`].
+fn composite_refs(file: &FileAnalysis) -> HashMap<&str, &[Istr]> {
+    file.findings
         .iter()
         .filter(|f| !f.trait_refs.is_empty())
         .map(|f| (f.id.as_str(), f.trait_refs.as_slice()))
-        .collect();
+        .collect()
+}
+
+/// The atoms `roots`' composites rest on, given the file's
+/// [`composite_refs`]: an id some finding composes from `trait_refs` is
+/// expanded, every other id is an atom. A `BTreeSet` so every consumer
+/// iterates in one stable order.
+fn composite_atoms<'a>(
+    refs_of: &HashMap<&'a str, &'a [Istr]>,
+    roots: impl IntoIterator<Item = &'a Finding>,
+) -> BTreeSet<&'a str> {
     let mut stack: Vec<&str> = roots
         .into_iter()
         .flat_map(|f| f.trait_refs.iter().map(Istr::as_str))
@@ -413,13 +468,9 @@ fn composite_atoms<'a>(
 }
 
 /// Whether `finding` is shown at all: a component only when a composite in
-/// the file draws on it.
-fn tiny_should_show(finding: &Finding, file: &FileAnalysis) -> bool {
-    finding.crit != Criticality::Component
-        || file
-            .findings
-            .iter()
-            .any(|f| f.trait_refs.iter().any(|id| id == &finding.id))
+/// the file draws on it (`referenced`, every id the file's composites name).
+fn tiny_should_show(finding: &Finding, referenced: &HashSet<&str>) -> bool {
+    finding.crit != Criticality::Component || referenced.contains(finding.id.as_str())
 }
 
 /// A description as displayed. Engine findings put sample text in
@@ -446,13 +497,14 @@ fn tiny_field(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A byte size as `512B`, `4KB`, `1.2MB` or `3.4GB`; empty for zero.
+/// A byte size as `0B`, `512B`, `4KB`, `1.2MB` or `3.4GB`. Never empty: the
+/// size is what tells a member header from a source line (see
+/// `prompt::is_member_header`).
 fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
     match bytes {
-        0 => String::new(),
         b if b >= GB => format!("{:.1}GB", b as f64 / GB as f64),
         b if b >= MB => format!("{:.1}MB", b as f64 / MB as f64),
         b if b >= KB => format!("{}KB", b / KB),

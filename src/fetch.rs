@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use cleave::AnalysisReport;
-use fletch::fetch::{BlobCache, Fetch, FetchRecord, HttpFetch, Outcome};
+use fletch::fetch::{BlobCache, Coverage, Fetch, FetchRecord, HttpFetch, Outcome};
 use fletch::{RefLocator, Reference, find};
 
 mod age_gate;
@@ -149,7 +149,7 @@ pub(crate) fn pins_exact_version(purl: &str) -> bool {
 }
 
 /// Seconds in a day.
-const SECS_PER_DAY: u64 = 86_400;
+const SECS_PER_DAY: u64 = crate::civil::SECS_PER_DAY.unsigned_abs();
 
 /// How long after its first file a PyPI release stops accepting new ones:
 /// PyPI's 14-day window, plus a day because PyPI does not say where it counts
@@ -267,29 +267,19 @@ struct Resources {
 }
 
 /// The process's HTTP transport and blob cache, built on the first fetching
-/// analysis and shared by every file and rayon worker after it. `None` when
-/// either cannot be built — that scan fetches nothing, and the next one tries
-/// again rather than inheriting the failure.
-fn shared_resources() -> Option<&'static Resources> {
+/// analysis and shared by every file and rayon worker after it. An error
+/// saying why when either cannot be built — that scan fetches nothing, and
+/// the next one tries again rather than inheriting the failure.
+fn shared_resources() -> Result<&'static Resources, String> {
     static RESOURCES: OnceLock<Resources> = OnceLock::new();
     if let Some(res) = RESOURCES.get() {
-        return Some(res);
+        return Ok(res);
     }
-    let net = HttpFetch::new()
-        .map_err(|e| {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "fetch disabled: http client unavailable"
-            )
-        })
-        .ok();
-    let cache = open_blob_cache()
-        .map_err(|e| tracing::warn!(error = %e, "fetch disabled: blob cache unavailable"))
-        .ok();
-    let (net, cache) = net.zip(cache)?;
+    let net = HttpFetch::new().map_err(|e| format!("http client unavailable: {e:#}"))?;
+    let cache = open_blob_cache().map_err(|e| format!("blob cache unavailable: {e}"))?;
     // A download host that is gone is asked once, not once a scan.
     let net = net.remembering_unanswered(cache.clone());
-    Some(RESOURCES.get_or_init(|| Resources {
+    Ok(RESOURCES.get_or_init(|| Resources {
         net: Box::new(net),
         cache,
     }))
@@ -385,8 +375,10 @@ pub(crate) struct Follow<'a> {
 /// Discover, fetch, and graft, following references up to `policy.depth` hops.
 /// Mutates `report.files` in place with one node per fetched payload (and any
 /// extracted members) and returns the fetch edge log plus the standalone report
-/// captured for each fetched dependency. A disabled policy, an unavailable
-/// cache/client, or zero references all yield empty logs.
+/// captured for each fetched dependency. A disabled policy or zero references
+/// yield empty logs. An unavailable cache or client fetches nothing but records
+/// every reference it would have followed as unavailable, so the verdict never
+/// reads as if the artifact had no dependencies.
 pub(crate) fn orchestrate(
     report: &mut AnalysisReport,
     root_path: &Path,
@@ -398,9 +390,6 @@ pub(crate) fn orchestrate(
     if !policy.enabled() {
         return FetchOutcome::default();
     }
-    let Some(res) = shared_resources() else {
-        return FetchOutcome::default();
-    };
     // Hop 0's work-list: declared references from every file in the report plus
     // fletch's imperative discovery over the root sample's bytes. Each later hop
     // works from the references found *inside* the previous hop's payloads.
@@ -410,6 +399,10 @@ pub(crate) fn orchestrate(
         CiRefs::Skip
     };
     let mut worklist = collect_references_from_input(report, root_path, root_bytes, ci);
+    let res = match shared_resources() {
+        Ok(res) => res,
+        Err(why) => return unavailable(&worklist, policy, &why),
+    };
     if let Some(base) = root_url
         && let Some(root) = report.files.first()
     {
@@ -424,6 +417,33 @@ pub(crate) fn orchestrate(
     let mut session = FetchSession::new(report, &worklist, res, follow, precheck);
     session.run(report, worklist);
     session.finish(report)
+}
+
+/// What a follow that could not start reports: every reference it would have
+/// followed, recorded as unavailable with `why`.
+fn unavailable(worklist: &[Group], policy: FetchPolicy, why: &str) -> FetchOutcome {
+    tracing::warn!(
+        error = why,
+        "fetch disabled; references recorded as unavailable"
+    );
+    let records = worklist
+        .iter()
+        .flat_map(|(sha, refs)| refs.iter().map(move |r| (sha, r)))
+        .filter(|(_, r)| policy.wants(r.kind))
+        .map(|(sha, r)| {
+            discover::skipped_record(
+                sha,
+                r,
+                Coverage::Unavailable {
+                    reason: Some(format!("fetch unavailable ({why})")),
+                },
+            )
+        })
+        .collect();
+    FetchOutcome {
+        records,
+        ..FetchOutcome::default()
+    }
 }
 
 /// `rec`'s coverage facts as one line for people.

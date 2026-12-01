@@ -312,17 +312,16 @@ const SMALL_HOST_CORES: usize = 8;
 /// (24 on a 16c/32t host). Every logical sibling oversubscribes
 /// archive-member analysis and runs it slower than that, while one thread per
 /// core leaves the siblings idle during the serial phases of the files in
-/// flight; the midpoint was fastest on the 16c/32t host it was measured on,
-/// at a modest cost in peak RSS.
+/// flight. `CLEAVE_RAYON_THREADS` is the override for a host where the
+/// midpoint is the wrong choice.
 ///
 /// On a small SMT host the pool is the only parallelism there is, and it
 /// idles whenever the one admitted archive is in a serial phase (tar/gzip
 /// read), so it takes every logical CPU.
 ///
 /// Efficiency cores are whole cores, only slower, so the pool takes all of
-/// them: on a 12P+4E Apple host a cold scan of a folder of archives took
-/// 151 s on 16 threads against 162-167 s on the 12 performance cores, for 9%
-/// more CPU time and the same peak RSS.
+/// them: a wider pool finishes sooner for a little more CPU time and no more
+/// peak memory.
 ///
 /// A wider pool is taken only where that class of CPU exists (see
 /// [`extra_cpus`]); `CLEAVE_RAYON_THREADS` overrides all of it.

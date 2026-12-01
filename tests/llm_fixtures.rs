@@ -1,4 +1,5 @@
-//! End-to-end LLM grading of `testdata/llm/`: at least 20 hostile and 20
+//! End-to-end LLM grading of the `scan/llm/` fixtures in the hostile corpus (see
+//! `corpus_dir`): at least 20 hostile and 20
 //! benign samples (plus a few dual-use ones expected to grade suspicious), each
 //! rendered exactly as `--llm` sends it and graded by the live endpoint, which
 //! must return the grade an expert security engineer would give the file if
@@ -11,8 +12,10 @@
 //!
 //! It sends live traffic to our LLM endpoint, so it is `#[ignore]`d and never
 //! runs under `make test`; `make test-llm` runs it. It needs the network,
-//! installed rules and models, and `~/.tok/llm`, and skips (and says so) when
-//! the token file is absent. The endpoint defaults to
+//! installed rules and models, `~/.tok/llm` and the test corpus, and skips
+//! (and says so) when the token file or the corpus is absent. The corpus holds
+//! live malware, so it lives outside this repository: `HOSTILE_CORPUS`
+//! names it, and it defaults to `../hostile-corpus` beside this checkout. The endpoint defaults to
 //! `local` (`http://localhost:8000/v1`); `SCAN_LLM` overrides it, as it does for scan.
 //! `SCAN_LLM_FIXTURES_DIR` grades another directory laid out the same way (a
 //! `MANIFEST.tsv` beside xz-compressed samples) — a held-out set, or goldens
@@ -106,6 +109,21 @@ fn fixtures(root: &Path) -> Vec<Fixture> {
 )]
 fn fixtures_dir() -> Option<PathBuf> {
     std::env::var_os("SCAN_LLM_FIXTURES_DIR").map(PathBuf::from)
+}
+
+/// scan's part of the hostile corpus: `$HOSTILE_CORPUS/scan`, by default
+/// `../hostile-corpus/scan` beside this checkout.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a switch for this test alone; scan never reads it, so it is not in crate::env"
+)]
+fn corpus_dir() -> PathBuf {
+    std::env::var_os("HOSTILE_CORPUS")
+        .map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../hostile-corpus"),
+            PathBuf::from,
+        )
+        .join("scan")
 }
 
 /// Restore a fixture under `dir` with its original name (the render shows it).
@@ -208,8 +226,15 @@ fn llm_grades_every_fixture_as_labelled() {
         .expect("LLM endpoint configuration")
         .expect("--llm enables interpretation");
 
-    let builtin = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/llm");
+    let builtin = corpus_dir().join("llm");
     let root = fixtures_dir().unwrap_or_else(|| builtin.clone());
+    if !root.join("MANIFEST.tsv").is_file() {
+        eprintln!(
+            "skipping: no MANIFEST.tsv under {} (set HOSTILE_CORPUS or SCAN_LLM_FIXTURES_DIR)",
+            root.display()
+        );
+        return;
+    }
     let fixtures = fixtures(&root);
     if root == builtin {
         for class in ["hostile", "benign"] {

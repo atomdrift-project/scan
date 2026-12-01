@@ -176,7 +176,13 @@ fn with_status_line<T>(work: impl FnOnce() -> T) -> T {
                 if first_byte.is_none() && tallies.iter().any(|(_, t)| t.done > 0) {
                     first_byte = Some(Instant::now());
                 }
-                let line = status_line(&tallies, first_byte.map(|t| t.elapsed()), tick, cols);
+                let line = status_line(
+                    &tallies,
+                    first_byte.map(|t| t.elapsed()),
+                    cleave::rule_update::preparing(),
+                    tick,
+                    cols,
+                );
                 let mut stderr = std::io::stderr().lock();
                 // Cosmetic: a failed redraw must not stop the refresh.
                 let _ = write!(stderr, "\r{line}\x1b[K").and_then(|()| stderr.flush());
@@ -208,14 +214,18 @@ const ETA_ABOVE_SECS: f64 = 2.0;
 ///  ⠙ Checking for rule updates…
 ///  ⠙ Downloading Bloom filters  ━━━━━━━╸────────────  142.1MB / 334.0MB · 11.2MB/s · ~17s left
 ///  ⠙ Installing Bloom filters…
+///  ⠙ Preparing rules (one-time)…
 /// ```
 ///
-/// `downloading_for` is how long since the first byte arrived. The bar, size
+/// `downloading_for` is how long since the first byte arrived; `preparing`,
+/// whether cleave is compiling the rules it just installed
+/// ([`cleave::rule_update::preparing`]). The bar, size
 /// and rate cover every download of this refresh, finished ones included, so
 /// the bar never moves backwards as a bundle completes.
 fn status_line(
     tallies: &[(&str, crate::transfer::Tally)],
     downloading_for: Option<Duration>,
+    preparing: bool,
     tick: usize,
     cols: usize,
 ) -> String {
@@ -232,13 +242,21 @@ fn status_line(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let downloading = names(true);
+    // cleave's rules download unseen by the tallies, then compile: once
+    // nothing of ours is downloading, that compile is what is waited on.
+    if downloading.is_empty() && preparing {
+        return format!(
+            " {spinner} {}",
+            ink.fg(p.label, "Preparing rules (one-time)\u{2026}")
+        );
+    }
     if tallies.is_empty() {
         return format!(
             " {spinner} {}",
             ink.fg(p.label, "Checking for rule updates\u{2026}")
         );
     }
-    let downloading = names(true);
     if downloading.is_empty() {
         let line = format!("Installing {}\u{2026}", names(false));
         return format!(
@@ -339,10 +357,17 @@ struct Outcome {
 }
 
 /// Refresh every rule source, quietly: the same refresh `rules update` and a
-/// server's startup run. Staleness, rather than absence, is the only
-/// difference in trigger.
+/// server's startup run, except that YARA is left to compile as the scan meets
+/// file types. Staleness, rather than absence, is the only difference in
+/// trigger.
 fn refresh() -> Outcome {
-    let refreshed = crate::rules::refresh(&crate::rules::Source::ALL, None, false, true);
+    let refreshed = crate::rules::refresh_with(
+        &crate::rules::Source::ALL,
+        None,
+        false,
+        true,
+        crate::rules::Prepare::ForScan,
+    );
     for (source, e) in refreshed.failures() {
         tracing::debug!(
             source = source.name(),
@@ -410,10 +435,10 @@ mod tests {
 
     #[test]
     fn status_line_checks_then_downloads_then_installs() {
-        let line = status_line(&[], None, 0, 100);
+        let line = status_line(&[], None, false, 0, 100);
         assert!(line.contains("Checking for rule updates\u{2026}"), "{line}");
 
-        let line = status_line(&bloom(0, Some(300 * MB), 1), None, 0, 100);
+        let line = status_line(&bloom(0, Some(300 * MB), 1), None, false, 0, 100);
         assert!(line.contains("Downloading Bloom filters  0B"), "{line}");
         assert!(
             !line.contains("/s") && !line.contains("300.0MB"),
@@ -423,6 +448,7 @@ mod tests {
         let line = status_line(
             &bloom(100 * MB, Some(300 * MB), 1),
             Some(Duration::from_secs(10)),
+            false,
             0,
             100,
         );
@@ -434,8 +460,27 @@ mod tests {
             "{line}"
         );
 
-        let line = status_line(&bloom(300 * MB, Some(300 * MB), 0), None, 0, 100);
+        let line = status_line(&bloom(300 * MB, Some(300 * MB), 0), None, false, 0, 100);
         assert!(line.contains("Installing Bloom filters\u{2026}"), "{line}");
+    }
+
+    /// cleave's rules download is not in the tallies; its compile is the
+    /// wait once nothing of ours downloads, but never hides a live bar.
+    #[test]
+    fn status_line_names_the_rules_compile_once_downloads_end() {
+        let one_time = "Preparing rules (one-time)\u{2026}";
+        let line = status_line(&[], None, true, 0, 100);
+        assert!(line.contains(one_time), "{line}");
+        let line = status_line(&bloom(300 * MB, Some(300 * MB), 0), None, true, 0, 100);
+        assert!(line.contains(one_time), "{line}");
+        let line = status_line(
+            &bloom(100 * MB, Some(300 * MB), 1),
+            Some(Duration::from_secs(10)),
+            true,
+            0,
+            100,
+        );
+        assert!(line.contains("Downloading Bloom filters"), "{line}");
     }
 
     #[test]
@@ -443,6 +488,7 @@ mod tests {
         let line = status_line(
             &bloom(290 * MB, Some(300 * MB), 1),
             Some(Duration::from_secs(10)),
+            false,
             0,
             100,
         );
@@ -455,6 +501,7 @@ mod tests {
         let line = status_line(
             &bloom(5 * MB, None, 1),
             Some(Duration::from_secs(5)),
+            false,
             0,
             100,
         );
@@ -493,13 +540,13 @@ mod tests {
                 },
             ),
         ];
-        let line = status_line(&tallies, Some(Duration::from_secs(1)), 0, 200);
+        let line = status_line(&tallies, Some(Duration::from_secs(1)), false, 0, 200);
         assert!(
             line.contains("Downloading Bloom filters, NSRL filters"),
             "{line}"
         );
         assert!(line.contains("22.0MB / 400.0MB"), "{line}");
-        let narrow = status_line(&tallies, Some(Duration::from_secs(1)), 0, 80);
+        let narrow = status_line(&tallies, Some(Duration::from_secs(1)), false, 0, 80);
         assert!(narrow.chars().count() <= 80, "{narrow}");
     }
 

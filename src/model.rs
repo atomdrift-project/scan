@@ -364,7 +364,7 @@ impl Model {
         tracing::info!(
             filegroups = self.routes.filegroups.len(),
             filetypes = self.routes.filetypes.len(),
-            elapsed_ms = started.elapsed().as_millis(),
+            elapsed_ms = crate::duration_ms(started.elapsed()),
             "validated specialist routes",
         );
         Ok(())

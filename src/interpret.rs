@@ -1,18 +1,21 @@
 //! Optional LLM interpretation of an analyzed sample.
 //!
-//! For samples the ML model already finds non-trivial (probability ≥ a floor),
-//! send cleave's context render to a local OpenAI-compatible endpoint, get a
-//! trinary verdict plus a one-line reason, and blend it with the ML score. The
-//! pass soft-degrades: any failure — disabled, below the gate, unreachable
-//! endpoint, unparseable reply — yields `None` and the scan continues unaffected.
+//! For samples the gate admits (see [`admit`]: a probability floor, a hostile
+//! or gate-prefixed cleave finding, a non-benign class, or a level placement),
+//! send the payload render to an OpenAI-compatible endpoint, get a trinary
+//! verdict plus a one-line reason, and blend it with the ML score. The pass
+//! soft-degrades: any failure — disabled, below the gate, unreachable endpoint,
+//! unparseable reply — leaves the ML verdict as it was.
 //!
-//! ML decides and the LLM steers, under two bounds (both in `blend`): the LLM may
-//! move the verdict **at most one severity step**, with the score moving at most
-//! `MAX_STEER` of the distance to the bound it argues for; and crossing the
-//! **hostile** boundary additionally requires ML to have already placed the file
-//! near it, within a fixed factor of the deploy level. The suspicious boundary
-//! is ungated — it routes a file
-//! to review rather than spending a false-positive budget.
+//! ML decides and the LLM steers (see `blend`): the LLM moves the verdict one
+//! severity step, with the score moving at most `MAX_STEER` of the distance to
+//! the bound it argues for, and crossing the **hostile** boundary requires ML
+//! to have already placed the file near it, within a fixed factor of the
+//! deploy level. The suspicious boundary is ungated — it routes a file to
+//! review rather than spending a false-positive budget. Two steps happen only
+//! when a second reader agrees: a hostile read with a hostile cleave finding
+//! escalates to hostile, and a trusted benign read of a readable render with
+//! no suspicious cleave finding clears to benign.
 //!
 //! The render is authored entirely by the party being graded, so a *softening*
 //! verdict — the only kind an attacker profits from — is additionally distrusted
@@ -126,11 +129,11 @@ const MAX_TOKENS: u32 = 64;
 /// already-larger caller-supplied budget.
 const OPENROUTER_AUTO_MIN_TOKENS: u32 = 512;
 
-/// System instruction for the live `--llm` query. The render keeps
-/// cleave's full `# SEV LOC desc` annotations, but each description is framed
-/// as the analyzer's fallible interpretation of a pattern match — the model is
-/// told false positives are possible and to verify every description against
-/// the source that follows. Without that hedge the model parrots the
+/// System instruction for the live `--llm` query. The render's annotations
+/// reach the model recategorized (`# SEV LOC <category>`, see
+/// [`crate::engine`]), each framed as the analyzer's fallible interpretation
+/// of a pattern match — the model is told false positives are possible and to
+/// verify every finding against the source that follows. Without that hedge the model parrots the
 /// description instead of reading the code (a benign donations list echoed back
 /// as a "hardcoded Bitcoin address"); with the prose stripped entirely it goes
 /// blind on packed binaries, where the description is the only readable signal.
@@ -528,9 +531,7 @@ pub fn interpret_admitted(
     // independent and the grade depends only on the prompt — which is why it
     // caches by the prompt's content hash, and why a hit is still re-blended
     // with the current ML verdict, which can shift with `--level`/thresholds.
-    // The model sees categorized observations, not graded conclusions;
-    // `context` itself keeps its `SEV` letters because [`Evidence`] above was
-    // computed from them and the admission gate keys on them too.
+    // The model sees categorized observations, not graded conclusions.
     let user = user_view.as_str();
     let (cache, hit) = cached_verdict(cfg, user);
     if let Some((grade, reason)) = hit {
@@ -562,7 +563,28 @@ pub fn interpret_admitted(
         ));
     }
 
-    let _permit = IN_FLIGHT.acquire(cfg.max_concurrency, cfg.background_concurrency, caller);
+    // A slot is waited for as long as one call may take: past that, every
+    // permit is stuck behind a saturated endpoint and this sample is graded
+    // without the LLM, saying so, rather than queued without end.
+    let Some(_permit) = IN_FLIGHT.acquire(
+        cfg.max_concurrency,
+        cfg.background_concurrency,
+        caller,
+        cfg.timeout,
+    ) else {
+        let error = format!(
+            "LLM saturated: no request slot came free within {}s",
+            cfg.timeout.as_secs()
+        );
+        tracing::warn!(model = %cfg.model, error = %error, "interpretation skipped");
+        return Some(failure(
+            &cfg.model,
+            ml_class,
+            ml_prob,
+            error,
+            ev.analyzer_directed,
+        ));
+    };
     match request(cfg, user, caller.priority(user.len())) {
         Ok((grade, reason, model)) => {
             if let Some(path) = &cache

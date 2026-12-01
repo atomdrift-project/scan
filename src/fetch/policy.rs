@@ -15,7 +15,7 @@ use super::Coordinate;
 pub const DEFAULT_FETCH_DEPTH: u8 = 1;
 
 /// Default fetch depth for a scanner that answers for other hosts (`serve`,
-/// postdoc's workers and server). It populates a shared corpus rather than
+/// and a service built on this crate). It populates a shared corpus rather than
 /// answering one question fast, so it also takes the level below: a
 /// dependency's own dependencies and a downloaded script's next stage.
 pub const DEFAULT_SERVICE_FETCH_DEPTH: u8 = 2;

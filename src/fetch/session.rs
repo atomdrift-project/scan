@@ -19,15 +19,16 @@ use crate::hosts;
 use crate::provenance::RegistryProvenance;
 
 use super::age_gate::{
-    Gated, Priority, SkipReason, age_gate, dep_skip_predicate, dependency_execution_priority,
-    keep_registry_provenance, lenient_version_cmp, superseded_by_pin, versioned_purl,
+    Gated, Priority, Settled, SkipReason, age_gate, dep_skip_predicate,
+    dependency_execution_priority, keep_registry_provenance, lenient_version_cmp,
+    superseded_by_pin, versioned_purl,
 };
 use super::budget::{
     Deadline, FetchClass, RootBudget, TOTAL_BUDGET, fetch_count_budget_notice, live_fetch_usage,
 };
 use super::discover::{
     CiRefs, LocalNpmPackages, TRAIT_SECURITY_HOLD_RECORD, collect_references_from_input,
-    image_carrier_urls, inherit_dependency_context, npm_import_name, skipped_record,
+    image_carrier_urls, inherit_dependency_context, npm_import_name, paths_by_sha, skipped_record,
 };
 use super::imports::{
     annotate_python_import_candidate, attribute_undeclared_npm_imports, candidate_static_issues,
@@ -71,6 +72,8 @@ struct GroupPlan {
     source_sha: String,
     selected: Vec<Reference>,
     registries: Vec<Gated>,
+    /// Settled without a registry record (see `age_gate`), each with why.
+    settled: Vec<Settled>,
 }
 
 /// One group after the network phase.
@@ -198,9 +201,13 @@ pub(super) const FETCH_TIMEOUT: &str = "fetch timeout";
 const INVALID_URL: &str = "invalid or local URL host";
 /// [`FetchSession::fetch_skip_reason`] for a URL still holding a `${VAR}`.
 const URL_TEMPLATE: &str = "unexpanded URL template";
-/// [`FetchSession::fetch_skip_reason`] for a documentation stand-in such as
-/// `github.com/username/repo.git` (see [`hosts::placeholder`]).
+/// [`FetchSession::fetch_skip_reason`] for a host reserved never to resolve
+/// (see [`hosts::Placeholder::Reserved`]).
 const PLACEHOLDER_URL: &str = "placeholder URL";
+/// [`FetchSession::fetch_skip_reason`] for a documentation stand-in somebody
+/// could hold, such as `github.com/username/repo.git` (see
+/// [`hosts::Placeholder::Stock`]). Recorded for every reference kind.
+const STOCK_PLACEHOLDER_URL: &str = "stock placeholder URL";
 
 impl FetchSession {
     /// A session for `report`, whose hop-0 work is `worklist`. `precheck` is
@@ -381,16 +388,18 @@ impl FetchSession {
     /// against the bytes; its record notes the local copy.
     fn settle_local_packages(&mut self, report: &AnalysisReport, worklist: &mut [Group]) {
         let local = LocalNpmPackages::from_report(report);
+        let by_sha = paths_by_sha(report);
         for (source, refs) in worklist {
+            let sources = by_sha.get(source.as_str()).map_or(&[][..], Vec::as_slice);
             refs.retain(|reference| {
                 if !self.policy.wants(reference.kind) {
                     return true;
                 }
-                let workspace = local.workspace_coverage(report, source, reference);
+                let workspace = local.workspace_coverage(sources, reference);
                 let incomplete = workspace.as_ref().is_some_and(|w| w.incomplete);
                 let Some(path) = workspace
                     .map(|w| w.paths)
-                    .or_else(|| local.declared_coverage(report, source, reference))
+                    .or_else(|| local.declared_coverage(sources, reference))
                 else {
                     return true;
                 };
@@ -437,7 +446,7 @@ impl FetchSession {
     /// Pre-scan a whole hop so the newest version is hop-wide, not
     /// first-group-wins: every fetchable versioned reference bids, and the
     /// running cross-hop maximum only rises.
-    fn bid_versions(&mut self, worklist: &[Group]) {
+    pub(super) fn bid_versions(&mut self, worklist: &[Group]) {
         for r in worklist.iter().flat_map(|(_, refs)| refs) {
             if !self.policy.wants(r.kind) {
                 continue;
@@ -564,17 +573,25 @@ impl FetchSession {
                 // recorded; any other unfetchable reference only logs. So does
                 // a downloader whose argument is no real URL (`curl
                 // http://file-with-sudo`, `wget https://${HOST}/x`, `curl
-                // http://website.com/x`): nothing could ever be fetched, so
-                // there is nothing missing to report.
-                if is_explicit_url_fetch(&r)
-                    && !matches!(reason, INVALID_URL | URL_TEMPLATE | PLACEHOLDER_URL)
+                // http://x.example/a`): nothing could ever be fetched, so
+                // there is nothing missing to report. A stock placeholder is
+                // the exception both ways: its holder could serve anything,
+                // so whatever references it, its absence is recorded.
+                let stock = reason == STOCK_PLACEHOLDER_URL;
+                if stock
+                    || (is_explicit_url_fetch(&r)
+                        && !matches!(reason, INVALID_URL | URL_TEMPLATE | PLACEHOLDER_URL))
                 {
+                    let why = if stock {
+                        format!("{reason} not fetched")
+                    } else {
+                        format!("downloader URL excluded by policy ({reason})")
+                    };
+                    tracing::info!(locator = %locator(&r), source = %r.source, reason, "fetch skipped, recorded");
                     self.out.records.push(skipped_record(
                         source_sha,
                         &r,
-                        Coverage::Unavailable {
-                            reason: Some(format!("downloader URL excluded by policy ({reason})")),
-                        },
+                        Coverage::Unavailable { reason: Some(why) },
                     ));
                 } else {
                     tracing::debug!(locator = %locator(&r), source = %r.source, reason, "fetch skipped");
@@ -582,7 +599,7 @@ impl FetchSession {
                 continue;
             }
             if !self.off_host(&r)
-                && self.newest_version(&r, dropped_old)
+                && self.newest_version(source_sha, &r, dropped_old)
                 && !self.superseded(&r)
                 && self.seen.insert(fetch_work_key(&r))
             {
@@ -618,8 +635,10 @@ impl FetchSession {
         if has_unexpanded_url_placeholder(raw) {
             return Some(URL_TEMPLATE);
         }
-        if hosts::placeholder(&url) {
-            return Some(PLACEHOLDER_URL);
+        match hosts::placeholder(&url) {
+            Some(hosts::Placeholder::Reserved) => return Some(PLACEHOLDER_URL),
+            Some(hosts::Placeholder::Stock) => return Some(STOCK_PLACEHOLDER_URL),
+            None => {}
         }
         if hosts::publisher_controlled(&url) || hosts::discovery_exception(raw, &url) {
             return Some("publisher-controlled or boilerplate URL");
@@ -655,25 +674,36 @@ impl FetchSession {
         off_host
     }
 
-    /// Older-version duplicates are skipped entirely — no registry-record
-    /// materialization, no fetch (operator policy). Never silent:
-    /// each skip logs at debug, the hop logs one count at info.
-    fn newest_version(&self, r: &Reference, dropped_old: &mut usize) -> bool {
+    /// Older-version duplicates are not fetched — no registry-record
+    /// materialization, no fetch (operator policy). Never silent: each skip
+    /// is recorded with the version kept in its place, since the older pin
+    /// may be the one actually installed, and the hop logs one count at info.
+    fn newest_version(&mut self, source_sha: &str, r: &Reference, dropped_old: &mut usize) -> bool {
         let Some((key, version)) = versioned_purl(locator(r)) else {
             return true;
         };
-        match self.newest.get(key) {
-            Some(newest) if lenient_version_cmp(version, newest) == std::cmp::Ordering::Less => {
-                *dropped_old += 1;
-                tracing::debug!(
-                    package = %locator(r),
-                    newest = %newest,
-                    "older version of an already-kept package; skipped (newest-version policy)"
-                );
-                false
-            }
-            _ => true,
-        }
+        let Some(newest) = self
+            .newest
+            .get(key)
+            .filter(|newest| lenient_version_cmp(version, newest) == std::cmp::Ordering::Less)
+            .cloned()
+        else {
+            return true;
+        };
+        *dropped_old += 1;
+        tracing::info!(
+            package = %locator(r),
+            newest = %newest,
+            "older version of an already-kept package; skipped (newest-version policy)"
+        );
+        self.out.records.push(skipped_record(
+            source_sha,
+            r,
+            Coverage::Unavailable {
+                reason: Some(format!("older version not analyzed; {newest} was kept")),
+            },
+        ));
+        false
     }
 
     /// A lockfile pin supersedes the manifest's versionless sibling: a bare
@@ -708,11 +738,13 @@ impl FetchSession {
         let plans: Vec<GroupPlan> = picked
             .into_par_iter()
             .map(|(source_sha, selected)| {
-                let (selected, registries) = age_gate(selected, policy, res, now, bloom.as_deref());
+                let (selected, registries, settled) =
+                    age_gate(selected, policy, res, now, bloom.as_deref());
                 GroupPlan {
                     source_sha,
                     selected,
                     registries,
+                    settled,
                 }
             })
             .collect();
@@ -859,7 +891,17 @@ impl FetchSession {
             source_sha,
             selected,
             registries,
+            settled,
         } = plan;
+        for (r, why) in &settled {
+            self.out.records.push(skipped_record(
+                &source_sha,
+                r,
+                Coverage::Unavailable {
+                    reason: Some((*why).to_owned()),
+                },
+            ));
+        }
         if selected.is_empty() {
             // Nothing to fetch; the group still merges its registry records.
             return GroupFetch {

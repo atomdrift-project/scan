@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use cleave::types::ARCHIVE_DELIMITER;
 use fletch::fetch::{Coverage, FetchError, FetchRecord, Outcome, Served, Unresolved};
 use fletch::{RefKind, RefLocator, Reference, Registry};
 use reqwest::Url;
 
-use crate::deptree::{DepState, DepTree};
+use crate::deptree::{DepTree, Status};
 use crate::hosts;
-use crate::output::{Ink, Rgb};
+use crate::output::{Ink, Rgb, palette};
 
 use super::age_gate::SkipReason;
 use super::registry::registry_summary;
@@ -89,7 +90,7 @@ impl Reporter {
             }
             Self::Tree { tree, .. } => {
                 for r in refs {
-                    tree.set(locator(r), DepState::Fetching);
+                    tree.set(locator(r), Status::Fetching);
                 }
             }
             Self::Off => {}
@@ -104,7 +105,7 @@ impl Reporter {
     pub(super) fn landed(&self, r: &Reference, rec: &FetchRecord) {
         if let Self::Tree { tree, .. } = self {
             if matches!(rec.outcome, Outcome::BudgetExceeded) || !terminal_fetch_row_visible(rec) {
-                tree.set(locator(r), DepState::Hidden);
+                tree.set(locator(r), Status::Hidden);
             } else {
                 tree.set(locator(r), landed_state(rec));
             }
@@ -285,15 +286,25 @@ impl Reporter {
     }
 }
 
-/// The fetch log's palette, matching the scan progress bar's truecolor one.
-pub(super) const LIVE: Rgb = Rgb(100, 180, 255);
-const CACHED: Rgb = Rgb(120, 200, 140);
-const CAUTION: Rgb = Rgb(230, 180, 80);
-const FAILED: Rgb = Rgb(255, 90, 90);
-const GOOD: Rgb = Rgb(80, 200, 80);
-const MUTED: Rgb = Rgb(120, 120, 120);
-const DETAIL: Rgb = Rgb(130, 130, 130);
-pub(super) const LABEL: Rgb = Rgb(160, 160, 160);
+/// The fetch log's colours, by role, from the terminal theme's palette.
+pub(super) fn live() -> Rgb {
+    palette().live
+}
+fn good() -> Rgb {
+    palette().benign
+}
+fn caution() -> Rgb {
+    palette().suspicious
+}
+fn failed() -> Rgb {
+    palette().hostile
+}
+fn muted() -> Rgb {
+    palette().dim
+}
+pub(super) fn label() -> Rgb {
+    palette().label
+}
 
 /// The source manifest's path as the dep tree shows it, led by the scanned
 /// artifact so a nested manifest reads plainly as a file *inside* it:
@@ -303,10 +314,10 @@ pub(super) const LABEL: Rgb = Rgb(160, 160, 160);
 /// `/`. A bare path with no archive nesting (a plain manifest scanned directly)
 /// shows just its basename.
 pub(super) fn manifest_relpath(path: &str) -> String {
-    match path.split_once("!!") {
+    match path.split_once(ARCHIVE_DELIMITER) {
         Some((root, rest)) => {
             let root_base = root.rsplit(['/', '\\']).next().unwrap_or(root);
-            format!("{root_base}/{}", rest.replace("!!", "/"))
+            format!("{root_base}/{}", rest.replace(ARCHIVE_DELIMITER, "/"))
         }
         None => path.rsplit(['/', '\\']).next().unwrap_or(path).to_string(),
     }
@@ -366,9 +377,9 @@ pub fn fetch_target(rec: &FetchRecord) -> &str {
 /// hand and a scan will follow (an `Ok`, a pin mismatch, or an unverifiable pin —
 /// each pin outcome settles to its own glyph once analyzed), else the settled
 /// fetch glyph.
-pub(super) fn landed_state(rec: &FetchRecord) -> DepState {
+pub(super) fn landed_state(rec: &FetchRecord) -> Status {
     if delivered_bytes(rec) {
-        DepState::Analyzing
+        Status::Analyzing
     } else {
         done_state(rec)
     }
@@ -376,12 +387,12 @@ pub(super) fn landed_state(rec: &FetchRecord) -> DepState {
 
 /// The settled tree state for a fetch: the shared [`fetch_row`] glyph/colour,
 /// with the detail column (a size, or a failure note) as its trailing text.
-pub(super) fn done_state(rec: &FetchRecord) -> DepState {
+pub(super) fn done_state(rec: &FetchRecord) -> Status {
     if !terminal_fetch_row_visible(rec) {
-        return DepState::Hidden;
+        return Status::Hidden;
     }
     let row = fetch_row(rec);
-    DepState::Done {
+    Status::Done {
         glyph: row.glyph,
         color: row.color,
         detail: row
@@ -392,14 +403,14 @@ pub(super) fn done_state(rec: &FetchRecord) -> DepState {
 
 /// The settled tree state for an age-gate skip, mirroring [`removed_row`]'s
 /// glyph and colour with a concise reason as the detail.
-fn skip_state(reg: &Registry, now: u64, reason: SkipReason) -> DepState {
+fn skip_state(reg: &Registry, now: u64, reason: SkipReason) -> Status {
     let age_days = reg.age_secs(now).unwrap_or(0) / SECS_PER_DAY;
     let (glyph, color, detail) = match reason {
-        SkipReason::KnownGood => ('\u{2713}', GOOD, "known-good".to_string()),
-        SkipReason::Removed => ('\u{00b7}', MUTED, "removed".to_string()),
-        SkipReason::AgedOut => ('\u{00b7}', MUTED, format!("{age_days}d old")),
+        SkipReason::KnownGood => ('\u{2713}', good(), "known-good".to_string()),
+        SkipReason::Removed => ('\u{00b7}', muted(), "removed".to_string()),
+        SkipReason::AgedOut => ('\u{00b7}', muted(), format!("{age_days}d old")),
     };
-    DepState::Done {
+    Status::Done {
         glyph,
         color,
         detail,
@@ -425,15 +436,15 @@ pub fn report_registry(reg: &Registry, progress: bool) {
     }
     eprintln!(
         "\n  {}  {} {}",
-        Ink::stderr().fg(Rgb(180, 160, 255), "\u{24d8}"),
-        Ink::stderr().fg(LABEL, "registry"),
-        Ink::stderr().fg(MUTED, reg.ecosystem.as_str())
+        Ink::stderr().fg(live(), "\u{24d8}"),
+        Ink::stderr().fg(label(), "registry"),
+        Ink::stderr().fg(muted(), reg.ecosystem.as_str())
     );
     let parts = registry_summary(reg);
     if !parts.is_empty() {
         eprintln!(
             "    {}",
-            Ink::stderr().fg(DETAIL, &parts.join("  \u{00b7}  "))
+            Ink::stderr().fg(muted(), &parts.join("  \u{00b7}  "))
         );
     }
 }
@@ -459,7 +470,7 @@ pub(super) fn fetch_rows(rec: &FetchRecord) -> String {
         .map(|f| {
             format!(
                 "  {}",
-                Ink::stderr().fg(MUTED, &format!("\u{2192} {}", hosts::authority(&f)))
+                Ink::stderr().fg(muted(), &format!("\u{2192} {}", hosts::authority(&f)))
             )
         })
         .unwrap_or_default();
@@ -469,7 +480,7 @@ pub(super) fn fetch_rows(rec: &FetchRecord) -> String {
     let mut rows = format!(
         "    {} {}  {}{redirect}\n",
         Ink::stderr().fg(row.color, &format!("{} {:<6}", row.glyph, row.label)),
-        Ink::stderr().fg(DETAIL, &format!("{column:>10}")),
+        Ink::stderr().fg(muted(), &format!("{column:>10}")),
         crate::output::tty_text(fetch_target(rec))
     );
     if candidate_flagged(rec) {
@@ -603,41 +614,41 @@ impl FetchRow {
 /// `known` instead of `live`/`cache`; `skip`/`fail` rows are left as-is.
 pub(super) fn fetch_row(rec: &FetchRecord) -> FetchRow {
     if candidate_flagged(rec) {
-        return FetchRow::new('\u{26a0}', "flag", CAUTION).detail("candidate flagged".into());
+        return FetchRow::new('\u{26a0}', "flag", caution()).detail("candidate flagged".into());
     }
     match &rec.outcome {
         Outcome::PinMismatch => {
-            FetchRow::new('\u{2716}', "pin!", FAILED).detail("hash mismatch".to_string())
+            FetchRow::new('\u{2716}', "pin!", failed()).detail("hash mismatch".to_string())
         }
         Outcome::UnverifiablePin => {
-            FetchRow::new('\u{25cb}', "pin?", CAUTION).detail("pin unverifiable".to_string())
+            FetchRow::new('\u{25cb}', "pin?", caution()).detail("pin unverifiable".to_string())
         }
         Outcome::Ok if rec.served == Some(Served::StaleCache) => {
-            FetchRow::new('\u{25cf}', "stale", CAUTION)
+            FetchRow::new('\u{25cf}', "stale", caution())
         }
         Outcome::Ok => bloom_fetch_verdict(rec).unwrap_or_else(|| {
             if rec.is_cached() {
-                FetchRow::new('\u{25cf}', "cache", CACHED)
+                FetchRow::new('\u{25cf}', "cache", good())
             } else {
-                FetchRow::new('\u{2b07}', "live", LIVE)
+                FetchRow::new('\u{2b07}', "live", live())
             }
         }),
         Outcome::BudgetExceeded => {
-            FetchRow::new('\u{25cb}', "budget", CAUTION).detail("over fetch budget".to_string())
+            FetchRow::new('\u{25cb}', "budget", caution()).detail("over fetch budget".to_string())
         }
         Outcome::Unresolved(_) => {
-            FetchRow::new('\u{00b7}', "skip", MUTED).detail("unresolved".to_string())
+            FetchRow::new('\u{00b7}', "skip", muted()).detail("unresolved".to_string())
         }
         // Never rendered — every `Skipped` is hidden (see
         // `terminal_fetch_row_visible`) — but the match must still name it.
         Outcome::Skipped => {
-            FetchRow::new('\u{00b7}', "skip", MUTED).detail("not a target".to_string())
+            FetchRow::new('\u{00b7}', "skip", muted()).detail("not a target".to_string())
         }
         Outcome::Failed(why) => {
-            FetchRow::new('\u{2716}', "fail", FAILED).detail(failure_detail(why))
+            FetchRow::new('\u{2716}', "fail", failed()).detail(failure_detail(why))
         }
         // An outcome newer than this build: say so rather than guess.
-        _ => FetchRow::new('\u{00b7}', "?", MUTED).detail("unrecognized outcome".to_string()),
+        _ => FetchRow::new('\u{00b7}', "?", muted()).detail("unrecognized outcome".to_string()),
     }
 }
 
@@ -670,10 +681,10 @@ fn bloom_fetch_verdict(rec: &FetchRecord) -> Option<FetchRow> {
     }
 
     let (glyph, color) = match lookup.decide_any(purl, digest.as_ref()) {
-        Decision::Conflicted => ('\u{1f3f4}', CAUTION), // 🏴
-        Decision::KnownBad => ('\u{1f6a9}', Rgb(235, 120, 120)), // 🚩
-        Decision::SightedHostile | Decision::SightedSuspicious => ('\u{1f441}', Rgb(235, 170, 120)), // 👁
-        Decision::Skip => ('\u{2713}', GOOD),
+        Decision::Conflicted => ('\u{1f3f4}', caution()), // 🏴
+        Decision::KnownBad => ('\u{1f6a9}', failed()),    // 🚩
+        Decision::SightedHostile | Decision::SightedSuspicious => ('\u{1f441}', caution()), // 👁
+        Decision::Skip => ('\u{2713}', good()),
         Decision::Unknown | Decision::Unavailable => return None,
     };
     Some(FetchRow::new(glyph, "known", color))
@@ -706,12 +717,12 @@ fn removed_row(r: &Reference, reg: &Registry, now: u64) -> String {
         .map(|d| format!("{d} dl"))
         .or_else(|| reg.rating_count.map(|v| format!("{v} votes")));
     let detail = signal.map_or_else(String::new, |signal| {
-        format!("  {}", Ink::stderr().fg(MUTED, &signal))
+        format!("  {}", Ink::stderr().fg(muted(), &signal))
     });
     format!(
         "    {} {}  {}{detail}\n",
-        Ink::stderr().fg(MUTED, &format!("\u{00b7} {:<10}", "removed")),
-        Ink::stderr().fg(DETAIL, &format!("{:>10}", format!("{age_days}d old"))),
+        Ink::stderr().fg(muted(), &format!("\u{00b7} {:<10}", "removed")),
+        Ink::stderr().fg(muted(), &format!("{:>10}", format!("{age_days}d old"))),
         crate::output::tty_text(locator(r))
     )
 }
@@ -763,10 +774,10 @@ pub(super) fn summary_line(records: &[FetchRecord]) -> String {
     format!(
         "  {}  {}",
         if failed + pending > 0 {
-            Ink::stderr().fg(Rgb(220, 160, 80), "!")
+            Ink::stderr().fg(caution(), "!")
         } else {
-            Ink::stderr().fg(Rgb(80, 220, 80), "\u{2713}")
+            Ink::stderr().fg(good(), "\u{2713}")
         },
-        Ink::stderr().fg(LABEL, &parts.join("  \u{b7}  "))
+        Ink::stderr().fg(label(), &parts.join("  \u{b7}  "))
     )
 }

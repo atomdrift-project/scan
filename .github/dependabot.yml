@@ -3,10 +3,11 @@
 # is what this does — Dependabot rewrites the SHA and updates the trailing
 # version comment.
 #
-# Cargo is deliberately not listed: our dependency graph is pinned through
-# Cargo.lock with five git deps tracking branches, and Dependabot would open
-# noise it can't resolve. Dependency freshness there is handled by an explicit
-# `cargo update` pass.
+# Cargo is deliberately not listed: most of the graph comes from git
+# dependencies that track their default branch, which Dependabot cannot
+# resolve, so freshness comes from a regular `cargo update` pass instead.
+# Known vulnerabilities are still caught on every push by `cargo deny` in
+# ci.yml.
 version: 2
 updates:
   - package-ecosystem: github-actions

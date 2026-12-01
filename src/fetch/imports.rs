@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use cleave::types::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
 use cleave::{AnalysisOptions, AnalysisReport};
 use filefacts::FileType;
 use fletch::fetch::{CandidateSource, Coverage, FetchRecord};
@@ -80,10 +81,10 @@ impl PythonNamespaces {
             .collect();
         let mut roots: HashMap<String, HashSet<String>> = HashMap::new();
         for file in &report.files {
-            let Some((archive, member)) = file.path.rsplit_once("!!") else {
+            let Some((archive, member)) = file.path.rsplit_once(ARCHIVE_DELIMITER) else {
                 continue;
             };
-            if member.contains("##") || !python_runtime_module_file(member) {
+            if member.contains(ENCODING_DELIMITER) || !python_runtime_module_file(member) {
                 continue;
             }
             let trees = if sdists.contains(archive) {
@@ -117,7 +118,7 @@ impl PythonNamespaces {
     }
 
     pub(super) fn resolves(&self, path: &str, module: &str) -> bool {
-        let Some((archive, _)) = path.rsplit_once("!!") else {
+        let Some((archive, _)) = path.rsplit_once(ARCHIVE_DELIMITER) else {
             return false;
         };
         self.0
@@ -165,7 +166,9 @@ pub(super) fn python_candidate_provides_namespace(
         .files
         .iter()
         .filter_map(|file| file.path.strip_prefix(&prefix))
-        .filter(|member| !member.contains("!!") && !member.contains("##"));
+        .filter(|member| {
+            !member.contains(ARCHIVE_DELIMITER) && !member.contains(ENCODING_DELIMITER)
+        });
     wheel_provides_module(members, &reference.evidence)
 }
 
@@ -283,7 +286,7 @@ pub(super) fn npm_package_contexts(report: &AnalysisReport) -> HashMap<String, P
         let Some(dir) = file.path.strip_suffix("/package.json").or_else(|| {
             file.path
                 .strip_suffix("package.json")
-                .filter(|dir| dir.ends_with("!!"))
+                .filter(|dir| dir.ends_with(ARCHIVE_DELIMITER))
         }) else {
             continue;
         };
@@ -360,7 +363,11 @@ pub(super) fn declared_npm_imports_in_hop(
         }
         let names = ancestors(&file.path)
             .find_map(|dir| {
-                let separator = if dir.ends_with("!!") { "" } else { "/" };
+                let separator = if dir.ends_with(ARCHIVE_DELIMITER) {
+                    ""
+                } else {
+                    "/"
+                };
                 let manifest = manifests.get(format!("{dir}{separator}package.json").as_str())?;
                 Some(declarations.get(manifest.sha256.as_str()))
             })

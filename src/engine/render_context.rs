@@ -977,14 +977,9 @@ fn project_registry_record(record: &fletch::Registry, now_secs: i64) -> serde_js
     fn text(value: Option<&String>) -> Option<&str> {
         value.map(String::as_str).filter(|s| !s.is_empty())
     }
-    fn truncate(s: &str, max: usize) -> String {
-        if s.chars().count() <= max {
-            s.to_string()
-        } else {
-            let head: String = s.chars().take(max).collect();
-            format!("{head}…")
-        }
-    }
+    // `max` columns of text, then the ellipsis.
+    let truncate =
+        |s: &str, max: usize| crate::output::elide(s, max + 1, crate::output::Keep::Head);
 
     let mut out = serde_json::Map::new();
     let mut put = |key: &str, value: serde_json::Value| {

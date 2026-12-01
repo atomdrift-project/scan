@@ -90,12 +90,9 @@ pub(super) fn renew(
     let route = fallback_purl.map_or(HopperRoute::Normal, |purl| {
         registry_fallback_route(uploader, hopper_url, purl, origin)
     });
-    match route {
-        HopperRoute::Normal => upload_scan_result(uploader, origin, result),
-        HopperRoute::Redirect(sha256) => {
-            uploader.submit(sha256, fallback_purl.map(str::to_string), &result);
-        }
-        HopperRoute::Suppress => {}
+    // A verdict is only ever posted under the bytes it judged.
+    if route == HopperRoute::Normal {
+        upload_scan_result(uploader, origin, result);
     }
 }
 
@@ -103,27 +100,51 @@ pub(super) fn renew(
 ///
 /// The stand-in is the registry's JSON record, not an artifact, and it hashes
 /// differently on every fetch: posted under its own sha256 it would mint hopper
-/// a fresh, never-deduplicating row each time. So it backs onto the real
-/// content hopper already holds for `purl` — refreshing that row's provenance —
-/// or, when hopper holds none, goes nowhere.
+/// a fresh, never-deduplicating row each time. So only its provenance backs
+/// onto the real content hopper already holds for `purl`, or, when hopper
+/// holds none, nothing goes anywhere.
 fn registry_fallback_route(
     uploader: &Uploader,
     hopper_url: &str,
     purl: &str,
     origin: Origin<'_>,
 ) -> HopperRoute {
-    let Some(real_sha) = crate::hopper::sha_for_purl(hopper_url, purl) else {
-        return HopperRoute::Suppress;
-    };
     let name = origin
         .path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    if let Some(artifact) = registry_fallback_artifact(name, &real_sha, purl, origin.registry) {
-        uploader.submit_artifacts(vec![artifact], None);
+    registry_backfill(
+        Some(uploader),
+        crate::hopper::sha_for_purl(hopper_url, purl),
+        name,
+        purl,
+        origin.registry,
+        None,
+    )
+}
+
+/// Offer a registry-metadata stand-in's provenance onto `real_sha`, the real
+/// content hopper holds for `purl`, when it names a digest: the route both the
+/// CLI and the server take. Never the stand-in's verdict.
+#[must_use]
+pub fn registry_backfill(
+    uploader: Option<&Uploader>,
+    real_sha: Option<String>,
+    name: &str,
+    purl: &str,
+    registry: Option<&crate::provenance::RegistryProvenance>,
+    origin: Option<&crate::upload::Origin>,
+) -> HopperRoute {
+    let Some(real_sha) = real_sha.filter(|sha| crate::digest::is_sha256(sha)) else {
+        return HopperRoute::Suppress;
+    };
+    if let Some(uploader) = uploader
+        && let Some(artifact) = registry_fallback_artifact(name, &real_sha, purl, registry)
+    {
+        uploader.submit_artifacts(vec![artifact], origin);
     }
-    HopperRoute::Redirect(real_sha)
+    HopperRoute::Backfilled(real_sha)
 }
 
 /// The provenance-only artifact a registry-metadata stand-in backfills onto

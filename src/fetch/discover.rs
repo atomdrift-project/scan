@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use cleave::types::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
 use cleave::{AnalysisReport, Finding};
 use filefacts::FileType;
 use filefacts::package_context::{ContextLimits, ReferenceMember, go_dependency_context};
@@ -47,8 +48,8 @@ impl<'a> CiFiles<'a> {
         let path = file.path.as_str();
         self.0.contains(path)
             || path
-                .match_indices("!!")
-                .chain(path.match_indices("##"))
+                .match_indices(ARCHIVE_DELIMITER)
+                .chain(path.match_indices(ENCODING_DELIMITER))
                 .any(|(at, _)| path.get(..at).is_some_and(|outer| self.0.contains(outer)))
     }
 }
@@ -164,7 +165,7 @@ fn colocated_lock<'a>(
 /// Ordinary lockfiles inside a published npm package describe a separate
 /// install. npm honors npm-shrinkwrap.json when installing a dependency.
 pub(super) fn ordinary_npm_lock_archive(path: &str) -> Option<&str> {
-    let (archive, member) = path.rsplit_once("!!")?;
+    let (archive, member) = path.rsplit_once(ARCHIVE_DELIMITER)?;
     matches!(
         member.rsplit('/').next(),
         Some("package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
@@ -388,7 +389,10 @@ fn reconcile_go_contexts(report: &AnalysisReport, groups: &mut [Group]) {
     // the path after the archive's `!!`; results are keyed back by report path.
     let mut by_archive: BTreeMap<&str, Vec<ReferenceMember<'_>>> = BTreeMap::new();
     for file in &report.files {
-        let (archive, path) = file.path.rsplit_once("!!").unwrap_or(("", &file.path));
+        let (archive, path) = file
+            .path
+            .rsplit_once(ARCHIVE_DELIMITER)
+            .unwrap_or(("", &file.path));
         by_archive
             .entry(archive)
             .or_default()
@@ -540,7 +544,7 @@ fn hunt_download_members(
         let Some(member) = file
             .path
             .strip_prefix(&prefix)
-            .filter(|m| !m.contains("!!") && !m.contains("##"))
+            .filter(|m| !m.contains(ARCHIVE_DELIMITER) && !m.contains(ENCODING_DELIMITER))
         else {
             tracing::debug!(
                 member = %file.path,
@@ -824,31 +828,26 @@ impl LocalNpmPackages {
     /// Find local workspace resolution separately from analysis completeness.
     /// A source member can be present with analysis gaps; that is still not a
     /// registry package, but callers must surface `Coverage::Incomplete`.
+    ///
+    /// `sources` are the paths of every file carrying the declaring sha (see
+    /// [`paths_by_sha`]).
     pub(super) fn workspace_coverage(
         &self,
-        report: &AnalysisReport,
-        source_sha: &str,
+        sources: &[&str],
         reference: &Reference,
     ) -> Option<WorkspaceCoverage> {
-        // Without a workspace nothing can match, and the scan for the source's
-        // files below is per reference: skip it for the common case.
-        if reference.kind != RefKind::Dependency || self.workspaces.is_empty() {
+        if reference.kind != RefKind::Dependency || self.workspaces.is_empty() || sources.is_empty()
+        {
             return None;
         }
         let coordinate = Coordinate::of(locator(reference)).filter(|c| c.typ == "npm")?;
         let version = coordinate.version?;
         let package = npm_import_name(reference)?;
-        let mut sources = report
-            .files
-            .iter()
-            .filter(|f| f.sha256 == source_sha)
-            .peekable();
-        sources.peek()?;
         let package_dir = format!("node_modules/{package}");
         let mut covered = Vec::new();
         let mut incomplete = false;
         for source in sources {
-            let normalized = source.path.replace('\\', "/");
+            let normalized = source.replace('\\', "/");
             let directory = virtual_parent(&normalized)?;
             let shadowed = reference
                 .context
@@ -882,29 +881,26 @@ impl LocalNpmPackages {
         })
     }
 
+    /// As [`Self::workspace_coverage`], for a vendored `node_modules` copy.
     pub(super) fn declared_coverage(
         &self,
-        report: &AnalysisReport,
-        source_sha: &str,
+        sources: &[&str],
         reference: &Reference,
     ) -> Option<String> {
-        // Every match ends in a `declarations` lookup; see `workspace_coverage`.
-        if reference.kind != RefKind::Dependency || self.declarations.is_empty() {
+        // Every match ends in a `declarations` lookup.
+        if reference.kind != RefKind::Dependency
+            || self.declarations.is_empty()
+            || sources.is_empty()
+        {
             return None;
         }
         let coordinate = Coordinate::of(locator(reference)).filter(|c| c.typ == "npm")?;
         let version = coordinate.version?;
         let package = npm_import_name(reference)?;
-        let mut sources = report
-            .files
-            .iter()
-            .filter(|f| f.sha256 == source_sha)
-            .peekable();
-        sources.peek()?;
         let package_dir = format!("node_modules/{package}");
         let mut covered = Vec::new();
         for source in sources {
-            let normalized = source.path.replace('\\', "/");
+            let normalized = source.replace('\\', "/");
             let directory = virtual_parent(&normalized)?;
             let root = if let Some(installed) = reference
                 .context
@@ -942,6 +938,19 @@ impl LocalNpmPackages {
     }
 }
 
+/// The paths of `report`'s files, by sha256: built once per hop, so a
+/// reference's declaring files are a lookup rather than a scan of the report.
+pub(super) fn paths_by_sha(report: &AnalysisReport) -> HashMap<&str, Vec<&str>> {
+    let mut by_sha: HashMap<&str, Vec<&str>> = HashMap::new();
+    for file in &report.files {
+        by_sha
+            .entry(file.sha256.as_str())
+            .or_default()
+            .push(file.path.as_str());
+    }
+    by_sha
+}
+
 /// Vendored packages under `node_modules` whose manifest and every declared
 /// entry point were analyzed without gaps, keyed by package root.
 fn vendored_declarations(
@@ -954,6 +963,12 @@ fn vendored_declarations(
         .iter()
         .filter(|f| f.analysis_gaps.is_empty())
         .map(|f| f.path.replace('\\', "/"))
+        .collect();
+    // Every directory holding an incomplete path, so "is anything under this
+    // package incomplete" is one lookup per package.
+    let incomplete_dirs: HashSet<&str> = incomplete
+        .iter()
+        .flat_map(|path| path.match_indices('/').filter_map(|(at, _)| path.get(..at)))
         .collect();
     for file in &report.files {
         let Some(root) = npm_package_root(&file.path) else {
@@ -989,10 +1004,7 @@ fn vendored_declarations(
         // implicit index.js deliberately remain external until established.
         if targets.is_empty()
             || !file.analysis_gaps.is_empty()
-            || incomplete.iter().any(|path| {
-                path.strip_prefix(root.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
+            || incomplete_dirs.contains(root.as_str())
         {
             continue;
         }
@@ -1174,7 +1186,7 @@ fn yarn_workspaces(
 
 /// A virtual member's parent stops at its archive boundary.
 pub(super) fn virtual_parent(path: &str) -> Option<String> {
-    if let Some((archive, member)) = path.rsplit_once("!!") {
+    if let Some((archive, member)) = path.rsplit_once(ARCHIVE_DELIMITER) {
         if member.is_empty() {
             return None;
         }
@@ -1208,7 +1220,11 @@ fn safe_package_path(root: &str, target: &str) -> Option<String> {
         }
     }
     (!components.is_empty()).then(|| {
-        let separator = if root.ends_with("!!") { "" } else { "/" };
+        let separator = if root.ends_with(ARCHIVE_DELIMITER) {
+            ""
+        } else {
+            "/"
+        };
         format!("{root}{separator}{}", components.join("/"))
     })
 }

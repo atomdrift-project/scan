@@ -67,14 +67,9 @@ pub(crate) async fn app() -> Result<Router> {
     build_app(&unready_config()).await
 }
 
-/// Percent-encode a PURL for a query string.
+/// Form-encode a PURL for a query string (UTF-8 bytes, as the server decodes).
 pub(crate) fn encoded_purl(purl: &str) -> String {
-    purl.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '_' | '~' => c.to_string(),
-            other => format!("%{:02X}", other as u32),
-        })
-        .collect()
+    form_urlencoded::byte_serialize(purl.as_bytes()).collect()
 }
 
 /// The status and JSON body of a response. A body that is not one JSON

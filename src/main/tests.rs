@@ -1,5 +1,5 @@
 use super::{
-    Cli, Commands, MaxRssPolicy, RulesAction, default_cli_follow_policy, fetch_policy,
+    Cli, Commands, MaxRssPolicy, RulesAction, Run, default_cli_follow_policy, fetch_policy,
     resolve_hopper_value, with_default_subcommand,
 };
 use anyhow::{Context, Result};
@@ -11,22 +11,21 @@ use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-#[test]
-fn update_rules_takes_no_flags_of_its_own() {
-    let cli = Cli::try_parse_from(["atomscan", "update-rules"]).unwrap();
-    assert!(matches!(cli.command, Some(Commands::UpdateRules)));
-    for flag in ["--nsrl", "--check", "--models-only"] {
-        assert!(Cli::try_parse_from(["atomscan", "update-rules", flag]).is_err());
+/// The command a parsed line runs, once it is not `render`.
+fn run_of(command: Option<Commands>) -> Option<Run> {
+    match command? {
+        Commands::Run(run) => Some(run),
+        Commands::Render { .. } => None,
     }
 }
 
-/// `rules update` is the spelling help shows; `update-rules` keeps working.
+/// `rules update` is the one spelling; the old `update-rules` is gone.
 #[test]
-fn rules_update_is_spelled_both_ways() {
+fn rules_update_is_the_only_spelling() {
     let cli = Cli::try_parse_from(["atomscan", "rules", "update"]).unwrap();
     assert!(matches!(
-        cli.command,
-        Some(Commands::Rules {
+        run_of(cli.command),
+        Some(Run::Rules {
             action: RulesAction::Update
         })
     ));
@@ -35,23 +34,18 @@ fn rules_update_is_spelled_both_ways() {
         (["atomscan", "rules", "version"], "version"),
     ] {
         let cli = Cli::try_parse_from(args).unwrap();
-        let got = match cli.command {
-            Some(Commands::Rules {
+        let got = match run_of(cli.command) {
+            Some(Run::Rules {
                 action: RulesAction::List,
             }) => "list",
-            Some(Commands::Rules {
+            Some(Run::Rules {
                 action: RulesAction::Version,
             }) => "version",
             _ => "other",
         };
         assert_eq!(got, want);
     }
-    assert!(matches!(
-        Cli::try_parse_from(["atomscan", "update-rules"])
-            .unwrap()
-            .command,
-        Some(Commands::UpdateRules)
-    ));
+    assert!(Cli::try_parse_from(["atomscan", "update-rules"]).is_err());
 }
 
 #[test]
@@ -61,6 +55,21 @@ fn a_closed_pipe_anywhere_in_the_chain_exits_quietly() {
     assert!(super::caused_by(&pipe, std::io::ErrorKind::BrokenPipe));
     let other = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
     assert!(!super::caused_by(&other, std::io::ErrorKind::BrokenPipe));
+}
+
+/// A scan cut short by its reader going away never exits as a clean one.
+#[test]
+fn a_closed_pipe_exits_as_sigpipe_would() {
+    let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        .context("stdout closed before every file was analyzed");
+    assert_eq!(
+        super::exit_code(Err(pipe)),
+        std::process::ExitCode::from(super::CLOSED_PIPE)
+    );
+    assert_eq!(
+        super::exit_code(Ok(std::process::ExitCode::SUCCESS)),
+        std::process::ExitCode::SUCCESS
+    );
 }
 
 #[test]
@@ -136,16 +145,13 @@ fn serve_follows_everything_by_default() {
 fn the_wide_default_covers_every_service_role() {
     let cli = Cli::try_parse_from(["scan", "serve"]).expect("serve should parse");
     assert!(
-        cli.command.as_ref().is_some_and(Commands::is_daemon),
+        run_of(cli.command).is_some_and(|c| c.is_daemon()),
         "serve scans for other hosts and must take the wide follow default"
     );
     let interactive = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a"]))
         .expect("path scan should parse");
     assert!(
-        !interactive
-            .command
-            .as_ref()
-            .is_some_and(Commands::is_daemon),
+        !run_of(interactive.command).is_some_and(|c| c.is_daemon()),
         "an interactive path scan keeps the narrow default"
     );
 }
@@ -187,7 +193,7 @@ fn retired_follow_spellings_are_refused() {
 fn dependency_scope_follows_scanner_role() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a"]))
         .context("default should parse")?;
-    let interactive = fetch_policy(&cli.global, cli.command.as_ref().context("a command")?);
+    let interactive = fetch_policy(&cli.global, &run_of(cli.command).context("a command")?);
     assert!(
         interactive.host_platform_only,
         "interactive scans optimize for the current host"
@@ -204,7 +210,7 @@ fn dependency_scope_follows_scanner_role() -> Result<()> {
     let daemon = Cli::try_parse_from(["scan", "serve"]).context("serve should parse")?;
     let served = fetch_policy(
         &daemon.global,
-        daemon.command.as_ref().context("a command")?,
+        &run_of(daemon.command).context("a command")?,
     );
     assert!(
         !served.host_platform_only,
@@ -219,7 +225,7 @@ fn dependency_scope_follows_scanner_role() -> Result<()> {
         .context("an explicit depth should parse")?;
     let shallow = fetch_policy(
         &shallow.global,
-        shallow.command.as_ref().context("a command")?,
+        &run_of(shallow.command).context("a command")?,
     );
     assert_eq!(shallow.depth, 1, "an explicit depth wins over the role");
     Ok(())
@@ -232,7 +238,7 @@ fn follow_depth_counts_levels_and_zero_follows_nothing() -> Result<()> {
             .context("should parse")?;
         Ok(fetch_policy(
             &cli.global,
-            cli.command.as_ref().context("a command")?,
+            &run_of(cli.command).context("a command")?,
         ))
     };
     for depth in [1, 2, 5] {
@@ -250,8 +256,8 @@ fn follow_depth_counts_levels_and_zero_follows_nothing() -> Result<()> {
 fn bare_paths_default_to_scan_shorthand() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a", "/tmp/b"]))
         .context("parse should work")?;
-    match cli.command.context("fs subcommand expected")? {
-        Commands::Path { paths, .. } => assert_eq!(
+    match run_of(cli.command).context("fs subcommand expected")? {
+        Run::Path { paths, .. } => assert_eq!(
             paths,
             vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
         ),
@@ -261,13 +267,12 @@ fn bare_paths_default_to_scan_shorthand() -> Result<()> {
 }
 
 /// The shorthand is the form operators and agents actually type, and every
-/// flag `fs` accepts has to survive it — `--upload` was rejected outright
-/// before the line was rewritten into a real subcommand.
+/// flag `fs` accepts has to survive it.
 #[test]
 fn shorthand_accepts_every_fs_flag() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand([
         "scan",
-        "--upload",
+        "--hopper",
         "http://hopper:8081",
         "--registry-map",
         "/tmp/map.json",
@@ -277,15 +282,15 @@ fn shorthand_accepts_every_fs_flag() -> Result<()> {
     ]))
     .context("parse should work")?;
     assert_eq!(cli.global.format, OutputFormat::Json);
-    match cli.command.context("fs subcommand expected")? {
-        Commands::Path {
+    match run_of(cli.command).context("fs subcommand expected")? {
+        Run::Path {
             paths,
             hopper,
             registry_map,
             enable_sidecar,
         } => {
             assert_eq!(paths, vec![PathBuf::from("/tmp/a")]);
-            assert_eq!(hopper.as_deref(), Some("http://hopper:8081"));
+            assert_eq!(hopper.hopper.as_deref(), Some("http://hopper:8081"));
             assert_eq!(registry_map, Some(PathBuf::from("/tmp/map.json")));
             assert!(!enable_sidecar, "sidecar handling is opt-in");
         }
@@ -304,8 +309,8 @@ fn enable_sidecar_is_a_path_scan_flag() -> Result<()> {
         "/tmp/a",
     ]))
     .context("parse should work")?;
-    match cli.command.context("fs subcommand expected")? {
-        Commands::Path {
+    match run_of(cli.command).context("fs subcommand expected")? {
+        Run::Path {
             paths,
             enable_sidecar,
             ..
@@ -378,8 +383,8 @@ fn hopper_environment_fills_missing_scan_destination() {
 fn fs_subcommand_accepts_multiple_paths() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "fs", "/tmp/a", "/tmp/b"]))
         .context("parse should work")?;
-    match cli.command.context("fs subcommand expected")? {
-        Commands::Path { paths, .. } => {
+    match run_of(cli.command).context("fs subcommand expected")? {
+        Run::Path { paths, .. } => {
             assert_eq!(
                 paths,
                 vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
@@ -391,20 +396,23 @@ fn fs_subcommand_accepts_multiple_paths() -> Result<()> {
 }
 
 #[test]
-fn fs_hopper_flag_and_upload_alias_parse() -> Result<()> {
-    for flag in ["--hopper", "--upload"] {
+fn fs_hopper_flag_parses_and_upload_is_gone() -> Result<()> {
+    assert!(
+        Cli::try_parse_from(["scan", "fs", "--upload", "http://hopper:8081", "/tmp/a"]).is_err()
+    );
+    {
         let cli = Cli::try_parse_from(with_default_subcommand([
             "scan",
             "fs",
-            flag,
+            "--hopper",
             "http://hopper:8081",
             "/tmp/a",
         ]))
         .context("parse should work")?;
-        match cli.command.context("fs subcommand expected")? {
-            Commands::Path { paths, hopper, .. } => {
+        match run_of(cli.command).context("fs subcommand expected")? {
+            Run::Path { paths, hopper, .. } => {
                 assert_eq!(paths, vec![PathBuf::from("/tmp/a")]);
-                assert_eq!(hopper.as_deref(), Some("http://hopper:8081"));
+                assert_eq!(hopper.hopper.as_deref(), Some("http://hopper:8081"));
             }
             other => anyhow::bail!("unexpected command: {other:?}"),
         }
@@ -422,18 +430,18 @@ fn url_and_purl_accept_hopper_flag() -> Result<()> {
         "http://x:8081",
     ])
     .context("parse should work")?;
-    match cli.command.context("url subcommand expected")? {
-        Commands::Url { url, hopper } => {
+    match run_of(cli.command).context("url subcommand expected")? {
+        Run::Url { url, hopper } => {
             assert_eq!(url, "https://h/f.tgz");
-            assert_eq!(hopper.as_deref(), Some("http://x:8081"));
+            assert_eq!(hopper.hopper.as_deref(), Some("http://x:8081"));
         }
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
-    let cli = Cli::try_parse_from(["scan", "purl", "npm/left-pad", "--upload", "http://x:8081"])
+    let cli = Cli::try_parse_from(["scan", "purl", "npm/left-pad", "--hopper", "http://x:8081"])
         .context("parse should work")?;
-    match cli.command.context("purl subcommand expected")? {
-        Commands::Purl { hopper, .. } => {
-            assert_eq!(hopper.as_deref(), Some("http://x:8081"));
+    match run_of(cli.command).context("purl subcommand expected")? {
+        Run::Purl { hopper, .. } => {
+            assert_eq!(hopper.hopper.as_deref(), Some("http://x:8081"));
         }
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
@@ -444,8 +452,8 @@ fn url_and_purl_accept_hopper_flag() -> Result<()> {
 fn fs_without_hopper_defaults_to_none() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "fs", "/tmp/a"]))
         .context("parse should work")?;
-    match cli.command.context("fs subcommand expected")? {
-        Commands::Path { hopper, .. } => assert!(hopper.is_none()),
+    match run_of(cli.command).context("fs subcommand expected")? {
+        Run::Path { hopper, .. } => assert!(hopper.hopper.is_none()),
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
     Ok(())
@@ -456,11 +464,8 @@ fn path_subcommand_and_its_aliases_resolve() -> Result<()> {
     for name in ["path", "fs", "scan"] {
         let cli = Cli::try_parse_from(with_default_subcommand(["scan", name, "/tmp/a"]))
             .with_context(|| format!("parse of `{name}` should work"))?;
-        match cli
-            .command
-            .with_context(|| format!("path expected via `{name}`"))?
-        {
-            Commands::Path { paths, .. } => assert_eq!(paths, [PathBuf::from("/tmp/a")]),
+        match run_of(cli.command).with_context(|| format!("path expected via `{name}`"))? {
+            Run::Path { paths, .. } => assert_eq!(paths, [PathBuf::from("/tmp/a")]),
             other => anyhow::bail!("unexpected command for `{name}`: {other:?}"),
         }
     }
@@ -469,14 +474,14 @@ fn path_subcommand_and_its_aliases_resolve() -> Result<()> {
 
 #[test]
 fn purl_subcommand_and_its_aliases_resolve() -> Result<()> {
-    for name in ["purl", "pkg", "package", "pkgs"] {
+    for gone in ["package", "pkgs"] {
+        assert!(Cli::try_parse_from(["scan", gone, "pkg:npm/left-pad@1.3.0"]).is_err());
+    }
+    for name in ["purl", "pkg"] {
         let cli = Cli::try_parse_from(["scan", name, "pkg:npm/left-pad@1.3.0"])
             .with_context(|| format!("parse of `{name}` should work"))?;
-        match cli
-            .command
-            .with_context(|| format!("purl expected via `{name}`"))?
-        {
-            Commands::Purl { purl, .. } => assert_eq!(purl, "pkg:npm/left-pad@1.3.0"),
+        match run_of(cli.command).with_context(|| format!("purl expected via `{name}`"))? {
+            Run::Purl { purl, .. } => assert_eq!(purl, "pkg:npm/left-pad@1.3.0"),
             other => anyhow::bail!("unexpected command for `{name}`: {other:?}"),
         }
     }
@@ -494,8 +499,8 @@ fn serve_accepts_negative_max_rss_disable() -> Result<()> {
         "-1",
     ])
     .context("serve -1 should parse")?;
-    match cli.command.context("serve subcommand expected")? {
-        Commands::Serve(args) => {
+    match run_of(cli.command).context("serve subcommand expected")? {
+        Run::Serve(args) => {
             assert_eq!(args.bind, "127.0.0.1:49999".parse::<SocketAddr>()?);
             assert_eq!(args.max_rss_gb, MaxRssPolicy::Disabled);
         }
@@ -907,8 +912,8 @@ fn the_shorthand_skips_flag_values() -> Result<()> {
     ]))
     .context("a path after a flag value should parse")?;
     assert_eq!(cli.global.format, OutputFormat::Json);
-    match cli.command.context("a subcommand")? {
-        Commands::Path { paths, .. } => assert_eq!(paths, vec![PathBuf::from("/tmp/a")]),
+    match run_of(cli.command).context("a subcommand")? {
+        Run::Path { paths, .. } => assert_eq!(paths, vec![PathBuf::from("/tmp/a")]),
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
     Ok(())

@@ -441,10 +441,17 @@ impl AppState {
 ///
 /// Returns an error if the configuration is invalid.
 pub async fn build_app(config: &ServerConfig) -> anyhow::Result<Router> {
-    Ok(assemble(config.clone())?.0)
+    Ok(assembled(config.clone()).await?.0)
 }
 
-/// The router and the state behind it. Must run inside a tokio runtime.
+/// [`assemble`] off the reactor: it probes each hopper address's role, which
+/// blocks for up to a timeout per address.
+async fn assembled(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
+    tokio::task::spawn_blocking(move || assemble(config)).await?
+}
+
+/// The router and the state behind it. Must run inside a tokio runtime, on a
+/// thread that may block.
 fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
     config.validate()?;
     tracing::info!(model_dir = %config.model_dir.display(), "starting — resources loading in background");
@@ -540,13 +547,13 @@ async fn load_resources(state: Arc<AppState>) {
     let model_dir = state.config.model_dir.clone();
     let (thresholds, level) = (state.config.thresholds, state.config.level);
     let model_task = tokio::task::spawn_blocking(move || -> anyhow::Result<Model> {
-        let queue_ms = spawned.elapsed().as_millis();
+        let queue_ms = crate::duration_ms(spawned.elapsed());
         let t = Instant::now();
         tracing::info!(queue_ms, "loading ONNX model and feature spec");
         let model = crate::models_repo::load(&model_dir, thresholds, level)?;
         tracing::info!(
             queue_ms,
-            work_ms = t.elapsed().as_millis(),
+            work_ms = crate::duration_ms(t.elapsed()),
             spec_version = model.spec().version(),
             features = model.spec().total_features(),
             "ONNX model loaded",
@@ -557,7 +564,7 @@ async fn load_resources(state: Arc<AppState>) {
     let shap_task = tokio::task::spawn_blocking(move || load_shap(&shap_dir));
     let slow_rule_ms = state.config.slow_rule_ms;
     let yara_task = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let queue_ms = spawned.elapsed().as_millis();
+        let queue_ms = crate::duration_ms(spawned.elapsed());
         let t = Instant::now();
         tracing::info!(queue_ms, "YARA warmup started");
         // The traits tree is the rule set every analysis runs against. Resolve
@@ -577,7 +584,7 @@ async fn load_resources(state: Arc<AppState>) {
         }
         tracing::info!(
             queue_ms,
-            work_ms = t.elapsed().as_millis(),
+            work_ms = crate::duration_ms(t.elapsed()),
             "YARA warmup complete",
         );
         Ok(())
@@ -594,7 +601,7 @@ async fn load_resources(state: Arc<AppState>) {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = Readiness::Ready(resources);
             tracing::info!(
-                total_ms = init_start.elapsed().as_millis(),
+                total_ms = crate::duration_ms(init_start.elapsed()),
                 spec_version,
                 features,
                 shap_loaded,
@@ -615,7 +622,7 @@ fn load_shap(model_dir: &std::path::Path) -> Option<ShapImportance> {
     let t = Instant::now();
     let shap = ShapImportance::load_or_warn(model_dir);
     tracing::info!(
-        work_ms = t.elapsed().as_millis(),
+        work_ms = crate::duration_ms(t.elapsed()),
         loaded = shap.is_some(),
         "SHAP data"
     );
@@ -708,15 +715,18 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // Enforces the RSS ceiling on wall-clock time, independent of request
     // traffic: memory can grow between requests (fragmentation, background
     // YARA work). Skipped when throttling is disabled. Sustained overload
-    // exits so the supervisor restarts us before the kernel OOM-kills us.
+    // shuts down as a signal would, draining what it can, then fails, so the
+    // supervisor restarts us before the kernel OOM-kills us.
+    let overloaded = Arc::new(tokio::sync::Notify::new());
     let _rss_logger = config.max_rss_bytes.map(|limit| {
-        cleave::memory_tracker::start_periodic_logging(RSS_CHECK_INTERVAL, limit.get(), || {
-            tracing::error!("RSS over the cap for >30s; exiting to avoid an OOM kill");
-            std::process::exit(1);
+        let overloaded = Arc::clone(&overloaded);
+        cleave::memory_tracker::start_periodic_logging(RSS_CHECK_INTERVAL, limit.get(), move || {
+            tracing::error!("RSS over the cap for >30s; shutting down to avoid an OOM kill");
+            overloaded.notify_one();
         })
     });
 
-    let (app, state) = assemble(config)?;
+    let (app, state) = assembled(config).await?;
     let config = &state.config;
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -745,16 +755,6 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         );
     }
 
-    // A loopback bind does not make local-path reads local: a tunnel delivers
-    // remote callers over loopback too, and without a token nothing tells them
-    // apart.
-    if !config.local_paths.is_empty() && config.auth_digest.is_none() {
-        tracing::warn!(
-            local_paths = config.local_paths.len(),
-            "--allow-local-paths without --token-file: any caller reaching loopback, including through a tunnel, can have files under those directories scanned",
-        );
-    }
-
     // Operator footgun: setting --allow-cidr while bound to loopback means
     // the CIDR list can never match (no remote peers can connect). Warn so
     // the operator notices before debugging "why is everyone getting 403?".
@@ -766,8 +766,13 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
 
     let stopping = Arc::clone(&state);
+    let over_cap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marked = Arc::clone(&over_cap);
     serve(listener, app, async move {
-        shutdown_signal().await;
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = overloaded.notified() => marked.store(true, std::sync::atomic::Ordering::Relaxed),
+        }
         // Cancel analyses now, not after the last connection closes: a
         // streamed answer holds its connection open until its analysis ends.
         stopping.stop();
@@ -775,6 +780,9 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     .await;
 
     state.drain().await;
+    if over_cap.load(std::sync::atomic::Ordering::Relaxed) {
+        anyhow::bail!("server shut down: RSS stayed over the cap");
+    }
     tracing::info!("server shut down");
     Ok(())
 }

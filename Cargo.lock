@@ -650,9 +650,9 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -873,7 +873,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0-rc.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#dd0ce09de28974bce1ef36f37ede3adc8133c56c"
+source = "git+https://github.com/atomdrift-project/cleave.git#9fa0db7cbcadaad0512e874d69001c2a9f82f9e2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -954,7 +954,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#dd0ce09de28974bce1ef36f37ede3adc8133c56c"
+source = "git+https://github.com/atomdrift-project/cleave.git#9fa0db7cbcadaad0512e874d69001c2a9f82f9e2"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3147,7 +3147,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#dd0ce09de28974bce1ef36f37ede3adc8133c56c"
+source = "git+https://github.com/atomdrift-project/cleave.git#9fa0db7cbcadaad0512e874d69001c2a9f82f9e2"
 
 [[package]]
 name = "lzxd"
@@ -4050,9 +4050,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.268"
+version = "2.1.269"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41c5590d81b765c004bd1e082464d2b3a226b6d3777f345e57d9ef62c80d666c"
+checksum = "26479a87ea843315db315c144b32ce4a45e0ee4d07309e226d4e97cc11c62285"
 dependencies = [
  "psl-types",
 ]
@@ -4344,7 +4344,7 @@ dependencies = [
 [[package]]
 name = "regex-syntax"
 version = "0.8.12"
-source = "git+https://github.com/tstromberg/regex#16bee32d661786cdb78dd8dc167fcdacadf4d563"
+source = "git+https://github.com/tstromberg/regex?rev=16bee32d661786cdb78dd8dc167fcdacadf4d563#16bee32d661786cdb78dd8dc167fcdacadf4d563"
 
 [[package]]
 name = "reqwest"
@@ -5352,7 +5352,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#dd0ce09de28974bce1ef36f37ede3adc8133c56c"
+source = "git+https://github.com/atomdrift-project/cleave.git#9fa0db7cbcadaad0512e874d69001c2a9f82f9e2"
 
 [[package]]
 name = "tap"
@@ -5941,7 +5941,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter"
 version = "0.28.0"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter?rev=3d9fee3dac907a906af41068b6573e5c9fc2856c#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 dependencies = [
  "cc",
  "regex",
@@ -5952,7 +5952,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-bash"
 version = "0.25.1"
-source = "git+https://github.com/tstromberg/tree-sitter-bash#b672c98bad245e1cc41ff698782afe12b9a2718c"
+source = "git+https://github.com/tstromberg/tree-sitter-bash?rev=b672c98bad245e1cc41ff698782afe12b9a2718c#b672c98bad245e1cc41ff698782afe12b9a2718c"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6070,7 +6070,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
-source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter?rev=3d9fee3dac907a906af41068b6573e5c9fc2856c#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 
 [[package]]
 name = "tree-sitter-lua"
@@ -7202,7 +7202,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#dd0ce09de28974bce1ef36f37ede3adc8133c56c"
+source = "git+https://github.com/atomdrift-project/cleave.git#9fa0db7cbcadaad0512e874d69001c2a9f82f9e2"
 
 [[package]]
 name = "yara-x"

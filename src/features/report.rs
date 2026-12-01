@@ -179,16 +179,22 @@ impl ParsedReport {
 
     /// Reuse decoded facts while rebuilding depth-dependent summaries for a
     /// route. The shared default-depth parse remains untouched for other routes.
+    ///
+    /// The rebuild runs with the lock released, so routes asking for other
+    /// depths are not held behind it. Two callers racing for one depth may
+    /// both build it; the first insert wins. Blocking the second on the first
+    /// instead would park a rayon worker on another's work.
     pub(super) fn at_trait_path_depth(&self, depth: usize) -> Arc<Self> {
-        let mut variants = self
-            .depth_variants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            variants
-                .entry(depth)
-                .or_insert_with(|| Arc::new(self.rebuild_at_trait_path_depth(depth))),
-        )
+        let variants = || {
+            self.depth_variants
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(built) = variants().get(&depth) {
+            return Arc::clone(built);
+        }
+        let built = Arc::new(self.rebuild_at_trait_path_depth(depth));
+        Arc::clone(variants().entry(depth).or_insert(built))
     }
 
     fn rebuild_at_trait_path_depth(&self, depth: usize) -> Self {

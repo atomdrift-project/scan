@@ -301,12 +301,10 @@ const DEFAULT_SUBCOMMAND: &str = "fs";
 /// Rewrite a command line so bare paths run the file scanner with every flag
 /// `fs` accepts.
 ///
-/// clap resolves a flag against the command it is typed under, so `--upload`,
-/// which belongs to `fs` rather than to the top-level command, was rejected
-/// outright in the shorthand form — and a second, hand-built `Commands::Path`
-/// had to guess the rest from the environment. Inserting the subcommand the
-/// shorthand stands for makes it a true alias: one parse, one set of flags, no
-/// second construction path to keep in sync.
+/// clap resolves a flag against the command it is typed under, so a flag that
+/// belongs to `fs` (`--hopper`) would be refused at the top level. Inserting
+/// the subcommand the shorthand stands for makes it a true alias: one parse,
+/// one set of flags.
 ///
 /// Declined when the line already names a subcommand, asks for help or version,
 /// or carries nothing that could be a path; each of those means the top-level
@@ -435,16 +433,24 @@ fn resolve_hopper_value(hopper: Option<String>, env: Option<String>) -> Option<S
     hopper.or(env).filter(|url| !url.trim().is_empty())
 }
 
+/// Every subcommand: `render`, which runs before the process is set up, and
+/// the rest, which run after.
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Experimental: render saved JSON locally, without models, updates, or fetching. With
+    /// Render saved JSON locally, without models, updates, or fetching. With
     /// `--llm`, print the LLM's grade of the interpret render as `{grade, model, reason}` JSON.
     Render {
         /// Saved report input.
         #[command(flatten)]
         args: cleave::report_input::RenderArgs,
     },
+    #[command(flatten)]
+    Run(Run),
+}
 
+/// The subcommands that run once the process is set up ([`bootstrap`]).
+#[derive(Debug, Subcommand)]
+enum Run {
     /// Scan files or directories for hostile/suspicious content
     #[command(aliases = ["fs", "scan"])]
     Path {
@@ -452,19 +458,8 @@ enum Commands {
         #[arg(required = true, num_args = 1..)]
         paths: Vec<PathBuf>,
 
-        /// Renew each result on a hopper instance by POSTing its envelope to
-        /// `<URL>/v1/work/result`. A sample hopper has not seen is uploaded first,
-        /// bytes and provenance, so it lands as its own record. Upload failures
-        /// are reported as errors, but never make the scan fatal. Also settable
-        /// via the `SCAN_HOPPER` env var. Authenticates with `~/.tok/hopper`;
-        /// hopper rejects an unauthenticated request with 401.
-        #[arg(
-            long,
-            visible_alias = "upload",
-            value_name = "URL",
-            env = scan::env::SCAN_HOPPER.name
-        )]
-        hopper: Option<String>,
+        #[command(flatten)]
+        hopper: HopperArg,
 
         /// Apply pre-collected registry metadata per scanned file, so an offline
         /// scan reasons over the same registry facts a live `pkg`/`url` scan would
@@ -497,39 +492,20 @@ enum Commands {
         /// URL to fetch and scan (e.g. https://host/path/file)
         url: String,
 
-        /// Push the fetched artifact to a hopper instance: bytes and provenance
-        /// when hopper does not already have the SHA, then the verdict. Also
-        /// settable via the `SCAN_HOPPER` env var. Authenticates with
-        /// `~/.tok/hopper`; hopper rejects an unauthenticated request with 401.
-        #[arg(
-            long,
-            visible_alias = "upload",
-            value_name = "URL",
-            env = scan::env::SCAN_HOPPER.name
-        )]
-        hopper: Option<String>,
+        #[command(flatten)]
+        hopper: HopperArg,
     },
 
     /// Fetch a package by PURL and scan it (e.g. npm/left-pad@1.3.0)
-    #[command(aliases = ["pkg", "package", "pkgs"])]
+    #[command(alias = "pkg")]
     Purl {
         /// Package URL to resolve, fetch, and scan. The `pkg:` scheme is
         /// optional (`npm/foo` == `pkg:npm/foo`). A versionless PURL resolves
         /// to the registry's current release.
         purl: String,
 
-        /// Push the fetched package to a hopper instance: bytes and provenance
-        /// (including the resolved registry record) when hopper does not
-        /// already have the SHA, then the verdict. Also settable via the
-        /// `SCAN_HOPPER` env var. Authenticates with `~/.tok/hopper`; hopper
-        /// rejects an unauthenticated request with 401.
-        #[arg(
-            long,
-            visible_alias = "upload",
-            value_name = "URL",
-            env = scan::env::SCAN_HOPPER.name
-        )]
-        hopper: Option<String>,
+        #[command(flatten)]
+        hopper: HopperArg,
     },
 
     /// Install, list and inspect rules: cleave's traits, the models, and the
@@ -538,10 +514,6 @@ enum Commands {
         #[command(subcommand)]
         action: RulesAction,
     },
-
-    /// `rules update`, under the name it had first
-    #[command(hide = true)]
-    UpdateRules,
 
     /// Sign in to Atomdrift, for the zero-day and supporter feeds. Shared
     /// with cleave and hood.
@@ -588,6 +560,20 @@ enum RulesAction {
         /// Directory to create
         dir: PathBuf,
     },
+}
+
+// A scan's `--hopper`. No doc comment: clap would promote it onto the
+// subcommand, replacing the variant's own description in `--help`.
+#[derive(Debug, clap::Args)]
+struct HopperArg {
+    /// Renew each result on a hopper instance: a sample hopper has not seen
+    /// is uploaded first, bytes and provenance (with any registry record), so
+    /// it lands as its own record; then its verdict. Upload failures are
+    /// reported as errors, but never make the scan fatal. Also settable via
+    /// the `SCAN_HOPPER` env var. Authenticates with `~/.tok/hopper`; hopper
+    /// rejects an unauthenticated request with 401.
+    #[arg(long, value_name = "URL", env = scan::env::SCAN_HOPPER.name)]
+    hopper: Option<String>,
 }
 
 // `serve`'s flags. No doc comment: clap would promote it onto the subcommand,
@@ -653,12 +639,7 @@ struct ServeArgs {
     /// fatal. Also settable via the `SCAN_HOPPER` env var. Authenticates
     /// with `~/.tok/hopper`; hopper rejects an unauthenticated request with
     /// 401.
-    #[arg(
-        long,
-        visible_alias = "upload",
-        value_name = "URL",
-        env = scan::env::SCAN_HOPPER.name
-    )]
+    #[arg(long, value_name = "URL", env = scan::env::SCAN_HOPPER.name)]
     hopper: Option<String>,
 
     /// Hopper replicas lookups fall back to when the primary does not answer.
@@ -679,7 +660,7 @@ struct ServeArgs {
     analysis_timeout: u64,
 }
 
-impl Commands {
+impl Run {
     /// An interactive scan: one target or set of targets, then exit.
     fn is_scan(&self) -> bool {
         matches!(
@@ -705,12 +686,21 @@ fn main() -> ExitCode {
     cleave::feed::set_token_env(scan::env::SCAN_TOKEN.name);
 
     let cli = Cli::parse_from(with_default_subcommand(std::env::args_os()));
-    match run(cli) {
+    exit_code(run(cli))
+}
+
+/// The process's exit status for how `run` ended, saying why on stderr when
+/// it failed.
+fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
+    match outcome {
         Ok(code) => code,
         // The reader went away (`atomscan … | head`) before anything was
-        // flagged: nothing is listening for an error, so stop quietly. (A
-        // flagged scan returns its summary instead, and exits on its verdict.)
-        Err(e) if caused_by(&e, std::io::ErrorKind::BrokenPipe) => ExitCode::SUCCESS,
+        // flagged: nothing is listening for an error message, so stop quietly,
+        // but not as a clean scan, since the files never reached are in no
+        // tally. 141 is what a shell reports for SIGPIPE (128 + 13), so under
+        // `pipefail` it reads as the cut-short run it is. (A flagged scan
+        // returns its summary instead, and exits on its verdict.)
+        Err(e) if caused_by(&e, std::io::ErrorKind::BrokenPipe) => ExitCode::from(CLOSED_PIPE),
         // Ctrl-C stopped the scan: the conventional 128 + SIGINT, so a script
         // never mistakes a partial scan for a clean one.
         Err(e) if caused_by(&e, std::io::ErrorKind::Interrupted) => {
@@ -724,6 +714,9 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// The exit status of a scan whose reader went away before it finished.
+const CLOSED_PIPE: u8 = 141;
 
 /// Whether an I/O error of `kind` appears anywhere in `e`'s cause chain.
 fn caused_by(e: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
@@ -744,20 +737,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cli::command().print_long_help()?;
         return Ok(ExitCode::SUCCESS);
     };
-    if let Commands::Render { args } = &command {
-        return render(&global, args);
-    }
+    let command = match command {
+        Commands::Render { args } => return render(&global, &args),
+        Commands::Run(command) => command,
+    };
     if global.offline
         && matches!(
             command,
-            Commands::Url { .. }
-                | Commands::Purl { .. }
-                | Commands::Serve(_)
-                | Commands::UpdateRules
-                | Commands::Rules {
+            Run::Url { .. }
+                | Run::Purl { .. }
+                | Run::Serve(_)
+                | Run::Rules {
                     action: RulesAction::Update
                 }
-                | Commands::Login
+                | Run::Login
         )
     {
         anyhow::bail!("this command needs the network, which --offline forbids");
@@ -765,25 +758,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let interpret = bootstrap(&global, &command)?;
     let fetch = fetch_policy(&global, &command);
     match command {
-        Commands::Render { .. } => anyhow::bail!("render must run before analysis bootstrap"),
-        Commands::Path {
+        Run::Path {
             paths,
             hopper,
             registry_map,
             enable_sidecar,
         } => {
-            let config =
-                scan_config(&global, interpret, fetch, hopper)?.with_sidecars(enable_sidecar);
+            let config = scan_config(&global, interpret, fetch, hopper.hopper)?
+                .with_sidecars(enable_sidecar);
             scan_paths(&global, config, &paths, registry_map.as_deref())
         }
-        Commands::Ps => {
+        Run::Ps => {
             let config =
                 with_bloom_filters(scan_config(&global, interpret, fetch, None)?, global.mode);
             Ok(finish_scan(&scan::ps::run(&config)?))
         }
         // `sys` is `ps` plus a walk of staging directories; both phases want
         // the filters a plain `ps` or `fs` gets.
-        Commands::Sys => {
+        Run::Sys => {
             let config =
                 with_bloom_filters(scan_config(&global, interpret, fetch, None)?, global.mode);
             Ok(finish_scan(&scan::sys::run(&config)?))
@@ -794,28 +786,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
         // which is what `fetch::age_gate` reads to skip the *dependencies* the
         // scan discovers — the bulk case a bloom is actually for. `--mode slow`
         // opts out of consulting them at all.
-        Commands::Url { url, hopper } => {
-            let config = scan_config(&global, interpret, fetch, hopper)?;
+        Run::Url { url, hopper } => {
+            let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             publish_bloom_filters(global.mode);
             Ok(finish_scan(&scan::pkg::run_url(&url, &config)?))
         }
-        Commands::Purl { purl, hopper } => {
-            let config = scan_config(&global, interpret, fetch, hopper)?;
+        Run::Purl { purl, hopper } => {
+            let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             publish_bloom_filters(global.mode);
             Ok(finish_scan(&scan::pkg::run_pkg(&purl, &config)?))
         }
-        Commands::Serve(args) => serve(global, args, interpret, fetch),
-        Commands::UpdateRules
-        | Commands::Rules {
+        Run::Serve(args) => serve(global, args, interpret, fetch),
+        Run::Rules {
             action: RulesAction::Update,
         } => Ok(update_rules()),
-        Commands::Rules {
+        Run::Rules {
             action: RulesAction::List,
         } => {
             print!("{}", scan::rules::list());
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Rules {
+        Run::Rules {
             action:
                 RulesAction::Pack {
                     traits_dir,
@@ -835,17 +826,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Rules {
+        Run::Rules {
             action: RulesAction::Unpack { file, dir },
         } => {
             print!("{}", cleave::commands::rules::unpack(&file, &dir)?);
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Login => {
+        Run::Login => {
             cleave::rule_update::login()?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Validate => {
+        Run::Validate => {
             let model_dir = scan::cli::resolve_model_dir(None)?;
             let level = scan::cli::operating_level(global.level, false, &model_dir);
             let config = scan::ScanConfig::new(model_dir, scan::OutputFormat::Terminal, None)?
@@ -855,8 +846,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             scan::validate::run(&config)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Version
-        | Commands::Rules {
+        Run::Version
+        | Run::Rules {
             action: RulesAction::Version,
         } => {
             version::print(global.format)?;
@@ -891,7 +882,7 @@ fn render(global: &GlobalArgs, args: &cleave::report_input::RenderArgs) -> Resul
 /// logging, the rules channel, the allocator check, the Rayon pool and
 /// diagnostics, and — for interactive commands — the update notice and the
 /// stale-rules refresh. Returns the LLM configuration, if any.
-fn bootstrap(global: &GlobalArgs, command: &Commands) -> Result<Option<InterpretConfig>> {
+fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfig>> {
     configure_process(global, command)?;
     init_logging(global, command.is_daemon());
 
@@ -927,13 +918,13 @@ fn bootstrap(global: &GlobalArgs, command: &Commands) -> Result<Option<Interpret
     );
 
     // Warn about missing analysis tools for commands that will run cleave.
-    if command.is_scan() || command.is_daemon() || matches!(command, Commands::Validate) {
+    if command.is_scan() || command.is_daemon() || matches!(command, Run::Validate) {
         scan::tools::warn_missing();
     }
     // Interactive commands get a once-a-day, zero-telemetry update notice. The
     // long-running daemons are excluded — they refresh on restart and shouldn't
     // print transient notices into their logs — and so is `validate`.
-    if !command.is_daemon() && !matches!(command, Commands::Validate) && !global.offline {
+    if !command.is_daemon() && !matches!(command, Run::Validate) && !global.offline {
         scan::update_check::maybe_notify();
     }
     // Default-on refresh: bring rules + models (+ bloom) current when the local
@@ -973,7 +964,7 @@ fn bootstrap(global: &GlobalArgs, command: &Commands) -> Result<Option<Interpret
 }
 
 /// Settle the process's settings from its flags, and start the cache sweeper.
-fn configure_process(global: &GlobalArgs, command: &Commands) -> Result<()> {
+fn configure_process(global: &GlobalArgs, command: &Run) -> Result<()> {
     scan::settings::configure(scan::settings::Settings {
         // A hard cap across one invocation. The daemons scan unboundedly many
         // jobs over their lifetime, so each job is bounded by the fetch
@@ -1053,7 +1044,7 @@ fn init_logging(global: &GlobalArgs, daemon: bool) {
 /// drawing to a terminal: the OSC color-scheme query blocks on a TTY response
 /// and hangs in any environment that doesn't reply (SSH, some tmux configs,
 /// daemons).
-fn theme(global: &GlobalArgs, command: &Commands) -> Option<scan::output::Theme> {
+fn theme(global: &GlobalArgs, command: &Run) -> Option<scan::output::Theme> {
     if global.light {
         Some(scan::output::Theme::Light)
     } else if global.dark {
@@ -1071,7 +1062,7 @@ fn theme(global: &GlobalArgs, command: &Commands) -> Option<scan::output::Theme>
 /// installed artifact can reach (CI actions remain opt-in), while `serve`
 /// follows everything (see [`scan::fetch::default_service_follow_policy`]).
 /// An explicit selection is honored verbatim; the knobs always apply.
-fn fetch_policy(global: &GlobalArgs, command: &Commands) -> scan::fetch::FetchPolicy {
+fn fetch_policy(global: &GlobalArgs, command: &Run) -> scan::fetch::FetchPolicy {
     let daemon = command.is_daemon();
     let default_follow = if daemon {
         scan::fetch::default_service_follow_policy
@@ -1199,6 +1190,10 @@ fn serve(
     // installs the traits on a fresh deploy — without it the server starts,
     // reports healthy, and fails every analysis on a tree that never got
     // created.
+    // The token goes to replicas too.
+    if let Some(replica) = args.hopper_replica.as_deref() {
+        scan::hopper::warn_if_cleartext(replica);
+    }
     let config = scan::server::Startup {
         bind: args.bind,
         max_size_mb: args.max_size_mb,

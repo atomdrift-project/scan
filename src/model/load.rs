@@ -506,7 +506,7 @@ impl RouteSet {
         tracing::info!(
             filegroups = filegroups.len(),
             filetypes = filetypes.len(),
-            elapsed_ms = started.elapsed().as_millis(),
+            elapsed_ms = crate::duration_ms(started.elapsed()),
             "prepared specialist routes",
         );
         Self {

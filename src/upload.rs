@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -253,6 +253,10 @@ enum Job {
         /// the analysis request's temporary upload directory and are removed
         /// after reconciliation, including when hopper already knows the SHA.
         cleanup_dirs: Vec<PathBuf>,
+        /// What those directories hold, counted against [`STAGING_MAX_BYTES`]
+        /// until they are removed.
+        #[serde(default)]
+        staged_bytes: u64,
     },
     /// Mirror fetched dependencies into hopper as their own samples: bytes (only
     /// if missing) + provenance, then the verdict scan computed for each.
@@ -424,6 +428,8 @@ pub enum StageError {
     Write(std::io::Error),
     /// The uploader has stopped, or its queue refused the job.
     Queue,
+    /// Staging it would put more than the staging budget (2 GiB) on disk.
+    Full,
 }
 
 impl std::fmt::Display for StageError {
@@ -437,6 +443,10 @@ impl std::fmt::Display for StageError {
             ),
             Self::Write(e) => write!(f, "write durable upload staging file: {e}"),
             Self::Queue => f.write_str("could not queue durable artifacts for hopper"),
+            Self::Full => write!(
+                f,
+                "durable upload staging holds {STAGING_MAX_BYTES} bytes already"
+            ),
         }
     }
 }
@@ -445,7 +455,7 @@ impl std::error::Error for StageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Create(e) | Self::Copy(_, e) | Self::Write(e) => Some(e),
-            Self::Queue => None,
+            Self::Queue | Self::Full => None,
         }
     }
 }
@@ -458,6 +468,7 @@ impl Uploader {
     #[must_use]
     pub fn new(hopper_url: &str, worker: String) -> Self {
         crate::hopper::configure(hopper_url);
+        sweep_stale_staging();
         let (tx, jobs) = queue::channel::<Job>(UPLOAD_QUEUE_DEPTH);
         let pending = Arc::new(AtomicUsize::new(0));
         let tally = Arc::new(Tally::default());
@@ -548,7 +559,7 @@ impl Uploader {
     /// new top-level file's row exists before its verdict lands. Each upload
     /// names `origin` as who it is on behalf of.
     pub fn submit_artifacts(&self, artifacts: Vec<UploadArtifact>, origin: Option<&Origin>) {
-        if !self.enqueue_artifacts(stamp(artifacts, origin), Vec::new()) {
+        if !self.enqueue_artifacts(stamp(artifacts, origin), Vec::new(), 0) {
             tracing::error!(
                 origin = origin.map(Origin::as_str),
                 "upload: could not queue artifacts for hopper"
@@ -578,9 +589,14 @@ impl Uploader {
             return Ok(());
         }
         let mut artifacts = stamp(artifacts, origin);
-
+        let bytes = artifacts
+            .iter()
+            .filter(|a| matches!(a.bytes, ArtifactBytes::File(_)))
+            .map(|a| a.size)
+            .sum();
+        let reserved = Reservation::take(bytes)?;
         let staging = tempfile::Builder::new()
-            .prefix("scan-upload-")
+            .prefix(STAGING_PREFIX)
             .tempdir()
             .map_err(StageError::Create)?;
         for (index, artifact) in artifacts.iter_mut().enumerate() {
@@ -603,7 +619,7 @@ impl Uploader {
         // `keep` transfers directory ownership from TempDir to the queued job.
         // The paths stored in `artifacts` remain valid after this call.
         let staging_path = staging.keep();
-        if self.enqueue_artifacts(artifacts, vec![staging_path]) {
+        if self.enqueue_artifacts(artifacts, vec![staging_path], reserved.keep()) {
             Ok(())
         } else {
             Err(StageError::Queue)
@@ -625,8 +641,9 @@ impl Uploader {
         origin: Option<&Origin>,
     ) -> Result<(), StageError> {
         artifact.origin = origin.cloned();
+        let reserved = Reservation::take(bytes.len() as u64)?;
         let staging = tempfile::Builder::new()
-            .prefix("scan-upload-")
+            .prefix(STAGING_PREFIX)
             .tempdir()
             .map_err(StageError::Create)?;
         let destination = staging.path().join("artifact");
@@ -634,7 +651,7 @@ impl Uploader {
         artifact.bytes = ArtifactBytes::File(destination);
 
         let staging_path = staging.keep();
-        if self.enqueue_artifacts(vec![artifact], vec![staging_path]) {
+        if self.enqueue_artifacts(vec![artifact], vec![staging_path], reserved.keep()) {
             Ok(())
         } else {
             Err(StageError::Queue)
@@ -686,19 +703,26 @@ impl Uploader {
         &self,
         artifacts: Vec<UploadArtifact>,
         cleanup_dirs: Vec<PathBuf>,
+        staged_bytes: u64,
     ) -> bool {
         if artifacts.is_empty() {
-            cleanup_upload_dirs(cleanup_dirs);
+            cleanup_upload_dirs(cleanup_dirs, staged_bytes);
             return true;
         }
         match self.enqueue(Job::Artifacts {
             artifacts,
             cleanup_dirs,
+            staged_bytes,
         }) {
             Ok(()) => true,
             Err(job) => {
-                if let Job::Artifacts { cleanup_dirs, .. } = job {
-                    cleanup_upload_dirs(cleanup_dirs);
+                if let Job::Artifacts {
+                    cleanup_dirs,
+                    staged_bytes,
+                    ..
+                } = job
+                {
+                    cleanup_upload_dirs(cleanup_dirs, staged_bytes);
                 }
                 false
             }
@@ -849,9 +873,10 @@ impl Hopper {
                 Job::Artifacts {
                     artifacts,
                     cleanup_dirs,
+                    staged_bytes,
                 } => {
                     self.reconcile(cache.as_ref(), &mut seen, artifacts);
-                    cleanup_upload_dirs(cleanup_dirs);
+                    cleanup_upload_dirs(cleanup_dirs, staged_bytes);
                 }
                 Job::Dependencies { deps } => {
                     self.sync_prepared_dependencies(cache.as_ref(), &mut seen, deps, publish);
@@ -871,12 +896,14 @@ impl Hopper {
         seen: &mut HashSet<String>,
         artifacts: Vec<UploadArtifact>,
     ) {
-        // Drop anything reconciled earlier this run; mark the rest seen now so a
-        // later batch never re-negotiates them.
-        let fresh: Vec<UploadArtifact> = artifacts
+        // Drop anything reconciled earlier this run. An artifact counts as
+        // reconciled once hopper holds it, or once it was sent: a failed
+        // upload stays unseen, so a later batch (a repair) tries it again.
+        let mut fresh: Vec<UploadArtifact> = artifacts
             .into_iter()
-            .filter(|a| seen.insert(a.sha256.clone()))
+            .filter(|a| !seen.contains(&a.sha256))
             .collect();
+        fresh.dedup_by(|a, b| a.sha256 == b.sha256);
         if fresh.is_empty() {
             return;
         }
@@ -888,6 +915,7 @@ impl Hopper {
 
         for art in fresh {
             if known.contains(&art.sha256) {
+                seen.insert(art.sha256.clone());
                 // hopper has the bytes. For a dependency, (re)send its provenance
                 // so hopper refreshes the registry snapshot — the bytes never
                 // move, only the small sidecar, and hopper preserves the original
@@ -941,7 +969,9 @@ impl Hopper {
                 tracing::warn!(sha256 = %art.sha256, file = %art.filename, "upload: artifact bytes unavailable; skipping");
                 continue;
             };
-            self.upload(&art, Some(&body));
+            if self.upload(&art, Some(&body)) {
+                seen.insert(art.sha256.clone());
+            }
         }
     }
 
@@ -1034,13 +1064,18 @@ impl Hopper {
             |_| bearer(self.http.post(url), self.token).json(&KnownRequest { sha256: shas }),
         );
         match resp {
-            Ok(resp) if resp.status().is_success() => match resp.json::<KnownResponse>() {
-                Ok(kr) => kr.known.into_iter().collect(),
-                Err(e) => {
-                    tracing::warn!(error = %error_chain(&e), "upload: known response decode failed");
-                    HashSet::new()
+            Ok(resp) if resp.status().is_success() => {
+                match crate::body::blocking_json::<KnownResponse>(resp, crate::body::LOOKUP_MAX) {
+                    Ok(kr) => kr.known.into_iter().collect(),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = format!("{e:#}"),
+                            "upload: known response decode failed"
+                        );
+                        HashSet::new()
+                    }
                 }
-            },
+            }
             Ok(resp) => {
                 tracing::warn!(endpoint = %url, status = %resp.status(), "upload: known probe non-success");
                 HashSet::new()
@@ -1105,7 +1140,7 @@ impl Hopper {
                 Ok(resp) => {
                     let status = resp.status();
                     if !is_transient(status) {
-                        let body = resp.text().unwrap_or_default();
+                        let body = crate::body::excerpt(resp);
                         tracing::error!(
                             sha256 = %art.sha256,
                             kind,
@@ -1162,14 +1197,14 @@ impl Hopper {
                     sha256 = %sha256,
                     purl,
                     attempts,
-                    waited_ms = started.elapsed().as_millis(),
+                    waited_ms = crate::duration_ms(started.elapsed()),
                     "upload: result renewed on hopper",
                 );
                 self.tally.uploaded.fetch_add(1, Ordering::Relaxed);
             }
             Ok(resp) if !is_transient(resp.status()) => {
                 let status = resp.status();
-                let body = resp.text().unwrap_or_default();
+                let body = crate::body::excerpt(resp);
                 self.tally.failed.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(sha256 = %sha256, purl, %status, body = %body_excerpt(&body), "upload: hopper rejected result; not retrying");
             }
@@ -1216,14 +1251,106 @@ fn body_excerpt(body: &str) -> String {
 }
 
 /// Remove uploader-owned staging directories after a job has been fully
-/// reconciled. Failure is logged but does not turn a completed upload into a
-/// failed scan; the directory is temporary and the next service cleanup can
-/// remove an orphan left by an unusual filesystem error.
-fn cleanup_upload_dirs(dirs: Vec<PathBuf>) {
+/// reconciled, and return the `staged_bytes` they held to the budget. Failure
+/// is logged but does not turn a completed upload into a failed scan; the
+/// directory is temporary and [`sweep_stale_staging`] removes an orphan left
+/// by an unusual filesystem error.
+fn cleanup_upload_dirs(dirs: Vec<PathBuf>, staged_bytes: u64) {
     for dir in dirs {
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             tracing::warn!(path = %dir.display(), error = %error, "upload: durable staging cleanup failed");
         }
+    }
+    STAGED_BYTES.update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+        held.saturating_sub(staged_bytes)
+    });
+}
+
+/// The prefix of a durable staging directory, in the system temp directory.
+const STAGING_PREFIX: &str = "scan-upload-";
+
+/// The most durable staging may hold on disk at once. Past it, a cached
+/// answer's repair is skipped and an upload's offer fails (logged); the
+/// verdicts stand. Without it a slow or absent hopper lets every upload
+/// fill the disk.
+pub(crate) const STAGING_MAX_BYTES: u64 = 2 << 30;
+
+/// Bytes durable staging holds now, process-wide: the disk it fills is.
+static STAGED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A claim on staging budget, returned unless it is handed to a job.
+struct Reservation(u64);
+
+impl Reservation {
+    /// Claim `bytes` of the staging budget.
+    fn take(bytes: u64) -> Result<Self, StageError> {
+        STAGED_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                held.checked_add(bytes)
+                    .filter(|&total| total <= STAGING_MAX_BYTES)
+            })
+            .map(|_| Self(bytes))
+            .map_err(|_held| StageError::Full)
+    }
+
+    /// The claimed bytes, now the job's to return ([`cleanup_upload_dirs`]).
+    fn keep(self) -> u64 {
+        let bytes = self.0;
+        std::mem::forget(self);
+        bytes
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        STAGED_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// How old a staging directory or spool file must be before a starting
+/// uploader removes it: older than any upload still waiting on a live one.
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Remove staging directories and queue spool files a process that died
+/// left behind. Nothing reads them again: the spool is private to its
+/// process.
+fn sweep_stale_staging() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(STAGING_PREFIX) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > STALE_STAGING);
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let gone = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match gone {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "upload: could not remove stale staging");
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "upload: removed staging a stopped process left behind"
+        );
     }
 }
 

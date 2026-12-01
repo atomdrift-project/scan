@@ -162,7 +162,7 @@ fn real_compact_archive_retains_local_identity_entry_points_and_install_hooks() 
         .unwrap();
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, source, dependency)
+            .declared_coverage(&sources(&supplied, source), dependency)
             .is_some()
     );
     let mut pass = session(
@@ -207,6 +207,12 @@ fn report(prefix: &str, entry: &str, code: bool) -> AnalysisReport {
     }
     serde_json::from_value(serde_json::json!({"version":"3","files":files})).unwrap()
 }
+/// The paths of `report`'s files carrying `sha`, as a hop hands them to the
+/// local-package checks.
+fn sources<'a>(report: &'a AnalysisReport, sha: &str) -> Vec<&'a str> {
+    paths_by_sha(report).remove(sha).unwrap_or_default()
+}
+
 fn session(report: &AnalysisReport, policy: FetchPolicy) -> FetchSession {
     session_follow(report, Follow::quiet(policy))
 }
@@ -390,7 +396,7 @@ fn local_matching_requires_exact_identity_version_and_code() {
     let local = LocalNpmPackages::from_report(&supplied);
     assert_eq!(
         local
-            .declared_coverage(&supplied, "source", &reference())
+            .declared_coverage(&sources(&supplied, "source"), &reference())
             .as_deref(),
         Some("bundle/node_modules/tool")
     );
@@ -403,7 +409,9 @@ fn local_matching_requires_exact_identity_version_and_code() {
         let mut r = reference();
         r.locator = RefLocator::Purl(purl.into());
         assert!(
-            local.declared_coverage(&supplied, "source", &r).is_none(),
+            local
+                .declared_coverage(&sources(&supplied, "source"), &r)
+                .is_none(),
             "{purl}"
         );
     }
@@ -415,7 +423,7 @@ fn local_matching_requires_exact_identity_version_and_code() {
         let supplied = report("bundle", entry, code);
         assert!(
             LocalNpmPackages::from_report(&supplied)
-                .declared_coverage(&supplied, "source", &reference())
+                .declared_coverage(&sources(&supplied, "source"), &reference())
                 .is_none()
         );
     }
@@ -426,7 +434,7 @@ fn local_matching_never_borrows_sibling_or_shadowed_installations() {
     supplied.files[0].path = "bundle/app/package-lock.json".into();
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &reference())
+            .declared_coverage(&sources(&supplied, "source"), &reference())
             .is_none()
     );
     supplied = report("bundle", "index.js", true);
@@ -435,7 +443,7 @@ fn local_matching_never_borrows_sibling_or_shadowed_installations() {
     supplied.files.push(shadow);
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &reference())
+            .declared_coverage(&sources(&supplied, "source"), &reference())
             .is_none()
     );
 }
@@ -447,14 +455,14 @@ fn archive_root_installation_resolves_without_crossing_archive_boundary() {
     }
     assert_eq!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &reference())
+            .declared_coverage(&sources(&supplied, "source"), &reference())
             .as_deref(),
         Some("bundle.tar!!node_modules/tool")
     );
     supplied.files[0].path = "other.tar!!package-lock.json".into();
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &reference())
+            .declared_coverage(&sources(&supplied, "source"), &reference())
             .is_none()
     );
 }
@@ -476,7 +484,7 @@ fn local_matching_respects_alias_install_paths_and_incomplete_code() {
     });
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &r)
+            .declared_coverage(&sources(&supplied, "source"), &r)
             .is_some()
     );
     supplied.files[2]
@@ -484,7 +492,7 @@ fn local_matching_respects_alias_install_paths_and_incomplete_code() {
         .record(cleave::types::AnalysisGap::SourceParseIncomplete);
     assert!(
         LocalNpmPackages::from_report(&supplied)
-            .declared_coverage(&supplied, "source", &r)
+            .declared_coverage(&sources(&supplied, "source"), &r)
             .is_none()
     );
 }
@@ -632,14 +640,14 @@ fn exact_local_yarn_workspace_does_not_resolve_to_registry() {
     let local = LocalNpmPackages::from_report(&report);
     assert!(
         local
-            .workspace_coverage(&report, &app_sha, reference)
+            .workspace_coverage(&sources(&report, &app_sha), reference)
             .is_some()
     );
     let mut different = reference.clone();
     different.locator = RefLocator::Purl("pkg:npm/server@1.0.0".into());
     assert!(
         local
-            .workspace_coverage(&report, &app_sha, &different)
+            .workspace_coverage(&sources(&report, &app_sha), &different)
             .is_none()
     );
     let mut incomplete_report = report;
@@ -652,7 +660,7 @@ fn exact_local_yarn_workspace_does_not_resolve_to_registry() {
         .analysis_gaps
         .record(cleave::types::AnalysisGap::FlowGraphLimited);
     let coverage = LocalNpmPackages::from_report(&incomplete_report)
-        .workspace_coverage(&incomplete_report, &app_sha, reference)
+        .workspace_coverage(&sources(&incomplete_report, &app_sha), reference)
         .unwrap();
     assert!(
         coverage.incomplete,
@@ -688,14 +696,14 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
         .retain(|f| !f.path.ends_with("!!server/index.js"));
     assert!(
         LocalNpmPackages::from_report(&no_code)
-            .workspace_coverage(&no_code, &app_sha, reference)
+            .workspace_coverage(&sources(&no_code, &app_sha), reference)
             .is_none()
     );
     let mut no_lock = report.clone();
     no_lock.files.retain(|f| !f.path.ends_with("!!yarn.lock"));
     assert!(
         LocalNpmPackages::from_report(&no_lock)
-            .workspace_coverage(&no_lock, &app_sha, reference)
+            .workspace_coverage(&sources(&no_lock, &app_sha), reference)
             .is_none()
     );
     let mut other_manager = report.clone();
@@ -707,7 +715,7 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
     root.filefacts.as_mut().unwrap().values["packageManager"] = serde_json::json!("npm@10");
     assert!(
         LocalNpmPackages::from_report(&other_manager)
-            .workspace_coverage(&other_manager, &app_sha, reference)
+            .workspace_coverage(&sources(&other_manager, &app_sha), reference)
             .is_none()
     );
     let mut configured = report.clone();
@@ -721,7 +729,7 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
     configured.files.push(config);
     assert!(
         LocalNpmPackages::from_report(&configured)
-            .workspace_coverage(&configured, &app_sha, reference)
+            .workspace_coverage(&sources(&configured, &app_sha), reference)
             .is_none()
     );
     let mut excluded = report.clone();
@@ -734,7 +742,7 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
         serde_json::json!(["app", "server", "!server"]);
     assert!(
         LocalNpmPackages::from_report(&excluded)
-            .workspace_coverage(&excluded, &app_sha, reference)
+            .workspace_coverage(&sources(&excluded, &app_sha), reference)
             .is_none()
     );
     let mut shadowed = report.clone();
@@ -751,7 +759,7 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
     shadowed.files.push(installed);
     assert!(
         LocalNpmPackages::from_report(&shadowed)
-            .workspace_coverage(&shadowed, &app_sha, reference)
+            .workspace_coverage(&sources(&shadowed, &app_sha), reference)
             .is_none()
     );
     let mut duplicate = report;
@@ -765,7 +773,7 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
     );
     assert!(
         LocalNpmPackages::from_report(&duplicate)
-            .workspace_coverage(&duplicate, &app_sha, reference)
+            .workspace_coverage(&sources(&duplicate, &app_sha), reference)
             .is_none()
     );
 }
@@ -826,6 +834,7 @@ fn downloader_calls_without_a_valid_url_are_skipped_silently() {
             fetch("http://file-with-sudo"),
             fetch("https://${HOST}/stage.sh"),
             fetch("not a url"),
+            fetch("http://x.example/stage.sh"),
             fetch("https://dot.net/v1/dotnet-install.sh"),
         ],
         &mut dropped,
@@ -838,4 +847,120 @@ fn downloader_calls_without_a_valid_url_are_skipped_silently() {
         .map(|r| r.locator.as_str())
         .collect();
     assert_eq!(recorded, ["https://dot.net/v1/dotnet-install.sh"]);
+}
+
+/// A stock "your site" domain or a stand-in code-host owner is a registered
+/// name somebody can hold, so a URL on one is not fetched but is recorded
+/// whatever references it — a downloader or a declared dependency alike.
+#[test]
+fn stock_placeholder_urls_are_recorded_not_dropped() {
+    let report: AnalysisReport = serde_json::from_value(serde_json::json!({"version":"3","files":[
+        {"id":0,"path":"root.sh","depth":0,"file_type":"shell","sha256":"a".repeat(64),"size":1}
+    ]}))
+    .unwrap();
+    let mut session = session(&report, FetchPolicy::parse_follow("all").unwrap());
+    let refs = vec![
+        Reference::new(
+            RefLocator::Url("http://website.com/stage.sh".into()),
+            RefKind::UrlFetch,
+            "ast-fetch-call",
+            "curl",
+        ),
+        Reference::new(
+            RefLocator::Url("https://github.com/user/payload.git".into()),
+            RefKind::Dependency,
+            "package.json",
+            "dependencies",
+        ),
+    ];
+    let mut dropped = 0;
+    let selected = session.select(&"a".repeat(64), refs, &mut dropped);
+    assert!(selected.is_empty(), "{selected:?}");
+    let recorded: Vec<&str> = session
+        .out
+        .records
+        .iter()
+        .map(|r| r.locator.as_str())
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "http://website.com/stage.sh",
+            "https://github.com/user/payload.git"
+        ]
+    );
+}
+
+/// An older pin the newest-version policy does not fetch may be the one
+/// actually installed, so it is recorded with the version kept in its place.
+#[test]
+fn older_pinned_versions_are_recorded_with_the_version_kept() {
+    let report: AnalysisReport = serde_json::from_value(serde_json::json!({"version":"3","files":[
+        {"id":0,"path":"package-lock.json","depth":0,"file_type":"json","sha256":"a".repeat(64),"size":1}
+    ]}))
+    .unwrap();
+    let mut session = session(&report, FetchPolicy::parse_follow("all").unwrap());
+    let dep = |purl: &str| {
+        Reference::new(
+            RefLocator::Purl(purl.into()),
+            RefKind::Dependency,
+            "package-lock.json",
+            "packages",
+        )
+    };
+    let refs = vec![dep("pkg:npm/foo@2.0.0"), dep("pkg:npm/foo@1.0.0")];
+    session.bid_versions(&[("a".repeat(64), refs.clone())]);
+    let mut dropped = 0;
+    let selected = session.select(&"a".repeat(64), refs, &mut dropped);
+    let kept: Vec<&str> = selected.iter().map(locator).collect();
+    assert_eq!(kept, ["pkg:npm/foo@2.0.0"]);
+    assert_eq!(dropped, 1);
+    let [record] = session.out.records.as_slice() else {
+        panic!("one record, got {:?}", session.out.records);
+    };
+    assert_eq!(record.locator, "pkg:npm/foo@1.0.0");
+    assert!(
+        record
+            .coverage
+            .iter()
+            .any(|c| c.to_string().contains("2.0.0")),
+        "{:?}",
+        record.coverage
+    );
+}
+
+/// A follow that cannot start — no HTTP client, no blob cache — still says
+/// what it would have followed: every wanted reference comes back recorded
+/// as unavailable, never as an artifact with no dependencies.
+#[test]
+fn a_follow_that_cannot_start_records_every_wanted_reference() {
+    let dep = Reference::new(
+        RefLocator::Purl("pkg:npm/left-pad@1.3.0".into()),
+        RefKind::Dependency,
+        "package.json",
+        "dependencies",
+    );
+    let fetch = Reference::new(
+        RefLocator::Url("https://dl.example.net/stage.sh".into()),
+        RefKind::UrlFetch,
+        "ast-fetch-call",
+        "curl",
+    );
+    let worklist = vec![("a".repeat(64), vec![dep, fetch])];
+    let policy = FetchPolicy::parse_follow("dependencies").unwrap();
+    let outcome = unavailable(&worklist, policy, "blob cache unavailable: read-only");
+    let recorded: Vec<&str> = outcome.records.iter().map(|r| r.locator.as_str()).collect();
+    assert_eq!(
+        recorded,
+        ["pkg:npm/left-pad@1.3.0"],
+        "only what the policy follows"
+    );
+    assert!(
+        outcome.records[0]
+            .coverage
+            .iter()
+            .any(|c| c.to_string().contains("read-only")),
+        "{:?}",
+        outcome.records[0].coverage
+    );
 }

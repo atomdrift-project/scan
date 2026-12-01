@@ -1,9 +1,11 @@
 //! The classification pipeline: one analyzed report in, one verdict out.
 //!
-//! `classify_report` runs five stages, each returning what the next reads:
-//! `prepare` (finalize, fetch and graft references, compact), `score` (the
-//! model on the root and every member), `grade_dependencies`, `interpret` (the
-//! LLM's second opinion), and `render`.
+//! `classify_report` runs its stages in order, each reading what the last
+//! left: `prepare` (finalize, fetch and graft references, compact), `score`
+//! (the model on the root and every member) beside `grade_dependencies`,
+//! `interpret` (the LLM's second opinion, in [`super::llm`]), the Uplink juror
+//! ([`super::juror`]), `render`, and `store` (what the result and its upload
+//! keep). [`PhaseTimings`] times each.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -19,26 +21,28 @@ use super::render_cards::{
     CardHead, CardProvenance, raised_by, render_terminal_context, render_terminal_fetch_context,
 };
 use super::render_context::{
-    Fetched, Primary, ReportIndex, interpret_user_message, render_dependency_context,
-    render_interpret_context,
+    Fetched, ReportIndex, interpret_user_message, render_dependency_context,
 };
 use super::retention::{apply_report_retention, kept_members};
 use super::score_memo::{ScoreTable, Stored};
-use super::v8::{Inputs as UploadInputs, Listed, LlmGate, OwnReading, UploadDoc};
+use super::v8::{Inputs as UploadInputs, Listed, OwnReading, UploadDoc};
 use super::verdict::{
-    apply_trait_floor, cleared_level, decision_outranks, graver, interpreted_level, softened_level,
-    worst_member, worst_member_floor, worst_member_model,
+    apply_trait_floor, decision_outranks, graver, worst_member, worst_member_floor,
+    worst_member_model,
 };
 use super::{
     ARCHIVE_DELIMITER, DepResult, EmbeddedFile, FindingCounts, FloorDecision, HopperRoute,
-    MemberEvals, Reason, ScanResult, StoredReport, TopFinding, archive_leaf, compact_crit,
-    now_rfc3339,
+    MemberEvals, Members, Reason, ScanResult, StoredReport, TopFinding, archive_leaf, compact_crit,
+    now_rfc3339, ranked_findings,
 };
 use crate::explain::ShapImportance;
 use crate::features::{ExtractContext, ParsedReport, RawNeeds};
-use crate::hopper::ReviewLabel;
-use crate::interpret::{Admitted, Graded, Interpretation, LlmGrade};
+use crate::interpret::Interpretation;
 use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRoute};
+
+use super::juror::{hostile_rules, uplink_note, uplink_opinion};
+pub use super::llm::{CpuLease, PendingLlm, apply_pending_interpretation};
+use super::llm::{blend_interpretation, blend_upload, interpret};
 
 /// What `classify_report` needs besides the report itself. Build one with
 /// [`ClassifyRequest::new`] and override the optional context with struct
@@ -125,10 +129,9 @@ pub(crate) struct OutputNeeds {
     /// Build the version 8 body a hopper renewal sends
     /// ([`ScanResult::upload`]), and one for each dependency graded.
     pub upload: bool,
-    /// Name every archive member, analyzed or not, in that body
-    /// (`--all-members`). Only the CLI's output writes them; an upload never
-    /// does.
-    pub all_members: bool,
+    /// Which archive members that body names (`--all-members`). Only the
+    /// CLI's output names them all; an upload never does.
+    pub members: Members,
 }
 
 /// Wall-clock of each post-analysis phase inside `classify_report`. Static
@@ -258,21 +261,14 @@ pub(crate) fn classify_report(
         cpu_lease,
     );
     if let Some(Interpretation::Graded(graded)) = &llm.interpretation {
-        blend_interpretation(
-            req.label,
-            req.model,
-            graded,
-            &mut decision.class,
-            &mut decision.probability,
-            &mut decision.level,
-        );
+        blend_interpretation(req.label, req.model, graded, &mut decision);
     }
 
     // The rules this analysis ran under, read once so the juror, the upload
     // and the stored report name the same ones.
     let installed = crate::corpus_precheck::installed_traits();
     let uplink_started = Instant::now();
-    let (ml, hostile) = (scored.decision.level, hostile_rules(&prepared.typed));
+    let (ml, hostile) = (scored.decision.level, hostile_rules(&prepared.compact));
     let (uplink, uplink_reason, shown) =
         uplink_opinion(&sha256, &decision, ml, hostile, installed.as_ref(), &req);
     let review = uplink.as_ref().and_then(|opinion| opinion.verdict.reviewed);
@@ -306,64 +302,15 @@ pub(crate) fn classify_report(
     };
     let store_started = Instant::now();
 
-    let root = prepared.compact.files.first();
-    let file_type = root.map_or_else(|| "unknown".to_string(), |f| f.file_type.clone());
-    let size_bytes = root.map_or(0, |f| f.size);
-    let formula = root.and_then(|f| f.formula.clone()).unwrap_or_default();
-    // Retention rubric: everything above — featurization, the model, the
-    // embedded pass, renders — consumed the complete report; what remains is
-    // what gets stored (hopper bodies, JSON output). Sub-signal member nodes
-    // are the bulk of that weight and nobody reads them again, so they are
-    // dropped here (see `apply_report_retention`).
-    let mut compact = prepared.compact;
-    // The members the stored report and the upload keep, chosen from the
-    // complete report. Every member is already folded into the verdict.
-    let kept = kept_members(&compact, |id| {
-        scored.members.get(&u64::from(id)).map(|m| m.classification)
-    });
-    // The upload reads the complete report too: every member's reading is
-    // folded into its containers before retention drops any of them.
-    let mut upload = if needs.upload {
-        let root_purl = root_purl(&req, &compact, &sha256);
-        UploadDoc::new(&UploadInputs {
-            report: &compact,
-            root: scored.root,
-            root_mods: &scored.model_scores,
-            root_skip: &scored.skipped_models,
-            members: &scored.members,
-            kept: &kept,
-            every: needs.all_members,
-            listed: &prepared.listed,
-            records: &prepared.fetch.records,
-            root_purl: root_purl.as_ref(),
-            level: req.model.active_level(),
-            traits: installed.as_ref(),
-        })
-    } else {
-        None
-    };
-    if let (Some(doc), Some(gate)) = (&mut upload, llm.gate) {
-        doc.set_llm_gate(gate);
-    }
-    if let (Some(doc), Some(Interpretation::Graded(graded))) = (&mut upload, &llm.interpretation) {
-        blend_upload(doc, req.model, graded);
-    }
-    // Read before retention drops the files it does not keep.
-    let settled = is_settled(
-        req.label,
+    let stored = store(
+        prepared.compact,
         &prepared.fetch.records,
-        &compact,
-        llm.pending.is_some(),
+        &prepared.listed,
+        &scored,
+        &llm,
+        installed.as_ref(),
+        &req,
     );
-    apply_report_retention(&mut compact, &kept);
-    // The model has read every fact it featurizes from; what is stored keeps
-    // only those, named by the report's `fp`.
-    compact.retain_model_facts();
-    let cleave = StoredReport::new(&compact, installed.as_ref());
-    if let Some(doc) = &mut upload {
-        doc.attach_reports(&compact);
-    }
-    drop(compact);
 
     let ended = Instant::now();
     let phase = PhaseTimings {
@@ -378,7 +325,9 @@ pub(crate) fn classify_report(
     };
     Ok(ClassifiedReport {
         phase,
-        settled: settled.then(|| std::mem::take(&mut prepared.fetch.shown)),
+        settled: stored
+            .settled
+            .then(|| std::mem::take(&mut prepared.fetch.shown)),
         result: ScanResult {
             classification: shown.class,
             dependency_attention: crate::fetch::dependency_attention(&prepared.fetch.records),
@@ -387,16 +336,16 @@ pub(crate) fn classify_report(
             level: shown.level,
             version: String::new(),
             analyzed_at: String::new(),
-            cleave: Some(cleave),
+            cleave: Some(stored.report),
             pids: None,
             deleted: None,
             path: req.label.to_string(),
             finding_counts: scored.finding_counts,
-            formula,
+            formula: stored.formula,
             reasons: scored.reasons,
             top_findings,
-            file_type,
-            size_bytes,
+            file_type: stored.file_type,
+            size_bytes: stored.size_bytes,
             sha256,
             embedded_files: scored.members,
             model_scores: scored.model_scores,
@@ -413,9 +362,100 @@ pub(crate) fn classify_report(
             hopper_route: HopperRoute::Normal,
             model: scored.model,
             floor: scored.floor,
-            upload,
+            upload: stored.upload,
         },
     })
+}
+
+/// What a classification keeps of its complete report: the stored report and
+/// the hopper body, both reduced only after everything above consumed the
+/// whole, and whether another run would reach the same result.
+struct Kept {
+    file_type: String,
+    size_bytes: u64,
+    formula: String,
+    upload: Option<UploadDoc>,
+    settled: bool,
+    report: StoredReport,
+}
+
+/// Build what is kept from `compact`, the complete report every earlier
+/// stage read.
+fn store(
+    compact: CompactReport,
+    records: &[FetchRecord],
+    listed: &[Listed],
+    scored: &Scored,
+    llm: &super::llm::Interpreted,
+    installed: Option<&crate::corpus_precheck::InstalledTraits>,
+    req: &ClassifyRequest<'_>,
+) -> Kept {
+    let mut compact = compact;
+    let root = compact.files.first();
+    let sha256 = root.map_or_else(String::new, |f| f.sha.clone());
+    let file_type = root.map_or_else(|| "unknown".to_string(), |f| f.file_type.clone());
+    let size_bytes = root.map_or(0, |f| f.size);
+    let formula = root.and_then(|f| f.formula.clone()).unwrap_or_default();
+    // Retention rubric: everything above — featurization, the model, the
+    // embedded pass, renders — consumed the complete report; what remains is
+    // what gets stored (hopper bodies, JSON output). Sub-signal member nodes
+    // are the bulk of that weight and nobody reads them again, so they are
+    // dropped here (see `apply_report_retention`).
+    // The members the stored report and the upload keep, chosen from the
+    // complete report. Every member is already folded into the verdict.
+    let kept = kept_members(&compact, |id| {
+        scored.members.get(&u64::from(id)).map(|m| m.classification)
+    });
+    // The upload reads the complete report too: every member's reading is
+    // folded into its containers before retention drops any of them.
+    let mut upload = if req.needs.upload {
+        let root_purl = root_purl(req, &compact, &sha256);
+        UploadDoc::new(&UploadInputs {
+            report: &compact,
+            root: scored.root,
+            root_mods: &scored.model_scores,
+            root_skip: &scored.skipped_models,
+            members: &scored.members,
+            kept: &kept,
+            listing: req.needs.members,
+            listed,
+            records,
+            root_purl: root_purl.as_ref(),
+            level: req.model.active_level(),
+            traits: installed,
+        })
+    } else {
+        None
+    };
+    if let (Some(doc), Some(gate)) = (&mut upload, llm.gate) {
+        doc.set_llm_gate(gate);
+    }
+    if let (Some(doc), Some(Interpretation::Graded(graded))) = (&mut upload, &llm.interpretation) {
+        blend_upload(doc, req.model, graded);
+    }
+    // Read before retention drops the files it does not keep.
+    let settled = is_settled(
+        req.label,
+        records,
+        &compact,
+        llm.pending.is_some() || any_unscored(&scored.members),
+    );
+    apply_report_retention(&mut compact, &kept);
+    // The model has read every fact it featurizes from; what is stored keeps
+    // only those, named by the report's `fp`.
+    compact.retain_model_facts();
+    let report = StoredReport::new(&compact, installed);
+    if let Some(doc) = &mut upload {
+        doc.attach_reports(&compact);
+    }
+    Kept {
+        file_type,
+        size_bytes,
+        formula,
+        upload,
+        settled,
+        report,
+    }
 }
 
 /// Score the root and grade its fetched dependencies, concurrently: each is
@@ -475,143 +515,28 @@ fn root_purl(
 
 /// Whether another run over the same bytes and the same resolved
 /// dependencies would reach this result: every fetch settled, every file
-/// analyzed in full, and no LLM opinion still owed.
-fn is_settled(
-    label: &str,
-    records: &[FetchRecord],
-    compact: &CompactReport,
-    llm_pending: bool,
-) -> bool {
+/// analyzed in full, and no model or LLM opinion still owed (`owed`).
+fn is_settled(label: &str, records: &[FetchRecord], compact: &CompactReport, owed: bool) -> bool {
     let fetches_settled = crate::fetch::settled(records);
     let unfinished_files = compact
         .files
         .iter()
         .filter(|file| crate::analysis_cache::unfinished(&file.analysis_gaps))
         .count();
-    let settled = fetches_settled && !llm_pending && unfinished_files == 0;
+    // A YARA engine that failed this process misses findings in every scan it
+    // ran, whichever file's gaps record it.
+    let yara_degraded = cleave::yara_engine::yara_degradation().is_some();
+    let settled = fetches_settled && !owed && unfinished_files == 0 && !yara_degraded;
     tracing::debug!(
         path = label,
         settled,
         fetches_settled,
         unfinished_files,
-        llm_pending,
+        owed,
+        yara_degraded,
         "whether another run would reach this result"
     );
     settled
-}
-
-/// How many distinct hostile rules fired anywhere in `report`, members and
-/// fetched dependencies included: what a review that cleared the file has to
-/// answer to. One rule firing on a dozen members is one rule.
-fn hostile_rules(report: &AnalysisReport) -> usize {
-    report
-        .files
-        .iter()
-        .flat_map(|file| &file.findings)
-        .filter(|finding| finding.crit >= Criticality::Hostile)
-        .map(|finding| finding.id.as_str())
-        .collect::<HashSet<_>>()
-        .len()
-}
-
-/// What the card's banner says of Uplink's part in a verdict it moved from
-/// `local` to `shown`. A review's mark on the stamp already says who settled
-/// it, so only a cleared file the rules still contest is spelled out.
-fn uplink_note(
-    review: Option<ReviewLabel>,
-    shown: Classification,
-    local: Classification,
-) -> Option<String> {
-    match review {
-        Some(ReviewLabel::Good) if shown != Classification::Benign => {
-            Some("cleared by review".to_string())
-        }
-        Some(_) => None,
-        None => (shown > local).then(|| "via Uplink".to_string()),
-    }
-}
-
-/// The Uplink juror: what Atomdrift Uplink says of this file, weighed against
-/// `decision` under the installed rules `ours` ([`crate::remote::weigh`]).
-/// `ml` is where ML alone fired.
-///
-/// A file this run flags (suspicious or hostile, or marked by the bloom
-/// filters) is asked about; any other is weighed only against an answer this
-/// run already holds, so its digest is not sent for nothing. Uplink lends the
-/// card its reason when it moved the verdict, or when no LLM was asked. An
-/// answer a review settled is not weighed: the review's label decides, against
-/// the `hostile` distinct hostile rules that fired here
-/// ([`crate::remote::settle`], [`hostile_rules`]).
-///
-/// Also returns the run's verdict: where the juror moved `decision`, beside
-/// the model's numbers, which `decision` keeps as the model and the LLM left
-/// them.
-fn uplink_opinion(
-    sha256: &str,
-    decision: &Decision,
-    ml: Level,
-    hostile: usize,
-    ours: Option<&crate::corpus_precheck::InstalledTraits>,
-    req: &ClassifyRequest<'_>,
-) -> (Option<crate::remote::Opinion>, Option<String>, Decision) {
-    use crate::output::BloomMark;
-    if sha256.is_empty() {
-        return (None, None, *decision);
-    }
-    let marked = req
-        .bloom_mark
-        .is_some_and(|mark| mark == BloomMark::Sighted || mark.is_known_bad());
-    let verdict = if marked || decision.class != Classification::Benign {
-        crate::remote::second_opinion(sha256)
-    } else {
-        crate::remote::remembered(sha256)
-    };
-    let Some(verdict) = verdict else {
-        return (None, None, *decision);
-    };
-    let levels = crate::interpret::LevelContext {
-        fired: ml,
-        active: req.model.active_level(),
-        grid_max: req.model.grid_max(),
-    };
-    let local = (decision.class, decision.level);
-    let moved_to = match verdict.reviewed {
-        Some(label) => crate::remote::settle(local, label, hostile, levels),
-        None => crate::remote::weigh(local, &verdict, ours, levels),
-    };
-    tracing::info!(
-        path = req.label,
-        sha256,
-        local = ?decision.class,
-        remote = ?verdict.fires_at,
-        reviewed = ?verdict.reviewed,
-        hostile_rules = hostile,
-        theirs = verdict.traits_version.as_deref().unwrap_or_default(),
-        theirs_at = verdict.traits_at.as_deref().unwrap_or_default(),
-        theirs_feed = verdict.feed.as_deref().unwrap_or_default(),
-        mine = ours.map_or("", |ours| ours.commit.as_str()),
-        mark = ?req.bloom_mark,
-        moved_to = ?moved_to,
-        "Uplink juror weighed its answer"
-    );
-    let reason = verdict
-        .reason
-        .clone()
-        .or_else(|| verdict.findings.iter().find_map(|f| f.desc.clone()))
-        .filter(|reason| {
-            (moved_to.is_some() || req.interpret.is_none()) && !reason.trim().is_empty()
-        });
-    let (class, level) = moved_to.unwrap_or((decision.class, decision.level));
-    let shown = Decision {
-        class,
-        level,
-        ..*decision
-    };
-    (
-        Some(crate::remote::Opinion { verdict, moved_to }),
-        reason,
-        shown,
-    )
 }
 
 /// The report after cleave's finalize, reference fetching and grafting: what
@@ -644,7 +569,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     // request that did the work and one that did not.
     let analysis_cached = report.cache_hit;
     // Captured before `finalize()` clears `archive_contents`.
-    let listed: Vec<Listed> = if needs.all_members {
+    let listed: Vec<Listed> = if needs.members == Members::All {
         report
             .archive_contents
             .iter()
@@ -1021,15 +946,18 @@ fn dependency_verdicts(
         .iter()
         .filter_map(|(sha, v)| {
             let mut d = adopted_decision(v.fires_at, model.active_level(), model.grid_max())?;
-            // A review's ruling holds for a dependency as for the file itself:
-            // a dual-use one is held at suspicious, never passed up as hostile.
+            // A review's ruling holds for a dependency as for the file itself,
+            // settled against the hostile rules its answer names: a dual-use
+            // one is held at suspicious, never passed up as hostile.
             let levels = crate::interpret::LevelContext {
                 fired: d.level,
                 active: model.active_level(),
                 grid_max: model.grid_max(),
             };
+            let hostile = crate::remote::hostile_rules(&v.findings);
             if let Some(label) = v.reviewed
-                && let Some(moved) = crate::remote::settle((d.class, d.level), label, 0, levels)
+                && let Some(moved) =
+                    crate::remote::settle((d.class, d.level), label, hostile, levels)
             {
                 (d.class, d.level) = moved;
             }
@@ -1131,7 +1059,7 @@ fn grade_dependencies(
                                 root_skip: &g.skip,
                                 members: &g.members,
                                 kept: &kept,
-                                every: false,
+                                listing: Members::Kept,
                                 listed: &[],
                                 records: &[],
                                 root_purl: root_purl.as_ref(),
@@ -1331,24 +1259,25 @@ fn score_embedded_files(
                     let parsed = ParsedReport::from_compact_file(ef, needs);
                     let mut features = ctx.extract_from_parsed(&parsed);
                     model.spec().standardize(&mut features);
-                    let reading = match model.predict_for_report_detailed(
-                        &ef.file_type,
-                        &features,
-                        &parsed,
-                    ) {
-                        Ok(reading) => reading,
+                    match model.predict_for_report_detailed(&ef.file_type, &features, &parsed) {
+                        Ok(reading) => {
+                            scored_anew.store(true, Ordering::Relaxed);
+                            (key.map(|k| (k, Stored::new(&reading))), reading)
+                        }
+                        // Not left out: the member keeps its place, unanalyzed
+                        // by the model, so the trait floor below still reads
+                        // its findings and the result is not settled. Never
+                        // remembered, so the next scan tries again.
                         Err(error) => {
                             tracing::warn!(
                                 container = label,
                                 member = %ef.path,
                                 error = format!("{error:#}"),
-                                "member not scored; left out of the verdict"
+                                "member not scored by the model; graded on its findings alone"
                             );
-                            return None;
+                            (None, unscored_reading())
                         }
-                    };
-                    scored_anew.store(true, Ordering::Relaxed);
-                    (key.map(|k| (k, Stored::new(&reading))), reading)
+                    }
                 }
             };
             // Trait floor on the member's own findings — a sparse, severe
@@ -1374,11 +1303,8 @@ fn score_embedded_files(
                 model_scores,
                 skipped_models,
                 formula: ef.formula.clone().unwrap_or_default(),
-                top_findings: ef
-                    .findings
-                    .iter()
-                    .filter(|f| compact_crit(f) >= Criticality::Suspicious)
-                    .take(3)
+                top_findings: ranked_findings(&ef.findings, Criticality::Suspicious, 3)
+                    .into_iter()
                     .map(TopFinding::from)
                     .collect(),
                 floor,
@@ -1405,114 +1331,31 @@ fn score_embedded_files(
     Ok(scored)
 }
 
-/// The LLM's part: the render it reads, and its opinion — run inline, or left
-/// for the caller to run once it has posted the ML verdict.
-struct Interpreted {
-    /// The sanitized render, when anything reads it.
-    context: Option<String>,
-    interpretation: Option<Interpretation>,
-    pending: Option<PendingLlm>,
-    /// What the gate decided, whether or not the LLM then ran; `None` when
-    /// no gate ran.
-    gate: Option<LlmGate>,
-    elapsed: Duration,
+/// Why a member carries no model reading: the model failed on it. Marks the
+/// member so the result is not settled ([`is_settled`]).
+const MODEL_FAILED: &str = "model failed";
+
+/// The reading of a member the model failed on: unanalyzed, not clean.
+fn unscored_reading() -> (Decision, Vec<RouteScore>, Vec<SkippedRoute>) {
+    let decision = Decision {
+        class: Classification::Benign,
+        probability: 0.0,
+        threshold: 0.0,
+        level: Level::Manual,
+    };
+    let skipped = SkippedRoute {
+        model: "all".to_string(),
+        reason: MODEL_FAILED,
+    };
+    (decision, Vec::new(), vec![skipped])
 }
 
-/// Build the LLM render and, when `--llm` is on, get its opinion of the
-/// verdict reached so far. Returns the caller's CPU admission before the
-/// network round trip.
-fn interpret(
-    typed: &AnalysisReport,
-    index: &ReportIndex<'_>,
-    fetched: Fetched<'_>,
-    sha256: &str,
-    decision: Decision,
-    req: &ClassifyRequest<'_>,
-    cpu_lease: Option<CpuLease>,
-) -> Interpreted {
-    let (label, model) = (req.label, req.model);
-    // A caller that gave a lease owns the tail: it posts the ML verdict now
-    // and runs the LLM step from `pending` afterwards. Without an interpreter
-    // of its own it still gets `pending`, gated on the default configuration,
-    // so it can hand the step to a host that has one.
-    let owner_runs_llm = cpu_lease.is_some();
-    let gate = req
-        .interpret
-        .or_else(|| owner_runs_llm.then(|| &*DEFAULT_GATE));
-    let levels = crate::interpret::LevelContext {
-        fired: decision.level,
-        active: model.active_level(),
-        grid_max: model.grid_max(),
-    };
-    let admitted = gate.and_then(|cfg| {
-        // cleave's own verdict, read from the structured report rather than
-        // re-parsed out of the render it produced. See `FindingSeverity`.
-        let findings = crate::interpret::FindingSeverity::from_report(typed);
-        crate::interpret::admit(
-            cfg,
-            decision.class,
-            decision.probability,
-            levels,
-            findings,
-            label,
-        )
-    });
-    let context =
-        (req.interpret.is_some() || req.needs.llm_view || admitted.is_some()).then(|| {
-            let primary = Primary {
-                label,
-                sha256,
-                fetch: req.root_fetch,
-                registry: req.root_registry,
-            };
-            let rendered = render_interpret_context(&primary, fetched, typed, index);
-            crate::interpret::sanitize_context(&rendered)
-        });
-    // CPU work is done: featurized, scored, dependencies graded. What follows
-    // is a network wait (the LLM) and light rendering. Give the admission
-    // permit back now so the pool is not idle for the round trip.
-    if let Some(release) = cpu_lease {
-        release();
-    }
-    let started = Instant::now();
-    let mut pending = None;
-    let mut interpretation = None;
-    if let (Some(admitted), Some(ctx)) = (admitted, context.as_deref()) {
-        if owner_runs_llm {
-            pending = Some(PendingLlm {
-                ctx: ctx.to_string(),
-                admitted,
-            });
-        } else if let Some(cfg) = req.interpret {
-            // Census label for the round trip; without it the wait read as
-            // "features+model", hiding that the pool was idle for the network.
-            if let Some(p) = req.phase {
-                p.set("interpret");
-            }
-            // Inline means a caller is waiting (a serve request or an
-            // interactive scan), so it never queues behind background work.
-            interpretation = crate::interpret::interpret_admitted(
-                cfg,
-                &admitted,
-                ctx,
-                crate::interpret::LlmCaller::Foreground,
-                label,
-                sha256,
-            );
-            if let Some(Interpretation::Graded(graded)) = &interpretation {
-                log_interpretation(label, sha256, graded);
-            }
-        }
-    }
-    Interpreted {
-        context,
-        interpretation,
-        pending,
-        gate: gate.map(|_| LlmGate::from(admitted.map(|a| a.tier))),
-        // The LLM round trip (queue wait + generation) against a shared
-        // endpoint: the usual suspect for a slow run.
-        elapsed: started.elapsed(),
-    }
+/// Whether the model failed on any member, so its verdict rests on findings
+/// alone.
+fn any_unscored(members: &MemberEvals) -> bool {
+    members
+        .values()
+        .any(|m| m.skipped_models.iter().any(|s| s.reason == MODEL_FAILED))
 }
 
 /// What the card's provenance rows say about the root. A fetched root has
@@ -1544,12 +1387,8 @@ fn render(
     if req.needs.llm_view {
         // `--format interpret`: byte-for-byte the user message the live
         // `--llm` query sends — the sanitized render with its annotations
-        // recategorized, just without the system prompt. The recategorization is
-        // applied here and in `interpret::interpret_admitted`, never in
-        // `render_interpret_context` itself: `render_mostly_readable` reads that
-        // render back and recognizes annotation lines by the `SEV` letter this
-        // transform removes. The dependency appendix is already part of that
-        // render.
+        // recategorized, just without the system prompt. The dependency
+        // appendix is already part of that render.
         return interpret_user_message(llm_context.unwrap_or_default()).0;
     }
     if req.terminal_card {
@@ -1591,247 +1430,6 @@ fn render(
 /// scan was asked about, as opposed to its members.
 pub(super) fn root_findings(report: &CompactReport) -> &[CompactTrait] {
     report.files.first().map_or(&[], |f| &f.findings)
-}
-
-/// Fold an LLM interpretation into the verdict, logging how it moved. Shared
-/// by the inline path in `classify_report` and the deferred one in
-/// [`apply_pending_interpretation`], so both land on the same answer.
-fn blend_interpretation(
-    label: &str,
-    model: &Model,
-    graded: &Graded,
-    class: &mut Classification,
-    probability: &mut f32,
-    lvl: &mut Level,
-) {
-    // INFO, not WARN: an LLM override of the ML verdict is normal operation,
-    // not a fault. (It also kept surfacing as the last stderr line a caller
-    // grabbed when a slow run was externally killed, making a benign shift look
-    // like a crash cause.)
-    match blend(
-        model.active_level(),
-        model.grid_max(),
-        graded,
-        class,
-        probability,
-        lvl,
-    ) {
-        Some(Blend::Shifted { from }) => tracing::info!(
-            path = %label,
-            ml = ?from,
-            outcome = ?graded.outcome,
-            grade = graded.grade.as_str(),
-            conf = format!("{:.4}", graded.blended),
-            reason = %graded.interpretation,
-            "LLM interpretation shifted the verdict",
-        ),
-        Some(Blend::Held { to }) => tracing::info!(
-            path = %label,
-            from = 0,
-            to = %to,
-            reason = %graded.interpretation,
-            "benign LLM grade moved an L0 verdict to the weakest hostile level",
-        ),
-        Some(Blend::Deepened { from, to }) => tracing::info!(
-            path = %label,
-            from,
-            to,
-            "both detectors agree hostile — verdict moved deeper into the band",
-        ),
-        None => {}
-    }
-}
-
-/// The same blend on the verdict an upload carries, which leaves dependencies
-/// out and so can differ from the one the terminal shows. Not logged again:
-/// [`blend_interpretation`] has already said what the opinion was.
-fn blend_upload(doc: &mut UploadDoc, model: &Model, graded: &Graded) {
-    doc.blend(|d| {
-        blend(
-            model.active_level(),
-            model.grid_max(),
-            graded,
-            &mut d.class,
-            &mut d.probability,
-            &mut d.level,
-        )
-        .is_some()
-    });
-}
-
-/// How an LLM opinion moved a verdict.
-#[derive(Debug, Clone, Copy)]
-enum Blend {
-    /// It changed the class, which was `from`.
-    Shifted { from: Classification },
-    /// It cleared an L0 hostile cleave flagged hostile, which stays hostile on
-    /// rung `to`.
-    Held { to: Level },
-    /// It agreed hostile, which moved the verdict deeper into the band.
-    Deepened { from: u16, to: u16 },
-}
-
-/// The three ways a second opinion may move class, probability and level on a
-/// deploy at `active_level` over a grid reaching `grid_max`. `None` when it
-/// moves nothing.
-fn blend(
-    active_level: Option<u16>,
-    grid_max: u16,
-    graded: &Graded,
-    class: &mut Classification,
-    probability: &mut f32,
-    lvl: &mut Level,
-) -> Option<Blend> {
-    // Adopt the blended verdict as the effective one when the LLM out-read ML
-    // (escalating a missed threat, or clearing an ML false positive). The `ml`
-    // section reflects scan's final answer; the LLM's raw grade + rationale
-    // stay in the `llm` section. A clean clearing lands past the suspicious
-    // band by ML's own level (`cleared_level`), a cleared hostile inside it by
-    // depth (`softened_level`), and anything else on its band's loosest rung
-    // (`interpreted_level`).
-    if graded.outcome != *class {
-        let from = *class;
-        let ml_level = *lvl;
-        *class = graded.outcome;
-        *probability = graded.blended;
-        *lvl = if graded.outcome == Classification::Benign && !graded.suspicious_finding {
-            cleared_level(ml_level, active_level, grid_max)
-        } else if from == Classification::Hostile && graded.outcome == Classification::Suspicious {
-            // A cleared hostile is placed by how deep ML fired, not pinned to the
-            // band's edge: the level ML reached is the budget for how far one
-            // contrary opinion may move it.
-            softened_level(ml_level, active_level, grid_max)
-        } else {
-            interpreted_level(active_level, grid_max, graded.outcome, graded.corroborated)
-        };
-        return Some(Blend::Shifted { from });
-    }
-    if graded.grade == LlmGrade::Benign
-        && graded.corroborated
-        && graded.readable
-        && !graded.analyzer_directed
-        && *class == Classification::Hostile
-        && *lvl == Level::At(0)
-    {
-        // A hostile finding keeps a benign read from clearing L0, and that
-        // stands, but a credible disagreement is still evidence: the verdict
-        // gives up the depth it cannot justify and sits on the weakest hostile
-        // rung instead. Still blocked, still reviewed.
-        let to = active_level.map_or(Level::Manual, Level::At);
-        *lvl = to;
-        return Some(Blend::Held { to });
-    }
-    if graded.grade == LlmGrade::Hostile
-        && *class == Classification::Hostile
-        && let Level::At(level) = *lvl
-        && level > 0
-    {
-        // Both detectors independently said hostile, so the class does not move —
-        // but agreement is still evidence, and leaving the verdict on the rung ML
-        // happened to stop at understates it. Halve the level: deeper into the
-        // hostile band, bounded at 0, and never out of it.
-        //
-        // What it refines is usually already an assertion rather than a
-        // measurement: a floor-driven hostile is pinned to the *weakest* hostile
-        // rung by `interpreted_level`, which is why such a verdict carries a
-        // floor probability (0.98/0.99) rather than a model one. On a genuinely
-        // swept level it does overwrite measured data, and a
-        // stricter deploy than this one will read the halved value as hostile
-        // where the sweep alone would have said suspicious.
-        let to = level / 2;
-        *lvl = Level::At(to);
-        return Some(Blend::Deepened { from: level, to });
-    }
-    None
-}
-
-/// The INFO line for a graded second opinion, inline or deferred.
-fn log_interpretation(file: &str, sha256: &str, graded: &Graded) {
-    tracing::info!(
-        file = %file,
-        sha256 = %sha256,
-        grade = graded.grade.as_str(),
-        outcome = %graded.outcome,
-        conf = format!("{:.4}", graded.blended),
-        cached = graded.cached,
-        interpretation = %graded.interpretation,
-        "LLM interpretation",
-    );
-}
-
-/// Hands the caller's CPU admission back before the LLM round trip.
-///
-/// A caller such as a hosted worker admits an analysis through a gate sized
-/// for the Rayon pool and holds that permit on the blocking thread for the
-/// whole classify. The LLM second opinion at the end of `classify_report` is
-/// a 2-8 s network wait that needs no CPU, and it can be most of a permit's
-/// lifetime, leaving cores idle while every permit is held. Calling the lease
-/// there lets the next analysis start its CPU work while this one waits on the
-/// endpoint. `None` for callers with no gate.
-pub type CpuLease = Box<dyn FnOnce() + Send>;
-
-/// The gate a caller that owns the LLM step but has no interpreter admits
-/// samples by: the default configuration, the one an interpreter starts from.
-static DEFAULT_GATE: std::sync::LazyLock<crate::interpret::InterpretConfig> =
-    std::sync::LazyLock::new(crate::interpret::InterpretConfig::default);
-
-/// An LLM second opinion the caller has agreed to run itself, after the
-/// analysis has been posted with its ML verdict. Produced by
-/// `classify_report` instead of calling the model when a `CpuLease` is
-/// given: that caller owns the post-CPU tail and can post the ML result now
-/// and the LLM's amendment later (`apply_pending_interpretation`), so the
-/// endpoint's latency stops sitting on the completion path. Produced with or
-/// without an interpreter: a caller that cannot run the step persists it with
-/// [`LlmInput::encode`](super::LlmInput::encode) for a host that can.
-#[derive(Debug, Clone)]
-pub struct PendingLlm {
-    /// The sanitized render the model reads.
-    pub ctx: String,
-    /// The gate's verdict, and the ML reading it was made on.
-    pub admitted: Admitted,
-}
-
-/// Run a deferred second opinion and fold it into `result` exactly as
-/// `classify_report` would have inline. Returns whether anything changed
-/// and therefore needs re-posting: the LLM section itself is new information,
-/// so any interpretation counts. `false` when nothing was pending or the
-/// render was empty.
-pub fn apply_pending_interpretation(
-    result: &mut ScanResult,
-    cfg: &crate::interpret::InterpretConfig,
-    model: &Model,
-) -> bool {
-    let Some(pending) = result.pending_llm.take() else {
-        return false;
-    };
-    // Deferred means nobody is on the line: the caller has already posted the
-    // ML verdict. It takes its permit behind foreground callers.
-    let Some(interp) = crate::interpret::interpret_admitted(
-        cfg,
-        &pending.admitted,
-        &pending.ctx,
-        crate::interpret::LlmCaller::Background,
-        &result.path,
-        &result.sha256,
-    ) else {
-        return false;
-    };
-    if let Interpretation::Graded(graded) = &interp {
-        log_interpretation(&result.path, &result.sha256, graded);
-        blend_interpretation(
-            &result.path,
-            model,
-            graded,
-            &mut result.classification,
-            &mut result.probability,
-            &mut result.level,
-        );
-        if let Some(doc) = &mut result.upload {
-            blend_upload(doc, model, graded);
-        }
-    }
-    result.interpretation = Some(interp);
-    true
 }
 
 /// Whether registry metadata is external context that needs grafting beneath
@@ -2047,39 +1645,22 @@ fn count_findings(report: &CompactReport) -> FindingCounts {
     counts
 }
 
-/// Extract a small set of human-facing findings relevant to the classification.
+/// Up to five findings that explain `classification`: hostile ones for a
+/// hostile verdict, suspicious ones otherwise or when none is hostile.
 #[must_use]
 fn extract_top_findings(
     findings: &[CompactTrait],
     classification: Classification,
 ) -> Vec<TopFinding> {
-    let min_crit = match classification {
-        Classification::Hostile => Criticality::Hostile,
-        Classification::Suspicious | Classification::Benign => Criticality::Suspicious,
-    };
-    let at_least = |crit: Criticality| -> Vec<&CompactTrait> {
-        findings
-            .iter()
-            .filter(|f| compact_crit(f) >= crit)
-            .collect()
-    };
-    let mut relevant = at_least(min_crit);
-    // Fall back to suspicious-level findings if no hostile-level findings.
-    if relevant.is_empty() && min_crit == Criticality::Hostile {
-        relevant = at_least(Criticality::Suspicious);
+    const SHOWN: usize = 5;
+    let mut relevant = Vec::new();
+    if classification == Classification::Hostile {
+        relevant = ranked_findings(findings, Criticality::Hostile, SHOWN);
     }
-
-    // Strongest first (stable, so report order breaks ties), then one per
-    // base ID: deduplicating first could keep a weaker sibling over a
-    // stronger one. Only the survivors are copied out.
-    relevant.sort_by_key(|f| std::cmp::Reverse(compact_crit(f)));
-    let mut seen = HashSet::new();
-    relevant
-        .into_iter()
-        .filter(|f| seen.insert(crate::features::trait_path(&f.id)))
-        .take(5)
-        .map(TopFinding::from)
-        .collect()
+    if relevant.is_empty() {
+        relevant = ranked_findings(findings, Criticality::Suspicious, SHOWN);
+    }
+    relevant.into_iter().map(TopFinding::from).collect()
 }
 
 /// Structural-integrity counts for a compact report. All zero on a well-formed

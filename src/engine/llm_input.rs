@@ -28,7 +28,7 @@ use crate::model::{Classification, Decision, Level, Model};
 /// this module or in the types it stores ([`UploadDoc`], [`Admitted`], and
 /// those inside them): a blob of any other format decodes as absent, and the
 /// worker that reads it falls back to a full analysis.
-pub const LLM_INPUT_FORMAT: u8 = 1;
+pub const LLM_INPUT_FORMAT: u8 = 2;
 
 /// The largest input [`LlmInput::encode`] returns, half of hopper's 16 MiB
 /// cap on a stored input.

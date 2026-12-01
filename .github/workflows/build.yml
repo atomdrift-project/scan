@@ -43,8 +43,8 @@ on:
           Profile-guided optimization for the targets built on their own
           architecture (Linux, macOS arm64, Windows): an instrumented build
           scans the public rules testdata and the real build uses the
-          profile, as `make release PGO=1` does. Measured 2026-11-01: CPU
-          -7% to -10% on scan corpora. Training runs in its own job (see
+          profile, as `make release PGO=1` does (roughly 7-10% less CPU on
+          scan corpora). Training runs in its own job (see
           `pgo-train`) and costs a second build plus the training scan;
           cross-built and VM-built targets are never profiled. A training
           failure is reported and the build proceeds unprofiled.
@@ -95,7 +95,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CROSS_REV: 55f847251389c5406df85579191c0eac412fab3a
-  # The exact rustc every release binary is built with. Bump deliberately.
+  # The rustc every rustup-installed job builds with. Bump deliberately. The
+  # BSD and illumos VM jobs build with their OS's packaged rust instead.
   RUST_TOOLCHAIN: "1.99.1"
   RUST_BACKTRACE: "1"
 
@@ -109,11 +110,9 @@ jobs:
   # The cargo cache is restored, never saved, so this job cannot poison what
   # the signing jobs restore. A failure here only costs the profile.
   #
-  # Every native build waits for all of training, so the ceiling is the
-  # longest any release waits on a profile. The instrumented build peaks at
-  # ~11 GB in one rustc (measured locally), still more than a 7 GB macOS
-  # runner holds. Under fat LTO it peaked at 23 GB, took 107 min on macOS and
-  # killed the arm64 Linux runner outright (v3.0.0-beta.1, beta.3).
+  # Every native build waits for all of training, so its timeout is the
+  # longest any release waits on a profile. A target whose training fails
+  # builds unprofiled, and its build job says so in the run summary.
   pgo-train:
     name: PGO profile ${{ matrix.target }}
     if: ${{ inputs.pgo && (inputs.wave == '' || inputs.wave == 'fast') && (inputs.target == '' || contains(' x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc ', format(' {0} ', inputs.target))) }}
@@ -288,6 +287,7 @@ jobs:
             echo "PGO_PROFDATA=$prof" >> "$GITHUB_ENV"
           else
             echo "::warning::no PGO profile for this target; building without one"
+            echo "No PGO profile applied to ${{ matrix.target }}: this binary is unprofiled." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Build
@@ -609,6 +609,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The notices every release archive carries: LICENSE and THIRD_PARTY_LICENSES,
+  # the license texts of everything linked into the binary (about.toml,
+  # about.hbs). One file covers every target; publish-assets adds both to each
+  # archive. Runs in CI too, so a dependency under an unaccepted license fails
+  # before a release does.
+  notices:
+    name: license notices
+    if: ${{ inputs.wave == '' || inputs.wave == 'fast' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_ABOUT_VERSION: "0.9.3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install toolchain and cargo-about
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          # The binary is behind the `cli` feature; without it nothing installs.
+          cargo install --locked --features cli "cargo-about@$CARGO_ABOUT_VERSION"
+
+      - name: Generate THIRD_PARTY_LICENSES
+        run: |
+          set -eu
+          mkdir notices
+          cargo about generate --locked --fail about.hbs -o notices/THIRD_PARTY_LICENSES
+          # UnRAR's own license is not SPDX-listed, so cargo-about cannot
+          # carry it; append the vendored text (see about.toml).
+          unrar=$(cargo metadata --locked --format-version 1 \
+            | jq -r '.packages[] | select(.name == "unrar-ng-sys") | .manifest_path')
+          {
+            printf '\n%s\nUnRAR license (vendored by unrar-ng-sys)\n\n' \
+              '--------------------------------------------------------------------------------'
+            cat "$(dirname "$unrar")/vendor/unrar/license.txt"
+          } >> notices/THIRD_PARTY_LICENSES
+          cp LICENSE notices/LICENSE
+          grep -q 'The source code of UnRAR utility is freeware' notices/THIRD_PARTY_LICENSES
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notices
+          path: notices
+          if-no-files-found: error
+          retention-days: 14
+
   # Native build in a KVM-accelerated VM, which is the only way to actually run
   # the test suite on FreeBSD. Uses the OS's packaged rust, so it also tells us
   # when ports rust drifts below our MSRV.
@@ -697,14 +748,10 @@ jobs:
   # list promotes it. A green run's atomscan-* artifact name makes it
   # immediately release-eligible, same as the haiku note below.
   #
-  # Probe result (run 31234808876, 2026-08-08, release-lto): still does not
-  # fit. VM boot + pkg install took 30 min, the dependency graph alone took
-  # 5h10m under TCG, and the cap killed the job ten minutes into compiling
-  # the final crate — before the fat-LTO link, the single longest step, even
-  # began. Extrapolating, the full build wants 8h+. No LTO profile choice
-  # closes a gap that size; this needs hardware acceleration (a self-hosted
-  # arm64 bare-metal runner, or GitHub shipping KVM on its arm64 images).
-  # The job stays as a cheap dispatch-only canary for when that changes.
+  # It does not fit today: under emulation the full build wants 8h+ against
+  # the 6 h cap, and no LTO profile closes that gap. It needs hardware
+  # acceleration (a self-hosted arm64 runner, or KVM on GitHub's arm64
+  # images); until then the job stays a dispatch-only canary.
   freebsd-arm64:
     name: aarch64-unknown-freebsd
     if: ${{ (inputs.wave == '' || inputs.wave == 'slow') && (inputs.target == 'aarch64-unknown-freebsd') }}
@@ -1245,6 +1292,7 @@ jobs:
             echo "PGO_PROFDATA=$prof" >> "$GITHUB_ENV"
           else
             echo "::warning::no PGO profile for this target; building without one"
+            echo "No PGO profile applied to ${{ matrix.target }}: this binary is unprofiled." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Build

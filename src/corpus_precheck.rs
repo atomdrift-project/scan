@@ -162,6 +162,9 @@ impl Breaker {
 /// The hopper this process asks, and how it weighs the answers.
 #[derive(Debug)]
 pub(crate) struct Precheck {
+    /// The service's address, under which its routes live.
+    base: String,
+    /// Its `/v1/lookup`, with any query every lookup carries.
     lookup_url: String,
     max_age: Duration,
     breaker: Breaker,
@@ -279,9 +282,6 @@ enum Lookup {
 #[derive(Debug, Clone, Default)]
 pub struct Verdict {
     pub fires_at: Level,
-    /// Atomscan's own level, before citations tightened `fires_at`, when the
-    /// answer said.
-    pub own_fires_at: Option<Level>,
     pub reason: Option<String>,
     pub findings: Vec<Finding>,
     /// When it was analyzed (RFC 3339), when the answer said.
@@ -298,6 +298,9 @@ pub struct Verdict {
     pub feed: Option<String>,
     /// What a review ruled these bytes to be, when one settled them.
     pub reviewed: Option<ReviewLabel>,
+    /// The answer's shape; see [`Record::schema`]. Before 2, outside evidence
+    /// could be folded into `fires_at` with no `intel/` finding to say so.
+    pub schema: u16,
 }
 
 impl From<Record> for Verdict {
@@ -308,22 +311,19 @@ impl From<Record> for Verdict {
             .reason
             .as_deref()
             .and_then(ReviewLabel::from_legacy_reason);
-        let reviewed = rec
-            .reviewed
-            .map(|review| review.label)
-            .filter(|label| *label != ReviewLabel::Unknown)
-            .or(legacy);
+        let reviewed = rec.review_label().or(legacy);
+        let findings = rec.findings_and_raisers();
         Self {
             reviewed,
             fires_at: rec.fires_at,
-            own_fires_at: rec.own_fires_at,
             reason: rec.reason.filter(|_| legacy.is_none()),
-            findings: rec.findings,
+            findings,
             analyzed_at: rec.analyzed_at,
             engine_version: rec.engine_version,
             traits_version: rec.traits_version.filter(|v| !v.is_empty()),
             traits_at: rec.traits_at,
             feed: rec.feed,
+            schema: rec.schema.unwrap_or(1),
         }
     }
 }
@@ -407,6 +407,7 @@ impl Precheck {
         let base = crate::hopper::primary(hopper_base_url)?;
         Some(Self {
             lookup_url: format!("{base}/v1/lookup"),
+            base,
             max_age,
             breaker: Breaker::default(),
             backend: Backend::Hopper,
@@ -424,8 +425,12 @@ impl Precheck {
         } else {
             (crate::remote::OPEN_API_URL, "uplink-quota-anonymous")
         };
+        // Every lookup asks for answers in the shape this build reads, so a
+        // cache in front of Uplink does not serve one it stored earlier.
+        let schema = crate::server::decision::SCHEMA;
         Self {
-            lookup_url: format!("{api}/v1/lookup"),
+            base: api.to_owned(),
+            lookup_url: format!("{api}/v1/lookup?min_schema={schema}"),
             max_age: DEFAULT_MAX_AGE,
             breaker: Breaker::default(),
             backend: Backend::Uplink(token),
@@ -480,6 +485,22 @@ impl Precheck {
         what: &str,
     ) -> Option<reqwest::blocking::Response> {
         match self.authed(request).send() {
+            // An unwell hopper (5xx, 408, 429) answered nothing about the
+            // artifact: it counts toward opening the breaker like a dropped
+            // connection, so a failing corpus stops costing every file a
+            // round trip. Uplink reads its own statuses (`answered`).
+            Ok(r)
+                if matches!(self.backend, Backend::Hopper)
+                    && crate::retry::is_transient(r.status()) =>
+            {
+                let status = r.status();
+                self.breaker.failed(
+                    crate::civil::now_secs(),
+                    what,
+                    &format_args!("HTTP {status}"),
+                );
+                Some(r)
+            }
             Ok(r) => {
                 self.breaker.succeeded();
                 Some(r)
@@ -521,7 +542,7 @@ impl Precheck {
 
     /// Read the acquisition coordinate stored for these exact bytes in Hopper.
     pub(crate) fn artifact_purl(&self, sha: &str) -> Option<fletch::purl::Purl> {
-        let base = self.lookup_url.strip_suffix("/v1/lookup")?;
+        let base = &self.base;
         if self.is_uplink() || !self.breaker.allows(crate::civil::now_secs()) {
             return None;
         }
@@ -533,7 +554,8 @@ impl Precheck {
             .send(request, "artifact provenance")?
             .error_for_status()
             .ok()?;
-        crate::provenance::artifact_purl(&response.bytes().ok()?, sha)
+        let body = crate::body::blocking(response, crate::body::LOOKUP_MAX).ok()?;
+        crate::provenance::artifact_purl(&body, sha)
     }
 
     /// Whether to read this answer at all. Every non-200 means "analyze it".
@@ -655,7 +677,7 @@ impl Precheck {
         if !self.answered(resp.status(), retry_after(&resp), "corpus precheck") {
             return Standing::Analyze; // 404 unknown, 401/5xx — all "scan it".
         }
-        let rec = match resp.json::<Record>() {
+        let rec = match crate::body::blocking_json::<Record>(resp, crate::body::LOOKUP_MAX) {
             Ok(rec) => rec,
             Err(e) => {
                 tracing::debug!(error = %e, "corpus precheck: unreadable lookup answer; analyzing");
@@ -723,7 +745,7 @@ impl Precheck {
                 continue;
             }
             let before = out.len();
-            let unanswered = match resp.bytes() {
+            let unanswered = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
                 Ok(body) => self.collect_sha_hits(chunk, &body, &mut out),
                 Err(e) => {
                     tracing::debug!(error = %e, "sha precheck: unreadable lookup answer");
@@ -750,7 +772,7 @@ impl Precheck {
                 hits,
                 misses = chunk.len() - hits,
                 status = status.as_u16(),
-                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ms = crate::duration_ms(started.elapsed()),
             );
         }
         (out, unknown)
@@ -828,7 +850,7 @@ impl Precheck {
             if !self.answered(resp.status(), retry_after(&resp), "purl precheck") {
                 continue;
             }
-            match resp.bytes() {
+            match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
                 Ok(body) => self.collect_hits(chunk, &body, &mut out),
                 Err(e) => tracing::debug!(error = %e, "purl precheck: unreadable lookup answer"),
             }
@@ -856,9 +878,7 @@ impl Precheck {
             if !standing.skips_analysis() {
                 continue;
             }
-            let Some(sha) =
-                sha.filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-            else {
+            let Some(sha) = sha.filter(|d| crate::digest::is_sha256(d)) else {
                 continue;
             };
             let purl = match asked {
@@ -1373,6 +1393,7 @@ mod tests {
 
     fn uplink() -> Precheck {
         Precheck {
+            base: "https://unused.invalid".into(),
             lookup_url: "https://unused.invalid/v1/lookup".into(),
             max_age: Duration::from_secs(30 * DAY),
             breaker: Breaker::default(),
@@ -1401,7 +1422,7 @@ mod tests {
         let request = sent(&open);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.org/v1/lookup"
+            "https://api.atomdrift.org/v1/lookup?min_schema=2"
         );
         assert!(
             request
@@ -1416,7 +1437,7 @@ mod tests {
         let request = sent(&paid);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.com/v1/lookup"
+            "https://api.atomdrift.com/v1/lookup?min_schema=2"
         );
         assert_eq!(
             request.headers().get(reqwest::header::AUTHORIZATION),
@@ -1620,6 +1641,7 @@ mod tests {
     fn an_unreachable_uplink_is_not_asked_again() {
         let precheck = Precheck {
             // Nothing listens on a reserved port of this machine.
+            base: "https://127.0.0.1:1".into(),
             lookup_url: "https://127.0.0.1:1/v1/lookup".into(),
             ..uplink()
         };

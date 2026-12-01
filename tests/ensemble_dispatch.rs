@@ -7,7 +7,7 @@
 //!   * Files whose type is unmapped route to general only.
 //!   * `required_routes` lists are enforced.
 //!
-//! Only the real-bundle grid test needs an external bundle (`AZOTH_DIR`).
+//! Only the real-bundle grid test needs an external bundle (`SCAN_ENSEMBLE_BUNDLE`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -27,7 +27,7 @@ fn onnx_bundle() -> tempfile::TempDir {
 /// A full ensemble bundle (`general/` + `config.json` + `route_policies.json`).
 #[expect(clippy::disallowed_methods, reason = "a test-only fixture location")]
 fn ensemble_bundle() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("AZOTH_DIR")?);
+    let p = PathBuf::from(std::env::var_os("SCAN_ENSEMBLE_BUNDLE")?);
     p.join("general").is_dir().then_some(p)
 }
 
@@ -37,17 +37,18 @@ fn ensemble_bundle() -> Option<PathBuf> {
 /// not change whether the bundle loads. Gated on a real bundle:
 ///
 /// ```sh
-/// AZOTH_DIR=/path/to/ensemble-bundle cargo test --test ensemble_dispatch \
-///     real_azoth_bundle_loads_grid_at_every_level -- --ignored
+/// SCAN_ENSEMBLE_BUNDLE=/path/to/ensemble-bundle cargo test --test ensemble_dispatch \
+///     real_bundle_loads_grid_at_every_level -- --ignored
 /// ```
 #[test]
-#[ignore = "needs AZOTH_DIR pointing at a real ensemble bundle"]
-fn real_azoth_bundle_loads_grid_at_every_level() {
+#[ignore = "needs SCAN_ENSEMBLE_BUNDLE pointing at a real ensemble bundle"]
+fn real_bundle_loads_grid_at_every_level() {
     // Ignored by default and run on purpose, so a missing bundle fails.
-    let dir = ensemble_bundle().expect("set AZOTH_DIR to a real ensemble bundle (with general/)");
+    let dir = ensemble_bundle()
+        .expect("set SCAN_ENSEMBLE_BUNDLE to a real ensemble bundle (with general/)");
     for level in [Some(0_u16), Some(50), Some(200), Some(1000), None] {
         Model::load(&dir, None, level)
-            .unwrap_or_else(|e| panic!("azoth must load at level {level:?}: {e}"));
+            .unwrap_or_else(|e| panic!("the bundle must load at level {level:?}: {e}"));
     }
 }
 

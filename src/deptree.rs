@@ -32,23 +32,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::engine::{PROGRESS_TICK, SPINNER, bar_active};
 use crate::output::{ERASE_LINE, Ink, Keep, Rgb, elide, palette, strip_ansi, tty_text};
 
-/// The lifecycle state a caller drives a dependency through. `Fetching` and
-/// `Analyzing` render with a live spinner; `Done` is terminal and carries its
-/// own glyph, colour, and trailing detail (a size, a status, a skip reason).
-pub(crate) enum DepState {
-    Fetching,
-    Analyzing,
-    /// The fetch has no useful per-reference terminal result (for example, a
-    /// budget-clipped or unresolved locator). Keep the key settled internally
-    /// while omitting its row.
-    Hidden,
-    Done {
-        glyph: char,
-        color: Rgb,
-        detail: String,
-    },
-}
-
 /// Minimum terminal height (rows) worth an in-place tree. A shorter terminal
 /// can't spare enough lines around the region for the cursor math to stay on
 /// screen, so the caller falls back to the streamed log.
@@ -106,11 +89,17 @@ struct Entry {
     source: String,
 }
 
-/// A dependency's rendered status. `Active` holds the transient label shown next
-/// to the spinner; `Done` holds the settled presentation.
-enum Status {
+/// Where a dependency is in its lifecycle. A row starts `Pending`;
+/// `Fetching` and `Analyzing` render with a live spinner; `Done` is terminal
+/// and carries its own glyph, colour, and trailing detail (a size, a status,
+/// a skip reason).
+pub(crate) enum Status {
     Pending,
-    Active(&'static str),
+    Fetching,
+    Analyzing,
+    /// The fetch has no useful per-reference terminal result (for example, a
+    /// budget-clipped or unresolved locator). Keep the key settled internally
+    /// while omitting its row.
     Hidden,
     Done {
         glyph: char,
@@ -123,6 +112,11 @@ impl Status {
     /// Whether this status is terminal (contributes to the `done/total` count).
     fn is_done(&self) -> bool {
         matches!(self, Status::Done { .. } | Status::Hidden)
+    }
+
+    /// Whether a fetch or an analysis is in flight: a row with a spinner.
+    fn is_active(&self) -> bool {
+        matches!(self, Status::Fetching | Status::Analyzing)
     }
 }
 
@@ -257,7 +251,7 @@ impl DepTree {
                         state.tick = state.tick.wrapping_add(1);
                         // Spinners animate; a settled tree redraws only on change.
                         (state.dirty
-                            || state.entries.iter().any(|e| matches!(e.status, Status::Active(_))))
+                            || state.entries.iter().any(|e| e.status.is_active()))
                         .then(|| render(&mut state, false))
                     };
                     if let Some(frame) = frame {
@@ -282,21 +276,7 @@ impl DepTree {
 
     /// Transition a known dependency's status. A key never announced is ignored
     /// (the tree only shows what it was told about).
-    pub(crate) fn set(&self, key: &str, state: DepState) {
-        let status = match state {
-            DepState::Fetching => Status::Active("fetching"),
-            DepState::Analyzing => Status::Active("analyzing"),
-            DepState::Hidden => Status::Hidden,
-            DepState::Done {
-                glyph,
-                color,
-                detail,
-            } => Status::Done {
-                glyph,
-                color,
-                detail,
-            },
-        };
+    pub(crate) fn set(&self, key: &str, status: Status) {
         self.inner.lock().set(key, status);
     }
 
@@ -415,7 +395,7 @@ fn compose(state: &State, finished: bool) -> Vec<String> {
     let active = state
         .entries
         .iter()
-        .filter(|e| matches!(e.status, Status::Active(_)))
+        .filter(|e| e.status.is_active())
         .count();
     let cap = state
         .rows
@@ -449,7 +429,7 @@ fn compose(state: &State, finished: bool) -> Vec<String> {
     let mut chosen: Vec<usize> = visible
         .iter()
         .copied()
-        .filter(|&i| matches!(state.entries[i].status, Status::Active(_)))
+        .filter(|&i| state.entries[i].status.is_active())
         .take(slots)
         .collect();
     let mut recent: Vec<usize> = visible
@@ -512,10 +492,15 @@ fn row(entry: &Entry, tick: u32, namew: usize, cols: usize) -> String {
     let (ink, p) = (Ink::stderr(), palette());
     let (glyph, color, detail) = match &entry.status {
         Status::Pending => ('\u{00b7}', p.dim, "pending".to_string()),
-        Status::Active(label) => (
+        Status::Fetching => (
             SPINNER[tick as usize % SPINNER.len()],
             p.live,
-            format!("{label}\u{2026}"),
+            "fetching\u{2026}".to_string(),
+        ),
+        Status::Analyzing => (
+            SPINNER[tick as usize % SPINNER.len()],
+            p.live,
+            "analyzing\u{2026}".to_string(),
         ),
         Status::Hidden => (' ', p.dim, String::new()),
         Status::Done {
@@ -637,7 +622,7 @@ mod tests {
     }
 
     fn active(name: &str, seq: u64) -> Entry {
-        entry(name, Status::Active("fetching"), seq)
+        entry(name, Status::Fetching, seq)
     }
 
     #[test]

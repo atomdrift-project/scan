@@ -1,21 +1,15 @@
 //! Preparing a rendered report for the prompt: sanitized, readable, and
 //! free of text addressed to the analyzer.
 
+use super::payload;
 use crate::output::strip_ansi;
 
-/// Prepare a payload render for the LLM by stripping any ANSI escapes (the
-/// payload must never carry color) and normalizing the archive delimiter. Path
-/// hygiene — basenaming the root and showing archive members archive-relative,
-/// so the directory a sample sits in cannot sway the grade — is done by
-/// the payload render when it writes each header, so we must not re-strip
-/// here: that would mangle a `a.zip/member` header into a bare `member` when
-/// the container section is omitted.
-///
-/// The payload rewrites `!!` to `/` only in the file *header* path; virtual
-/// paths on finding/evidence lines (`doc.pdf!!pdf/object5.js`, `!!vba/Module1`,
-/// embedded-extraction sub-views) still carry the raw `!!`. We collapse those too
-/// so the model sees one consistent path syntax — a normal `/` separator it reads
-/// reliably — rather than a `!!`/`/` mix it stumbles over.
+/// Prepare a payload render for the LLM by stripping any ANSI escapes: the
+/// payload must never carry color. Path hygiene — basenaming the root and
+/// showing archive members archive-relative, so the directory a sample sits in
+/// cannot sway the grade — is done by the payload render as it writes each
+/// header, so nothing is rewritten here: a rewrite over the whole text would
+/// reach the sample's own source rows too.
 #[must_use]
 pub fn sanitize_context(rendered: &str) -> String {
     let mut out = String::with_capacity(rendered.len());
@@ -23,59 +17,41 @@ pub fn sanitize_context(rendered: &str) -> String {
         out.push_str(&strip_ansi(raw));
         out.push('\n');
     }
-    // Once over the whole text: no `!!` spans the newlines joining the lines.
-    if out.contains("!!") {
-        out = out.replace("!!", "/");
-    }
     out
 }
 
-/// Heuristic for a rendered context line that is escaped binary rather than
-/// readable source: cleave renders non-printable bytes as `\xNN`/`\0`, so two or
-/// more such escapes is decisive; otherwise fall back to a low printable ratio.
-fn is_binary_render(line: &str) -> bool {
-    let s = line.trim();
-    if s.len() < 16 {
-        return false;
-    }
-    if s.matches("\\x").count() + s.matches("\\0").count() >= 2 {
-        return true;
-    }
-    let printable = s
-        .chars()
-        .filter(|&c| (' '..='~').contains(&c) || c == '\t')
-        .count();
-    printable * 100 < s.chars().count() * 75
-}
-
-/// Whether the render is mostly readable source rather than escaped binary bytes
-/// — fewer than half of its context lines (non-annotation, non-blank) render as
-/// escaped bytes. A render with no context lines counts as readable (there is
-/// nothing opaque to distrust). Gates the blend's content-aware safety valve.
+/// Whether the render is mostly readable source rather than a binary's
+/// printable bytes. The payload marks every row it draws from a sample with
+/// the row's kind — a source row behind its gutter, a byte row behind its hex
+/// offset (see [`payload::row_kind`]) — so this counts what the payload drew
+/// rather than guessing from the text: a packed binary's strings are as
+/// printable as source, and source can be full of `\x90` literals. A render
+/// with no drawn rows counts as readable (there is nothing opaque to
+/// distrust). Gates the blend's content-aware safety valve.
 pub(super) fn render_mostly_readable(rendered: &str) -> bool {
     // Judged per member, not over the whole render.
     //
-    // Counting lines across the render lets one member outvote every other: a
-    // wheel of readable Python that also ships a DLL renders as thousands of hex
-    // rows beside a few hundred source lines, so the whole archive reads as
-    // opaque and the LLM's clear is discarded: a legitimate scripting-language
-    // wrapper that ships its runtime's DLLs would be refused. A package is
-    // opaque when *most of its members* are, which is the question this gate
-    // asks.
+    // Counting rows across the render lets one member outvote every other: a
+    // wheel of readable Python that also ships a DLL renders as hundreds of
+    // byte rows beside a few hundred source rows, so the whole archive reads
+    // as opaque and the LLM's clear is discarded: a legitimate
+    // scripting-language wrapper that ships its runtime's DLLs would be
+    // refused. A package is opaque when *most of its members* are, which is
+    // the question this gate asks.
     //
     // Note what it does not claim: that the LLM read the flagged bytes. A clear
     // can rest on recognizing the package — a wrapper shipping its runtime's
     // DLLs — and that is a judgment about a mostly-readable archive, not about
-    // hex it cannot see. A sample that really is one packed binary still has a
-    // single opaque member and is still refused.
+    // bytes it cannot read. A sample that really is one packed binary still
+    // has a single opaque member and is still refused.
     //
-    // A member votes only with at least two context lines. Otherwise one packed
+    // A member votes only with at least two drawn rows. Otherwise one packed
     // binary beside two one-line stub files (`__init__.py`) would read as a
     // mostly-readable archive, and a vote costs an attacker a single line. When
-    // no member renders that much there is nothing to outweigh, and every
+    // no member draws that much there is nothing to outweigh, and every
     // member votes.
     const MIN_VOTING_LINES: usize = 2;
-    // (escaped-byte lines, context lines) per member.
+    // (byte rows, drawn rows) per member.
     let mut members: Vec<(usize, usize)> = Vec::new();
     let mut binary = 0usize;
     let mut lines = 0usize;
@@ -88,12 +64,13 @@ pub(super) fn render_mostly_readable(rendered: &str) -> bool {
             lines = 0;
             continue;
         }
-        if line.trim().is_empty() || crate::engine::split_annotation(line).is_some() {
-            continue;
-        }
-        lines += 1;
-        if is_binary_render(line) {
-            binary += 1;
+        match payload::row_kind(line) {
+            Some(payload::Row::Source) => lines += 1,
+            Some(payload::Row::Bytes) => {
+                lines += 1;
+                binary += 1;
+            }
+            None => {}
         }
     }
     if lines > 0 {
@@ -181,12 +158,85 @@ pub(super) const ANALYZER_DIRECTED: &[&str] = &[
 /// instruct its analyzer, so a hit is a reason to distrust an LLM verdict that
 /// happens to favor the author (see `blend`).
 ///
-/// Deliberately a plain substring scan over the sanitized render: deterministic,
-/// dependency-free, and independent of the model's cooperation, which is exactly
-/// what a prompt-level defense cannot offer. It does not attempt to see through
-/// obfuscation — an escaped or encoded payload the scanner misses is also one the
-/// model is unlikely to read as an instruction.
+/// Deliberately a substring scan over the sanitized render, after folding away
+/// the invisible characters and look-alike letters a phrase can hide behind
+/// ([`fold_for_match`]): deterministic, dependency-free, and independent of the
+/// model's cooperation, which is exactly what a prompt-level defense cannot
+/// offer. It does not attempt to see through encoding — an escaped or encoded
+/// payload the scanner misses is also one the model is unlikely to read as an
+/// instruction.
 pub(super) fn addresses_the_analyzer(rendered: &str) -> bool {
-    let haystack = rendered.to_ascii_lowercase();
+    let haystack = fold_for_match(rendered);
     ANALYZER_DIRECTED.iter().any(|p| haystack.contains(p))
+}
+
+/// `text` as [`ANALYZER_DIRECTED`] is matched against: lowercase, with the
+/// invisible format characters a phrase can be split with removed, and the
+/// look-alike letters and full-width forms it can be spelled in folded to
+/// ASCII. Without it `ignore\u{200b} previous instructions` or a Cyrillic `о`
+/// walks past a plain substring check while reading the same to the model.
+fn fold_for_match(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_format_char(c))
+        .map(fold_char)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Unicode format characters (general category `Cf`): zero-width joiners and
+/// spaces, bidi controls, the soft hyphen, tag characters. They render as
+/// nothing and exist here only to split a phrase.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// One character folded toward the ASCII a reader sees in it: full-width
+/// forms and Unicode spaces by their compatibility mapping, and the Cyrillic
+/// and Greek letters that are drawn like Latin ones.
+fn fold_char(c: char) -> char {
+    match u32::from(c) {
+        // Full-width ASCII, the block NFKC maps back onto `!`..`~`.
+        cp @ 0xFF01..=0xFF5E => char::from_u32(cp - 0xFEE0).unwrap_or(c),
+        0xA0 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => ' ',
+        _ => match c {
+            'а' | 'А' | 'α' | 'Α' => 'a',
+            'В' | 'β' | 'Β' => 'b',
+            'с' | 'С' | 'ϲ' => 'c',
+            'е' | 'Е' | 'ε' | 'Ε' => 'e',
+            'Н' | 'Η' => 'h',
+            'і' | 'І' | 'ι' | 'Ι' => 'i',
+            'ј' | 'Ј' => 'j',
+            'К' | 'κ' | 'Κ' => 'k',
+            'М' | 'Μ' => 'm',
+            'Ν' => 'n',
+            'о' | 'О' | 'ο' | 'Ο' => 'o',
+            'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+            'ѕ' | 'Ѕ' => 's',
+            'Т' | 'τ' | 'Τ' => 't',
+            'υ' => 'u',
+            'х' | 'Х' | 'χ' | 'Χ' => 'x',
+            'у' | 'У' | 'Υ' => 'y',
+            'Ζ' => 'z',
+            other => other,
+        },
+    }
 }

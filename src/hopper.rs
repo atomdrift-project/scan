@@ -237,10 +237,10 @@ fn probe_role(endpoint: &str) -> Role {
     if !status.is_success() {
         return Role::Unknown(format!("HTTP {status}"));
     }
-    match response.json::<Status>() {
+    match crate::body::blocking_json::<Status>(response, crate::body::LOOKUP_MAX) {
         Ok(Status { replica: true }) => Role::Replica,
         Ok(Status { replica: false }) => Role::Primary,
-        Err(e) => Role::Unknown(error_chain(&e)),
+        Err(e) => Role::Unknown(format!("{e:#}")),
     }
 }
 
@@ -352,9 +352,8 @@ pub(crate) fn sha_for_purl(hopper_url: &str, purl: &str) -> Option<String> {
         bearer(client.get(&url).query(&[("purl", purl)]), token())
     });
     match lookup {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<LookupResponse>()
-            .map_err(|e| tracing::warn!(endpoint = %base, error = %error_chain(&e), "hopper: purl lookup answer unreadable"))
+        Ok(resp) if resp.status().is_success() => crate::body::blocking_json::<LookupResponse>(resp, crate::body::LOOKUP_MAX)
+            .map_err(|e| tracing::warn!(endpoint = %base, error = format!("{e:#}"), "hopper: purl lookup answer unreadable"))
             .ok()
             .filter(|r| r.state != Some(State::Pending))
             .and_then(|r| r.sha256),
@@ -392,11 +391,6 @@ pub struct Record {
     /// The tightest false-positive budget at which it grades hostile.
     #[serde(default)]
     pub fires_at: crate::model::Level,
-    /// Atomscan's own level for these bytes, before threat-feed citations or
-    /// the artifacts it points at tightened it into `fires_at`. Absent from
-    /// older servers' answers, and from bytes atomscan never judged.
-    #[serde(default)]
-    pub own_fires_at: Option<crate::model::Level>,
     /// The scanner build that analyzed it.
     #[serde(default)]
     pub engine_version: Option<String>,
@@ -418,9 +412,74 @@ pub struct Record {
     /// Its strongest traits.
     #[serde(default)]
     pub findings: Vec<Finding>,
-    /// The review that settled these bytes, when one did.
+    /// The review that settled these bytes, as hopper's lookup spells it.
     #[serde(default)]
     pub reviewed: Option<Review>,
+    /// The same, as a `/v1` decision spells it: the label alone.
+    #[serde(default)]
+    pub label: Option<ReviewLabel>,
+    /// The shape of a `/v1` decision ([`crate::server::decision::SCHEMA`]);
+    /// absent is 1. Hopper's own answers carry none.
+    #[serde(default)]
+    pub schema: Option<u16>,
+    /// What raised `fires_at` above the artifact's own analysis, as hopper's
+    /// lookup lists it. A `/v1` decision carries these as findings instead.
+    #[serde(default)]
+    pub raised_by: Vec<Raiser>,
+}
+
+/// One thing that raised a record: a release or URL the artifact points at,
+/// or a file it holds, that is hostile.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct Raiser {
+    /// `dependency`, `command` or `url_fetch` for a reference; `member` for a
+    /// file the artifact holds.
+    #[serde(default)]
+    pub kind: String,
+    /// The reference as declared, or a member's release name.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    /// The hostile file, when known.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// `detected` when atomscan holds it hostile, `corroborated` when threat
+    /// intelligence convicts it.
+    #[serde(default)]
+    pub why: String,
+}
+
+impl Raiser {
+    /// The raiser as a finding a person can read:
+    /// `intel/reference/dependency`, "Depends on pkg:npm/evil@1.0.0, which
+    /// atomscan holds hostile." An `intel/` finding is one no local rule
+    /// produces, which is how a reader tells evidence from analysis.
+    #[must_use]
+    pub fn finding(&self) -> Finding {
+        let subject = match (self.name.as_str(), self.version.as_str()) {
+            ("", _) => self.sha256.clone().unwrap_or_else(|| "a file".to_owned()),
+            (name, "") => name.to_owned(),
+            (name, version) => format!("{name}@{version}"),
+        };
+        let (kind, verb) = match self.kind.as_str() {
+            "dependency" => ("dependency", "Depends on"),
+            "command" => ("command", "Runs a command that fetches"),
+            "url_fetch" => ("url_fetch", "Downloads"),
+            "member" => ("member", "Contains"),
+            _ => ("other", "Points at"),
+        };
+        let why = match self.why.as_str() {
+            "detected" => "atomscan holds hostile",
+            "corroborated" => "threat intelligence convicts",
+            _ => "is hostile",
+        };
+        Finding {
+            id: format!("intel/reference/{kind}"),
+            crit: 5,
+            desc: Some(format!("{verb} {subject}, which {why}.")),
+        }
+    }
 }
 
 /// A person's ruling on an artifact, as the wire carries it: the label, and
@@ -473,6 +532,27 @@ impl ReviewLabel {
 }
 
 impl Record {
+    /// Every finding that says why the record is at its level: what raised
+    /// it first, since those explain `fires_at` when there are any, then its
+    /// own.
+    #[must_use]
+    pub fn findings_and_raisers(&self) -> Vec<Finding> {
+        self.raised_by
+            .iter()
+            .map(Raiser::finding)
+            .chain(self.findings.iter().cloned())
+            .collect()
+    }
+
+    /// The review that settled these bytes, however the answer spells it. A
+    /// label this build does not know settles nothing.
+    #[must_use]
+    pub fn review_label(&self) -> Option<ReviewLabel> {
+        self.label
+            .or(self.reviewed.map(|review| review.label))
+            .filter(|label| *label != ReviewLabel::Unknown)
+    }
+
     /// Whether hopper holds the artifact's bytes but nobody has analyzed
     /// them: an answer from the corpus, but no verdict.
     #[must_use]

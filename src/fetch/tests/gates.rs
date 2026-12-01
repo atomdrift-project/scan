@@ -96,6 +96,30 @@ fn go_pseudo_version_age_decides_the_gate_the_same_way_a_registry_would() {
     assert_eq!(now.saturating_sub(published), 0);
 }
 
+/// A pseudo-version the gate settles by its own date never reaches the
+/// registry, so nothing else would say it was not fetched: the gate hands it
+/// back with why, for the session to record.
+#[test]
+fn a_self_dated_pseudo_version_is_handed_back_with_why() {
+    let purl = "pkg:golang/github.com/deckhouse/deckhouse@v0.0.0-20260528132821-f66b8cdce5b3";
+    let published = go_pseudo_version_published(purl).expect("datable");
+    let policy = FetchPolicy::parse_follow("references").unwrap();
+    let refs = vec![Reference::new(
+        RefLocator::Purl(purl.into()),
+        RefKind::Dependency,
+        "go.mod",
+        "require",
+    )];
+    let now = published + 365 * SECS_PER_DAY;
+    let (keep, gated, settled) = age_gate(refs, &policy, &offline_resources(), now, None);
+    assert!(keep.is_empty() && gated.is_empty(), "{keep:?}");
+    let [(reference, why)] = settled.as_slice() else {
+        panic!("one settled reference, got {settled:?}");
+    };
+    assert_eq!(locator(reference), purl);
+    assert!(why.contains("pseudo-version"), "{why}");
+}
+
 #[test]
 fn resolved_purl_pairs_registry_version_onto_range_declarations() {
     let dep = |locator: &str| {
@@ -672,7 +696,7 @@ fn imported_packages_meet_the_age_gate_like_declared_ones() {
             };
             remember_release(reference, ecosystem, "1.2.3", now, age);
         }
-        let (keep, gated) = age_gate(refs.clone(), &policy, &res, now, None);
+        let (keep, gated, _) = age_gate(refs.clone(), &policy, &res, now, None);
         let kept: Vec<&str> = keep.iter().map(locator).collect();
         let young: Vec<&str> = refs
             .iter()
@@ -720,7 +744,7 @@ fn imported_packages_meet_the_known_good_check_at_their_resolved_version() {
         remember_release(&refs[0], ecosystem, "1.2.3", now, 30 * DAY);
         remember_release(&refs[1], ecosystem, "1.2.4", now, 30 * DAY);
 
-        let (keep, gated) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
+        let (keep, gated, _) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
         assert_eq!(
             keep.iter().map(locator).collect::<Vec<_>>(),
             [locator(&refs[1])],
@@ -732,12 +756,12 @@ fn imported_packages_meet_the_known_good_check_at_their_resolved_version() {
         // A release published inside the freshness window is re-scanned
         // whatever the filters say about it.
         remember_release(&refs[0], ecosystem, "1.2.3", now, 3_600);
-        let (keep, _) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
+        let (keep, _, _) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
         assert_eq!(keep.len(), 2, "{path}: a fresh release is fetched");
 
         // And with no filters installed nothing is vouched for.
         remember_release(&refs[0], ecosystem, "1.2.3", now, 30 * DAY);
-        let (keep, gated) = age_gate(refs.clone(), &policy, &res, now, None);
+        let (keep, gated, _) = age_gate(refs.clone(), &policy, &res, now, None);
         assert_eq!(keep.len(), 2, "{path}");
         assert!(gated.iter().all(|gate| gate.skip.is_none()), "{path}");
     }
@@ -762,7 +786,7 @@ fn a_vouch_stands_for_any_release_more_than_an_hour_old() {
         let skips = |age: u64| {
             remember_release(&refs[0], ecosystem, "1.2.3", now, age);
             remember_release(&refs[1], ecosystem, "1.2.3", now, age);
-            let (keep, gated) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
+            let (keep, gated, _) = age_gate(refs.clone(), &policy, &res, now, Some(&bloom));
             (keep.len(), gated[0].skip, gated[1].skip)
         };
         let met = || {
@@ -899,7 +923,7 @@ fn a_package_an_install_command_names_is_not_gated() {
     }
     // An install is an acquisition the code performs, however old the
     // release: it is fetched, and no registry record stands in for it.
-    let (keep, gated) = age_gate(refs.clone(), &policy, &offline_resources(), now, None);
+    let (keep, gated, _) = age_gate(refs.clone(), &policy, &offline_resources(), now, None);
     assert_eq!(keep, refs);
     assert!(gated.is_empty());
 }

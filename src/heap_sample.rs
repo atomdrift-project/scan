@@ -42,7 +42,8 @@ static TRACKED_SMALL: AtomicUsize = AtomicUsize::new(0);
 const SMALL: usize = 32 * 1024;
 
 struct Table {
-    /// Sampled live block -> (stack index, weight in bytes).
+    /// Sampled live block -> (stack index, weight in bytes, whether it is
+    /// under [`SMALL`] and so counted in [`TRACKED_SMALL`]).
     live: HashMap<usize, (u32, usize, bool)>,
     index: HashMap<Stack, u32>,
     stacks: Vec<Stack>,
@@ -185,8 +186,10 @@ fn on_alloc(ptr: *mut u8, size: usize, charged: usize) {
 #[derive(Debug)]
 pub struct Sampling<A>(pub A);
 
-// SAFETY: every call forwards unchanged to the wrapped allocator; the
-// bookkeeping around it touches only this module's own state.
+// SAFETY: every call forwards unchanged to the wrapped allocator, so its
+// contract is the caller's. The bookkeeping around it touches only this
+// module's own state; what it allocates itself re-enters this allocator with
+// the thread marked busy ([`guarded`]), where nothing is sampled or locked.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded under the caller's contract.
@@ -209,12 +212,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
         let was_tracked = forget(ptr as usize);
         // SAFETY: forwarded under the caller's contract.
         let new = unsafe { self.0.realloc(ptr, layout, new_size) };
+        // A failed realloc leaves the old block live and unchanged: still
+        // sampled, if it was.
+        if new.is_null() {
+            if was_tracked {
+                record(ptr as usize, layout.size());
+            }
+            return new;
+        }
         if was_tracked {
             // A sampled block stays sampled at its new size, so a buffer that
             // doubles its way to a gigabyte is charged the whole gigabyte.
-            if !new.is_null() {
-                record(new as usize, new_size);
-            }
+            record(new as usize, new_size);
         } else {
             // Only the growth is new allocation; when it trips the interval
             // the whole block is what is live.
@@ -255,16 +264,25 @@ pub unsafe extern "C" fn c_realloc(
     ptr: *mut std::ffi::c_void,
     size: usize,
 ) -> *mut std::ffi::c_void {
+    // Read before the call, while `ptr` is still live; 0 for null.
+    // SAFETY: `ptr` is null or a live mimalloc block, under the caller's
+    // contract.
+    let old_size = unsafe { libmimalloc_sys::mi_usable_size(ptr) };
     let was_tracked = forget(ptr as usize);
     // SAFETY: forwarded under the caller's contract.
     let new = unsafe { libmimalloc_sys::mi_realloc(ptr, size) };
-    if was_tracked {
-        if !new.is_null() {
-            record(new as usize, size);
+    // A failed realloc leaves the old block live: still sampled, if it was.
+    if new.is_null() {
+        if was_tracked {
+            record(ptr as usize, old_size);
         }
+        return new;
+    }
+    if was_tracked {
+        record(new as usize, size);
     } else {
-        // The old size is unknown here; charge half, the mean of a doubling.
-        on_alloc(new.cast(), size, (size / 2).max(1));
+        // Only the growth is new allocation.
+        on_alloc(new.cast(), size, size.saturating_sub(old_size).max(1));
     }
     new
 }
@@ -434,7 +452,7 @@ fn address_space(out: &mut std::fs::File) {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_PRIVATE: u32 = 0x20000;
     const MIB: usize = 1024 * 1024;
-    // (reservation size, committed private bytes) per allocation base.
+    // (allocation base, reservation size, committed private bytes).
     let mut regions: Vec<(usize, usize, usize)> = Vec::new();
     let mut other_commit = 0usize;
     let mut address = 0x10000usize;

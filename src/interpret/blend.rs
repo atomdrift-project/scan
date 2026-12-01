@@ -1,5 +1,6 @@
-//! How an LLM grade moves the model's verdict: at most one step, and only
-//! as far as the evidence allows.
+//! How an LLM grade moves the model's verdict: one step on its own word, a
+//! second only when an independent reader agrees, and only as far as the
+//! evidence allows.
 
 use std::cmp::Ordering;
 
@@ -343,12 +344,14 @@ impl Evidence {
         // and obfuscators can sit at L1 with a correct exoneration in the
         // same record.
         //
-        // The step lands on *suspicious*, never benign, so a real threat the LLM
-        // wrongly clears is routed for review rather than released, and how far
-        // into the suspicious band it lands scales with how deep ML fired (see
-        // `crate::engine::softened_level`). `L0` is the exception: no suspicious
-        // or hostile opinion moves a file off the tightest budget the grid has.
-        // A trusted benign read may (see [`blend`]).
+        // The step lands on *suspicious*, so a real threat the LLM wrongly
+        // clears is routed for review rather than released, and how far into
+        // the suspicious band it lands scales with how deep ML fired (see
+        // `crate::engine::softened_level`). The one way to benign is the
+        // trusted benign read [`blend`] clears outright: a readable render, no
+        // text aimed at the grader, and no suspicious cleave finding. `L0` is
+        // the exception the other way: no suspicious or hostile opinion moves
+        // a file off the tightest budget the grid has.
         self.levels.fired != Level::At(0)
     }
 }
@@ -356,7 +359,8 @@ impl Evidence {
 /// The class one severity step from `ml` in the direction of `target`, or `ml`
 /// when it is already there. Caps how far a single LLM opinion can move the
 /// verdict: benign and hostile are two steps apart, so neither can reach the
-/// other on the model's word alone.
+/// other on the model's word alone. [`blend`] takes the second step only when
+/// another reader agrees.
 pub(super) fn one_step_toward(ml: Classification, target: Classification) -> Classification {
     match target.cmp(&ml) {
         Ordering::Greater => match ml {
@@ -375,8 +379,11 @@ pub(super) fn one_step_toward(ml: Classification, target: Classification) -> Cla
 ///
 /// Two bounds, symmetric in both directions:
 ///
-/// 1. **The LLM may move the verdict at most one severity step, and the score at
-///    most [`MAX_STEER`] toward the bound it argues for.**
+/// 1. **On its own word the LLM moves the verdict one severity step, and the
+///    score at most [`MAX_STEER`] toward the bound it argues for.** It takes
+///    the second step only beside an independent reader: a cleave hostile
+///    finding for an escalation, a readable render with no suspicious cleave
+///    finding for a clearing.
 /// 2. **A band crossing must be earned**: ML must already have placed the file
 ///    near that boundary on the calibrated FP axis, within [`CROSSING_BELOW`]
 ///    and [`CROSSING_ABOVE`] of it (see [`Evidence::may_cross`]), or cleave

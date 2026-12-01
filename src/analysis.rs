@@ -138,11 +138,12 @@ fn on_lane(
     let mut opts = analysis.options();
     analysis.mark("whale:lane");
     let lane = whale_lane_for(len)?;
-    opts.dedicated_pool = lane.is_some();
+    let pool = lane.as_ref().and_then(|lane| lane.pool.as_ref());
+    opts.dedicated_pool = pool.is_some();
     analysis.mark("cleave:analyze");
     let run = move || analyze(&opts);
-    match lane {
-        Some(lane) => lane.pool.install(run),
+    match pool {
+        Some(pool) => pool.install(run),
         None => run(),
     }
     .with_context(|| format!("{ANALYSIS_CONTEXT}{}", analysis.label))
@@ -595,9 +596,20 @@ impl Drop for WhaleSlot {
 /// cores are the budget.
 #[derive(Debug)]
 struct WhaleLane {
-    pool: rayon::ThreadPool,
-    /// Held for the pool's life when the payload is a big whale.
+    /// The private pool, or `None` for the global one.
+    pool: Option<rayon::ThreadPool>,
+    /// Held for the lane's life when the payload is a big whale.
     _slot: Option<WhaleSlot>,
+}
+
+impl WhaleLane {
+    /// The global pool, holding a big whale's `slot`.
+    fn global(slot: WhaleSlot) -> Self {
+        Self {
+            pool: None,
+            _slot: Some(slot),
+        }
+    }
 }
 
 /// Big-whale slots in use and available, for a host's stats endpoint: a
@@ -609,9 +621,9 @@ pub fn whale_slot_usage() -> (usize, usize) {
 
 /// The lane a payload of `bytes` analyzes on: a private pool sized to it —
 /// [`small_pool_threads`] wide at or below the small cap, [`whale_pool_threads`]
-/// above it, holding a slot if the payload is big — or `None` (the global
-/// pool) when the request is alone on the box, where the global pool is the
-/// widest lane there is, or when a private pool fails to build.
+/// above it — or the global pool when the request is alone on the box, where
+/// it is the widest lane there is, or when a private pool fails to build. A
+/// big payload holds a slot on either; `None` is the global pool without one.
 ///
 /// Built per analysis and dropped after it: parking idle pools for reuse
 /// (warm thread-local caches) gains nothing measurable on latency or
@@ -636,15 +648,18 @@ fn whale_lane_for(bytes: u64) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
     } else {
         cfg.threads
     };
-    // Alone on the box, the global pool is the widest lane there is.
-    let Some(threads) = lane_threads(floor, cfg.physical, ACTIVE_REQUESTS.load(Ordering::Acquire))
-    else {
-        return Ok(None);
-    };
+    // A big payload holds a slot on whichever lane it takes, the global pool
+    // included: otherwise a whale alone on the box would run beside the full
+    // count of slotted ones.
     let slot = if bytes > BIG_JOB_MIN_BYTES {
         Some(WhaleSlot::try_acquire(cfg.slots)?)
     } else {
         None
+    };
+    // Alone on the box, the global pool is the widest lane there is.
+    let Some(threads) = lane_threads(floor, cfg.physical, ACTIVE_REQUESTS.load(Ordering::Acquire))
+    else {
+        return Ok(slot.map(WhaleLane::global));
     };
     match rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -652,10 +667,13 @@ fn whale_lane_for(bytes: u64) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
         .thread_name(move |i| format!("rayon-lane{threads}-{i}"))
         .build()
     {
-        Ok(pool) => Ok(Some(WhaleLane { pool, _slot: slot })),
+        Ok(pool) => Ok(Some(WhaleLane {
+            pool: Some(pool),
+            _slot: slot,
+        })),
         Err(e) => {
             tracing::warn!(error = %e, bytes, "failed to build a private analysis pool; this payload shares the global pool");
-            Ok(None)
+            Ok(slot.map(WhaleLane::global))
         }
     }
 }

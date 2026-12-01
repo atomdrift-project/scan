@@ -32,6 +32,7 @@ pub mod model;
 
 pub(crate) mod analysis_cache;
 pub(crate) mod analyzer;
+mod body;
 pub(crate) mod bundle;
 mod cache_sweep;
 mod civil;
@@ -74,8 +75,10 @@ pub mod features;
 pub mod fetch;
 #[doc(hidden)]
 pub mod freebsd_malloc;
-/// Sampling live-heap profiler for Windows builds.
+/// Sampling live-heap profiler for Windows builds. Public only because the
+/// binary installs its allocator; not part of the library's interface.
 #[cfg(all(windows, feature = "heap-sample"))]
+#[doc(hidden)]
 pub mod heap_sample;
 #[doc(hidden)]
 pub mod hopper;
@@ -272,7 +275,7 @@ pub fn data_dir() -> anyhow::Result<std::path::PathBuf> {
 /// tests write verdicts, and must never write them into a developer's index.
 #[must_use]
 pub fn cache_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = &settings::get().cache_dir {
+    if let Some(dir) = &settings::current().cache_dir {
         return Some(dir.clone());
     }
     #[cfg(test)]
@@ -286,6 +289,41 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     #[cfg(not(test))]
     {
         Some(dirs::cache_dir()?.join("atomdrift").join("scan"))
+    }
+}
+
+/// Write `bytes` to `path` through a uniquely named temporary file beside it,
+/// renamed into place: a reader never sees a half-written file and concurrent
+/// writers, in this process or another, never collide. The directory is
+/// created when missing, since another process may have pruned it as idle.
+/// With `replace` false an existing file is kept, atomically: the first
+/// write wins.
+///
+/// # Errors
+/// The file could not be written or moved into place. A kept existing file
+/// is not an error.
+pub(crate) fn write_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    replace: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("a path with no directory"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).or_else(|_| {
+        std::fs::create_dir_all(dir)?;
+        tempfile::NamedTempFile::new_in(dir)
+    })?;
+    tmp.write_all(bytes)?;
+    let placed = if replace {
+        tmp.persist(path).map(drop)
+    } else {
+        tmp.persist_noclobber(path).map(drop)
+    };
+    match placed {
+        Err(e) if !replace && e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other.map_err(|e| e.error),
     }
 }
 

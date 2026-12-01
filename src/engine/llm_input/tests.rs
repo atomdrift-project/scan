@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use crate::engine::{EmbeddedFile, FloorDecision};
+use crate::engine::{EmbeddedFile, FloorDecision, Members};
 use crate::interpret::{FindingSeverity, InterpretConfig, LevelContext, admit};
 use crate::model::{RouteScore, SkippedRoute};
 use crate::upload::encode_result_body;
@@ -146,7 +146,7 @@ fn pending_result(report: &cleave::types::CompactReport) -> ScanResult {
         root_skip: &root_skip,
         members: &members,
         kept: &kept,
-        every: false,
+        listing: Members::Kept,
         listed: &[],
         records: &[],
         root_purl: None,
@@ -212,7 +212,7 @@ fn round_trip_keeps_what_the_pass_reads_and_the_amendment_posts() {
     let original = pending_result(&small_report());
     let blob = encode(&original);
     assert!(
-        blob.starts_with(b"ADLI\x01"),
+        blob.starts_with(&[b'A', b'D', b'L', b'I', LLM_INPUT_FORMAT]),
         "magic and format lead the blob"
     );
 

@@ -2,7 +2,7 @@ SHELL := /bin/sh
 
 # --- Windows bootstrap ------------------------------------------------------
 # GNU Make for Windows resolves `/bin/sh` (used for every recipe below, e.g.
-# `check-hopper-token`'s POSIX `if`/`then`) by searching PATH for `sh.exe`; a
+# `install`'s POSIX `if`/`then`) by searching PATH for `sh.exe`; a
 # fresh shell has no reason to have Git's `usr/bin` (sh, awk, grep, ...) on
 # PATH, so that search fails and make silently falls back to cmd.exe, which
 # cannot parse this file's recipes -- every one then breaks, with
@@ -70,10 +70,6 @@ else
 endif
 
 OUT_DIR = out
-DATASET ?= slow
-BENCHMARK_ROOT ?= $(HOME)/data/benchmark
-BENCHMARK_PATH ?= $(BENCHMARK_ROOT)/$(DATASET)
-SCAN_THREADS ?=
 
 # Scrub GNU make's jobserver from cargo's environment. Without this, build
 # scripts that spawn their own `make` (e.g. tikv-jemalloc-sys) inherit a
@@ -88,7 +84,7 @@ CARGO_TARGET ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
 # Empty by default so a local `[patch]` experiment still lints and tests.
 LOCKED ?=
 
-.PHONY: all pgo-corpus pgo-train bench-archive bench-archive-scaling profile-archive bench-typed bench-typed-extract bench-typed-goal baseline-typed-detection check-typed-detection build release release-lto install uninstall check-cargo tarball benchmark profile-slow bench-build sampled-benchmark heap-build heap-benchmark lint fix test test-unit install-precommit clean cut-release
+.PHONY: all pgo-corpus pgo-train build release release-lto install uninstall check-cargo tarball lint fix test test-unit install-precommit clean cut-release
 
 all: build
 
@@ -97,27 +93,7 @@ build:
 
 check-cargo:
 	@command -v cargo >/dev/null 2>&1 || { \
-		echo "Error: cargo not found. Install Rust via:"; \
-		case "$$(uname -s)" in \
-			Darwin)  echo "  brew install rust   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" ;; \
-			FreeBSD) echo "  pkg install rust" ;; \
-			OpenBSD) echo "  pkg_add rust" ;; \
-			NetBSD)  echo "  pkgin install rust   # or: pkg_add rust" ;; \
-			SunOS)   echo "  pkgin install rust" ;; \
-			Linux) \
-				if command -v apt-get >/dev/null 2>&1; then \
-					echo "  apt-get install cargo   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; \
-				elif command -v dnf >/dev/null 2>&1; then \
-					echo "  dnf install cargo   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; \
-				elif command -v pacman >/dev/null 2>&1; then \
-					echo "  pacman -S rust   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; \
-				elif command -v apk >/dev/null 2>&1; then \
-					echo "  apk add cargo   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; \
-				else \
-					echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"; \
-				fi ;; \
-			*) echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" ;; \
-		esac; \
+		echo "Error: cargo not found. Install Rust from https://rustup.rs or your OS package manager."; \
 		exit 1; \
 	}
 
@@ -134,7 +110,7 @@ check-cargo:
 # $(PGO_DIR)/atomscan-<profile>.profdata (untracked: ~100 MB, host-generated).
 #
 # Training scans the rules repo's testdata, TRAITS_TESTDATA: by default the one
-# beside this checkout (../traits-dev or ../traits), else $(PGO_DIR)/traits,
+# beside this checkout (../traits), else $(PGO_DIR)/traits,
 # which only `make pgo-corpus` creates -- a checkout of atomdrift-project/traits
 # at the commit pinned in scripts/pgo-traits.rev, the corpus CI trains on.
 # Nothing is ever cloned implicitly. scan's own tests/ are scanned too;
@@ -149,7 +125,7 @@ check-cargo:
 # harmless.
 PGO ?= 0
 PGO_DIR ?= build/pgo
-TRAITS_TESTDATA ?= $(firstword $(wildcard ../traits-dev/testdata ../traits/testdata $(PGO_DIR)/traits/testdata))
+TRAITS_TESTDATA ?= $(firstword $(wildcard ../traits/testdata $(PGO_DIR)/traits/testdata))
 PGO_TRAIN_PATHS ?= $(TRAITS_TESTDATA) tests
 # The cargo profile `pgo-train` instruments (`release` or `release-lto`);
 # the optimized targets pass their own.
@@ -258,178 +234,6 @@ tarball: release
 	tar -czf $(OUT_DIR)/$(BINARY).tgz -C $(OUT_DIR) $(BINARY)
 	@echo "Tarball: $(OUT_DIR)/$(BINARY).tgz"
 
-benchmark: release
-	@[ -e "$(BENCHMARK_PATH)" ] || { echo "error: benchmark path not found: $(BENCHMARK_PATH)"; exit 1; }
-	@# Exit 1/2 mean hostile/suspicious found — expected on a malware corpus;
-	@# only scan errors (3+) fail the benchmark.
-	CLEAVE_SCAN_THREADS="$(SCAN_THREADS)" ./out/$(BINARY) -f json "$(BENCHMARK_PATH)" > out/benchmark-$(DATASET).json; \
-	status=$$?; [ $$status -le 2 ] || exit $$status
-
-profile-slow:
-	$(CARGO) build --profile profiling --bin $(BINARY)
-	@[ -e "$(BENCHMARK_PATH)" ] || { echo "error: benchmark path not found: $(BENCHMARK_PATH)"; exit 1; }
-	samply record --save-only --duration 20 -o out/$(DATASET)-profile.json.gz -- \
-		env CLEAVE_SCAN_THREADS="$(SCAN_THREADS)" CLEAVE_SKIP_YARA_CACHE=0 ./target/profiling/$(BINARY) -f json "$(BENCHMARK_PATH)"
-
-# ----- archive-mode benchmark ---------------------------------------------
-# An archive scan folds every inner file into ONE aggregated result, and that
-# aggregation — not per-file analysis — is what makes a large archive
-# pathological. Measured 2026-07-23 on definitelytyped (63,107 files): 2,865 s
-# as an archive vs 337 s for the identical files as a loose directory tree,
-# 8.5x, with 19.5 GB peak RSS and a 420 MiB output record. That is how a single
-# sample blows through the nightly gauntlet's 20-minute per-scanner cap.
-#
-# ARCHIVE_DATASET picks the size. typed-4k / typed-16k are file-count subsets of
-# the same corpus, for the edit-measure loop; typed is the full regression case
-# and takes tens of minutes. Because the subsets share a corpus and file mix,
-# comparing them isolates how cost grows with inner-file count.
-ARCHIVE_DATASET ?= typed-4k
-ARCHIVE_PATH    ?= $(BENCHMARK_ROOT)/$(ARCHIVE_DATASET)
-# Appended to, never truncated: a before/after row per run, tagged with the
-# cleave rev, is the whole point — a single number can't show a regression.
-ARCHIVE_RESULTS ?= $(OUT_DIR)/bench-archive.tsv
-# Rows are labeled with the cleave rev under test (plus -dirty for uncommitted
-# src edits) — the whole point of the history is before/after across cleave
-# changes, and an unlabeled row can't be attributed to anything.
-ARCHIVE_LABEL   ?= $(shell git -C ../cleave rev-parse --short HEAD 2>/dev/null || echo local)$(shell git -C ../cleave diff --quiet -- src crates 2>/dev/null || echo -dirty)
-# Best-of-N. Contention only ever ADDS time, so on a shared host the minimum
-# is the closest thing to an uncontended measurement.
-ARCHIVE_RUNS    ?= 3
-# CLEAVE_SKIP_CACHE=1 forces the full per-file analysis every run — without it a
-# warm analysis cache turns a 400 s scan into 14 s and the benchmark silently
-# measures cache hits. CLEAVE_SKIP_YARA_CACHE=0 keeps the compiled rule set (it
-# is not what we're measuring, and recompiling costs 4-18 s of pure noise).
-# SCAN_FOLLOW=none keeps the scan offline: fetching defaults to ON, and a
-# benchmark that fetches measures the network (and drifts run to run — the
-# fetched-node set differed by ~400 entries between two otherwise identical
-# runs, which broke detection comparison). Matches sampled-benchmark/profile-slow.
-ARCHIVE_ENV = SCAN_NO_ANALYSIS_CACHE=1 CLEAVE_SKIP_CACHE=1 CLEAVE_SKIP_YARA_CACHE=0 SCAN_FOLLOW=none CLEAVE_RAYON_THREADS="$(SCAN_THREADS)"
-
-bench-archive: release ## Time+RSS+output an archive-mode scan, best of ARCHIVE_RUNS (ARCHIVE_DATASET=typed-4k|typed-16k|typed)
-	@[ -e "$(ARCHIVE_PATH)" ] || { echo "error: archive dataset not found: $(ARCHIVE_PATH)"; exit 1; }
-	@mkdir -p $(OUT_DIR)
-	@[ -s "$(ARCHIVE_RESULTS)" ] || printf 'dataset\tlabel\twall_s\tmaxrss_mib\tout_mib\tuser_s\n' > $(ARCHIVE_RESULTS)
-	@rm -f $(OUT_DIR)/.bench-archive.runs
-	@i=1; while [ $$i -le $(ARCHIVE_RUNS) ]; do \
-		printf '  run %d/%d ... ' $$i $(ARCHIVE_RUNS); \
-		/usr/bin/time -f '%e\t%M\t%U' -a -o $(OUT_DIR)/.bench-archive.runs \
-			env $(ARCHIVE_ENV) \
-			./out/$(BINARY) -f json --show all "$(ARCHIVE_PATH)" > $(OUT_DIR)/bench-archive-$(ARCHIVE_DATASET).json; \
-		status=$$?; \
-		: '# exit 1/2 = hostile/suspicious found, expected on a real corpus; 3+ is a scan error'; \
-		[ $$status -le 2 ] || { echo "scan failed: exit $$status"; exit $$status; }; \
-		tail -1 $(OUT_DIR)/.bench-archive.runs | cut -f1 | sed 's/$$/s/'; \
-		i=$$((i+1)); \
-	done
-	@awk -v d='$(ARCHIVE_DATASET)' -v l='$(ARCHIVE_LABEL)' \
-		-v o="$$(wc -c < $(OUT_DIR)/bench-archive-$(ARCHIVE_DATASET).json)" \
-		-F'\t' 'NR==1||$$1<w{w=$$1;r=$$2;u=$$3} END{printf "%s\t%s\t%.1f\t%.0f\t%.1f\t%.0f\n", d, l, w, r/1024, o/1048576, u}' \
-		$(OUT_DIR)/.bench-archive.runs | tee -a $(ARCHIVE_RESULTS)
-	@echo "✓ history: $(ARCHIVE_RESULTS)  (column 3 is best-of-$(ARCHIVE_RUNS) wall seconds; lower is better)"
-
-bench-archive-scaling: ## Run bench-archive across every typed-* subset, to show how cost grows with file count
-	@for d in typed-4k typed-16k; do $(MAKE) --no-print-directory bench-archive ARCHIVE_DATASET=$$d; done
-	@column -t $(ARCHIVE_RESULTS)
-
-# ----- the typed parity goal (2026-07-23) ----------------------------------
-# typed = the full definitelytyped zip (63,107 inner files) scanned as an
-# archive; typed-extract = the identical files as a loose tree. Baseline:
-# 2,865 s vs 337 s — the archive fold, not per-file analysis, is the gap, and
-# it is how one sample blows the gauntlet's 20-minute cap. The goal:
-#   typed wall  <= 1.05x typed-extract wall
-#   typed RSS   <= 1.15x its own baseline; detection unchanged
-#   typed-extract wall/RSS/detection not regressed
-bench-typed: ## Benchmark the full typed archive (one run; it's the slow case)
-	@$(MAKE) --no-print-directory bench-archive ARCHIVE_DATASET=typed ARCHIVE_RUNS=$(or $(RUNS),1)
-
-bench-typed-extract: ## Benchmark the same corpus as loose files (the parity target)
-	@$(MAKE) --no-print-directory bench-archive ARCHIVE_DATASET=typed-extract ARCHIVE_RUNS=$(or $(RUNS),2)
-
-bench-typed-goal: ## Judge the newest typed/typed-extract rows against the 5% parity goal
-	@awk -F'\t' '$$1=="typed"{t=$$3;tm=$$4} $$1=="typed-extract"{e=$$3;em=$$4} END{ \
-		if (!t || !e) { print "bench-typed-goal: need a typed and a typed-extract row in $(ARCHIVE_RESULTS)"; exit 2 }; \
-		printf "typed=%.0fs (%.0f MiB)  typed-extract=%.0fs (%.0f MiB)  ratio=%.2fx  goal<=1.05x  %s\n", \
-			t, tm, e, em, t/e, (t <= 1.05*e) ? "PASS" : "FAIL"; \
-		exit (t <= 1.05*e) ? 0 : 1 }' $(ARCHIVE_RESULTS)
-
-baseline-typed-detection: ## Snapshot current verdicts as the detection baseline
-	@for d in typed typed-extract; do \
-		[ -s $(OUT_DIR)/bench-archive-$$d.json ] || { echo "run bench-typed / bench-typed-extract first ($$d missing)"; exit 1; }; \
-		cp $(OUT_DIR)/bench-archive-$$d.json $(OUT_DIR)/baseline-$$d.json; \
-		echo "✓ baseline: $(OUT_DIR)/baseline-$$d.json"; \
-	done
-
-check-typed-detection: ## Diff current verdicts against the snapshot (a change is a failure)
-	@for d in typed typed-extract; do \
-		echo "--- $$d ---"; \
-		python3 scripts/detect-diff.py $(OUT_DIR)/baseline-$$d.json $(OUT_DIR)/bench-archive-$$d.json || exit 1; \
-	done
-
-profile-archive: ## perf-record an archive-mode scan and print the top symbols
-	@command -v perf >/dev/null 2>&1 || { echo "Error: perf not installed"; exit 1; }
-	$(CARGO) build --profile profiling --bin $(BINARY)
-	@[ -e "$(ARCHIVE_PATH)" ] || { echo "error: archive dataset not found: $(ARCHIVE_PATH)"; exit 1; }
-	@mkdir -p $(OUT_DIR)
-	@# Flat sampling, no call graph: these are release builds without frame
-	@# pointers, so dwarf unwinding yields empty stacks anyway (verified) while
-	@# costing ~25x the perf.data size. The flat symbol list is what identifies
-	@# the hot leaf, which is what this target is for.
-	perf record -F 299 -o $(OUT_DIR)/archive.perf.data -- \
-		env $(ARCHIVE_ENV) \
-		./target/profiling/$(BINARY) -f json --show all "$(ARCHIVE_PATH)" > /dev/null
-	@echo "--- top symbols ($(ARCHIVE_DATASET)) ---"
-	@perf report -i $(OUT_DIR)/archive.perf.data --stdio --no-children -F overhead,sym 2>/dev/null \
-		| grep -E '^ +[0-9]+\.[0-9]+%' | head -30
-	@echo "✓ profile: $(OUT_DIR)/archive.perf.data"
-
-# ----- profiling -----------------------------------------------------------
-# Builds land in $(CARGO_TARGET), which honors CARGO_TARGET_DIR (see the top).
-
-PROFILE_DATASET ?= 200MB
-PROFILE_PATH    ?= $(BENCHMARK_ROOT)/$(PROFILE_DATASET)
-
-bench-build: $(OUT_DIR) ## Build benchmark binary (profiling profile, release + debug syms)
-	$(CARGO) build --profile profiling --bin $(BINARY)
-	cp $(CARGO_TARGET)/profiling/$(BINARY) $(OUT_DIR)/$(BINARY).bench
-	@if [ "$$(uname)" = "Darwin" ]; then codesign -s - -f $(OUT_DIR)/$(BINARY).bench; fi
-	@echo "✓ Benchmark binary: $(OUT_DIR)/$(BINARY).bench"
-
-# Full local analysis, including all archive members. Keep compiled rules,
-# but disable analysis-result caches at every layer (not just cleave).
-# Reference downloads are outside this benchmark's measured corpus.
-BENCHMARK_RUNS ?= 1
-BENCHMARK_BINARY ?= $(OUT_DIR)/$(BINARY).bench
-.PHONY: balanced-benchmark balanced-benchmark-existing
-balanced-benchmark: bench-build
-balanced-benchmark balanced-benchmark-existing: ## Cache-disabled balanced analysis; -existing uses BENCHMARK_BINARY without rebuilding
-	CLEAVE_RAYON_THREADS="$(SCAN_THREADS)" python3 scripts/bench-balanced.py --binary "$(BENCHMARK_BINARY)" \
-		--output $(OUT_DIR)/balanced-benchmark --runs $(BENCHMARK_RUNS) $(if $(BENCHMARK_LIMIT),--limit $(BENCHMARK_LIMIT),) \
-		"$(BENCHMARK_PATH)"
-
-sampled-benchmark: bench-build ## Benchmark with samply CPU profiling
-	@command -v samply >/dev/null 2>&1 || { echo "Error: samply not installed. Run: cargo install samply"; exit 1; }
-	@[ -e "$(PROFILE_PATH)" ] || { echo "error: benchmark path not found: $(PROFILE_PATH)"; exit 1; }
-	$(ARCHIVE_ENV) SCAN_NO_UPDATE_CHECK=1 samply record --save-only -o $(OUT_DIR)/bench.profile.json.gz -- \
-		$(OUT_DIR)/$(BINARY).bench --mode balanced -f json $(PROFILE_PATH) \
-		>$(OUT_DIR)/bench.out 2>$(OUT_DIR)/bench.err
-	@echo "✓ Profile: $(OUT_DIR)/bench.profile.json.gz  Logs: $(OUT_DIR)/bench.err"
-
-heap-build: $(OUT_DIR) ## Build with jemalloc heap profiling support
-	$(CARGO) build --profile profiling --features jemalloc-prof --bin $(BINARY)
-	cp $(CARGO_TARGET)/profiling/$(BINARY) $(OUT_DIR)/$(BINARY).heap
-	@if [ "$$(uname)" = "Darwin" ]; then codesign -s - -f $(OUT_DIR)/$(BINARY).heap; fi
-	@echo "✓ Heap-profiling binary: $(OUT_DIR)/$(BINARY).heap"
-
-heap-benchmark: heap-build ## Benchmark with jemalloc heap profiling
-	@[ -e "$(PROFILE_PATH)" ] || { echo "error: benchmark path not found: $(PROFILE_PATH)"; exit 1; }
-	@rm -rf $(OUT_DIR)/heap && mkdir -p $(OUT_DIR)/heap
-	CLEAVE_SKIP_CACHE=1 _RJEM_MALLOC_CONF="prof:true,prof_active:true,prof_final:true,lg_prof_interval:28,prof_prefix:$(OUT_DIR)/heap/jeprof" \
-		$(OUT_DIR)/$(BINARY).heap -f json $(PROFILE_PATH) \
-		>$(OUT_DIR)/bench.out 2>$(OUT_DIR)/bench.err
-	@echo "✓ Heap profiles: $(OUT_DIR)/heap/jeprof.*.heap"
-	@echo "  Analyze with: jeprof --text $(OUT_DIR)/$(BINARY).heap $(OUT_DIR)/heap/jeprof.*.heap"
-
-
 lint:
 	$(CARGO) fmt --all --check
 	$(CARGO) clippy $(LOCKED) --workspace --all-targets -- -D warnings
@@ -450,8 +254,9 @@ test:
 		$(CARGO) test $(LOCKED) --workspace; \
 	fi
 
-# Grades testdata/llm/ against the live LLM endpoint (needs ~/.tok/llm). Kept
-# out of `make test`, which must never send traffic to our endpoints.
+# Grades the hostile corpus's scan/llm/ fixtures against the live LLM endpoint (needs
+# ~/.tok/llm and the corpus; see tests/llm_fixtures.rs). Kept out of
+# `make test`, which must never send traffic to our endpoints.
 .PHONY: test-llm
 test-llm:
 	$(CARGO) test --locked --test llm_fixtures -- --ignored --nocapture
@@ -480,10 +285,8 @@ install-precommit:
 #     make cut-release VERSION=1.2.3
 #
 # The version lives in three places that must agree — Cargo.toml, Cargo.lock,
-# and the tag — and release.yml rejects the build when any pair disagrees.
-# Doing it by hand cost four failed release runs in one day: a tag ahead of
-# Cargo.toml, then Cargo.toml ahead of Cargo.lock, each discovered ~40 minutes
-# into a matrix that `cargo check --locked` disproves in seconds.
+# and the tag — and release.yml rejects the build when any pair disagrees, so
+# this checks them in seconds instead of forty minutes into the matrix.
 #
 # Pushing stays manual on purpose. That is the step that spends an hour of CI
 # and publishes artifacts people download, so it gets a human; everything this
@@ -517,3 +320,6 @@ clean:
 
 $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
+
+# Benchmark and profiling targets; they need a corpus of your own.
+include bench.mk

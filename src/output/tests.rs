@@ -87,7 +87,6 @@ fn uplink_verdict_renders_as_a_card() {
     // (These tests run uncolored, so the plain card form is checked.)
     let verdict = crate::corpus_precheck::Verdict {
         fires_at: Level::At(0),
-        own_fires_at: None,
         reason: None,
         findings: vec![crate::hopper::Finding {
             id: "intel/feed/malicious".to_string(),
@@ -101,6 +100,7 @@ fn uplink_verdict_renders_as_a_card() {
         feed: None,
 
         reviewed: None,
+        schema: 2,
     };
     let mut out = Vec::new();
     write_remote_verdict(
@@ -556,6 +556,19 @@ fn age_formats_by_unit() {
 #[test]
 fn strip_ansi_removes_color_codes() {
     assert_eq!(strip_ansi("\x1b[38;2;1;2;3mhi\x1b[0m"), "hi");
+}
+
+/// An OSC 8 hyperlink goes whole, payload included, with either terminator.
+#[test]
+fn strip_ansi_removes_osc_sequences() {
+    assert_eq!(
+        strip_ansi("\x1b]8;;https://evil.test\x07click\x1b]8;;\x07"),
+        "click"
+    );
+    assert_eq!(
+        strip_ansi("\x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\"),
+        "click"
+    );
 }
 
 #[test]

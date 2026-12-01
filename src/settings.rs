@@ -52,6 +52,6 @@ pub fn configure(settings: Settings) -> Result<()> {
 }
 
 /// The process's settings.
-pub(crate) fn get() -> &'static Settings {
+pub(crate) fn current() -> &'static Settings {
     SETTLED.get_or_init(Settings::default)
 }

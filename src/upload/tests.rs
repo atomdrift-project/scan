@@ -234,12 +234,12 @@ fn an_exported_body_is_the_uploaders() {
     let mut result = crate::engine::fixture_result(&"a".repeat(64), &fixture_report("e"));
     result.analyzed_at = "2026-11-12T00:00:00Z".to_owned();
     let (bytes, encoding) =
-        encode_result_body(&result, &"a".repeat(64), "postdoc-1", Some(412)).expect("encodes");
+        encode_result_body(&result, &"a".repeat(64), "worker-1", Some(412)).expect("encodes");
     assert_eq!(encoding, Some("zstd"));
     let stamp = UploadStamp {
         at: &result.analyzed_at,
         model: &result.version,
-        worker: Some("postdoc-1"),
+        worker: Some("worker-1"),
         ms: Some(412),
     };
     let doc = result.upload.as_ref().expect("classified for upload");
@@ -254,7 +254,7 @@ fn an_exported_body_is_the_uploaders() {
         "the caller's timing"
     );
     result.upload = None;
-    assert!(encode_result_body(&result, &"a".repeat(64), "postdoc-1", None).is_none());
+    assert!(encode_result_body(&result, &"a".repeat(64), "worker-1", None).is_none());
 }
 
 /// A result classified without an upload body cannot be renewed; that is a
@@ -372,13 +372,13 @@ fn upload_sends_its_origin() {
         assert!(hopper.upload(&art, None));
         String::from_utf8_lossy(&server.join().expect("server thread")).to_ascii_lowercase()
     };
-    let request = send(Origin::new("poppy"));
+    let request = send(Origin::new("desk"));
     assert!(
         request.starts_with("post /v1/intake/upload "),
         "request: {request}"
     );
     assert!(
-        request.contains("\r\natomdrift-origin: poppy\r\n"),
+        request.contains("\r\natomdrift-origin: desk\r\n"),
         "request headers: {request}"
     );
     let request = send(None);
@@ -407,7 +407,7 @@ fn spooling_uploader() -> (Uploader, queue::Receiver<Job>) {
 #[test]
 fn a_durable_artifact_keeps_its_origin_through_the_spool() {
     let (uploader, mut jobs) = spooling_uploader();
-    let origin = Origin::new("poppy").expect("valid origin");
+    let origin = Origin::new("desk").expect("valid origin");
     let art = artifact(&"f".repeat(64), 5, ArtifactBytes::None);
     uploader
         .submit_artifact_bytes_durable(art, b"bytes", Some(&origin))
@@ -415,6 +415,7 @@ fn a_durable_artifact_keeps_its_origin_through_the_spool() {
     let Some(Ok(Job::Artifacts {
         artifacts,
         cleanup_dirs,
+        ..
     })) = jobs.next()
     else {
         panic!("expected one spooled artifact job");
@@ -424,7 +425,7 @@ fn a_durable_artifact_keeps_its_origin_through_the_spool() {
         panic!("bytes were not staged to a file");
     };
     assert_eq!(std::fs::read(staged).expect("staged bytes"), b"bytes");
-    cleanup_upload_dirs(cleanup_dirs);
+    cleanup_upload_dirs(cleanup_dirs, 0);
 
     let source = tempfile::tempdir().expect("tempdir");
     let path = source.path().join("x.bin");
@@ -438,19 +439,20 @@ fn a_durable_artifact_keeps_its_origin_through_the_spool() {
     let Some(Ok(Job::Artifacts {
         artifacts,
         cleanup_dirs,
+        ..
     })) = jobs.next()
     else {
         panic!("expected one spooled artifact job");
     };
     assert_eq!(artifacts[0].origin.as_ref(), Some(&origin));
-    cleanup_upload_dirs(cleanup_dirs);
+    cleanup_upload_dirs(cleanup_dirs, 0);
 }
 
 /// A dependency the request fetched is filed on that request's behalf.
 #[test]
 fn a_dependency_carries_the_requests_origin() {
     let (uploader, mut jobs) = spooling_uploader();
-    let origin = Origin::new("beamline").expect("valid origin");
+    let origin = Origin::new("gateway").expect("valid origin");
     let dep = crate::engine::DepResult {
         sha256: "c".repeat(64),
         locator: "pkg:npm/x@1".to_string(),
@@ -651,4 +653,17 @@ fn dep_artifact_loads_bytes_lazily_and_is_backfillable() {
         matches!(&art.bytes, ArtifactBytes::Cached { locator } if locator == "pkg:bogus/x@1"),
         "bytes load lazily from the cache by locator",
     );
+}
+
+/// Durable staging is budgeted: a claim past the cap is refused, and a claim
+/// not handed to a job is returned when dropped.
+#[test]
+fn staging_past_its_budget_is_refused() {
+    assert!(matches!(
+        Reservation::take(STAGING_MAX_BYTES + 1),
+        Err(StageError::Full)
+    ));
+    let before = STAGED_BYTES.load(Ordering::Relaxed);
+    drop(Reservation::take(1).expect("fits"));
+    assert!(STAGED_BYTES.load(Ordering::Relaxed) <= before);
 }

@@ -103,25 +103,43 @@ pub(crate) fn elide(text: &str, width: usize, keep: Keep) -> String {
     out
 }
 
-/// Remove ANSI CSI escape sequences (`ESC [ … <final>`) and any other lone
-/// `ESC`. Only the sequence itself goes: text after a non-SGR sequence
-/// (`ESC [2J`) is kept, not eaten up to the next `m`.
+/// Remove ANSI escape sequences: CSI (`ESC [ … <final>`), OSC (`ESC ] … BEL`
+/// or `ESC ] … ESC \`, such as an OSC 8 hyperlink) and any other lone `ESC`.
+/// Only the sequence itself goes: text after a non-SGR sequence (`ESC [2J`) is
+/// kept, not eaten up to the next `m`. For measuring and re-cutting text this
+/// program coloured; text from a sample is escaped with [`tty_text`] instead.
 pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\x1b' {
             out.push(c);
             continue;
         }
-        // Skip a CSI sequence: ESC '[' params... final byte in '@'..='~'.
-        if chars.clone().next() == Some('[') {
-            chars.next();
-            for n in chars.by_ref() {
-                if ('@'..='~').contains(&n) {
-                    break;
+        match chars.peek() {
+            // CSI: parameters, then a final byte in '@'..='~'.
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
                 }
             }
+            // OSC: a payload ended by BEL or by the string terminator `ESC \`.
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -262,7 +280,7 @@ pub(crate) fn palette() -> &'static Palette {
     static DARK: Palette = Palette::dark();
     static LIGHT: Palette = Palette::light();
 
-    match crate::settings::get().theme.unwrap_or(Theme::Dark) {
+    match crate::settings::current().theme.unwrap_or(Theme::Dark) {
         Theme::Dark => &DARK,
         Theme::Light => &LIGHT,
     }
@@ -831,6 +849,65 @@ pub(crate) fn terminal_rule(
         fg_bold(accent, &note),
         strokes(fill),
     )
+}
+
+/// The verdict and the artifact it is about: the two lines every card opens
+/// with, a local result's and an Uplink verdict's alike.
+pub(crate) struct CardTop<'a> {
+    pub(crate) class: Classification,
+    pub(crate) probability: f32,
+    pub(crate) threshold: f32,
+    pub(crate) level: Level,
+    pub(crate) review: Option<ReviewLabel>,
+    /// What raised or settled the verdict, for the rule (plain output: the
+    /// end of the artifact line).
+    pub(crate) note: Option<&'a str>,
+    pub(crate) label: &'a str,
+    pub(crate) file_type: &'a str,
+    pub(crate) size: u64,
+    pub(crate) container: bool,
+}
+
+/// A card's opening, newline-terminated, led by its blank separator: the
+/// verdict rule (a plain badge when output is not coloured), then the
+/// artifact line.
+pub(crate) fn card_top(top: &CardTop<'_>) -> String {
+    let mut out = String::from("\n");
+    let color = color_enabled();
+    if color {
+        out.push_str(&terminal_rule(
+            top.class,
+            top.probability,
+            top.threshold,
+            top.level,
+            top.review,
+            top.note,
+            cleave::output::terminal_width(),
+        ));
+        out.push('\n');
+    } else {
+        let (stamp, _) = terminal_badge(
+            top.class,
+            top.probability,
+            top.threshold,
+            top.level,
+            top.review,
+        );
+        out.push_str(&stamp);
+        out.push(' ');
+    }
+    out.push_str(&terminal_artifact_line(
+        top.label,
+        top.file_type,
+        top.size,
+        top.container,
+    ));
+    // Plain output has no rule to carry the note; it closes the artifact line.
+    if !color && let Some(note) = top.note {
+        let _ = write!(out, " \u{00b7} {}", tty_text(note));
+    }
+    out.push('\n');
+    out
 }
 
 /// `label` with the home directory spelled `~`: the same path, a dozen
@@ -1428,52 +1505,38 @@ fn remote_card(remote: Remote<'_>) -> String {
         class,
         bloom_mark,
     } = remote;
-    let path = std::path::Path::new(label);
-    let declared = filefacts::fileid::declared_file_type(path);
+    // The type the name declares; the size only for a name that is a file
+    // here, never for a package coordinate.
+    let declared = filefacts::fileid::declared_file_type(std::path::Path::new(label));
     let file_type = if declared == filefacts::FileType::Unknown {
         String::new()
     } else {
         declared.to_string()
     };
-    let size = std::fs::metadata(path).map_or(0, |m| m.len());
-
-    // Each card leads with its blank separator and ends flush.
-    let mut out = String::from("\n");
-    // No model ran here: the level alone carries the confidence.
-    let (probability, threshold) = (0.0, 1.0);
+    let size = if fletch::purl::Purl::parse(label).is_ok() {
+        0
+    } else {
+        std::fs::metadata(label).map_or(0, |m| m.len())
+    };
     let review = verdict.reviewed;
     // A cleared file the answer's own hostile rules contest: say who cleared it.
     let contested = review
         .is_some_and(|label| !review_agrees(label, class))
         .then_some("cleared by review");
-    if color_enabled() {
-        out.push_str(&terminal_rule(
-            class,
-            probability,
-            threshold,
-            verdict.fires_at,
-            review,
-            contested,
-            cleave::output::terminal_width(),
-        ));
-        out.push('\n');
-    } else {
-        out.push_str(&terminal_badge(class, probability, threshold, verdict.fires_at, review).0);
-        out.push(' ');
-    }
-    out.push_str(&terminal_artifact_line(
+    // Each card leads with its blank separator and ends flush. No model ran
+    // here: the level alone carries the confidence.
+    let mut out = card_top(&CardTop {
+        class,
+        probability: 0.0,
+        threshold: 1.0,
+        level: verdict.fires_at,
+        review,
+        note: contested,
         label,
-        &file_type,
+        file_type: &file_type,
         size,
-        declared.is_archive(),
-    ));
-    // Plain output has no rule to carry the note; it closes the artifact line.
-    if !color_enabled()
-        && let Some(note) = contested
-    {
-        let _ = write!(out, " \u{00b7} {note}");
-    }
-    out.push('\n');
+        container: declared.is_archive(),
+    });
 
     let identity = purl
         .filter(|purl| *purl != label)
@@ -1506,15 +1569,16 @@ fn remote_card(remote: Remote<'_>) -> String {
     // A cleared file lists only the severe findings that contest the ruling,
     // as on a local card.
     let floor = if review == Some(ReviewLabel::Good) {
-        4
+        cleave::Criticality::Suspicious
     } else {
-        3
+        cleave::Criticality::Notable
     };
     let traits: Vec<TerminalTrait> = verdict
         .findings
         .iter()
-        .filter(|f| f.crit >= floor)
-        .map(|f| {
+        .filter_map(|f| Some((f, crate::engine::crit_from_rank(f.crit)?)))
+        .filter(|&(_, crit)| crit >= floor)
+        .map(|(f, criticality)| {
             // The rule's own description when the answer carries it, beside
             // the rule's path as on a local card; a citation has no path.
             let (name, location) = rule_name(&tty_text(&f.id));
@@ -1523,12 +1587,7 @@ fn remote_card(remote: Remote<'_>) -> String {
                 .as_deref()
                 .map_or(name, |desc| tty_text(desc).into_owned());
             TerminalTrait {
-                criticality: match f.crit {
-                    5 => cleave::Criticality::Hostile,
-                    4 => cleave::Criticality::Suspicious,
-                    3 => cleave::Criticality::Notable,
-                    _ => cleave::Criticality::Baseline,
-                },
+                criticality,
                 description,
                 location,
             }

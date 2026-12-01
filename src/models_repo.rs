@@ -43,7 +43,7 @@ pub fn ensure_model_dir() -> Result<PathBuf> {
         return Ok(data_dir);
     }
 
-    if crate::settings::get().offline {
+    if crate::settings::current().offline {
         anyhow::bail!(
             "--offline needs models already installed at {}: run once without --offline to install them",
             data_dir.display()
@@ -82,7 +82,9 @@ pub fn load(
             dir.display()
         )));
     }
-    if crate::settings::get().offline || !default_models_dir().is_ok_and(|default| default == dir) {
+    if crate::settings::current().offline
+        || !default_models_dir().is_ok_and(|default| default == dir)
+    {
         return Err(error);
     }
     // Once per process, and every caller waits for it: a server's threads
