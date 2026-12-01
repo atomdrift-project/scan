@@ -1029,7 +1029,6 @@ fn uplink_is_a_juror_in_shown_output_only() {
             engine_version: Some("2.8.0-beta.2".into()),
             traits_version: None,
             traits_at: None,
-            feed: None,
 
             reviewed: None,
             schema: 2,
@@ -1090,7 +1089,6 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
             engine_version: Some("3.0.0-beta.4".into()),
             traits_version: Some("e9489".into()),
             traits_at: None,
-            feed: None,
 
             reviewed: None,
             schema: 2,

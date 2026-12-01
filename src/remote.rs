@@ -141,11 +141,11 @@ enum Rules {
 }
 
 /// The rules behind `verdict` against this run's installed traits. Newer needs
-/// the revision, its commit time and its feed, so an answer missing any of
-/// them — every older server's — is never newer. Supporter republishes
-/// zero-day's rulesets, so only the open-source roll-up is poorer.
+/// the revision and a later commit time, so an answer missing either — every
+/// older server's — is never newer. Every feed dates a ruleset by when its
+/// rules were written (the open-source roll-up by the commit it promotes), so
+/// commit times compare across feeds.
 fn rules_of(verdict: &Verdict, ours: Option<&InstalledTraits>) -> Rules {
-    use cleave::feed::Feed;
     let (Some(theirs), Some(ours)) = (verdict.traits_version.as_deref(), ours) else {
         return Rules::Other;
     };
@@ -158,16 +158,7 @@ fn rules_of(verdict: &Verdict, ours: Option<&InstalledTraits>) -> Rules {
         .and_then(crate::corpus_precheck::parse_rfc3339_epoch)
         .zip(ours.committed)
         .is_some_and(|(theirs, ours)| theirs > ours);
-    let no_poorer = verdict
-        .feed
-        .as_deref()
-        .and_then(Feed::from_slug)
-        .is_some_and(|feed| feed != Feed::Oss || ours.feed == Feed::Oss);
-    if later && no_poorer {
-        Rules::Newer
-    } else {
-        Rules::Other
-    }
+    if later { Rules::Newer } else { Rules::Other }
 }
 
 /// Whether Uplink's answer may stand in for analyzing a file here. Never in a
@@ -866,75 +857,41 @@ mod tests {
         }
     }
 
-    /// `verdict` reached under rules committed at `date` on `feed`.
-    fn dated(mut verdict: Verdict, date: &str, feed: &str) -> Verdict {
+    /// `verdict` reached under rules committed at `date`.
+    fn dated(mut verdict: Verdict, date: &str) -> Verdict {
         verdict.traits_at = Some(date.to_owned());
-        verdict.feed = Some(feed.to_owned());
         verdict
     }
 
-    /// This run: traits `e9489`, committed 2026-11-23, on the supporter feed.
+    /// This run: traits `e9489`, committed 2026-11-23.
     static OURS: std::sync::LazyLock<InstalledTraits> =
         std::sync::LazyLock::new(|| InstalledTraits {
             commit: "e9489".into(),
             committed: Some(1_795_392_000),
-            feed: cleave::feed::Feed::Supporter,
+            feed: cleave::feed::Feed::ZeroDay,
         });
     const LATER: &str = "2026-11-28T00:00:00Z";
     const EARLIER: &str = "2026-11-01T00:00:00Z";
 
-    /// Newer rules need a later commit, and are never the open-source roll-up
-    /// measured against paid rules; an answer missing the time or the feed, as
-    /// every older server's does, is never newer.
+    /// Newer rules need a later commit, whichever feed published them; an
+    /// answer missing the time or the revision, as every older server's does,
+    /// is never newer.
     #[test]
-    fn newer_rules_need_a_later_commit_and_no_poorer_feed() {
+    fn newer_rules_need_a_later_commit() {
         let other = || answer(Level::At(25), Some("d16ff"), &[]);
         assert_eq!(
             rules_of(&answer(Level::At(25), Some("e9489"), &[]), Some(&*OURS)),
             Rules::Same
         );
+        assert_eq!(rules_of(&dated(other(), LATER), Some(&*OURS)), Rules::Newer);
         assert_eq!(
-            rules_of(&dated(other(), LATER, "supporter"), Some(&*OURS)),
-            Rules::Newer
-        );
-        assert_eq!(
-            rules_of(&dated(other(), LATER, "zero-day"), Some(&*OURS)),
-            Rules::Newer
-        );
-        assert_eq!(
-            rules_of(&dated(other(), LATER, "oss"), Some(&*OURS)),
-            Rules::Other,
-            "a poorer feed"
-        );
-        assert_eq!(
-            rules_of(&dated(other(), EARLIER, "zero-day"), Some(&*OURS)),
+            rules_of(&dated(other(), EARLIER), Some(&*OURS)),
             Rules::Other,
             "older"
         );
+        assert_eq!(rules_of(&other(), Some(&*OURS)), Rules::Other, "no date");
         assert_eq!(
-            rules_of(&dated(other(), LATER, "nightly"), Some(&*OURS)),
-            Rules::Other,
-            "unknown feed"
-        );
-        assert_eq!(
-            rules_of(&other(), Some(&*OURS)),
-            Rules::Other,
-            "no date or feed"
-        );
-        let mut undated = dated(other(), LATER, "zero-day");
-        undated.traits_at = None;
-        assert_eq!(rules_of(&undated, Some(&*OURS)), Rules::Other, "no date");
-        let open = InstalledTraits {
-            feed: cleave::feed::Feed::Oss,
-            ..OURS.clone()
-        };
-        assert_eq!(
-            rules_of(&dated(other(), LATER, "oss"), Some(&open)),
-            Rules::Newer,
-            "later open-source rules for an open-source run"
-        );
-        assert_eq!(
-            rules_of(&dated(other(), LATER, "zero-day"), None),
+            rules_of(&dated(other(), LATER), None),
             Rules::Other,
             "a run with no installed traits"
         );
@@ -943,12 +900,12 @@ mod tests {
             ..OURS.clone()
         };
         assert_eq!(
-            rules_of(&dated(other(), LATER, "zero-day"), Some(&untimed)),
+            rules_of(&dated(other(), LATER), Some(&untimed)),
             Rules::Other
         );
         assert_eq!(
             rules_of(
-                &dated(answer(Level::At(25), None, &[]), LATER, "zero-day"),
+                &dated(answer(Level::At(25), None, &[]), LATER),
                 Some(&*OURS)
             ),
             Rules::Other,
@@ -962,11 +919,7 @@ mod tests {
     #[test]
     fn an_answer_stands_in_only_for_the_same_or_newer_rules() {
         let same = answer(Level::At(25), Some("e9489"), &[4]);
-        let newer = dated(
-            answer(Level::At(25), Some("d16ff"), &[4]),
-            LATER,
-            "zero-day",
-        );
+        let newer = dated(answer(Level::At(25), Some("d16ff"), &[4]), LATER);
         let other = answer(Level::At(25), Some("d16ff"), &[4]);
         let unnamed = answer(Level::At(25), None, &[4]);
         let unnamed_clean = answer(Level::Clean, None, &[]);
@@ -1014,7 +967,7 @@ mod tests {
             grid_max: 25000,
         };
         let hostile = (Classification::Hostile, Level::At(5));
-        let mut clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER, "zero-day");
+        let mut clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER);
         clean.schema = 1;
         assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, ml), None);
     }
@@ -1029,7 +982,7 @@ mod tests {
             grid_max: 25000,
         };
         let hostile = (Classification::Hostile, Level::At(5));
-        let clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER, "zero-day");
+        let clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER);
         assert_eq!(
             weigh(hostile, &clean, Some(&*OURS), 1, ml),
             Some((Classification::Benign, Level::Clean))
@@ -1061,9 +1014,7 @@ mod tests {
         let benign = (Classification::Benign, Level::Clean);
         let hostile = (Classification::Hostile, Level::At(5));
         let weakest_suspicious = Level::At(crate::model::suspicious_ceiling(25, 25000));
-        let newer = |fires_at, cited: &[u8]| {
-            dated(answer(fires_at, Some("d16ff"), cited), LATER, "zero-day")
-        };
+        let newer = |fires_at, cited: &[u8]| dated(answer(fires_at, Some("d16ff"), cited), LATER);
 
         // Only newer rules lower, and an equal verdict moves nothing.
         assert_eq!(

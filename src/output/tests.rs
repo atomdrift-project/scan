@@ -97,7 +97,6 @@ fn uplink_verdict_renders_as_a_card() {
         engine_version: None,
         traits_version: None,
         traits_at: None,
-        feed: None,
 
         reviewed: None,
         schema: 2,

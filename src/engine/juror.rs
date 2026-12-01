@@ -106,7 +106,6 @@ pub(super) fn uplink_opinion(
         hostile_rules = hostile,
         theirs = verdict.traits_version.as_deref().unwrap_or_default(),
         theirs_at = verdict.traits_at.as_deref().unwrap_or_default(),
-        theirs_feed = verdict.feed.as_deref().unwrap_or_default(),
         mine = ours.map_or("", |ours| ours.commit.as_str()),
         mark = ?req.bloom_mark,
         moved_to = ?moved_to,

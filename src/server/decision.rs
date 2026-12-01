@@ -175,7 +175,8 @@ pub fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
 ///
 /// 2: `fires_at` is the level, and `label` and `findings` say why. A review
 /// is `label`, never a sentence in `reason`; outside evidence is an `intel/`
-/// finding (`intel/feed/…`, `intel/reference/…`); `own_fires_at` is gone.
+/// finding (`intel/feed/…`, `intel/reference/…`); `own_fires_at` and `feed`
+/// are gone, since `traits_at` dates rules the same way on every feed.
 pub const SCHEMA: u8 = 2;
 
 /// One decision, as it goes on the wire.
@@ -225,11 +226,10 @@ pub struct V1Decision {
     /// when the answer names no analyzer, which a reader must treat as rules
     /// it cannot identify, never as its own.
     pub(super) traits_version: Option<String>,
-    /// When those traits were committed (RFC 3339), and the feed they came
-    /// from: together, how new the rules are against a reader's own. `null`
-    /// when the answer does not say, which a reader must not take for newer.
+    /// When those traits were committed (RFC 3339), on whichever feed: how
+    /// new the rules are against a reader's own. `null` when the answer does
+    /// not say, which a reader must not take for newer.
     pub(super) traits_at: Option<String>,
-    pub(super) feed: Option<String>,
     pub(super) analyzed_at: Option<String>,
     /// [`SCHEMA`].
     pub(super) schema: u8,
@@ -293,7 +293,6 @@ impl V1Decision {
             engine_version: None,
             traits_version: None,
             traits_at: None,
-            feed: None,
             analyzed_at: None,
             schema: SCHEMA,
         })
@@ -317,7 +316,6 @@ impl V1Decision {
             engine_version: None,
             traits_version: None,
             traits_at: None,
-            feed: None,
             analyzed_at: None,
             schema: SCHEMA,
         }
@@ -393,7 +391,6 @@ impl V1Decision {
             engine_version: Some(v.eng.clone()),
             traits_version: v.traits.clone(),
             traits_at: v.traits_at.clone(),
-            feed: v.feed.clone(),
             analyzed_at: Some(v.at.clone()),
             schema: SCHEMA,
         }
@@ -448,7 +445,6 @@ impl V1Decision {
             engine_version: r.engine_version.clone(),
             traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
             traits_at: r.traits_at.clone(),
-            feed: r.feed.clone(),
             analyzed_at: r.analyzed_at.clone(),
             schema: SCHEMA,
         }
@@ -484,7 +480,6 @@ impl V1Decision {
             engine_version: Some(verdict.eng),
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
-            feed: verdict.feed,
             analyzed_at: Some(verdict.at),
             schema: SCHEMA,
         }
@@ -540,7 +535,6 @@ impl V1Decision {
             engine_version: verdict.engine_version.clone(),
             traits_version: verdict.traits_version.clone(),
             traits_at: verdict.traits_at.clone(),
-            feed: verdict.feed.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
             schema: SCHEMA,
         }

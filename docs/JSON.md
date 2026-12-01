@@ -31,7 +31,7 @@ One JSON object per line, per file, whatever the verdict:
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
 | `traits_version` | the traits revision it was reached under, as a full commit; `null` when the answer names none, which a reader must treat as rules it cannot identify |
-| `traits_at`, `feed` | when those traits were committed (RFC 3339) and the feed they came from (`oss`, `supporter`, `zero-day`): together, whether they are newer than a reader's own; `null` when not said |
+| `traits_at` | when those traits were written (RFC 3339): later than a reader's own means newer rules, whichever feed carries them; `null` when not said |
 | `schema` | the version of this shape, `2`; from here it rises only by adding fields or values, so a reader of an earlier one still reads it ([SERVER_API.md](SERVER_API.md#schema)) |
 
 The fields are the server's ([SERVER_API.md](SERVER_API.md)), with those the

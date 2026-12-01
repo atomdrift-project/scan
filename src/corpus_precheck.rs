@@ -292,10 +292,9 @@ pub struct Verdict {
     /// (an older answer, or one built from threat feeds alone) means rules
     /// this build cannot identify, never its own.
     pub traits_version: Option<String>,
-    /// When those traits were committed (RFC 3339), and the feed they came
-    /// from, when the answer said: together, whether they are newer than ours.
+    /// When those traits were committed (RFC 3339), when the answer said:
+    /// whether they are newer than ours.
     pub traits_at: Option<String>,
-    pub feed: Option<String>,
     /// What a review ruled these bytes to be, when one settled them.
     pub reviewed: Option<ReviewLabel>,
     /// The answer's shape; see [`Record::schema`]. Before 2, outside evidence
@@ -322,7 +321,6 @@ impl From<Record> for Verdict {
             engine_version: rec.engine_version,
             traits_version: rec.traits_version.filter(|v| !v.is_empty()),
             traits_at: rec.traits_at,
-            feed: rec.feed,
             schema: rec.schema.unwrap_or(1),
         }
     }
@@ -371,7 +369,7 @@ pub struct InstalledTraits {
     /// When it was committed, Unix seconds. Absent from install manifests
     /// written before the time was kept, which recorded only the day.
     pub committed: Option<u64>,
-    /// The feed it came from.
+    /// The feed it came from, which an upload names.
     pub feed: cleave::feed::Feed,
 }
 

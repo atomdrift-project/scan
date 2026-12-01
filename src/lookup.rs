@@ -111,12 +111,9 @@ pub struct Verdict {
     /// must treat them as reached under rules it cannot identify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traits: Option<String>,
-    /// When those traits were committed (RFC 3339) and the feed they came from,
-    /// when the install said.
+    /// When those traits were committed (RFC 3339), when the install said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traits_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feed: Option<String>,
 }
 
 impl Verdict {
@@ -151,7 +148,6 @@ impl Verdict {
             traits_at: installed
                 .and_then(|traits| traits.committed)
                 .map(crate::civil::rfc3339),
-            feed: installed.map(|traits| traits.feed.slug().to_owned()),
         }
     }
 }
@@ -739,7 +735,6 @@ mod tests {
             why: None,
             traits: None,
             traits_at: None,
-            feed: None,
             hits: Vec::new(),
         }
     }
@@ -1139,7 +1134,6 @@ mod pick_verdict_tests {
             why: None,
             traits: None,
             traits_at: None,
-            feed: None,
             hits: Vec::new(),
         }
     }

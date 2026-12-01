@@ -400,9 +400,6 @@ pub struct Record {
     /// When that traits commit was made, RFC 3339: how new the rules were.
     #[serde(default)]
     pub traits_at: Option<String>,
-    /// The rule feed those traits came from: `oss`, `supporter` or `zero-day`.
-    #[serde(default)]
-    pub feed: Option<String>,
     /// When it was analyzed, RFC 3339.
     #[serde(default)]
     pub analyzed_at: Option<String>,

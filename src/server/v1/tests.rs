@@ -22,7 +22,6 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         why: None,
         traits: None,
         traits_at: None,
-        feed: None,
         hits: Vec::new(),
     });
     let calls = Arc::new(AtomicUsize::new(0));
@@ -473,7 +472,6 @@ fn every_decision_has_the_same_shape() {
         why: Some("Reverse shell in postinstall.".into()),
         traits: None,
         traits_at: None,
-        feed: None,
         hits: vec![Hit {
             id: "objectives/c2/backdoor".into(),
             crit: 5,
@@ -521,7 +519,7 @@ fn every_decision_has_the_same_shape() {
         k
     };
     let expected = keys(&shapes[0]);
-    assert_eq!(expected.len(), 14, "the shape changed: {expected:?}");
+    assert_eq!(expected.len(), 13, "the shape changed: {expected:?}");
     for shape in &shapes {
         assert_eq!(
             serde_json::to_value(shape).expect("serializes")["schema"],
@@ -606,7 +604,6 @@ fn traits_version_names_the_analyzer_or_is_null() {
         why: None,
         traits: traits.map(str::to_owned),
         traits_at: None,
-        feed: None,
         hits: Vec::new(),
     };
     let corpus = |traits: Option<&str>| Record {
@@ -638,29 +635,25 @@ fn traits_version_names_the_analyzer_or_is_null() {
     // wherever the answer does not say.
     let dated = Record {
         traits_at: Some("2026-11-23T08:00:00Z".into()),
-        feed: Some("zero-day".into()),
         ..corpus(Some("d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3"))
     };
     let wire =
         serde_json::to_value(V1Decision::corpus(&dated, None, None, 25)).expect("serializes");
     assert_eq!(wire["traits_at"], "2026-11-23T08:00:00Z");
-    assert_eq!(wire["feed"], "zero-day");
     let wire = serde_json::to_value(V1Decision::corpus(&corpus(None), None, None, 25))
         .expect("serializes");
-    assert!(wire["traits_at"].is_null() && wire["feed"].is_null());
+    assert!(wire["traits_at"].is_null());
     let wire = serde_json::to_value(V1Decision::stored(&stored(Some("e9489")), None, 25))
         .expect("serializes");
-    assert!(wire["traits_at"].is_null() && wire["feed"].is_null());
+    assert!(wire["traits_at"].is_null());
 
     // An index entry says how new its rules are when the install said.
     let dated = Verdict {
         traits_at: Some("2026-11-23T08:00:00Z".into()),
-        feed: Some("zero-day".into()),
         ..stored(Some("d16ff354d6f1b0e4c5a2f8e7d9c3b1a0f6e5d4c3"))
     };
     let wire = serde_json::to_value(V1Decision::stored(&dated, None, 25)).expect("serializes");
     assert_eq!(wire["traits_at"], "2026-11-23T08:00:00Z");
-    assert_eq!(wire["feed"], "zero-day");
 }
 
 /// A caller gets an answer about the package they named, spelled the way
@@ -713,7 +706,6 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
         why: None,
         traits: None,
         traits_at: None,
-        feed: None,
         hits: Vec::new(),
     };
 
@@ -774,7 +766,6 @@ fn only_the_strongest_few_findings_reach_the_wire() {
         why: None,
         traits: None,
         traits_at: None,
-        feed: None,
         hits: (0..10)
             .map(|i| hit(&format!("testing/harness::{i}"), 3))
             .collect(),
@@ -947,7 +938,6 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
         why: None,
         traits: None,
         traits_at: None,
-        feed: None,
         hits: Vec::new(),
     });
     for url in [

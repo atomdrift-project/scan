@@ -147,7 +147,7 @@ front of this server serves a stored answer only to a caller whose
 | `schema` | Since |
 | -------- | ----- |
 | `1` | The original shape. |
-| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` is gone. |
+| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
 
 Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
 
