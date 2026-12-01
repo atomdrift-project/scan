@@ -4344,7 +4344,7 @@ dependencies = [
 [[package]]
 name = "regex-syntax"
 version = "0.8.12"
-source = "git+https://github.com/tstromberg/regex?rev=16bee32d661786cdb78dd8dc167fcdacadf4d563#16bee32d661786cdb78dd8dc167fcdacadf4d563"
+source = "git+https://github.com/tstromberg/regex#16bee32d661786cdb78dd8dc167fcdacadf4d563"
 
 [[package]]
 name = "reqwest"
@@ -5941,7 +5941,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter"
 version = "0.28.0"
-source = "git+https://github.com/tstromberg/tree-sitter?rev=3d9fee3dac907a906af41068b6573e5c9fc2856c#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 dependencies = [
  "cc",
  "regex",
@@ -5952,7 +5952,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-bash"
 version = "0.25.1"
-source = "git+https://github.com/tstromberg/tree-sitter-bash?rev=b672c98bad245e1cc41ff698782afe12b9a2718c#b672c98bad245e1cc41ff698782afe12b9a2718c"
+source = "git+https://github.com/tstromberg/tree-sitter-bash#b672c98bad245e1cc41ff698782afe12b9a2718c"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6070,7 +6070,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-language"
 version = "0.1.8"
-source = "git+https://github.com/tstromberg/tree-sitter?rev=3d9fee3dac907a906af41068b6573e5c9fc2856c#3d9fee3dac907a906af41068b6573e5c9fc2856c"
+source = "git+https://github.com/tstromberg/tree-sitter#3d9fee3dac907a906af41068b6573e5c9fc2856c"
 
 [[package]]
 name = "tree-sitter-lua"

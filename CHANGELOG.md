@@ -9,7 +9,7 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 - Release archives carry THIRD_PARTY_LICENSES (with the UnRAR license) beside LICENSE again.
 - Pre-release versions (`-beta`, `-rc`) are published as GitHub pre-releases, never as "Latest".
 - CI checks advisories, licenses and dependency sources with `cargo deny` (deny.toml).
-- The `tstromberg/*` crate forks are pinned by commit, each with a note on what it changes.
+- Each `tstromberg/*` crate fork carries a note on what it changes.
 - The LLM grading samples moved out of the repository into a separate corpus (`HOSTILE_CORPUS`).
 - Benchmark targets moved to bench.mk and need an explicit `BENCHMARK_ROOT`.
 - Test environment: `SCAN_ENSEMBLE_BUNDLE` replaces `AZOTH_DIR`; the `KEYWORD_BUNDLE_CASES` alias and the `../collimator/out` fallback are gone.

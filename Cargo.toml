@@ -262,12 +262,12 @@ test = false
 [patch.crates-io]
 # Visits only mapped code points when case-folding Unicode classes (faster
 # compilation of large `(?i)` trait regexes).
-regex-syntax = { git = "https://github.com/tstromberg/regex", rev = "16bee32d661786cdb78dd8dc167fcdacadf4d563" }
+regex-syntax = { git = "https://github.com/tstromberg/regex" }
 # Fixes a crash on non-ASCII text inside brace expansions.
-tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash", rev = "b672c98bad245e1cc41ff698782afe12b9a2718c" }
+tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
 # Hardening and speed for parsing hostile source: per-pattern query state caps,
 # cursor and stack limits, compiled `#match?` predicates, saved query analysis,
 # two parse fixes, and the illumos endian.h fix. Both crates must come from
 # the same source (`links = "tree-sitter-language"`).
-tree-sitter = { git = "https://github.com/tstromberg/tree-sitter", rev = "3d9fee3dac907a906af41068b6573e5c9fc2856c" }
-tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter", rev = "3d9fee3dac907a906af41068b6573e5c9fc2856c" }
+tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
+tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
