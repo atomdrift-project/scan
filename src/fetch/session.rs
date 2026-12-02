@@ -31,9 +31,9 @@ use super::discover::{
     image_carrier_urls, inherit_dependency_context, npm_import_name, paths_by_sha, skipped_record,
 };
 use super::imports::{
-    annotate_python_import_candidate, attribute_undeclared_npm_imports, candidate_static_issues,
-    declared_npm_imports_in_hop, is_python_import_candidate, python_candidate_provides_namespace,
-    python_wheel_provides_namespace, reconcile_python_imports,
+    AST_IMPORT, annotate_python_import_candidate, attribute_undeclared_npm_imports,
+    candidate_static_issues, declared_npm_imports_in_hop, is_python_import_candidate,
+    python_candidate_provides_namespace, python_wheel_provides_namespace, reconcile_python_imports,
 };
 use super::merge::{
     Analyzed, Captured, Graft, Payloads, apply_package_composites, corpus_hit_record,
@@ -357,7 +357,7 @@ impl FetchSession {
             refs.retain_mut(|reference| {
                 if !policy.wants(reference.kind)
                     || reference.kind != RefKind::Command
-                    || !matches!(reference.source.as_str(), "ast-call" | "ast-import")
+                    || !matches!(reference.source.as_str(), "ast-call" | AST_IMPORT)
                 {
                     return true;
                 }
@@ -1356,9 +1356,6 @@ impl FetchSession {
     /// Say why the registry gate kept an artifact from being fetched, in the
     /// log and on the progress view.
     fn report_gate_skip(&self, reference: &Reference, record: &Registry, reason: SkipReason) {
-        if reason == SkipReason::KnownGood {
-            crate::bloom_repo::record(crate::bloom_repo::Decision::Skip, false);
-        }
         let package = tracing::field::display(locator(reference));
         // Age-outs are the common, expected case; they stay at debug so
         // `--verbose` can still see them, while removals and known-good skips —
@@ -1370,7 +1367,7 @@ impl FetchSession {
                 version = %record.version,
                 age_days = record.age_days.unwrap_or(0),
                 downloads = record.downloads_recent.or(record.downloads_total),
-                reason = reason.log_reason(),
+                reason = %reason,
                 "registry record materialized; artifact fetch skipped"
             ),
             SkipReason::Removed | SkipReason::KnownGood => tracing::info!(
@@ -1379,7 +1376,7 @@ impl FetchSession {
                 version = %record.version,
                 age_days = record.age_days.unwrap_or(0),
                 downloads = record.downloads_recent.or(record.downloads_total),
-                reason = reason.log_reason(),
+                reason = %reason,
                 "registry record materialized; artifact fetch skipped"
             ),
         }
@@ -1492,7 +1489,7 @@ impl FetchSession {
     /// Close out the phase: settle the progress view and record, on each file
     /// that declared references, what became of them.
     pub(super) fn finish(mut self, report: &mut AnalysisReport) -> FetchOutcome {
-        self.out.shown = self.reporter.finish(&self.out.records);
+        self.out.shown = self.reporter.finish();
         attribute_reference_outcomes(report, &self.out.records, &self.registry_outcomes);
         self.out
     }

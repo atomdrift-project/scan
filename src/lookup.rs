@@ -120,14 +120,15 @@ impl Verdict {
     /// Project a finished scan into the stored answer. `purl` is the locator
     /// the artifact was requested by, when the request named one.
     pub fn from_scan(result: &crate::engine::ScanResult, purl: Option<&str>) -> Self {
-        let installed = result.cleave.as_ref().and_then(|report| report.installed());
+        let report = result.cleave.as_ref();
+        let installed = report.and_then(|report| report.installed());
         let why = match &result.interpretation {
             Some(crate::interpret::Interpretation::Graded(graded)) => {
                 Some(graded.interpretation.trim())
                     .filter(|why| !why.is_empty())
                     .map(str::to_owned)
             }
-            _ => None,
+            Some(crate::interpret::Interpretation::Failed(_)) | None => None,
         };
         Self {
             sha256: result.sha256.clone(),
@@ -136,15 +137,10 @@ impl Verdict {
             at: result.analyzed_at.clone(),
             purl: purl.map(str::to_owned),
             why,
-            hits: result
-                .cleave
-                .as_ref()
-                .map(|report| report.hits(purl))
-                .unwrap_or_default(),
-            traits: result
-                .cleave
-                .as_ref()
-                .and_then(|report| report.traits_version().map(str::to_owned)),
+            hits: report.map(|report| report.hits(purl)).unwrap_or_default(),
+            traits: report
+                .and_then(|report| report.traits_version())
+                .map(str::to_owned),
             traits_at: installed
                 .and_then(|traits| traits.committed)
                 .map(crate::civil::rfc3339),
@@ -193,11 +189,11 @@ pub(crate) fn collect_hits(report: &cleave::types::CompactReport) -> Vec<Hit> {
             if !seen.insert((finding.id.as_str(), file.path.as_str(), pkg)) {
                 continue;
             }
-            let (off, line) = locate(file, finding);
+            let (path, off, line) = locate(report, file, finding);
             hits.push(Hit {
                 id: finding.id.clone(),
                 crit: finding.criticality,
-                file: file.path.clone(),
+                file: path,
                 pkg: pkg.to_owned(),
                 desc: finding.description.clone(),
                 off,
@@ -330,29 +326,59 @@ pub fn bloom_claim(decision: crate::bloom_repo::Decision) -> Option<BloomClaim> 
 /// by itself. Mirrors hopper's corroboration.go; keep the pair in sync.
 const SIGHTED_SUSPICIOUS_LEVEL: u16 = 100;
 
-/// Where a finding fired: `(byte offset, 1-based line)`.
+/// Where a finding fired, as a reader holding the artifact can open it:
+/// the file inside the artifact (empty for the artifact itself, the members
+/// of a nested archive joined by `!!`), the byte offset in that file, and
+/// the 1-based line.
 ///
-/// The offset is the finding's first evidence span. A text context window
-/// holding that byte names its line: the window's own `line` labels its first
-/// byte, so the match's line is that plus the newlines before it — the
-/// derivation the format documents. A byte in a binary window, or in none,
-/// has no line.
+/// The offset is the finding's first evidence span. A finding that fired in
+/// a region decoded out of a file (`file##base64@40`) is placed where the
+/// region was decoded from, since the decoded bytes exist in no file.
 fn locate(
+    report: &cleave::types::CompactReport,
     file: &cleave::types::CompactFile,
     finding: &cleave::types::CompactTrait,
-) -> (Option<u64>, Option<u64>) {
-    let Some(&[off, _len]) = finding.ev.first() else {
-        return (None, None);
+) -> (String, Option<u64>, Option<u64>) {
+    use cleave::types::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
+    let inside = |path: &str| {
+        path.split_once(ARCHIVE_DELIMITER)
+            .map_or(String::new(), |(_, inside)| inside.to_owned())
     };
-    let line = file.context.iter().find_map(|window| {
+    let Some((holder, region)) = file.path.rsplit_once(ENCODING_DELIMITER) else {
+        let off = finding.ev.first().map(|&[off, _len]| off);
+        let line = off.and_then(|off| line_at(file, off));
+        return (inside(&file.path), off, line);
+    };
+    // cleave repeats the member around the delimiter: `a.js!!a.js##base64@40`.
+    let holder = holder
+        .rsplit_once(ARCHIVE_DELIMITER)
+        .filter(|(before, member)| {
+            before == member || before.ends_with(&format!("{ARCHIVE_DELIMITER}{member}"))
+        })
+        .map_or(holder, |(before, _)| before);
+    let off = region
+        .rsplit_once('@')
+        .and_then(|(_, off)| off.parse().ok());
+    let line = off.and_then(|off| {
+        let holder = report.files.iter().find(|f| f.path == holder)?;
+        line_at(holder, off)
+    });
+    (inside(holder), off, line)
+}
+
+/// The 1-based line holding byte `off` of `file`. A text context window
+/// holding that byte names it: the window's own `line` labels its first
+/// byte, so the match's line is that plus the newlines before it. A byte in
+/// a binary window, or in none, has no line.
+fn line_at(file: &cleave::types::CompactFile, off: u64) -> Option<u64> {
+    file.context.iter().find_map(|window| {
         let start = window.line?;
         let at = usize::try_from(off.checked_sub(window.loc)?)
             .ok()
             .filter(|&at| at < window.data.len())?;
         let newlines = window.data[..at].iter().filter(|&&b| b == b'\n').count();
         Some(start + newlines as u64)
-    });
-    (Some(off), line)
+    })
 }
 
 /// Handle to the index directory for the current ruleset version.
@@ -420,11 +446,16 @@ impl Index {
         }
         // A missing entry is the ordinary miss; an unreadable one is a miss
         // too, but worth a line.
-        let found = std::fs::read(self.verdict_path(&sha)).ok().and_then(|bytes| {
-            serde_json::from_slice::<Verdict>(&bytes)
+        let found = match std::fs::read(self.verdict_path(&sha)) {
+            Ok(bytes) => serde_json::from_slice::<Verdict>(&bytes)
                 .map_err(|e| tracing::debug!(sha256 = %sha, error = %e, "unreadable verdict index entry"))
-                .ok()
-        });
+                .ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                tracing::debug!(sha256 = %sha, error = %e, "unreadable verdict index entry");
+                None
+            }
+        };
         // Only hits are memoized: a miss must see a verdict another process
         // writes to the shared index later.
         if let Some(verdict) = &found {
@@ -664,10 +695,10 @@ mod tests {
         };
         let hits = collect_hits(&report);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].file, "extension.vsix!!extension.js");
+        assert_eq!(hits[0].file, "extension.js", "the path inside the artifact");
         assert_eq!(hits[0].off, Some(12));
         assert_eq!(hits[1].id, "objectives/test::cross-file-clock");
-        assert_eq!(hits[1].file, "extension.vsix");
+        assert_eq!(hits[1].file, "", "the artifact itself");
         assert_eq!((hits[1].off, hits[1].line), (None, None));
     }
 
@@ -1037,9 +1068,18 @@ mod tests {
             dep: None,
         };
         let mut file = cleave::types::CompactFile {
-            path: "lib/install.js".to_string(),
+            path: "pkg.tgz!!lib/install.js".to_string(),
             findings: vec![finding.clone()],
             ..Default::default()
+        };
+        let placed = |file: &cleave::types::CompactFile, finding: &cleave::types::CompactTrait| {
+            let report = cleave::types::CompactReport {
+                files: vec![file.clone()],
+                ..Default::default()
+            };
+            let (path, off, line) = locate(&report, file, finding);
+            assert_eq!(path, "lib/install.js", "the path inside the artifact");
+            (off, line)
         };
 
         // Two lines of context before the match, so it sits on line 12.
@@ -1049,24 +1089,53 @@ mod tests {
             col: Some(1),
             data: b"one\ntwo\nspawn('bash')".to_vec(),
         }];
-        assert_eq!(locate(&file, &finding), (Some(109), Some(12)));
+        assert_eq!(placed(&file, &finding), (Some(109), Some(12)));
 
         // A byte past the window's end is not in it.
         finding.ev = vec![[122, 4]];
-        assert_eq!(locate(&file, &finding), (Some(122), None));
+        assert_eq!(placed(&file, &finding), (Some(122), None));
         finding.ev = vec![[109, 4]];
 
         // A binary window carries no line structure: the offset stands alone.
         file.context[0].line = None;
-        assert_eq!(locate(&file, &finding), (Some(109), None));
+        assert_eq!(placed(&file, &finding), (Some(109), None));
 
         // Context trimmed away: the offset still locates it.
         file.context.clear();
-        assert_eq!(locate(&file, &finding), (Some(109), None));
+        assert_eq!(placed(&file, &finding), (Some(109), None));
 
         // No evidence span: nowhere to point.
         finding.ev.clear();
-        assert_eq!(locate(&file, &finding), (None, None));
+        assert_eq!(placed(&file, &finding), (None, None));
+
+        // A finding in a region decoded out of a file is placed where the
+        // region was decoded from: bytes a reader can open.
+        file.context = vec![cleave::types::ContextLine {
+            loc: 100,
+            line: Some(10),
+            col: Some(1),
+            data: b"one\ntwo\nspawn('bash')".to_vec(),
+        }];
+        let region = cleave::types::CompactFile {
+            id: 1,
+            path: "pkg.tgz!!lib/install.js!!lib/install.js##base64@109".to_string(),
+            ..Default::default()
+        };
+        let report = cleave::types::CompactReport {
+            files: vec![file, region.clone()],
+            ..Default::default()
+        };
+        finding.ev = vec![[3, 4]];
+        assert_eq!(
+            locate(&report, &region, &finding),
+            ("lib/install.js".to_owned(), Some(109), Some(12))
+        );
+        // The artifact itself has no path inside itself.
+        let root = cleave::types::CompactFile {
+            path: "drop.sh".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(locate(&report, &root, &finding).0, "");
     }
 
     /// A panic while the memo was held must not switch the memo off for the

@@ -769,7 +769,7 @@ fn tiny_long_line_slice_shows_line_col() {
 /// aligned, so a match landing on a control byte points at its escape.
 #[test]
 fn expand_tabs_escapes_and_maps_control_chars() {
-    let (display, map) = expand_tabs("a\u{1b}b\tc");
+    let (display, map) = expand_tabs("a\u{1b}b\tc".as_bytes());
     assert_eq!(display, "a\\u{1b}b  c");
     // Byte 1 of the input is the ESC; its map slot points at the start of
     // the escape text, and byte 2 ('b') points past it.
@@ -778,6 +778,25 @@ fn expand_tabs_escapes_and_maps_control_chars() {
     assert_eq!(map[2], esc_start + 6);
     // The tab maps to the start of its two-space expansion.
     assert_eq!(display.get(map[3]..map[3] + 2), Some("  "));
+}
+
+/// Finding offsets count raw bytes, so a line with invalid UTF-8 must still
+/// map each raw offset to its own character: the single replacement
+/// character a bad sequence draws must not shift the bytes after it.
+#[test]
+fn expand_tabs_maps_raw_offsets_past_invalid_utf8() {
+    let (display, map) = expand_tabs(b"\xe2\x82ab\xc3");
+    assert_eq!(display, "\u{fffd}ab\u{fffd}");
+    assert_eq!(map.len(), 6, "one slot per raw byte, plus the end");
+    assert_eq!(
+        &map[..2],
+        &[0, 0],
+        "a cut-short sequence draws one U+FFFD for both its bytes"
+    );
+    assert_eq!(display.get(map[2]..=map[2]), Some("a"));
+    assert_eq!(display.get(map[3]..=map[3]), Some("b"));
+    assert_eq!(map[4], 5, "a lone lead byte draws its own U+FFFD");
+    assert_eq!(map[5], display.len());
 }
 
 /// Sample text reaches the grader inert: a terminal control or line break in

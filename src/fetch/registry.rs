@@ -172,8 +172,8 @@ pub fn fetch_one(
     }
     if !delivered_bytes(&rec) {
         return Err(Unretrievable {
-            target: fetch_target(&rec).to_string(),
-            outcome: rec.outcome.clone(),
+            target: fetch_target(&rec).to_owned(),
+            outcome: rec.outcome,
         }
         .into());
     }
@@ -207,12 +207,20 @@ pub fn registry_with_sources(locator: &RefLocator) -> (Option<Registry>, Vec<Rec
         }
     };
     let (record, sources) = fletch::registry::lookup_recorded(locator, &*res.net, &res.cache);
-    (
-        record
-            .ok()
-            .map(|reg| reg.with_age(crate::civil::now_secs())),
-        sources,
-    )
+    let record = match record {
+        Ok(reg) => Some(reg.with_age(crate::civil::now_secs())),
+        // Logged as `lookup_registries` logs it: an unreachable registry is
+        // worth a warning, any other miss is the package simply having none.
+        Err(fletch::RegistryError::Unavailable(error)) => {
+            tracing::warn!(locator = super::locator_str(locator), %error, "registry unavailable; no registry record");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(locator = super::locator_str(locator), %error, "no registry record");
+            None
+        }
+    };
+    (record, sources)
 }
 
 /// One-shot `pkg:`/`url`: graft the root artifact's own registry metadata into
@@ -359,9 +367,9 @@ const RELEASE_CADENCE_WINDOW_SECS: u64 = 2 * SECS_PER_DAY;
 /// `selected` order. Any other ref, or one whose record can't be resolved,
 /// yields `None`.
 ///
-/// Fresh misses use `registry_with_sources` once, so the normalized record and
-/// provenance come from one lookup. The process memo deliberately retains only
-/// the small record; a memo hit leaves the provider documents in fletch's blob
+/// Fresh misses use one `fletch::registry::lookup_recorded`, so the normalized
+/// record and provenance come from one lookup. The process memo deliberately
+/// retains only the small record; a memo hit leaves the provider documents in fletch's blob
 /// cache, read again only for a record that is kept (see [`Gated::sources`](super::age_gate::Gated::sources))
 /// rather than pinned in a long-lived daemon's heap or re-read for every hit.
 pub(super) fn lookup_registries(

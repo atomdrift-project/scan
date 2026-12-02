@@ -19,7 +19,6 @@
 //! A hit is only ever a result the *current* detector already produced. Set
 //! `SCAN_NO_ANALYSIS_CACHE=1` to disable it entirely.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -163,11 +162,7 @@ impl AnalysisCache {
 /// every later fetch of the same bytes under their real name.
 pub(crate) fn entry_key(content_sha: &str, name: &str) -> String {
     let digest = Sha256::digest(name.as_bytes());
-    let mut key = format!("{content_sha}-");
-    for b in &digest[..8] {
-        let _ = write!(key, "{b:02x}");
-    }
-    key
+    format!("{content_sha}-{}", crate::digest::hex(&digest[..8]))
 }
 
 /// Whether `report` or any file in it is missing results a later run may

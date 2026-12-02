@@ -107,21 +107,7 @@ impl Upload<'_> {
                 .transpose()?,
             None => None,
         };
-        serde_json::to_vec(&Sidecar {
-            schema_version: SCHEMA_VERSION,
-            artifact: self.artifact(),
-            // A fetched dependency always carries its PURL, so hopper can
-            // project the version-less form into the queryable purl_base
-            // column — whether or not the registry lookup resolved.
-            package: self.purl.map(|purl| Package {
-                ecosystem: registry.map(|r| r.ecosystem.as_str()),
-                name: registry.map(|r| r.name.as_str()),
-                version: registry.map(|r| r.version.as_str()),
-                purl,
-            }),
-            fetch: self.fetch(),
-            registry: registry.map(|record| self.registry(record, raw.as_deref())),
-        })
+        self.registry_sidecar(registry, raw.as_deref())
     }
 
     /// A sidecar that preserves provenance supplied by a hosted worker, a
@@ -144,37 +130,41 @@ impl Upload<'_> {
             // The live builder knows these source bodies already exceed the
             // existing raw upload cap. Avoid decoding/scanning a whole npm
             // packument only to reach the same raw=None result.
-            return self.registry_sidecar(&provenance.record, None);
+            return self.registry_sidecar(Some(&provenance.record), None);
         }
         provenance.document.with_bytes(|document| {
             if serde_json::from_slice::<CompleteSidecarProbe>(document).is_ok() {
                 return rebind(serde_json::from_slice(document)?, self.artifact());
             }
-            let record = &provenance.record;
             // RawValue points directly into the compact document. Its length is a
             // safe cap check (conservative only when an external producer included
             // whitespace) and it serializes verbatim, with no Value tree.
             let raw = registry_raw_json(document).filter(|raw| raw.get().len() <= MAX_RAW_BYTES);
-            self.registry_sidecar(record, raw)
+            self.registry_sidecar(Some(&provenance.record), raw)
         })
     }
 
+    /// A current sidecar for these bytes, with `registry` and its `raw`
+    /// archive when there are any.
     fn registry_sidecar(
         &self,
-        record: &Registry,
+        registry: Option<&Registry>,
         raw: Option<&serde_json::value::RawValue>,
     ) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(&Sidecar {
             schema_version: SCHEMA_VERSION,
             artifact: self.artifact(),
+            // A fetched dependency always carries its PURL, so hopper can
+            // project the version-less form into the queryable purl_base
+            // column — whether or not the registry lookup resolved.
             package: self.purl.map(|purl| Package {
-                ecosystem: Some(record.ecosystem.as_str()),
-                name: Some(&record.name),
-                version: Some(&record.version),
+                ecosystem: registry.map(|r| r.ecosystem.as_str()),
+                name: registry.map(|r| r.name.as_str()),
+                version: registry.map(|r| r.version.as_str()),
                 purl,
             }),
             fetch: self.fetch(),
-            registry: Some(self.registry(record, raw)),
+            registry: registry.map(|record| self.registry(record, raw)),
         })
     }
 
@@ -415,10 +405,9 @@ impl ProvenanceDocument {
 impl RegistryProvenance {
     /// Return the package coordinate if this provenance was saved with the bytes.
     pub(crate) fn artifact_purl(&self, sha: &str) -> Option<fletch::purl::Purl> {
-        if matches!(&self.document, ProvenanceDocument::Plain(_)) {
-            self.document.with_bytes(|bytes| artifact_purl(bytes, sha))
-        } else {
-            None
+        match &self.document {
+            ProvenanceDocument::Plain(bytes) => artifact_purl(bytes, sha),
+            ProvenanceDocument::Compressed(_) => None,
         }
     }
 
@@ -592,43 +581,34 @@ struct SidecarRecord {
     registry: Option<RecordSlot>,
 }
 
+/// Where a provenance document keeps its raw provider payload: under
+/// `registry` in a hopper sidecar, at the top level in a bare fletch envelope.
 #[derive(Deserialize)]
-struct UrlDocument<'a> {
+struct RawDocument<'a> {
     #[serde(default, borrow)]
-    registry: Option<UrlRegistry<'a>>,
+    registry: Option<RawRegistry<'a>>,
     #[serde(default, borrow)]
     raw: Option<&'a serde_json::value::RawValue>,
     #[serde(default, borrow)]
     sources: Option<&'a serde_json::value::RawValue>,
 }
 
-impl<'a> UrlDocument<'a> {
-    /// The registry's own URL, and the raw provider payload from whichever
-    /// shape carried it: a hopper sidecar nests both under `registry`, a bare
-    /// fletch envelope keeps the payload at the top level.
-    fn into_parts(self) -> (Option<String>, Option<&'a serde_json::value::RawValue>) {
-        match self.registry {
-            Some(registry) => (registry.url, registry.raw.or(registry.sources)),
-            None => (None, self.raw.or(self.sources)),
-        }
-    }
-}
-
 #[derive(Deserialize)]
-struct UrlRegistry<'a> {
-    #[serde(default)]
-    url: Option<String>,
+struct RawRegistry<'a> {
     #[serde(default, borrow)]
     raw: Option<&'a serde_json::value::RawValue>,
     #[serde(default, borrow)]
     sources: Option<&'a serde_json::value::RawValue>,
 }
 
+/// The raw provider payload, borrowed from `json`, from whichever shape
+/// carried it.
 fn registry_raw_json(json: &[u8]) -> Option<&serde_json::value::RawValue> {
-    serde_json::from_slice::<UrlDocument<'_>>(json)
-        .ok()?
-        .into_parts()
-        .1
+    let document = serde_json::from_slice::<RawDocument<'_>>(json).ok()?;
+    match document.registry {
+        Some(registry) => registry.raw.or(registry.sources),
+        None => document.raw.or(document.sources),
+    }
 }
 
 /// Parse only the normalized record, letting serde skip the potentially huge

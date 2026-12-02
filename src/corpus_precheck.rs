@@ -302,6 +302,16 @@ pub struct Verdict {
     pub schema: u16,
 }
 
+impl Verdict {
+    /// Whether this is the known-good filters' word rather than an analysis:
+    /// clean, with no engine that measured it and no review that ruled on it.
+    /// Uplink answers so for bytes its filters hold and nothing has analyzed,
+    /// which is what this machine's own filters say of them after an update.
+    pub(crate) fn vouches(&self) -> bool {
+        self.fires_at == Level::Clean && self.engine_version.is_none() && self.reviewed.is_none()
+    }
+}
+
 impl From<Record> for Verdict {
     fn from(rec: Record) -> Self {
         // An older server spells the ruling as its reason; that sentence is
@@ -930,24 +940,29 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
 
 /// Uplink's policy, pure for the same reason as [`standing_of`]: an
 /// analyzed verdict is adopted — the service's judgment is what a paid
-/// scan asked for — except a clean one older than `max_age_s`, which is
-/// analyzed again rather than trusted past its freshness. Anything not
+/// scan asked for — except a clean analysis older than `max_age_s`, which is
+/// analyzed again rather than trusted past its freshness. A review and a
+/// filter's vouch ([`Verdict::vouches`]) carry no such date. Anything not
 /// `analyzed`, or with no level, is analyzed here.
 pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
     if rec.status != Some(Status::Analyzed) || rec.fires_at == Level::Manual {
         return Standing::Analyze;
     }
-    if rec.fires_at == Level::Clean {
-        let fresh = rec
+    let verdict = Verdict::from(rec);
+    // Only a clean analysis ages: a review rules on the bytes, and a vouch is
+    // membership the filters revoke by rebuilding.
+    let ages = verdict.fires_at == Level::Clean && verdict.reviewed.is_none() && !verdict.vouches();
+    let fresh = || {
+        verdict
             .analyzed_at
             .as_deref()
             .and_then(parse_rfc3339_epoch)
-            .is_some_and(|at| crate::civil::fresh_at(at, max_age_s, now));
-        if !fresh {
-            return Standing::Analyze;
-        }
+            .is_some_and(|at| crate::civil::fresh_at(at, max_age_s, now))
+    };
+    if ages && !fresh() {
+        return Standing::Analyze;
     }
-    Standing::Adopt(rec.into())
+    Standing::Adopt(verdict)
 }
 
 /// Rule 1: whether this analyzer — traits version `mine` — already judged the
@@ -1420,7 +1435,7 @@ mod tests {
         let request = sent(&open);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.org/v1/lookup?min_schema=2"
+            "https://api.atomdrift.org/v1/lookup?min_schema=3"
         );
         assert!(
             request
@@ -1435,7 +1450,7 @@ mod tests {
         let request = sent(&paid);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.com/v1/lookup?min_schema=2"
+            "https://api.atomdrift.com/v1/lookup?min_schema=3"
         );
         assert_eq!(
             request.headers().get(reqwest::header::AUTHORIZATION),
@@ -1469,8 +1484,30 @@ mod tests {
             service_standing(rec("analyzed", Level::Clean, fresh), month, now),
             Standing::Adopt(v) if v.fires_at == Level::Clean
         ));
+        // A review and a filter's vouch do not age as a clean analysis does.
+        let reviewed = Record {
+            label: Some(ReviewLabel::Good),
+            engine_version: Some("3.0.0".into()),
+            ..rec("analyzed", Level::Clean, stale)
+        };
+        assert!(matches!(
+            service_standing(reviewed, month, now),
+            Standing::Adopt(v) if v.reviewed == Some(ReviewLabel::Good)
+        ));
+        let vouch = Record {
+            analyzed_at: None,
+            ..rec("analyzed", Level::Clean, stale)
+        };
+        assert!(matches!(
+            service_standing(vouch, month, now),
+            Standing::Adopt(v) if v.vouches()
+        ));
+        let measured = |fires, at| Record {
+            engine_version: Some("3.0.0".into()),
+            ..rec("analyzed", fires, at)
+        };
         for analyze in [
-            rec("analyzed", Level::Clean, stale),
+            measured(Level::Clean, stale),
             rec("analyzed", Level::Manual, fresh),
             rec("unanalyzed", Level::At(3), fresh),
             rec("unavailable", Level::Clean, fresh),

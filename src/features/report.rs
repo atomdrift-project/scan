@@ -570,35 +570,15 @@ fn summarize_findings_at_depth(findings: &[RawFinding], depth: usize) -> Finding
             _ => {}
         }
 
-        // `entry(path.to_owned())` would allocate a fresh `String` on every
-        // call regardless of whether the key already exists. Most findings
-        // share path prefixes, so hitting an existing entry is the common
-        // case — `get_mut` + conditional `insert` pays for the allocation
-        // only on first insert.
         let score = if conf.is_finite() {
             f64::from(crit_ord) * f64::from(conf.clamp(0.0, 1.0) as f32)
         } else {
             0.0
         };
         for path in finding_paths(fid, depth) {
-            match summary.path_scores.get_mut(path) {
-                Some(v) => *v = v.max(score),
-                None => {
-                    summary.path_scores.insert(path.to_owned(), score);
-                }
-            }
-            match summary.sample_paths.get_mut(path) {
-                Some(v) => *v = (*v).max(crit_ord),
-                None => {
-                    summary.sample_paths.insert(path.to_owned(), crit_ord);
-                }
-            }
-            match summary.path_confidences.get_mut(path) {
-                Some(v) => *v = v.max(conf),
-                None => {
-                    summary.path_confidences.insert(path.to_owned(), conf);
-                }
-            }
+            raise(&mut summary.path_scores, path, score, f64::max);
+            raise(&mut summary.sample_paths, path, crit_ord, u32::max);
+            raise(&mut summary.path_confidences, path, conf, f64::max);
         }
     }
 
@@ -609,6 +589,21 @@ fn summarize_findings_at_depth(findings: &[RawFinding], depth: usize) -> Finding
         summary.hostile_category_breadth,
     ) = category_breadth(&summary.sample_paths);
     summary
+}
+
+/// Raise `map[key]` to `max(map[key], value)`, inserting `value` when absent.
+///
+/// `entry(key.to_owned())` would allocate a fresh `String` on every call
+/// whether or not the key exists. Most findings share path prefixes, so
+/// hitting an existing entry is the common case: `get_mut` and a conditional
+/// `insert` pay for the allocation only on first insert.
+fn raise<T: Copy>(map: &mut HashMap<String, T>, key: &str, value: T, max: impl Fn(T, T) -> T) {
+    match map.get_mut(key) {
+        Some(v) => *v = max(*v, value),
+        None => {
+            map.insert(key.to_owned(), value);
+        }
+    }
 }
 
 /// Distinct top-level categories reached at suspicious and at hostile
@@ -651,31 +646,14 @@ fn summarize_report_summaries(summaries: &[FileSummary]) -> FindingSummary {
         combined.well_known_max_crit = combined.well_known_max_crit.max(fs.well_known_max_crit);
         combined.has_yara |= fs.has_yara;
 
-        // Same motivation as `summarize_findings`: skip the `String` clone
-        // when the path already aggregates into `combined`.
-        for (path, max_ord) in &fs.sample_paths {
-            match combined.sample_paths.get_mut(path) {
-                Some(v) => *v = (*v).max(*max_ord),
-                None => {
-                    combined.sample_paths.insert(path.clone(), *max_ord);
-                }
-            }
+        for (path, &max_ord) in &fs.sample_paths {
+            raise(&mut combined.sample_paths, path, max_ord, u32::max);
         }
         for (path, &conf) in &fs.path_confidences {
-            match combined.path_confidences.get_mut(path) {
-                Some(v) => *v = v.max(conf),
-                None => {
-                    combined.path_confidences.insert(path.clone(), conf);
-                }
-            }
+            raise(&mut combined.path_confidences, path, conf, f64::max);
         }
         for (path, &score) in &fs.path_scores {
-            match combined.path_scores.get_mut(path) {
-                Some(v) => *v = v.max(score),
-                None => {
-                    combined.path_scores.insert(path.clone(), score);
-                }
-            }
+            raise(&mut combined.path_scores, path, score, f64::max);
         }
         combined
             .finding_confidences

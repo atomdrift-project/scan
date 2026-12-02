@@ -764,11 +764,15 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
         .known_with_source(Some(&sha), None, /* fresh = */ true)
         .await;
     if let Reached::Record(record) = reached {
-        // Reads the installed traits' manifest, so off the reactor.
-        let local = tokio::task::spawn_blocking(crate::corpus_precheck::local_traits)
-            .await
-            .ok()
-            .flatten();
+        // Reads the installed traits' manifest, so off the reactor. Without
+        // it hopper's verdict cannot be shown current, so it is analyzed here.
+        let local = match tokio::task::spawn_blocking(crate::corpus_precheck::local_traits).await {
+            Ok(local) => local,
+            Err(error) => {
+                tracing::error!(id = request_id, %error, "reading the installed traits panicked");
+                None
+            }
+        };
         if crate::corpus_precheck::same_analyzer(&record, local.as_deref()) {
             let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
             let mut resp = answered(decided, Source::from(source), req.elapsed_ms());

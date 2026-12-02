@@ -419,8 +419,9 @@ traits:
     let (copied, replayed) = scan_as(&copy, "json", true);
     assert!(replayed, "the same bytes under another name");
     assert_eq!(copied, first.replace(&path_of(&sample), &path_of(&copy)));
-    // In its `path` and with the finding that fired on it.
-    assert_eq!(copied.matches(&path_of(&copy)).count(), 2, "{copied}");
+    // In its `path` alone: a finding that fired on the file itself names no
+    // file inside it.
+    assert_eq!(copied.matches(&path_of(&copy)).count(), 1, "{copied}");
     let (alone, replayed) = scan_as(&copy, "json", false);
     assert!(!replayed, "nothing is kept without the cache");
     assert_eq!(undated(&copied), undated(&alone));

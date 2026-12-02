@@ -286,22 +286,9 @@ impl Readings {
         }
     }
 
-    /// The same readings as seen from the container of node `at`: each one
-    /// names where its evidence came from.
-    fn seen_from(mut self, at: usize) -> Self {
-        self.verdict.from = self.verdict.from.or(Some(at));
-        self.ml.from = self.ml.from.or(Some(at));
-        if let Some(floor) = &mut self.floor {
-            floor.from = floor.from.or(Some(at));
-        }
-        self
-    }
-
-    /// Fold in a contained node's readings, already [`seen_from`] here. Each
-    /// reading is replaced only by a graver one, so a tie keeps the
-    /// container's own and then the earliest member's.
-    ///
-    /// [`seen_from`]: Self::seen_from
+    /// Fold in a contained node's readings, each already naming the node its
+    /// evidence came from. Each reading is replaced only by a graver one, so
+    /// a tie keeps the container's own and then the earliest member's.
     fn absorb(&mut self, child: &Self) {
         if decision_outranks(&child.verdict.value, &self.verdict.value) {
             self.verdict = child.verdict;
@@ -342,6 +329,21 @@ pub enum Juror {
     Uplink,
 }
 
+impl Juror {
+    /// The wire name, as serde spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ml => "ml",
+            Self::Floor => "floor",
+            Self::Llm => "llm",
+            Self::DriftHeuristic => "drift_heuristic",
+            Self::DriftLlm => "drift_llm",
+            Self::Uplink => "uplink",
+        }
+    }
+}
+
 /// A scanner that is not atomdrift's, reporting beside its jurors: it never
 /// feeds atomdrift's verdict. Hopper knows each by this name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -379,7 +381,7 @@ pub enum OpinionError {
 impl std::fmt::Display for OpinionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotSettable(juror) => write!(f, "{juror:?} is scan's own juror and is not set from outside"),
+            Self::NotSettable(juror) => write!(f, "{} is scan's own juror and is not set from outside", juror.as_str()),
             Self::NotAnObject => f.write_str("an opinion must be a JSON object"),
             Self::Outcome => f.write_str("an opinion's outcome is ok, unsupported, timeout or error"),
             Self::Class => f.write_str(
@@ -432,9 +434,9 @@ struct Finding {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
-struct Contents {
+struct Contents<'a> {
     children: Vec<usize>,
-    paths: Vec<String>,
+    paths: Vec<&'a str>,
 }
 
 /// Something the artifact points at.
@@ -966,7 +968,7 @@ impl UploadDoc {
 
     /// File `i`'s `contents` in a body whose line numbers are `at`: its
     /// members written there, cut to what one result may carry.
-    fn contents(&self, i: usize, at: &[Option<usize>]) -> Option<Contents> {
+    fn contents(&self, i: usize, at: &[Option<usize>]) -> Option<Contents<'_>> {
         let file = &self.files[i];
         let mut contents = Contents::default();
         let (mut present, mut long) = (0usize, 0usize);
@@ -977,7 +979,7 @@ impl UploadDoc {
                 long += 1;
             } else if contents.children.len() < MAX_MEMBERS {
                 contents.children.push(line);
-                contents.paths.push(path.clone());
+                contents.paths.push(path);
             }
         }
         if contents.children.len() < present {
@@ -1044,7 +1046,7 @@ impl UploadDoc {
         // followed it: a review's agreement travels as its label.
         let reason = match llm {
             Some(Interpretation::Graded(graded)) => graded.interpretation.as_str(),
-            _ => "",
+            Some(Interpretation::Failed(_)) | None => "",
         };
         let (Some(verdict), Some(ml)) = (
             verdict_object(judged, &file.top, reason, self.llm_gate.filter(|_| i == 0)),
@@ -1113,10 +1115,16 @@ fn fold(
             .then_with(|| nodes[a].sha.cmp(&nodes[b].sha))
     });
     for i in order {
-        let (Some(parent), Some(child)) = (parents[i], folded[i]) else {
+        let (Some(parent), Some(mut seen)) = (parents[i], folded[i]) else {
             continue;
         };
-        let seen = child.seen_from(i);
+        // Seen from the container, each reading names where its evidence
+        // came from: this node, unless something deeper already carried it.
+        seen.verdict.from.get_or_insert(i);
+        seen.ml.from.get_or_insert(i);
+        if let Some(floor) = &mut seen.floor {
+            floor.from.get_or_insert(i);
+        }
         match &mut folded[parent] {
             Some(current) => current.absorb(&seen),
             slot => *slot = Some(seen),
@@ -1450,6 +1458,9 @@ impl RefKind {
 /// sits, and every source in another file cited by that file's sha256. Keys
 /// are sorted at every level so the same findings always give the same bytes.
 fn report_line<'a>(file: &CompactFile, sha_of: &impl Fn(u32) -> Option<&'a str>) -> Option<String> {
+    // Through text, not `serde_json::to_value`: that widens each `f32` to the
+    // nearest `f64` (`0.1` becomes `0.10000000149011612`), where the text keeps
+    // the shortest spelling the compact report itself is written with.
     let mut value: Value = serde_json::to_string(file)
         .and_then(|text| serde_json::from_str(&text))
         .inspect_err(|e| tracing::error!(sha256 = %file.sha, error = %e, "upload: report does not serialize"))
@@ -1557,14 +1568,6 @@ fn fit<'t, T: Serialize>(text: &'t str, make: impl Fn(&'t str) -> T) -> Option<B
     }
 }
 
-const fn class_word(class: Classification) -> &'static str {
-    match class {
-        Classification::Benign => "benign",
-        Classification::Suspicious => "suspicious",
-        Classification::Hostile => "hostile",
-    }
-}
-
 #[derive(Serialize)]
 struct VerdictObject<'a> {
     outcome: &'static str,
@@ -1591,7 +1594,7 @@ fn verdict_object(
     let reason = without_nul(reason);
     let object = |reason, top| VerdictObject {
         outcome: "ok",
-        class: class_word(judged.verdict.class),
+        class: judged.verdict.class.as_str(),
         fires_at: judged.verdict.level,
         by: judged.by,
         within: judged.verdict_in.as_deref(),
@@ -1643,7 +1646,7 @@ fn ml_object(judged: &Judged, model: &str) -> Option<Box<RawValue>> {
         .into_iter()
         .find_map(|(mods, skip)| {
             fit("", |_| MlObject {
-                class: class_word(judged.ml.class),
+                class: judged.ml.class.as_str(),
                 fires_at: judged.ml.level,
                 prob: judged.ml.probability,
                 model,
@@ -1669,7 +1672,7 @@ struct FloorObject<'a> {
 
 fn floor_object(f: &FloorDecision, within: Option<&str>) -> Option<Box<RawValue>> {
     fit("", |_| FloorObject {
-        class: class_word(f.class),
+        class: f.class.as_str(),
         fires_at: f.level,
         within,
         arm: f.arm.as_str(),
@@ -1720,7 +1723,7 @@ fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option
     let class = crate::remote::classification(verdict.fires_at, level)?;
     let reason = without_nul(verdict.reason.as_deref().unwrap_or_default());
     fit(&reason, |reason| UplinkObject {
-        class: class_word(class),
+        class: class.as_str(),
         fires_at: verdict.fires_at,
         reason,
         label: verdict.reviewed,
@@ -1831,7 +1834,7 @@ struct FileLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     ident: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    contents: Option<Contents>,
+    contents: Option<Contents<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refs: Option<&'a [Ref]>,
 }

@@ -101,7 +101,10 @@ impl Corpus {
             let replica = s.spawn(|| replica.and_then(crate::hopper::replica));
             (
                 crate::hopper::primary(hopper),
-                replica.join().ok().flatten(),
+                replica.join().unwrap_or_else(|_| {
+                    tracing::error!("corpus replica probe panicked; serving without a replica");
+                    None
+                }),
             )
         });
         let bases: Vec<String> = std::iter::once(primary?).chain(replica).collect();
@@ -442,10 +445,6 @@ fn read_backoff(attempt: usize, retry_after: Option<Duration>) -> Duration {
     crate::retry::backoff(attempt + 1, retry_after, crate::retry::fuzz()).min(READ_RETRY_BUDGET)
 }
 
-/// The query string for `/v1/lookup`, or `None` when nothing is named. Every
-/// value is form-encoded: a PURL's own grammar carries `?`, `#` and `&`, each
-/// of which would otherwise end the value early and ask about a different
-/// artifact than the caller named.
 /// Whether `record` is about the bytes `sha` names, when a digest was asked
 /// about. A record naming none (feed-only rows send `""`) is about the
 /// coordinate, and stands.
@@ -456,6 +455,10 @@ fn names(record: &Record, sha: Option<&str>) -> bool {
     }
 }
 
+/// The query string for `/v1/lookup`, or `None` when nothing is named. Every
+/// value is form-encoded: a PURL's own grammar carries `?`, `#` and `&`, each
+/// of which would otherwise end the value early and ask about a different
+/// artifact than the caller named.
 fn lookup_query(sha: Option<&str>, purl: Option<&str>) -> Option<String> {
     if sha.is_none() && purl.is_none() {
         return None;

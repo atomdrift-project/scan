@@ -12,6 +12,17 @@ fn hopper_at(bases: &str) -> Hopper {
         "test".to_string(),
         Arc::default(),
     )
+    .expect("a hopper address")
+}
+
+/// A blank hopper list names no host: no uploader is built, where routes
+/// like `/v1/work/result` would fail every call.
+#[test]
+fn a_blank_hopper_list_builds_no_uploader() {
+    let client = reqwest::blocking::Client::new();
+    for blank in ["", " , , "] {
+        assert!(Hopper::new(client.clone(), blank, "test".into(), Arc::default()).is_none());
+    }
 }
 
 /// One request off `listener`, answered with `response`; returns the raw
@@ -539,6 +550,38 @@ fn oversized_artifact_skips_the_byte_upload() {
         Ok(_) => panic!("oversized artifact triggered a byte upload attempt"),
         Err(e) => panic!("unexpected accept error: {e}"),
     }
+}
+
+/// A batch that names one sha twice, not side by side, reconciles it once.
+#[test]
+fn a_repeated_sha_in_one_batch_is_reconciled_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind known server");
+    let addr = listener.local_addr().expect("known address");
+    let server = serve_one(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+          Content-Length: 12\r\nConnection: close\r\n\r\n{\"known\":[]}",
+    );
+    let hopper = hopper_at(&format!("http://{addr}"));
+    // Oversized, so nothing goes on to a byte upload: the held probe is the
+    // only request.
+    let oversized = |sha: &str| {
+        artifact(
+            sha,
+            HOPPER_MAX_UPLOAD_ARTIFACT_BYTES + 1,
+            ArtifactBytes::File(PathBuf::from("/nonexistent/huge.bin")),
+        )
+    };
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    hopper.reconcile(
+        None,
+        &mut HashSet::new(),
+        vec![oversized(&a), oversized(&b), oversized(&a)],
+    );
+    let request =
+        String::from_utf8(server.join().expect("known server thread")).expect("utf-8 request");
+    assert_eq!(request.matches(a.as_str()).count(), 1, "{request}");
+    assert_eq!(request.matches(b.as_str()).count(), 1, "{request}");
 }
 
 /// A job the queue refuses must leave no phantom behind in `pending`: the

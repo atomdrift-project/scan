@@ -392,6 +392,7 @@ fn an_adopted_backref_carries_its_evidence() {
         id: id.to_string(),
         desc: Some(desc.to_string()),
         crit,
+        ..Default::default()
     };
     let verdict = |reason: Option<&str>, findings: Vec<Finding>| Verdict {
         fires_at: Level::At(2),

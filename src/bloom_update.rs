@@ -20,20 +20,6 @@ use burton::{MANIFEST_FILE, Manifest};
 
 use crate::bundle::{self, Bundle};
 
-/// True when every filter the remote offers is already installed with the same
-/// sha256, and the installed set holds no more than the remote. Content-based,
-/// so a same-day rebuild that changes bytes is still detected — unlike comparing
-/// the `built` date, which is coarse to the day and so blind to hourly rebuilds.
-fn is_current(installed: &Manifest, remote: &Manifest) -> bool {
-    remote.filter.len() == installed.filter.len()
-        && remote.filter.iter().all(|(stem, entry)| {
-            installed
-                .filter
-                .get(stem)
-                .is_some_and(|have| have.sha256 == entry.sha256)
-        })
-}
-
 /// Whether `remote` was built before `installed`. Only well-formed
 /// `YYYY-MM-DD` dates compare, and a same-day rebuild is never a rollback.
 fn rolls_back(installed: &Manifest, remote: &Manifest) -> bool {
@@ -66,9 +52,14 @@ impl Bundle for Bloom {
     type Remote = Manifest;
 
     /// The manifest the last install left beside the filters, so their
-    /// sha256s can be compared against the remote one on refresh.
+    /// sha256s can be compared against the remote one on refresh. An
+    /// unreadable one is said aloud: it reads as nothing installed, so the
+    /// refresh reinstalls without the rollback guard.
     fn installed(dir: &Path) -> Option<Manifest> {
-        burton::read_manifest(dir).ok().flatten()
+        burton::read_manifest(dir)
+            .inspect_err(|error| tracing::warn!(%error, "installed bloom manifest unreadable"))
+            .ok()
+            .flatten()
     }
 
     fn fetch(http: &bundle::Http) -> Result<Manifest> {
@@ -77,8 +68,18 @@ impl Bundle for Bloom {
         toml::from_str(&text).with_context(|| format!("parsing bloom manifest {url}"))
     }
 
+    /// True when every filter the remote offers is already installed with the
+    /// same sha256, and the installed set holds no more than the remote.
+    /// Content-based, so a same-day rebuild that changes bytes is still
+    /// detected — unlike comparing the `built` date, which is coarse to the day
+    /// and so blind to hourly rebuilds.
     fn is_current(_dir: &Path, have: &Manifest, remote: &Manifest) -> bool {
-        is_current(have, remote)
+        remote.filter.len() == have.filter.len()
+            && remote.filter.iter().all(|(stem, entry)| {
+                have.filter
+                    .get(stem)
+                    .is_some_and(|installed| installed.sha256 == entry.sha256)
+            })
     }
 
     fn rollback(have: &Manifest, remote: &Manifest) -> Option<String> {

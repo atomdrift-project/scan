@@ -18,7 +18,8 @@
 //!   [`crate::analysis::SMALL_JOB_MAX_BYTES`] (1 MiB) — below that, analyzing
 //!   is cheaper than asking, and such files are mostly source nobody else has;
 //! - the SHA-256 of a local file of any size that the bloom filters mark
-//!   known-bad or sighted, or that this run grades suspicious or hostile;
+//!   known-bad or sighted, that this run grades suspicious or hostile, or on
+//!   which a suspicious or hostile rule fired: every file whose card prints;
 //! - the SHA-256 of a fetched artifact;
 //! - a PURL only when `public_purl` says it names a package on a mainstream
 //!   public registry.
@@ -28,9 +29,15 @@
 //! An answer asked for before analysis stands in for it under the same or
 //! newer rules (`adopts`), reported as a `"source": "uplink"` record. Any
 //! other answer is a juror after floor, ML and the LLM (`weigh`), shown beside
-//! the local analysis. A run that files to a hopper never lets an answer stand
-//! in, and uploads only its own verdict: hopper is where Uplink's answers come
-//! from.
+//! the local analysis. Uplink's known-good filters vouch as this machine's
+//! own do: a walked file untouched for an hour is passed over, and any other
+//! is analyzed, with the vouch a juror that clears what the rules do not
+//! contest. An analysis of Uplink's lowers a verdict only under newer rules,
+//! or where nothing here names a reason for it: no suspicious or hostile rule
+//! fired, so the verdict is a model's number and Uplink's reading of the same
+//! bytes is worth as much. A run that files to a hopper never lets an answer
+//! stand in, and uploads only its own verdict: hopper is where Uplink's
+//! answers come from.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -119,11 +126,42 @@ pub(crate) fn asking() -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct Opinion {
     pub(crate) verdict: Verdict,
+    /// The class this run's own analysis reached, before the juror.
+    pub(crate) local: Classification,
     pub(crate) moved_to: Option<(Classification, Level)>,
 }
 
+impl Opinion {
+    /// What Uplink's word did to the verdict now `shown`: moved it from the
+    /// local one, or, where a review or the filters' vouch says the same,
+    /// confirmed it. `None` when an analysis of Uplink's merely agrees: the
+    /// model's own confidence still stands.
+    pub(crate) fn settled(&self, shown: Classification) -> Option<Settled> {
+        match shown.cmp(&self.local) {
+            std::cmp::Ordering::Greater => Some(Settled::Raised),
+            std::cmp::Ordering::Less => Some(Settled::Lowered),
+            std::cmp::Ordering::Equal => (self.verdict.reviewed.is_some()
+                || self.verdict.vouches())
+            .then_some(Settled::Confirmed),
+        }
+    }
+}
+
+/// How Uplink left a verdict, marked on a card's stamp where the model's
+/// confidence would stand: once Uplink has the last word, that number is no
+/// longer the verdict's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// A review or the known-good filters say what the analysis here said: ✓.
+    Confirmed,
+    /// Uplink raised the verdict above the analysis here: ↑.
+    Raised,
+    /// Uplink lowered it: ↓.
+    Lowered,
+}
+
 /// Findings no local rule produces: threat-feed and corpus citations.
-const INTEL_PREFIX: &str = "intel/";
+pub(crate) const INTEL_PREFIX: &str = "intel/";
 
 /// A citation at this criticality is a strong one: the corpus marks one
 /// that rests on a single weak voice at 4.
@@ -179,6 +217,23 @@ fn adopts(verdict: &Verdict, ours: Option<&InstalledTraits>, uploading: bool) ->
                 verdict.traits_version.is_none() && matches!(verdict.fires_at, Level::At(_))
             }
         }
+}
+
+/// Whether an answer may stand in for analyzing a file on this machine, as
+/// far as its card goes: a file it flags is shown, and the card shows where
+/// its rules matched, read from the file here. An answer that names no place
+/// for them (an older analysis, or a corpus that keeps none) is weighed after
+/// an analysis here instead, whose evidence the card can show. A clean
+/// answer shows no card, and a flag on outside evidence alone has no place
+/// to name.
+fn placed(verdict: &Verdict) -> bool {
+    let rules = || {
+        verdict
+            .findings
+            .iter()
+            .filter(|f| !f.id.starts_with(INTEL_PREFIX))
+    };
+    verdict.fires_at == Level::Clean || rules().next().is_none() || rules().any(|f| f.off.is_some())
 }
 
 /// The first answer schema that lists outside evidence as `intel/` findings
@@ -266,7 +321,9 @@ pub(crate) fn settle(
 }
 
 /// The local verdict `local` after the Uplink juror, or `None` when it stays.
-/// A reviewed answer is not weighed but settled ([`settle`]).
+/// A reviewed answer is not weighed but settled ([`settle`]), and so is the
+/// filters' vouch: a clearing with nobody's name on it, which the hostile
+/// rules that fired here contest as they contest a review's.
 ///
 /// First Uplink's rules verdict: the answer's level, when no outside evidence
 /// (an `intel/` finding: a threat-feed citation, or a hostile thing it points
@@ -275,13 +332,24 @@ pub(crate) fn settle(
 /// Then outside evidence raises toward the answer's level one step, or two
 /// when one is strong and ML fired near the hostile cutoff (`ml`). A lowering
 /// stops at suspicious when `hostile` local rules contest it.
+///
+/// `named` is whether anything here can say why the local verdict is what it
+/// is: a suspicious or hostile rule fired, or an LLM raised it. A verdict
+/// nothing names is the model's number alone, and a lower answer stands
+/// against it whatever rules it met: rules that fired nothing severe had
+/// nothing to add to Uplink's, so the two analyses differ only in how a model
+/// weighed hints, and a conviction no one can explain is the weaker reading.
 pub(crate) fn weigh(
     local: (Classification, Level),
     verdict: &Verdict,
     ours: Option<&InstalledTraits>,
     hostile: usize,
+    named: bool,
     ml: crate::interpret::LevelContext,
 ) -> Option<(Classification, Level)> {
+    if verdict.vouches() {
+        return settle(local, ReviewLabel::Good, hostile, ml);
+    }
     let intel = |f: &&crate::hopper::Finding| f.id.starts_with(INTEL_PREFIX);
     let cited = verdict.findings.iter().any(|f| intel(&f));
     let graded = |level: Level| classification(level, ml.active).map(|class| (class, level));
@@ -295,8 +363,10 @@ pub(crate) fn weigh(
         // Only an answer that names its outside evidence lowers: before
         // schema 2 a citation could sit in `fires_at` unannounced, and its
         // level is not the rules' alone.
-        (Rules::Newer, Some(own))
-            if own.0 < local.0 && verdict.schema >= SCHEMA_NAMING_EVIDENCE =>
+        (rules, Some(own))
+            if own.0 < local.0
+                && verdict.schema >= SCHEMA_NAMING_EVIDENCE
+                && (rules == Rules::Newer || !named) =>
         {
             moved = if hostile >= CONTESTING_HOSTILE_RULES && own.0 < Classification::Suspicious {
                 let weakest = ml.active.map_or(local.1, |active| {
@@ -521,16 +591,18 @@ fn explained(verdict: &Verdict) -> bool {
 /// says this machine already vouches for (by path and digest).
 /// A digest in `known` is used as it is; any other is hashed by streaming the
 /// file — bounded memory, never a second resident copy — and the digests go
-/// out in batches. A file whose answer stands in ([`adopts`]) for its analysis is
-/// answered; everything else, including every file when lookups are off or
-/// the API is unreachable, is analyzed, and every answer is remembered for the
-/// juror that weighs it after.
+/// out in batches. A file whose answer stands in for its analysis is answered:
+/// one [`adopts`] accepts, or the filters' vouch for a file `vouchable` says
+/// this machine's own filters would pass over. Everything else, including
+/// every file when lookups are off or the API is unreachable, is analyzed,
+/// and every answer is remembered for the juror that weighs it after.
 pub(crate) fn answer_known(
     paths: Vec<PathBuf>,
     known: &std::collections::HashMap<PathBuf, String>,
     limit: u64,
     passed_over: impl Fn(&Path, &str) -> bool + Sync,
     known_bad: impl Fn(&str) -> bool + Sync,
+    vouchable: impl Fn(&Path) -> bool,
 ) -> (Vec<(PathBuf, String, Verdict)>, Vec<PathBuf>) {
     let Some(precheck) = crate::corpus_precheck::uplink() else {
         return (Vec::new(), paths);
@@ -589,7 +661,9 @@ pub(crate) fn answer_known(
             && let Some(Standing::Adopt(verdict)) = known.get(&sha)
         {
             remember(&sha, verdict);
-            if adopts(verdict, ours.as_ref(), uploading) {
+            if (adopts(verdict, ours.as_ref(), uploading) && placed(verdict))
+                || (!uploading && verdict.vouches() && vouchable(&path))
+            {
                 answered.push((path, sha, verdict.clone()));
             } else {
                 tracing::debug!(
@@ -600,6 +674,7 @@ pub(crate) fn answer_known(
                     theirs = verdict.traits_version.as_deref().unwrap_or_default(),
                     mine = ours.as_ref().map_or("", |ours| ours.commit.as_str()),
                     analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
+                    placed = placed(verdict),
                     "Uplink's answer does not stand in; analyzing here and weighing it after"
                 );
                 rest.push(path);
@@ -652,7 +727,9 @@ pub(crate) fn known_bytes(bytes: &[u8]) -> Option<(String, Verdict)> {
     let precheck = crate::corpus_precheck::uplink()?;
     let sha = crate::digest::hex(&Sha256::digest(bytes));
     match precheck.standing(&sha) {
-        Standing::Adopt(verdict) if adopts(&verdict, installed().as_ref(), false) => {
+        Standing::Adopt(verdict)
+            if adopts(&verdict, installed().as_ref(), false) && placed(&verdict) =>
+        {
             Some((sha, verdict))
         }
         _ => None,
@@ -835,20 +912,24 @@ mod tests {
             0,
             |_, _| false,
             |_| false,
+            |_| true,
         );
         assert!(answered.is_empty());
         assert_eq!(rest, vec![path]);
     }
 
+    /// An analysis's answer: it names the engine that measured it, which is
+    /// what tells a clean one from the filters' vouch.
     fn answer(fires_at: Level, traits: Option<&str>, citations: &[u8]) -> Verdict {
         Verdict {
             fires_at,
+            engine_version: Some("3.0.0".into()),
             findings: citations
                 .iter()
                 .map(|&crit| crate::hopper::Finding {
                     id: "intel/feed/malicious".into(),
                     crit,
-                    desc: None,
+                    ..Default::default()
                 })
                 .collect(),
             traits_version: traits.map(str::to_owned),
@@ -957,6 +1038,35 @@ mod tests {
         );
     }
 
+    /// A flagging answer stands in for a file here only when it says where
+    /// its rules matched: the card reads those places from the file. One
+    /// that names none is weighed after an analysis here.
+    #[test]
+    fn a_flag_stands_in_only_where_it_names_its_places() {
+        let rule = |off: Option<u64>| crate::hopper::Finding {
+            id: "objectives/exfiltration/stealer/keychain::html-keychain-dump".into(),
+            crit: 5,
+            off,
+            ..Default::default()
+        };
+        let flag = |findings| Verdict {
+            reviewed: Some(ReviewLabel::Bad),
+            fires_at: Level::At(0),
+            findings,
+            ..Verdict::default()
+        };
+        assert!(!placed(&flag(vec![rule(None)])), "the darksword answer");
+        assert!(placed(&flag(vec![rule(None), rule(Some(5304))])));
+        assert!(placed(&flag(Vec::new())), "a label alone has no place");
+        let feed = crate::hopper::Finding {
+            id: "intel/feed/malicious".into(),
+            crit: 5,
+            ..Default::default()
+        };
+        assert!(placed(&flag(vec![feed])), "nor has a citation");
+        assert!(placed(&answer(Level::Clean, Some("e9489"), &[])));
+    }
+
     /// An answer from before outside evidence was named never lowers: its
     /// level may hold a citation, not the rules alone.
     #[test]
@@ -969,7 +1079,7 @@ mod tests {
         let hostile = (Classification::Hostile, Level::At(5));
         let mut clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER);
         clean.schema = 1;
-        assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, ml), None);
+        assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, true, ml), None);
     }
 
     /// Newer rules may lower a verdict, but two local hostile rules that agree
@@ -984,11 +1094,18 @@ mod tests {
         let hostile = (Classification::Hostile, Level::At(5));
         let clean = dated(answer(Level::Clean, Some("d16ff"), &[]), LATER);
         assert_eq!(
-            weigh(hostile, &clean, Some(&*OURS), 1, ml),
+            weigh(hostile, &clean, Some(&*OURS), 1, true, ml),
             Some((Classification::Benign, Level::Clean))
         );
         assert_eq!(
-            weigh(hostile, &clean, Some(&*OURS), CONTESTING_HOSTILE_RULES, ml),
+            weigh(
+                hostile,
+                &clean,
+                Some(&*OURS),
+                CONTESTING_HOSTILE_RULES,
+                true,
+                ml
+            ),
             Some((
                 Classification::Suspicious,
                 Level::At(crate::model::suspicious_ceiling(25, 25000))
@@ -1015,62 +1132,44 @@ mod tests {
         let hostile = (Classification::Hostile, Level::At(5));
         let weakest_suspicious = Level::At(crate::model::suspicious_ceiling(25, 25000));
         let newer = |fires_at, cited: &[u8]| dated(answer(fires_at, Some("d16ff"), cited), LATER);
+        // Every local verdict here has a rule behind it.
+        let weighed =
+            |local, verdict: &Verdict, ml| weigh(local, verdict, Some(&*OURS), 0, true, ml);
 
         // Only newer rules lower, and an equal verdict moves nothing.
         assert_eq!(
-            weigh(
-                hostile,
-                &answer(Level::Clean, None, &[]),
-                Some(&*OURS),
-                0,
-                near
-            ),
+            weighed(hostile, &answer(Level::Clean, None, &[]), near),
             None
         );
         assert_eq!(
-            weigh(
-                hostile,
-                &answer(Level::Clean, Some("d16ff"), &[]),
-                Some(&*OURS),
-                0,
-                near
-            ),
+            weighed(hostile, &answer(Level::Clean, Some("d16ff"), &[]), near),
             None
         );
         let local = (Classification::Suspicious, Level::At(100));
         assert_eq!(
-            weigh(
-                local,
-                &answer(Level::At(200), None, &[5]),
-                Some(&*OURS),
-                0,
-                near
-            ),
+            weighed(local, &answer(Level::At(200), None, &[5]), near),
             None
         );
 
         // Newer rules stand either way: lower, or higher in full.
         assert_eq!(
-            weigh(hostile, &newer(Level::Clean, &[]), Some(&*OURS), 0, near),
+            weighed(hostile, &newer(Level::Clean, &[]), near),
             Some((Classification::Benign, Level::Clean))
         );
         assert_eq!(
-            weigh(benign, &newer(Level::At(3), &[]), Some(&*OURS), 0, far),
+            weighed(benign, &newer(Level::At(3), &[]), far),
             Some((Classification::Hostile, Level::At(3)))
         );
         assert_eq!(
-            weigh(hostile, &newer(Level::At(2), &[]), Some(&*OURS), 0, far),
+            weighed(hostile, &newer(Level::At(2), &[]), far),
             None,
             "same class"
         );
         // Outside evidence folded into a newer answer: the analysis cannot be
         // told from it, so only the evidence counts, and it only raises.
+        assert_eq!(weighed(hostile, &newer(Level::At(100), &[4]), far), None);
         assert_eq!(
-            weigh(hostile, &newer(Level::At(100), &[4]), Some(&*OURS), 0, far),
-            None
-        );
-        assert_eq!(
-            weigh(benign, &newer(Level::At(25), &[5]), Some(&*OURS), 0, far),
+            weighed(benign, &newer(Level::At(25), &[5]), far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
         // Other rules raise a step, and so does a citation; an answer that
@@ -1078,27 +1177,21 @@ mod tests {
         // cannot be told from it.
         let cited = answer(Level::At(0), Some("d16ff"), &[4]);
         assert_eq!(
-            weigh(benign, &cited, Some(&*OURS), 0, far),
+            weighed(benign, &cited, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
         let uncited = answer(Level::At(0), Some("d16ff"), &[]);
         assert_eq!(
-            weigh(benign, &uncited, Some(&*OURS), 0, far),
+            weighed(benign, &uncited, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
 
         // The same rules reached the same verdict; only a citation adds to it.
         let same = |fires_at, cited: &[u8]| answer(fires_at, Some("e9489"), cited);
+        assert_eq!(weighed(benign, &same(Level::At(10), &[]), near), None);
+        assert_eq!(weighed(hostile, &same(Level::Clean, &[]), near), None);
         assert_eq!(
-            weigh(benign, &same(Level::At(10), &[]), Some(&*OURS), 0, near),
-            None
-        );
-        assert_eq!(
-            weigh(hostile, &same(Level::Clean, &[]), Some(&*OURS), 0, near),
-            None
-        );
-        assert_eq!(
-            weigh(benign, &same(Level::At(10), &[4]), Some(&*OURS), 0, far),
+            weighed(benign, &same(Level::At(10), &[4]), far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
 
@@ -1106,25 +1199,13 @@ mod tests {
         // it reaches, or the worse level when it reaches Uplink's.
         for theirs in [Some("d16ff"), None] {
             assert_eq!(
-                weigh(
-                    benign,
-                    &answer(Level::At(0), theirs, &[]),
-                    Some(&*OURS),
-                    0,
-                    near
-                ),
+                weighed(benign, &answer(Level::At(0), theirs, &[]), near),
                 Some((Classification::Suspicious, weakest_suspicious)),
                 "{theirs:?}"
             );
             let local = (Classification::Suspicious, Level::At(100));
             assert_eq!(
-                weigh(
-                    local,
-                    &answer(Level::At(10), theirs, &[]),
-                    Some(&*OURS),
-                    0,
-                    near
-                ),
+                weighed(local, &answer(Level::At(10), theirs, &[]), near),
                 Some((Classification::Hostile, Level::At(10))),
                 "{theirs:?}"
             );
@@ -1133,34 +1214,22 @@ mod tests {
         // A strong citation carries two steps only where ML is near the cutoff.
         let cited = answer(Level::At(25), None, &[5]);
         assert_eq!(
-            weigh(benign, &cited, Some(&*OURS), 0, near),
+            weighed(benign, &cited, near),
             Some((Classification::Hostile, Level::At(25)))
         );
         assert_eq!(
-            weigh(benign, &cited, Some(&*OURS), 0, far),
+            weighed(benign, &cited, far),
             Some((Classification::Suspicious, weakest_suspicious))
         );
         assert_eq!(
-            weigh(
-                benign,
-                &answer(Level::At(25), None, &[4]),
-                Some(&*OURS),
-                0,
-                near
-            ),
+            weighed(benign, &answer(Level::At(25), None, &[4]), near),
             Some((Classification::Suspicious, weakest_suspicious)),
             "a weak citation is one step"
         );
 
         // An answer with no level says nothing.
         assert_eq!(
-            weigh(
-                benign,
-                &answer(Level::Manual, None, &[5]),
-                Some(&*OURS),
-                0,
-                near
-            ),
+            weighed(benign, &answer(Level::Manual, None, &[5]), near),
             None
         );
     }
@@ -1197,6 +1266,135 @@ mod tests {
         assert_eq!(settle(benign, DualUse, 0, ml), held);
     }
 
+    /// The filters' vouch is clean and names no engine. It clears a verdict
+    /// the rules do not contest, as a review does, whatever rules it met; a
+    /// clean analysis under unknown rules clears nothing.
+    #[test]
+    fn a_known_good_vouch_clears_what_the_rules_do_not_contest() {
+        let ml = crate::interpret::LevelContext {
+            fired: Level::At(2),
+            active: Some(25),
+            grid_max: 25000,
+        };
+        let hostile = (Classification::Hostile, Level::At(2));
+        let vouch = Verdict {
+            fires_at: Level::Clean,
+            schema: SCHEMA_NAMING_EVIDENCE,
+            ..Verdict::default()
+        };
+        assert!(vouch.vouches());
+        assert!(!adopts(&vouch, Some(&*OURS), false), "stands in by rules");
+        let cleared = Some((Classification::Benign, Level::Clean));
+        assert_eq!(weigh(hostile, &vouch, Some(&*OURS), 0, true, ml), cleared);
+        assert_eq!(weigh(hostile, &vouch, Some(&*OURS), 1, true, ml), cleared);
+        let held = weigh(hostile, &vouch, Some(&*OURS), 2, true, ml);
+        assert_eq!(
+            held.map(|(class, _)| class),
+            Some(Classification::Suspicious)
+        );
+        let benign = (Classification::Benign, Level::Clean);
+        assert_eq!(weigh(benign, &vouch, Some(&*OURS), 2, true, ml), None);
+
+        for not_a_vouch in [
+            answer(Level::Clean, None, &[]),
+            Verdict {
+                reviewed: Some(ReviewLabel::Good),
+                ..vouch.clone()
+            },
+            Verdict {
+                fires_at: Level::At(3),
+                ..vouch.clone()
+            },
+        ] {
+            assert!(!not_a_vouch.vouches(), "{not_a_vouch:?}");
+        }
+        let analysis = answer(Level::Clean, None, &[]);
+        assert_eq!(weigh(hostile, &analysis, Some(&*OURS), 0, true, ml), None);
+    }
+
+    /// A clean analysis under rules that are not newer leaves a verdict a
+    /// rule or an LLM stands behind, and overturns one nothing names: there
+    /// the model's number is all this run has, against Uplink's reading of
+    /// the same bytes.
+    #[test]
+    fn a_clean_analysis_overturns_only_a_verdict_nothing_names() {
+        let ml = crate::interpret::LevelContext {
+            fired: Level::At(1),
+            active: Some(25),
+            grid_max: 25000,
+        };
+        let hostile = (Classification::Hostile, Level::At(1));
+        let suspicious = (Classification::Suspicious, Level::At(400));
+        let cleared = Some((Classification::Benign, Level::Clean));
+        for clean in [
+            answer(Level::Clean, Some("d16ff"), &[]),
+            answer(Level::Clean, Some(OURS.commit.as_str()), &[]),
+        ] {
+            assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, false, ml), cleared);
+            assert_eq!(
+                weigh(suspicious, &clean, Some(&*OURS), 0, false, ml),
+                cleared
+            );
+            assert_eq!(weigh(hostile, &clean, Some(&*OURS), 0, true, ml), None);
+        }
+        // A lower answer that still flags the file is as far as it goes.
+        let flagged = answer(Level::At(400), Some("d16ff"), &[]);
+        assert_eq!(
+            weigh(hostile, &flagged, Some(&*OURS), 0, false, ml),
+            Some((Classification::Suspicious, Level::At(400)))
+        );
+        // One that hides its evidence, or cites any, lowers nothing.
+        let mut hidden = answer(Level::Clean, Some("d16ff"), &[]);
+        hidden.schema = 1;
+        assert_eq!(weigh(hostile, &hidden, Some(&*OURS), 0, false, ml), None);
+        let cited = answer(Level::At(400), Some("d16ff"), &[5]);
+        assert_eq!(weigh(hostile, &cited, Some(&*OURS), 0, false, ml), None);
+    }
+
+    /// The stamp's mark: an arrow wherever Uplink moved the verdict, whoever
+    /// moved it; a check only where a review or the filters say what the
+    /// analysis here said; nothing for an analysis that merely agrees.
+    #[test]
+    fn a_verdict_is_marked_by_what_uplink_did_to_it() {
+        use Classification::{Benign, Hostile, Suspicious};
+        let opinion = |verdict: Verdict, local| Opinion {
+            verdict,
+            local,
+            moved_to: None,
+        };
+        let reviewed = |label| Verdict {
+            reviewed: Some(label),
+            ..answer(Level::At(0), None, &[])
+        };
+        let vouch = Verdict {
+            fires_at: Level::Clean,
+            ..Verdict::default()
+        };
+        let analysis = answer(Level::At(0), Some("d16ff"), &[]);
+
+        let bad = opinion(reviewed(ReviewLabel::Bad), Hostile);
+        assert_eq!(bad.settled(Hostile), Some(Settled::Confirmed));
+        let missed = opinion(reviewed(ReviewLabel::Bad), Benign);
+        assert_eq!(missed.settled(Hostile), Some(Settled::Raised));
+        let cleared = opinion(reviewed(ReviewLabel::Good), Hostile);
+        assert_eq!(cleared.settled(Benign), Some(Settled::Lowered));
+        assert_eq!(cleared.settled(Suspicious), Some(Settled::Lowered));
+
+        let vouched = opinion(vouch.clone(), Hostile);
+        assert_eq!(vouched.settled(Benign), Some(Settled::Lowered));
+        assert_eq!(
+            opinion(vouch, Benign).settled(Benign),
+            Some(Settled::Confirmed)
+        );
+
+        let agrees = opinion(analysis.clone(), Hostile);
+        assert_eq!(agrees.settled(Hostile), None, "the model's number stands");
+        assert_eq!(
+            opinion(analysis, Benign).settled(Suspicious),
+            Some(Settled::Raised)
+        );
+    }
+
     /// An answer nothing here analyzed is graded by its own level, then by its
     /// review against the hostile rules it names; a citation is not a rule.
     #[test]
@@ -1204,7 +1402,7 @@ mod tests {
         let rule = |id: &str| crate::hopper::Finding {
             id: id.into(),
             crit: 5,
-            desc: None,
+            ..Default::default()
         };
         let reviewed = |label, fires_at, findings: Vec<crate::hopper::Finding>| Verdict {
             fires_at,

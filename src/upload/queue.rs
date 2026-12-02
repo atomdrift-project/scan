@@ -88,8 +88,12 @@ impl<T: Serialize> Sender<T> {
         {
             let entry = Entry::Memory(job, Slot(Arc::clone(&self.resident)));
             return self.tx.send(entry).map_err(|mpsc::SendError(entry)| {
+                #[expect(
+                    clippy::panic,
+                    reason = "the channel hands back exactly the entry it was given"
+                )]
                 let Entry::Memory(job, _slot) = entry else {
-                    unreachable_entry()
+                    panic!("channel returned a different entry variant")
                 };
                 (job, Error::Stopped)
             });
@@ -103,13 +107,6 @@ impl<T: Serialize> Sender<T> {
             .send(Entry::Disk(path))
             .map_err(|_closed| (job, Error::Stopped))
     }
-}
-
-// This helper avoids an unchecked extraction at the sole typed send site.
-// The channel returns exactly the Entry it was given.
-#[allow(clippy::panic)]
-fn unreachable_entry() -> ! {
-    panic!("channel returned a different entry variant")
 }
 
 fn spool<T: Serialize>(job: &T) -> Result<tempfile::TempPath, BoxError> {

@@ -35,7 +35,7 @@
 use std::borrow::Cow;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 use super::{ScanConfig, ScanResult};
 use crate::OutputFormat;
 use crate::analysis_cache::AnalysisCache;
+use crate::civil::now_secs;
 use crate::model::Classification;
 
 /// How long a scan that followed references, or deferred to a remote first,
@@ -95,10 +96,12 @@ pub(super) struct Replay {
     /// Whether a review ruled the file dual-use, which is tallied as that.
     /// A replay stored before this was kept does not decode, and is a miss.
     pub(super) dual_use: bool,
-    /// Whether it carried suspicious or hostile static findings.
+    /// Whether it carried suspicious or hostile static findings that
+    /// nothing answered for.
     pub(super) severe: bool,
     pub(super) flagged_candidates: u32,
-    /// What its fetch phase left on stderr: fetch rows or the dependency tree.
+    /// What its fetch phase left on stderr: the fetch rows that need
+    /// attention.
     pub(super) notes: String,
     /// What it wrote to stdout; `None` when the display filter hid it.
     pub(super) output: Option<String>,
@@ -115,13 +118,13 @@ impl Replay {
         config: &ScanConfig,
     ) -> Self {
         Self {
-            at: now(),
+            at: now_secs(),
             expires: config.fetch_policy().enabled() || crate::remote::asking(),
             sha256: result.sha256.clone(),
             label: label.to_string(),
             class: result.classification,
             dual_use: result.review() == Some(crate::hopper::ReviewLabel::DualUse),
-            severe: result.has_severe_findings(),
+            severe: !result.cleared() && result.has_severe_findings(),
             flagged_candidates: result.dependency_attention.flagged_candidates,
             notes,
             output,
@@ -139,7 +142,7 @@ impl Replay {
         output: Option<String>,
     ) -> Self {
         Self {
-            at: now(),
+            at: now_secs(),
             expires: true,
             sha256: sha256.to_string(),
             label: label.to_string(),
@@ -172,7 +175,7 @@ impl Replay {
             cache
                 .read::<Self>(&key(sha256, named, role, config))
                 .filter(|replay| {
-                    let fresh = replay.fresh(now());
+                    let fresh = replay.fresh(now_secs());
                     tracing::debug!(path = label, shown_as = %replay.label, sha256, ?role, at = replay.at, fresh, "scan replay found");
                     fresh
                 })
@@ -324,12 +327,6 @@ fn spelled(text: &str, format: OutputFormat) -> Cow<'_, str> {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 /// The cache key for a scan of the bytes `sha256` as `role` under `config`:
 /// the hash, and a digest of every other input to the output. `named` is the
 /// path of a scan that answers for that path alone.
@@ -418,7 +415,7 @@ mod tests {
         let kept = Replay {
             sha256: sha256.clone(),
             label,
-            ..replay(true, now())
+            ..replay(true, now_secs())
         };
         kept.store(Role::Alone, &terminal);
 
@@ -466,7 +463,7 @@ mod tests {
             label: label.to_string(),
             notes: notes.to_string(),
             output: output.map(str::to_string),
-            ..replay(false, now())
+            ..replay(false, now_secs())
         }
     }
 
@@ -753,7 +750,7 @@ mod tests {
                 sha256: crate::digest::sha256_file(path).expect("hash"),
                 label: path.display().to_string(),
                 notes: path.display().to_string(),
-                ..replay(false, now())
+                ..replay(false, now_secs())
             };
             kept.store(Role::Found, &config);
         }

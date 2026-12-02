@@ -1122,6 +1122,15 @@ pub(crate) fn url_host(url: &Url) -> Option<UrlHost<'_>> {
     })
 }
 
+/// Whether `url` names this machine: `localhost`, or a loopback address.
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    match url_host(url) {
+        Some(UrlHost::Ip(ip)) => ip.is_loopback(),
+        Some(UrlHost::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 /// `host[:port]` of a URL: never its userinfo, path, query, or fragment, and
 /// the port only when it is not the scheme's default.
 ///
@@ -1255,6 +1264,26 @@ mod tests {
             controlled("https://evil.test@apple.com/x"),
             "userinfo is not the host"
         );
+    }
+
+    #[test]
+    fn loopback_is_localhost_or_a_loopback_ip() {
+        for url in [
+            "http://localhost:8000/v1",
+            "http://LOCALHOST/",
+            "http://127.0.0.1:8081/",
+            "http://127.1/",
+            "http://[::1]:8000/",
+        ] {
+            assert!(is_loopback(&parse(url)), "{url}");
+        }
+        for url in [
+            "http://localhost.evil.test/",
+            "http://10.0.0.1/",
+            "https://example.com/",
+        ] {
+            assert!(!is_loopback(&parse(url)), "{url}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! scanned.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -245,80 +245,16 @@ impl Lookup {
     }
 }
 
-/// Process-wide tally of bloom decisions, for end-of-scan observability.
-#[derive(Debug)]
-struct BloomStats {
-    skipped: AtomicU32,
-    flagged: AtomicU32,
-    sighted: AtomicU32,
-    conflicted: AtomicU32,
-    unscanned: AtomicU32,
-    unavailable: AtomicU32,
-}
-
-static STATS: BloomStats = BloomStats {
-    skipped: AtomicU32::new(0),
-    flagged: AtomicU32::new(0),
-    sighted: AtomicU32::new(0),
-    conflicted: AtomicU32::new(0),
-    unscanned: AtomicU32::new(0),
-    unavailable: AtomicU32::new(0),
-};
-
-/// A point-in-time snapshot of the bloom decision tally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct BloomCounts {
-    /// Known-good artifacts skipped without analysis.
-    pub(crate) skipped: u32,
-    /// Known-bad artifacts flagged (and still analyzed).
-    pub(crate) flagged: u32,
-    /// Artifacts matched only by an outside claim (and still analyzed).
-    /// Counted apart from [`Self::flagged`] because the two answer different
-    /// questions: how often our own catalogue fired, versus somebody else's.
-    pub(crate) sighted: u32,
-    /// Artifacts blessed and claimed at once (should never happen).
-    pub(crate) conflicted: u32,
-    /// Artifacts left unscanned in fast mode (in neither set).
-    pub(crate) unscanned: u32,
-    /// Artifacts analyzed because a filter could not be read when consulted,
-    /// so nothing could be blessed.
-    pub(crate) unavailable: u32,
-}
-
-/// Record one decision against the process-wide tally. Called from the gate so
-/// every entry point (file, package, process) is captured uniformly.
-/// `unscanned` distinguishes a fast-mode unknown, left unscanned, from one that
-/// was analyzed.
-pub(crate) fn record(decision: Decision, unscanned: bool) {
-    let counter = match decision {
-        Decision::Skip => &STATS.skipped,
-        Decision::KnownBad => &STATS.flagged,
-        Decision::SightedHostile | Decision::SightedSuspicious => &STATS.sighted,
-        Decision::Conflicted => &STATS.conflicted,
-        Decision::Unknown if unscanned => &STATS.unscanned,
-        Decision::Unknown => return,
-        Decision::Unavailable => {
-            if STATS.unavailable.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::warn!(
-                    "a bloom filter could not be read; nothing it covers is skipped until the bundle is fixed"
-                );
-            }
-            return;
-        }
-    };
-    counter.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Snapshot the bloom decision tally for reporting.
-#[must_use]
-pub(crate) fn counts() -> BloomCounts {
-    BloomCounts {
-        skipped: STATS.skipped.load(Ordering::Relaxed),
-        flagged: STATS.flagged.load(Ordering::Relaxed),
-        sighted: STATS.sighted.load(Ordering::Relaxed),
-        conflicted: STATS.conflicted.load(Ordering::Relaxed),
-        unscanned: STATS.unscanned.load(Ordering::Relaxed),
-        unavailable: STATS.unavailable.load(Ordering::Relaxed),
+/// Warn, once a process, that a bloom filter could not be read when it was
+/// consulted: nothing it covers is skipped until the bundle is fixed. Called
+/// from the gate with every decision, so every entry point (file, package,
+/// process) is covered.
+pub(crate) fn record(decision: Decision) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if decision == Decision::Unavailable && !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "a bloom filter could not be read; nothing it covers is skipped until the bundle is fixed"
+        );
     }
 }
 
@@ -617,44 +553,19 @@ mod tests {
 
     #[test]
     fn filters_answer_skip_known_bad_and_unknown() {
-        use crate::bloom_repo::{Decision, KEY_SCHEME, Lookup, purl_key};
-        use burton::{KeySets, Record, Tier};
-
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mut good_sha = [0u8; 32];
-        good_sha[0] = 1;
-        let mut bad_sha = [0u8; 32];
-        bad_sha[0] = 2;
-
-        let mut sets = KeySets::new();
-        sets.insert(
-            Tier::Good,
-            Record {
-                purl: purl_key("pkg:npm/good@1"),
-                sha256: Some(good_sha),
-            },
-        );
-        sets.insert(
-            Tier::Bad,
-            Record {
-                purl: purl_key("pkg:npm/evil@1"),
-                sha256: Some(bad_sha),
-            },
-        );
-        burton::write_bundle(
+        publish(
             tmp.path(),
-            &sets.into_filters(1e-9),
-            "2026-08-31",
-            KEY_SCHEME,
-        )
-        .expect("write bundle");
+            &[
+                (Tier::Good, rec(Some("pkg:npm/good@1"), Some(digest(1)))),
+                (Tier::Bad, rec(Some("pkg:npm/evil@1"), Some(digest(2)))),
+            ],
+        );
 
         let lk = Lookup::load_from(tmp.path());
         assert_eq!(lk.decide_purl("pkg:npm/good@1"), Decision::Skip);
         assert_eq!(lk.decide_purl("pkg:npm/evil@1"), Decision::KnownBad);
-        assert_eq!(lk.decide_sha256(&good_sha), Decision::Skip);
-        let mut unseen = [0u8; 32];
-        unseen[0] = 0xab;
-        assert_eq!(lk.decide_sha256(&unseen), Decision::Unknown);
+        assert_eq!(lk.decide_sha256(&digest(1)), Decision::Skip);
+        assert_eq!(lk.decide_sha256(&digest(0xab)), Decision::Unknown);
     }
 }

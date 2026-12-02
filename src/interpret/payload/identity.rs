@@ -1,6 +1,8 @@
 //! What a file says it is: the header line, and the signer, product and
 //! trust claims beneath it.
 
+use std::fmt::Write as _;
+
 use cleave::output::sample_text;
 use cleave::types::{Criticality, FileAnalysis};
 
@@ -16,8 +18,7 @@ pub(super) fn header(out: &mut String, file: &FileAnalysis) {
     out.push_str(&tiny_field(&file.file_type));
     out.push(' ');
     out.push_str(&format_size(file.size));
-    out.push(' ');
-    out.push_str(&file.score.to_string());
+    let _ = write!(out, " {}", file.score);
     if let Some(headline) = file.identity.as_ref().and_then(identity_headline) {
         out.push('\t');
         out.push_str(&headline);
@@ -32,44 +33,36 @@ pub(super) fn header(out: &mut String, file: &FileAnalysis) {
 /// beside the headline rather than derived from its rendered string: the
 /// headline truncates and joins, and matching on that text would silently
 /// start duplicating the moment either changes.
-fn headline_claims(id: &filefacts::Identity) -> Vec<String> {
+fn headline_claims(id: &filefacts::Identity) -> Vec<&str> {
     use filefacts::Trust;
     let mut used = Vec::new();
     // what — the subject, in the same order the headline tries them.
     if let Some(c) = &id.identifier {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
     } else if let Some(c) = &id.title {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
     } else if let Some(c) = &id.name {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
         // The version is folded into the subject only when the name is used.
         if let Some(v) = &id.version {
-            used.push(v.value.clone());
+            used.push(v.value.as_str());
         }
     }
     // who — the responsible party, most authoritative first.
-    if let Some(s) = id
-        .signer
-        .as_ref()
-        .and_then(|s| s.organization.clone().or_else(|| s.common_name.clone()))
-    {
+    if let Some(s) = id.signer.as_ref().and_then(signer_name) {
         used.push(s);
-    } else if let Some(a) = id
-        .authors
-        .first()
-        .and_then(|a| a.name.clone().or_else(|| a.email.clone()))
-    {
+    } else if let Some(a) = id.authors.first().and_then(author_name) {
         used.push(a);
     } else if let Some(c) = &id.organization {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
     } else if let Some(c) = &id.team_id {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
     }
     // provenance — the producing tool stands in only when nothing signed it.
     if matches!(id.trust, Trust::Unsigned | Trust::AdHoc)
         && let Some(c) = &id.producer
     {
-        used.push(c.value.clone());
+        used.push(c.value.as_str());
     }
     used
 }
@@ -90,7 +83,7 @@ fn headline_claims(id: &filefacts::Identity) -> Vec<String> {
 /// Emitted only when present, so most files render nothing here.
 pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
     let used = headline_claims(id);
-    let fresh = |v: &str| !v.is_empty() && !used.iter().any(|u| u == v);
+    let fresh = |v: &str| !v.is_empty() && !used.contains(&v);
 
     // What it claims to be, beyond the one the headline picked.
     let mut claims: Vec<String> = Vec::new();
@@ -129,7 +122,7 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
         }
     }
     if !claims.is_empty() {
-        out.push_str(&format!("  {}  {}\n", "claims", claims.join(" ")));
+        let _ = writeln!(out, "  claims  {}", claims.join(" "));
     }
 
     // What it says it is for, in the publisher's words. Prose rather than a
@@ -143,11 +136,7 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             .flatten()
             .any(|other| other.value.trim().eq_ignore_ascii_case(c.value.trim()))
     {
-        out.push_str(&format!(
-            "  {}  \"{}\"\n",
-            "about",
-            truncate_end(&c.value, 100)
-        ));
+        let _ = writeln!(out, "  about  \"{}\"", truncate_end(&c.value, 100));
     }
 
     // Who signed it, in the signature's own words. The headline reduces a
@@ -169,7 +158,7 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             }
         }
         if !parts.is_empty() {
-            out.push_str(&format!("  {}  {}\n", "signer", parts.join(" ")));
+            let _ = writeln!(out, "  signer  {}", parts.join(" "));
         }
     }
 
@@ -184,14 +173,14 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             }
             let mut text = truncate_end(name, 48);
             if let Some(email) = a.email.as_deref().filter(|e| Some(*e) != a.name.as_deref()) {
-                text.push_str(&format!(" <{}>", truncate_end(email, 48)));
+                let _ = write!(text, " <{}>", truncate_end(email, 48));
             }
-            text.push_str(&format!(" ({})", a.role));
+            let _ = write!(text, " ({})", a.role);
             Some(text)
         })
         .collect();
     if !authors.is_empty() {
-        out.push_str(&format!("  {}  {}\n", "authors", authors.join(", ")));
+        let _ = writeln!(out, "  authors  {}", authors.join(", "));
     }
 
     // Where it says it lives. A repository or homepage that disagrees with the
@@ -202,11 +191,11 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
         .map(|u| format!("{:?}={}", u.kind, truncate_end(&u.url, 72)).to_lowercase())
         .collect();
     if !urls.is_empty() {
-        out.push_str(&format!("  {}  {}\n", "links", urls.join(" ")));
+        let _ = writeln!(out, "  links  {}", urls.join(" "));
     }
 
     if let Some(bp) = &id.build_path {
-        out.push_str(&format!("  {}  {}\n", "build", truncate_mid(&bp.value, 72)));
+        let _ = writeln!(out, "  build  {}", truncate_mid(&bp.value, 72));
     }
     if !id.emails.is_empty() {
         let emails: Vec<String> = id
@@ -215,7 +204,7 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             .take(MAX_EMAILS)
             .map(|e| truncate_end(e, 48))
             .collect();
-        out.push_str(&format!("  {}  {}\n", "contact", emails.join(", ")));
+        let _ = writeln!(out, "  contact  {}", emails.join(", "));
     }
     if !id.unique_ids.is_empty() {
         let ids: Vec<String> = id
@@ -223,7 +212,7 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             .iter()
             .map(|(k, v)| format!("{k}={}", truncate_end(v, 16)))
             .collect();
-        out.push_str(&format!("  {}  {}\n", "ids", ids.join(" ")));
+        let _ = writeln!(out, "  ids  {}", ids.join(" "));
     }
 }
 
@@ -247,35 +236,26 @@ pub(super) fn identity_headline(id: &filefacts::Identity) -> Option<String> {
     use filefacts::Trust;
 
     // what — canonical identity; fold the version in for package-style names.
-    let what = id
-        .identifier
-        .as_ref()
-        .map(|c| c.value.clone())
-        .or_else(|| id.title.as_ref().map(|c| c.value.clone()))
-        .or_else(|| {
-            id.name.as_ref().map(|c| match &id.version {
-                Some(v) => format!("{} {}", c.value, v.value),
-                None => c.value.clone(),
-            })
-        })
-        .map(|w| truncate_end(&w, 48));
+    let what = match (&id.identifier, &id.title, &id.name) {
+        (Some(c), _, _) | (None, Some(c), _) => Some(truncate_end(&c.value, 48)),
+        (None, None, Some(c)) => Some(match &id.version {
+            Some(v) => truncate_end(&format!("{} {}", c.value, v.value), 48),
+            None => truncate_end(&c.value, 48),
+        }),
+        (None, None, None) => None,
+    };
 
     // who — responsible party, most authoritative first. `ad hoc` stands
     // in only when nothing is named.
-    let signer_org = id
+    let who = id
         .signer
         .as_ref()
-        .and_then(|s| s.organization.clone().or_else(|| s.common_name.clone()));
-    let author = id
-        .authors
-        .first()
-        .and_then(|a| a.name.clone().or_else(|| a.email.clone()));
-    let who = signer_org
-        .or(author)
-        .or_else(|| id.organization.as_ref().map(|c| c.value.clone()))
-        .or_else(|| id.team_id.as_ref().map(|c| c.value.clone()))
-        .or_else(|| matches!(id.trust, Trust::AdHoc).then(|| "ad hoc".to_string()))
-        .map(|w| truncate_end(&w, 28))
+        .and_then(signer_name)
+        .or_else(|| id.authors.first().and_then(author_name))
+        .or_else(|| id.organization.as_ref().map(|c| c.value.as_str()))
+        .or_else(|| id.team_id.as_ref().map(|c| c.value.as_str()))
+        .or_else(|| matches!(id.trust, Trust::AdHoc).then_some("ad hoc"))
+        .map(|w| truncate_end(w, 28))
         // Dropped when it just echoes `what`.
         .filter(|w| Some(w.as_str()) != what.as_deref());
 
@@ -306,11 +286,25 @@ pub(super) fn identity_headline(id: &filefacts::Identity) -> Option<String> {
     let mut s = String::new();
     for (i, (sym, text)) in parts.iter().enumerate() {
         if i > 0 {
-            s.push_str(&format!(" {sym} "));
+            let _ = write!(s, " {sym} ");
         }
         s.push_str(text);
     }
     Some(s)
+}
+
+/// The name a signature gives its signer: the organization, else the common
+/// name. Shared by the headline and [`headline_claims`] so the two agree.
+fn signer_name(signer: &filefacts::Signer) -> Option<&str> {
+    signer
+        .organization
+        .as_deref()
+        .or(signer.common_name.as_deref())
+}
+
+/// An author's name, else their email.
+fn author_name(author: &filefacts::Party) -> Option<&str> {
+    author.name.as_deref().or(author.email.as_deref())
 }
 
 /// Whether a file is signed by the platform vendor with a signature that
@@ -326,18 +320,7 @@ pub(super) fn vouched_and_quiet(file: &FileAnalysis) -> bool {
     let Some(id) = &file.identity else {
         return false;
     };
-    let vouched = matches!(id.trust, Trust::Platform | Trust::System)
-        && [
-            &id.name,
-            &id.identifier,
-            &id.organization,
-            &id.team_id,
-            &id.version,
-            &id.project,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|c| c.verified);
+    let vouched = matches!(id.trust, Trust::Platform | Trust::System) && claim_verified(id);
     vouched
         && !file
             .findings
@@ -360,7 +343,16 @@ fn trust_text(id: &filefacts::Identity) -> String {
         Trust::Unsigned => "unsigned",
         _ => "unknown",
     };
-    let verified = [
+    if claim_verified(id) {
+        format!("{word} ✓")
+    } else {
+        word.to_string()
+    }
+}
+
+/// Whether a signature cryptographically verified one of the identity claims.
+fn claim_verified(id: &filefacts::Identity) -> bool {
+    [
         &id.name,
         &id.identifier,
         &id.organization,
@@ -370,12 +362,7 @@ fn trust_text(id: &filefacts::Identity) -> String {
     ]
     .into_iter()
     .flatten()
-    .any(|c| c.verified);
-    if verified {
-        format!("{word} ✓")
-    } else {
-        word.to_string()
-    }
+    .any(|c| c.verified)
 }
 
 /// A claim value cut to `max` characters keeping head and tail (for paths:

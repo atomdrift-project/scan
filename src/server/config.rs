@@ -112,17 +112,17 @@ impl ServerConfig {
         if self.workers == 0 {
             anyhow::bail!("workers must be >= 1");
         }
-        // Reading local files is for callers the operator has credentialed,
-        // on this host or in named networks. A loopback bind alone is not
-        // enough: a tunnel delivers remote callers over loopback too, and
-        // without a token nothing tells them apart.
-        // Only a Unix open can refuse a link planted after the check and say
-        // where the handle really points; elsewhere the read could be
-        // redirected out of the allowed directories.
-        if !self.local_paths.is_empty() && cfg!(not(unix)) {
-            anyhow::bail!("--allow-local-paths is not supported on this platform");
-        }
         if !self.local_paths.is_empty() {
+            // Only a Unix open can refuse a link planted after the check and
+            // say where the handle really points; elsewhere the read could be
+            // redirected out of the allowed directories.
+            if cfg!(not(unix)) {
+                anyhow::bail!("--allow-local-paths is not supported on this platform");
+            }
+            // Reading local files is for callers the operator has
+            // credentialed, on this host or in named networks. A loopback
+            // bind alone is not enough: a tunnel delivers remote callers over
+            // loopback too, and without a token nothing tells them apart.
             let reachable = self.bind.ip().is_loopback() || !self.allow_cidrs.is_empty();
             if self.auth_digest.is_none() || !reachable {
                 anyhow::bail!(

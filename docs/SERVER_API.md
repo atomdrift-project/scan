@@ -105,6 +105,12 @@ never replaces or reuses a filename, though its release by PURL is not. Any
 other URL is a mutable name. `POST /v1/analyze?url=` answers from the same
 index before it fetches anything, as `?purl=` does; `force=1` fetches anyway.
 
+The known-good filters answer alone only for a package or URL in a list:
+a gate, which needs allow or block. One artifact asked about alone, and any
+digest, is answered with what hopper holds (the review, the reason, the
+package), and by the filters only when hopper holds nothing or cannot be
+reached.
+
 `X-Scan-Source` names the layer that answered: `scan:index`, `scan:bloom`,
 `scan:replica`, `scan:primary`, or `none` when nothing could. A list reports
 the most expensive layer any row reached, in that order.
@@ -135,9 +141,36 @@ never a `block`: whether to run such a tool is the caller's policy, which can
 read the label. `reason` and `findings` stay the analysis's,
 so a ruling that confirms the analysis can be told from one that overturns it.
 
+`reason` is one sentence the interpreting model wrote about the artifact, and
+`null` when none did. It is never a citation, a label or a rule's description:
+those are findings.
+
+`findings` are the strongest reasons the artifact is at its level. Every
+field but `id` and `crit` is there only when the answer has it to give.
+
+| Field      | On          | Meaning |
+| ---------- | ----------- | ------- |
+| `id`       | all         | The rule's id, or `intel/…` for outside evidence. |
+| `crit`     | all         | `3` notable, `4` suspicious, `5` hostile. |
+| `desc`     | a rule      | The rule's one-line description. |
+| `file`     | a rule      | The file inside the artifact the rule matched in; absent for the artifact itself. A member of a nested archive is the members joined by `!!`. |
+| `off`      | a rule      | Byte offset in `file` of the first match. |
+| `line`     | a rule      | 1-based line of that byte, in a text file. |
+| `pkg`      | a reference | The package the artifact points at. |
+| `url`      | a reference | The URL it points at, when that is not a package. |
+| `sha256`   | a reference | The bytes it resolved to. |
+| `fires_at` | a reference | The level of those bytes. |
+| `feeds`    | `intel/`    | How many independent threat feeds hold it hostile; absent when nobody counted. |
+
+A finding says where, never what: no answer carries a sample's bytes. A
+caller holding the artifact reads `off` in `file` for itself, and the digest
+it asked by is its guarantee that the bytes are the ones the answer is about.
+A match in text decoded out of a file is placed where the text was decoded
+from, since the decoded bytes exist in no file.
+
 #### schema
 
-Every decision carries `schema`, the version of its shape: `2` today. It rises
+Every decision carries `schema`, the version of its shape: `3` today. It rises
 when what a decision says changes, and from 2 on only by adding a field or a
 value, so a reader written against an earlier schema still reads a later one. A cache in
 front of this server serves a stored answer only to a caller whose
@@ -148,6 +181,7 @@ front of this server serves a stored answer only to a caller whose
 | -------- | ----- |
 | `1` | The original shape. |
 | `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
+| `3` | A finding says where, never what: a rule's `file` is the path inside the artifact (no longer led by the artifact's own name), beside `off` and `line`; a reference carries `pkg` or `url`, `sha256` and `fires_at`; a citation carries `feeds`. `reason` is only the interpreting model's sentence. A digest, or one artifact asked about alone, is answered with what hopper holds, not the known-good filters' word alone. |
 
 Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
 

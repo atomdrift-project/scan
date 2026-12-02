@@ -113,19 +113,16 @@ impl Cidr {
     /// Returns true if `ip` lies inside this network.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
+        // A /0 shifts by the full width, which `checked_shl` turns into an
+        // empty mask: every address of the family matches.
+        let prefix_len = u32::from(self.prefix_len);
         match (self.network, ip) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                if self.prefix_len == 0 {
-                    return true;
-                }
-                let mask: u32 = u32::MAX << (32 - self.prefix_len);
+                let mask = u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0);
                 (u32::from(net) & mask) == (u32::from(ip) & mask)
             }
             (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                if self.prefix_len == 0 {
-                    return true;
-                }
-                let mask: u128 = u128::MAX << (128 - self.prefix_len);
+                let mask = u128::MAX.checked_shl(128 - prefix_len).unwrap_or(0);
                 (u128::from(net) & mask) == (u128::from(ip) & mask)
             }
             _ => false,
@@ -146,37 +143,10 @@ pub(super) fn parse_cidr_list(s: &str) -> Result<Vec<Cidr>, CidrError> {
         .collect()
 }
 
-/// Normalize an IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) to its
-/// underlying IPv4 form so loopback / CIDR checks behave consistently
-/// regardless of the listening socket's address family.
-fn normalize(ip: IpAddr) -> IpAddr {
-    if let IpAddr::V6(v6) = ip
-        && let Some(v4) = v6.to_ipv4_mapped()
-    {
-        return IpAddr::V4(v4);
-    }
-    ip
-}
-
 /// Shortest token accepted from `--token-file`. A short secret in front of a
 /// public tunnel is brute-forceable; the deploy scripts generate 64 hex
 /// characters.
 const MIN_TOKEN_LEN: usize = 16;
-
-/// Whether `byte` may appear in a bearer credential.
-///
-/// This is RFC 6750 §2.1 `token68` — the grammar an `Authorization: Bearer`
-/// value is actually allowed to carry (`=` is padding, so it is accepted only
-/// at the end). It is not a policy choice about what makes a good secret: a
-/// token outside this set cannot be *sent*, so a server configured with one
-/// would reject every request forever. Validating it at startup turns that
-/// into a boot failure naming the character, instead of a mystery 401.
-///
-/// Every generator in the deploy scripts produces hex, which is well inside
-/// this set; base64 and URL-safe-base64 tokens fit too.
-fn is_token68_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
-}
 
 /// Why a `--token-file` token cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +205,7 @@ impl TokenDigest {
     /// # Errors
     /// Returns an error if the token is shorter than `MIN_TOKEN_LEN` bytes,
     /// or if it contains a character that cannot be sent in an `Authorization`
-    /// header (see `is_token68_byte`).
+    /// header (RFC 6750 `token68`).
     pub fn new(token: &str) -> Result<Self, TokenError> {
         if token.len() < MIN_TOKEN_LEN {
             return Err(TokenError::TooShort(token.len()));
@@ -245,11 +215,18 @@ impl TokenDigest {
         if body.is_empty() {
             return Err(TokenError::AllPadding);
         }
-        if let Some((index, byte)) = body
-            .bytes()
-            .enumerate()
-            .find(|&(_, byte)| !is_token68_byte(byte))
-        {
+        // Every other byte must be RFC 6750 §2.1 `token68` — the grammar an
+        // `Authorization: Bearer` value is actually allowed to carry. It is
+        // not a policy choice about what makes a good secret: a token outside
+        // this set cannot be *sent*, so a server configured with one would
+        // reject every request forever. Checking at startup turns that into a
+        // boot failure naming the character, instead of a mystery 401. Every
+        // generator in the deploy scripts produces hex, well inside this set;
+        // base64 and URL-safe-base64 tokens fit too.
+        if let Some((index, byte)) = body.bytes().enumerate().find(|&(_, byte)| {
+            !(byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/'))
+        }) {
             return Err(TokenError::Unsendable { byte, index });
         }
         Ok(Self(Sha256::digest(token.as_bytes()).into()))
@@ -365,7 +342,10 @@ pub(super) async fn acl(
     let peer = req
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| normalize(c.0.ip()));
+        // An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is canonicalized
+        // to its IPv4 form, so loopback and CIDR checks behave the same
+        // whatever the listening socket's address family.
+        .map(|c| c.0.ip().to_canonical());
 
     // ConnectInfo is inserted per request by the accept loop in `serve`.
     // Tests inject it manually. If it's missing here in production
@@ -599,11 +579,13 @@ mod tests {
         assert_eq!(rendered.len(), 8);
     }
 
+    /// The peer address `acl` checks is canonicalized, so an IPv4-mapped
+    /// loopback peer counts as loopback.
     #[test]
-    fn normalize_ipv4_mapped() {
+    fn canonical_ipv4_mapped() {
         let mapped = ip("::ffff:127.0.0.1");
-        assert!(normalize(mapped).is_loopback());
-        assert!(normalize(ip("::1")).is_loopback());
-        assert!(normalize(ip("127.0.0.1")).is_loopback());
+        assert!(mapped.to_canonical().is_loopback());
+        assert!(ip("::1").to_canonical().is_loopback());
+        assert!(ip("127.0.0.1").to_canonical().is_loopback());
     }
 }

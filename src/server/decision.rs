@@ -177,7 +177,14 @@ pub fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
 /// is `label`, never a sentence in `reason`; outside evidence is an `intel/`
 /// finding (`intel/feed/…`, `intel/reference/…`); `own_fires_at` and `feed`
 /// are gone, since `traits_at` dates rules the same way on every feed.
-pub const SCHEMA: u8 = 2;
+///
+/// 3: a finding says where, never what. A rule's `file` is the path inside
+/// the artifact (absent for the artifact itself), beside `off` and `line`; a
+/// reference names what it points at (`pkg` or `url`, `sha256`, `fires_at`);
+/// a citation counts its `feeds`. `reason` is only the interpreting model's
+/// sentence. A digest, or one artifact asked about alone, is answered with
+/// what hopper holds rather than the known-good filters' word.
+pub const SCHEMA: u8 = 3;
 
 /// One decision, as it goes on the wire.
 ///
@@ -269,32 +276,18 @@ impl V1Decision {
         budget: u16,
     ) -> Option<Self> {
         let claim = crate::lookup::bloom_claim(d)?;
-        let fires_at = claim.lvl;
-        let (decided, severity) = decide(fires_at, budget);
+        let (decided, severity) = decide(claim.lvl, budget);
         Some(Self {
-            decision: decided,
-            purl: purl.map(str::to_owned),
-            url: None,
-            path: None,
-            pids: None,
-            deleted: None,
-            source: None,
-            sha256: sha.map(str::to_owned),
             severity: Some(severity),
-            fires_at,
+            fires_at: claim.lvl,
             reason: claim.finding.as_ref().map(|f| f.desc.to_owned()),
-            label: None,
             findings: claim
                 .finding
                 .as_ref()
                 .map(|f| V1Finding::from_bloom(f, purl))
                 .into_iter()
                 .collect(),
-            engine_version: None,
-            traits_version: None,
-            traits_at: None,
-            analyzed_at: None,
-            schema: SCHEMA,
+            ..Self::empty(decided, sha, purl)
         })
     }
 
@@ -624,6 +617,17 @@ pub struct V1Finding {
     pub(super) off: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) line: Option<u64>,
+    /// What a reference points at, beyond `pkg`: its URL when it is not a
+    /// package, the bytes it resolved to, and their level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
+    #[serde(skip_serializing_if = "Level::is_manual")]
+    pub(super) fires_at: Level,
+    /// How many independent threat feeds hold it hostile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) feeds: Option<u32>,
 }
 
 impl V1Finding {
@@ -637,6 +641,7 @@ impl V1Finding {
             desc: some(&h.desc),
             off: h.off,
             line: h.line,
+            ..Self::bare(h.id.clone(), h.crit)
         }
     }
 
@@ -650,20 +655,43 @@ impl V1Finding {
             file: None,
             pkg: purl.map(str::to_owned),
             desc: Some(c.desc.to_owned()),
-            off: None,
-            line: None,
+            ..Self::bare(c.id.to_owned(), c.crit)
         }
     }
 
+    /// A corpus finding as it arrived: whatever detail the corpus kept goes
+    /// out with it.
     pub(crate) fn from_corpus(f: &crate::hopper::Finding) -> Self {
         Self {
-            id: f.id.clone(),
-            crit: f.crit,
+            file: f.file.clone(),
+            pkg: f.pkg.clone(),
+            desc: f.desc.clone(),
+            off: f.off,
+            line: f.line,
+            url: f.url.clone(),
+            sha256: f.sha256.clone(),
+            fires_at: f.fires_at,
+            // A count, or nothing: cited by feeds nobody counted is what the
+            // finding's id already says.
+            feeds: f.feeds.filter(|feeds| *feeds > 0),
+            ..Self::bare(f.id.clone(), f.crit)
+        }
+    }
+
+    /// A finding that is its id and criticality, and nothing else yet.
+    fn bare(id: String, crit: u8) -> Self {
+        Self {
+            id,
+            crit,
             file: None,
             pkg: None,
-            desc: f.desc.clone(),
+            desc: None,
             off: None,
             line: None,
+            url: None,
+            sha256: None,
+            fires_at: Level::Manual,
+            feeds: None,
         }
     }
 

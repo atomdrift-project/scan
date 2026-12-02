@@ -13,7 +13,7 @@ use fletch::fetch::{Coverage, FetchRecord, Outcome};
 use fletch::{RefKind, RefLocator, Reference, find};
 
 use super::imports::{
-    PackageContext, PythonNamespaces, is_python_import_candidate,
+    PackageContext, PythonNamespaces, is_package_import, is_python_import_candidate,
     npm_import_is_package_or_framework_provided, npm_package_contexts, static_es_module_refs,
 };
 use super::{Coordinate, Group, found, hex_len, locator, report_file_type};
@@ -185,7 +185,51 @@ pub(super) fn collect_references_from_input(
     hunt_root(report, root_path, root_bytes, ci, &mut groups);
     hunt_download_members(report, root_path, root_bytes, ci, &mut groups);
     reconcile_go_contexts(report, &mut groups);
+    drop_self_references(report, &mut groups);
     groups
+}
+
+/// A package is not its own dependency. A Python distribution whose `all`
+/// extra pulls in its other extras declares one (`Requires-Dist:
+/// agent-runtimes[cli]; extra == "all"`), and following it fetches the
+/// registry's newest release of the very package under scan, grades it, and
+/// lists it as something the artifact depends on.
+fn drop_self_references(report: &AnalysisReport, groups: &mut [Group]) {
+    let Some(root) = report.files.first() else {
+        return;
+    };
+    if !matches!(
+        report_file_type(&root.file_type),
+        FileType::Whl | FileType::PythonSdist
+    ) {
+        return;
+    }
+    // Parsed as a PURL so both names meet in PyPI's normalized spelling.
+    let pypi = |raw: &str| {
+        fletch::purl::Purl::parse(raw)
+            .ok()
+            .filter(|purl| purl.typ() == "pypi" && purl.namespace().is_empty())
+    };
+    let Some(own) = root
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.name.as_ref())
+        .and_then(|name| pypi(&format!("pkg:pypi/{}", name.value)))
+    else {
+        return;
+    };
+    for (_, references) in groups {
+        references.retain(|reference| {
+            let RefLocator::Purl(purl) = &reference.locator else {
+                return true;
+            };
+            let itself = pypi(purl).is_some_and(|purl| purl.name() == own.name());
+            if itself {
+                tracing::debug!(package = %purl, "reference to the package under scan dropped");
+            }
+            !itself
+        });
+    }
 }
 
 /// Imports that stay inside the artifact, counted for one summary line each.
@@ -600,6 +644,12 @@ fn hunt_download_members(
             // not become new archive fetches through this gate.
             hunted.retain(|reference| reference.source == "ast-browser-pac-url");
         }
+        // The hunt is for what the member's facts do not carry: a URL or a
+        // command in its text. Its imports were read from those facts
+        // already, less what the artifact itself provides
+        // ([`module_imports`]); read again from raw text they would come back
+        // unfiltered, the artifact's own modules among them.
+        hunted.retain(|reference| !is_package_import(reference));
         tracing::info!(
             member,
             trigger,

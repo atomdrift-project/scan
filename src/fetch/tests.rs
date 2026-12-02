@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -143,17 +143,18 @@ fn valid_host(url: &str) -> bool {
 }
 
 #[test]
-fn manifest_relpath_leads_with_the_scanned_artifact() {
+fn manifest_relpath_is_the_path_inside_the_scanned_artifact() {
     // A plain manifest scanned directly shows just its basename.
     assert_eq!(manifest_relpath("/home/u/package.json"), "package.json");
-    // A nested manifest reads as a file inside the scanned archive.
+    // A nested manifest reads as a file inside the scanned archive, which
+    // is not named again.
     assert_eq!(
         manifest_relpath("/tmp/demo.zip!!vexium-1.0.tgz!!package/package.json"),
-        "demo.zip/vexium-1.0.tgz/package/package.json"
+        "vexium-1.0.tgz/package/package.json"
     );
     assert_eq!(
         manifest_relpath("demo.zip!!requirements.txt"),
-        "demo.zip/requirements.txt"
+        "requirements.txt"
     );
 }
 
@@ -351,7 +352,6 @@ fn peer_candidate_note_preserves_analysis_gap() {
         coverage_text(&record),
         "analysis incomplete; peer dependency candidate; installed version is unknown"
     );
-    assert!(!summary_line(&[record]).contains("incomplete"));
 }
 
 fn fetched_record() -> FetchRecord {
@@ -609,47 +609,6 @@ fn registry_join_survives_versionless_purl_resolution() {
         !by_declared_locator.contains_key(&fetched.locator),
         "control: joining on the resolved fetch locator would drop the sidecar"
     );
-}
-
-#[test]
-fn summary_line_omits_zero_counts() {
-    let record = |outcome: Outcome, served: Served, size: Option<u64>| FetchRecord {
-        source_sha256: None,
-        context: None,
-        coverage: Vec::new(),
-        source_offset: None,
-        kind: RefKind::Dependency,
-        locator: "pkg:npm/x".to_string(),
-        resolved_url: None,
-        final_url: None,
-        redirects: Vec::new(),
-        status: None,
-        headers: Vec::new(),
-        fetched_at: None,
-        content_sha256: None,
-        size,
-        served: Some(served),
-        outcome,
-    };
-    // Two cache hits, nothing live: the `0 live` is dropped, bytes stay.
-    let warm = vec![
-        record(Outcome::Ok, Served::Cache, Some(512)),
-        record(Outcome::Ok, Served::Cache, Some(512)),
-    ];
-    let line = summary_line(&warm);
-    assert!(line.contains("2 cached"), "{line}");
-    assert!(
-        !line.contains("live"),
-        "zero `live` must be omitted: {line}"
-    );
-    // A mixed run keeps both non-zero counts.
-    let mixed = vec![
-        record(Outcome::Ok, Served::Network, Some(0)),
-        record(Outcome::Ok, Served::Cache, Some(0)),
-    ];
-    let line = summary_line(&mixed);
-    assert!(line.contains("1 live"), "{line}");
-    assert!(line.contains("1 cached"), "{line}");
 }
 
 #[test]
@@ -938,24 +897,19 @@ fn an_unverifiable_pin_is_analyzed_and_tallied_like_any_delivered_bytes() {
     assert!(matches!(landed_state(&rec), Status::Analyzing));
     assert!(terminal_fetch_row_visible(&rec));
 
-    // It must reach the run summary rather than vanish from the counts.
-    let line = summary_line(std::slice::from_ref(&rec));
-    assert!(line.contains("1 cached"), "{line}");
-
     // And read as its own row, distinct from a verified fetch and from the
     // harder `pin!` mismatch.
     assert_eq!(fetch_row(&rec).label, "pin?");
 }
 
 /// One dependency named by forty manifests fails identically forty times.
-/// The streamed log states each distinct outcome once; the tree, which
-/// already keys its rows by locator, and `Off`, which prints nothing, do
-/// not filter.
+/// The streamed log states each distinct outcome once, as the tree does in
+/// what it leaves behind; `Off`, which prints nothing, does not filter.
 #[test]
 fn the_streamed_log_states_each_distinct_row_once() {
     let stream = Reporter::Stream {
-        external_dependencies: AtomicU32::new(0),
-        external_urls: AtomicU32::new(0),
+        external_dependencies: AtomicUsize::new(0),
+        external_urls: AtomicUsize::new(0),
         budget_notice: AtomicBool::new(false),
         printed: std::sync::Mutex::new(HashSet::new()),
         shown: std::sync::Mutex::default(),

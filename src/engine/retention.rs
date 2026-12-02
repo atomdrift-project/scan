@@ -16,6 +16,13 @@ pub(super) const MAX_KEPT_MEMBERS: usize = 256;
 /// output bounded, and mark any elision on the root explicitly.
 const MAX_DIAGNOSTIC_ONLY_NODES: usize = 4096;
 
+/// Whether `file` carries a notable+ (crit ≥ 3) trait of its own.
+fn notable(file: &CompactFile) -> bool {
+    file.findings
+        .iter()
+        .any(|t| compact_crit(t) >= Criticality::Notable)
+}
+
 /// Each node's parent, by index. A member cleave recorded no parent for is
 /// taken to sit in the root.
 pub(super) fn parents(nodes: &[CompactFile]) -> Vec<Option<usize>> {
@@ -83,11 +90,6 @@ pub(super) fn kept_members(
     let mut by_risk = members.clone();
     by_risk.sort_by_key(|&i| std::cmp::Reverse(nodes[i].risk));
     let top3: HashSet<usize> = by_risk.into_iter().take(3).collect();
-    let notable = |f: &CompactFile| {
-        f.findings
-            .iter()
-            .any(|t| compact_crit(t) >= Criticality::Notable)
-    };
     let citations = |i: usize| cited.get(&nodes[i].id).copied().unwrap_or(0);
     let mut chosen: Vec<usize> = members
         .into_iter()
@@ -142,11 +144,6 @@ pub(super) fn kept_members(
 /// trait evaluation and featurization (both already complete) ever consume. A
 /// retraining featurizer reads `facts` from the nodes that remain.
 pub(crate) fn apply_report_retention(report: &mut CompactReport, kept: &HashSet<u32>) {
-    let notable = |f: &CompactFile| {
-        f.findings
-            .iter()
-            .any(|t| compact_crit(t) >= Criticality::Notable)
-    };
     let own: HashSet<u32> = {
         let parents = parents(&report.files);
         let own = own_nodes(&report.files, &parents);

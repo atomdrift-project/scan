@@ -142,7 +142,10 @@ fn scan_fixtures(
     // invalidate stale reports without forcing every pre-commit run to rescan
     // the whole cleave fixture tree. The cache override is put back when this
     // returns.
-    let _cache = CacheOverride::force_enabled();
+    let _cache = CacheOverride {
+        previous: cleave::cache::skip_cache(),
+    };
+    cleave::cache::set_skip_cache_override(Some(false));
     let mut options = cleave::AnalysisOptions {
         compact_members: true, // compact projection only
         yara: false,
@@ -396,18 +399,10 @@ fn warn_nonbenign(
     );
 }
 
-/// Forces cleave's analysis cache on for the life of the guard, then restores
-/// the setting that was in effect before.
+/// Restores, on drop, the cleave analysis-cache setting that was in effect
+/// before validation forced the cache on.
 struct CacheOverride {
     previous: bool,
-}
-
-impl CacheOverride {
-    fn force_enabled() -> Self {
-        let previous = cleave::cache::skip_cache();
-        cleave::cache::set_skip_cache_override(Some(false));
-        Self { previous }
-    }
 }
 
 impl Drop for CacheOverride {

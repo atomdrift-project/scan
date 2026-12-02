@@ -230,26 +230,24 @@ fn chunk_rows(chunk: &ContextLine) -> Vec<ChunkRow> {
     let data = &chunk.data;
     let mut rows = Vec::new();
     let mut start = 0usize;
-    for i in 0..data.len() {
-        if data[i] == b'\n' {
-            // Drop a CRLF's `\r` so the row doesn't render a trailing carriage return.
-            let end = if i > start && data[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            rows.push(ChunkRow {
-                off: base + start as u64,
-                line,
-                col,
-                start,
-                end,
-                cover_end: base + i as u64 + 1,
-            });
-            start = i + 1;
-            line += 1;
-            col = 1;
-        }
+    for (i, _) in data.iter().enumerate().filter(|&(_, &b)| b == b'\n') {
+        // Drop a CRLF's `\r` so the row doesn't render a trailing carriage return.
+        let end = if i > start && data[i - 1] == b'\r' {
+            i - 1
+        } else {
+            i
+        };
+        rows.push(ChunkRow {
+            off: base + start as u64,
+            line,
+            col,
+            start,
+            end,
+            cover_end: base + i as u64 + 1,
+        });
+        start = i + 1;
+        line += 1;
+        col = 1;
     }
     rows.push(ChunkRow {
         off: base + start as u64,
@@ -586,13 +584,12 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
         marker,
         content_width,
     } = *layout;
-    let raw = String::from_utf8_lossy(data);
     let loc_str = line_no.to_string();
     // A mid-line row (the chunk sliced into an ultra-long line) lost its left
     // side; a `cut_right` row loses its right — mark each with a `...` even
     // when the content itself fits the width.
     let cut_left = col_base > 1;
-    let (display, map) = expand_tabs(&raw);
+    let (display, map) = expand_tabs(data);
     let to_disp = |off: u64| -> Option<usize> {
         map.get(usize::try_from(off.checked_sub(byte_base)?).ok()?)
             .copied()
@@ -623,8 +620,7 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
         if let Some(col) = to_disp(n.off)
             .map(|b| col_base + display.get(..b).map_or(0, |s| s.chars().count() as u64))
         {
-            out.push(':');
-            out.push_str(&col.to_string());
+            let _ = write!(out, ":{col}");
         }
         out.push(' ');
         out.push_str(&annotate_desc(&display_description(&n.desc), &n.id));
@@ -692,33 +688,42 @@ const TAB_WIDTH: usize = 2;
 /// returning the display form plus a map from every input byte offset to the
 /// corresponding display byte offset.
 ///
+/// The map is indexed by the raw bytes, because that is what finding offsets
+/// count; an invalid UTF-8 sequence is drawn as one U+FFFD (as
+/// [`String::from_utf8_lossy`] draws it) and every byte of it maps there.
+///
 /// Control characters (except the tab handled above) are escaped as
 /// `\u{XX}` — sample-derived source lines can carry terminal escape
 /// sequences, and this is the single funnel both the colorized and plain
 /// renderers draw their text from. The map points every byte of an escaped
 /// character at the start of its escape sequence, so a match highlight
 /// whose offset lands on one covers the whole escape.
-pub(super) fn expand_tabs(line: &str) -> (String, Vec<usize>) {
+pub(super) fn expand_tabs(line: &[u8]) -> (String, Vec<usize>) {
     let mut display = String::with_capacity(line.len());
-    let mut map = vec![0usize; line.len() + 1];
-    let mut opos = 0usize;
-    for ch in line.chars() {
-        let clen = ch.len_utf8();
-        for slot in map.iter_mut().skip(opos).take(clen) {
-            *slot = display.len();
-        }
-        opos += clen;
+    let mut map = Vec::with_capacity(line.len() + 1);
+    let mut put = |display: &mut String, ch: char, raw_len: usize| {
+        map.extend(std::iter::repeat_n(display.len(), raw_len));
         if ch == '\t' {
-            for _ in 0..TAB_WIDTH {
-                display.push(' ');
-            }
+            display.extend(std::iter::repeat_n(' ', TAB_WIDTH));
         } else if ch.is_control() {
-            // Infallible on String; see escape_control_chars.
+            // Infallible on String.
             let _ = write!(display, "\\u{{{:x}}}", u32::from(ch));
         } else {
             display.push(ch);
         }
+    };
+    for chunk in line.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            put(&mut display, ch, ch.len_utf8());
+        }
+        if !chunk.invalid().is_empty() {
+            put(
+                &mut display,
+                char::REPLACEMENT_CHARACTER,
+                chunk.invalid().len(),
+            );
+        }
     }
-    map[line.len()] = display.len();
+    map.push(display.len());
     (display, map)
 }

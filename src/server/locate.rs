@@ -71,10 +71,10 @@ pub fn normalize_pkg_purl(raw: &str) -> Result<String, &'static str> {
     if raw.chars().any(crate::output::tty_hostile) {
         return Err("not a package URL");
     }
-    let prefixed = if raw.starts_with("pkg:") {
-        raw.to_owned()
+    let prefixed: Cow<'_, str> = if raw.starts_with("pkg:") {
+        raw.into()
     } else {
-        format!("pkg:{raw}")
+        format!("pkg:{raw}").into()
     };
     fletch::purl::normalize(&prefixed).ok_or("not a package URL")
 }
@@ -491,13 +491,13 @@ pub async fn decide<C: Corpus>(
     fresh: bool,
 ) -> (V1Decision, Source) {
     if key.needs_corpus(corpus.is_some()) {
-        return decide_unheld(corpus, key, budget, fresh).await;
+        return decide_unheld(corpus, key, budget, fresh, false).await;
     }
     let lookup = key.clone();
     match index_query(move |index| held(index, &lookup, false)).await {
         None => unavailable(key),
         Some(Some(verdict)) => stored(key, &verdict, budget),
-        Some(None) => decide_unheld(corpus, key, budget, fresh).await,
+        Some(None) => decide_unheld(corpus, key, budget, fresh, false).await,
     }
 }
 
@@ -538,7 +538,7 @@ async fn decide_many<C: Corpus>(
         running.spawn(async move {
             (
                 i,
-                decide_unheld(corpus.as_deref(), &key, budget, fresh).await,
+                decide_unheld(corpus.as_deref(), &key, budget, fresh, true).await,
             )
         });
     };
@@ -560,14 +560,15 @@ async fn decide_many<C: Corpus>(
 }
 
 /// The decision for an artifact this host's index does not hold: the
-/// filters, then the corpus.
+/// filters, then the corpus. `batch` when it is one row of many.
 async fn decide_unheld<C: Corpus>(
     corpus: Option<&C>,
     key: &Key,
     budget: u16,
     fresh: bool,
+    batch: bool,
 ) -> (V1Decision, Source) {
-    let (sha, purl, url) = (key.sha(), key.purl(), key.url());
+    let (sha, purl) = (key.sha(), key.purl());
     // Nothing measured here. Ask the filters before the network: they are the
     // cheapest knowledge in the process, and for a blessed artifact they are
     // the whole answer.
@@ -584,25 +585,42 @@ async fn decide_unheld<C: Corpus>(
         Some(lk) if !fresh => lk.decide_any(purl, sha.and_then(burton::parse_sha256_hex).as_ref()),
         _ => crate::bloom_repo::Decision::Unknown,
     };
+    answer_unheld(corpus, key, budget, fresh, batch, bloom).await
+}
 
-    // A bless answers immediately and does not pay the hopper round trip. The
-    // exposure is a bless that has gone stale — but that is bounded by the
-    // filter rebuild, because `good` is rebuilt as `good − (bad ∪ sighted)` and
-    // the bad channel is the designed revocation path. It is also the bargain
-    // the local scan path already takes: `bloom_skip_predicate` skips the
-    // download outright on a good hit, without asking anyone.
-    if bloom == crate::bloom_repo::Decision::Skip
+/// [`decide_unheld`] once the filters have said `bloom`.
+async fn answer_unheld<C: Corpus>(
+    corpus: Option<&C>,
+    key: &Key,
+    budget: u16,
+    fresh: bool,
+    batch: bool,
+    bloom: crate::bloom_repo::Decision,
+) -> (V1Decision, Source) {
+    let (sha, purl, url) = (key.sha(), key.purl(), key.url());
+    let blessed = bloom == crate::bloom_repo::Decision::Skip;
+    // A bless answers a package or a URL in a batch immediately and does not
+    // pay the hopper round trip: a gate over a lockfile, which wants allow or
+    // block. The exposure is a bless that has gone stale — but that is
+    // bounded by the filter rebuild, because `good` is rebuilt as
+    // `good − (bad ∪ sighted)` and the bad channel is the designed revocation
+    // path. It is also the bargain the local scan path already takes:
+    // `bloom_skip_predicate` skips the download outright on a good hit,
+    // without asking anyone.
+    //
+    // Not one artifact asked about alone, and not bytes. That is a question
+    // whose answer a person reads (a card, a page), and a scan asks about
+    // bytes its own filters did not pass over: a file it flagged, or one it
+    // was told to look at. The corpus holds what such an answer needs: the
+    // review, the interpretation, the package the bytes are.
+    if blessed
+        && batch
+        && sha.is_none()
         && !key.needs_corpus(corpus.is_some())
         && let Some(d) = V1Decision::bloom(bloom, sha, purl, budget)
     {
         return (d.with_url(url), Source::Bloom);
     }
-
-    let filters_or_unanalyzed = || {
-        V1Decision::bloom(bloom, sha, purl, budget)
-            .unwrap_or_else(|| V1Decision::unanalyzed(sha, purl))
-            .with_url(url)
-    };
 
     // Not in this host's index. The corpus behind it may still know, and a
     // caller should not have to learn that two services exist in order to get
@@ -630,7 +648,17 @@ async fn decide_unheld<C: Corpus>(
         // The corpus holds nothing either. A filter claim is the last thing we
         // know, and answering `unanalyzed` about a digest several operators
         // call malware is a worse answer than saying who says so.
-        Reached::Nothing => filters_or_unanalyzed(),
+        Reached::Nothing => V1Decision::bloom(bloom, sha, purl, budget)
+            .unwrap_or_else(|| V1Decision::unanalyzed(sha, purl))
+            .with_url(url),
+        // A bless was passed over only for what the corpus adds; without
+        // it, the bless still stands.
+        Reached::Unreachable if blessed => {
+            if let Some(d) = V1Decision::bloom(bloom, sha, purl, budget) {
+                return (d.with_url(url), Source::Bloom);
+            }
+            V1Decision::unavailable(sha, purl).with_url(url)
+        }
         // The corpus could not answer, so neither can we. Emphatically not
         // `unanalyzed`: that would tell the caller nobody has analyzed this
         // package, which is a claim about the package rather than about us, and
@@ -643,6 +671,77 @@ async fn decide_unheld<C: Corpus>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A corpus that answers every question the same way, and counts them.
+    struct Answers(Reached, std::sync::atomic::AtomicUsize);
+
+    impl Corpus for Answers {
+        fn known(
+            &self,
+            _sha: Option<&str>,
+            _purl: Option<&str>,
+            _fresh: bool,
+        ) -> impl Future<Output = (Reached, Option<CorpusSource>)> + Send {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready((self.0.clone(), Some(CorpusSource::Primary)))
+        }
+    }
+
+    /// A package the filters bless, in a batch, is answered by them alone.
+    /// Bytes they bless, or a package asked about alone, are answered by the
+    /// corpus, which holds what a reader needs (the review, the
+    /// interpretation, the package), and by the bless only when the corpus
+    /// cannot answer.
+    #[tokio::test]
+    async fn a_blessed_digest_is_answered_by_the_corpus() {
+        let record: Record = serde_json::from_str(&format!(
+            r#"{{"sha256":"{SHA}","purl":"pkg:pypi/axiom-os-lm@0.70.45","fires_at":-1,
+                "reason":"Legitimate admin and diagnostic tooling",
+                "reviewed":{{"label":"good","source":"triage"}},
+                "engine_version":"3.0.0-beta.3","schema":2}}"#
+        ))
+        .expect("a record");
+        let blessed = crate::bloom_repo::Decision::Skip;
+        let corpus = Answers(
+            Reached::Record(Box::new(record)),
+            std::sync::atomic::AtomicUsize::new(0),
+        );
+        let Ok(Ask::One(digest)) = ask(&[SHA], &[], &[]) else {
+            panic!("one digest is one key");
+        };
+        let (answer, source) =
+            answer_unheld(Some(&corpus), &digest, 25, false, true, blessed).await;
+        assert_eq!(
+            answer.reason.as_deref(),
+            Some("Legitimate admin and diagnostic tooling")
+        );
+        assert_eq!(answer.purl.as_deref(), Some("pkg:pypi/axiom-os-lm@0.70.45"));
+        assert_ne!(source, Source::Bloom);
+
+        let down = Answers(Reached::Unreachable, std::sync::atomic::AtomicUsize::new(0));
+        let (answer, source) = answer_unheld(Some(&down), &digest, 25, false, true, blessed).await;
+        assert_eq!(
+            (answer.fires_at, source),
+            (crate::model::Level::Clean, Source::Bloom)
+        );
+
+        let Ok(Ask::One(package)) = ask(&[], &["pkg:npm/left-pad"], &[]) else {
+            panic!("one purl is one key");
+        };
+        let (_, source) = answer_unheld(Some(&corpus), &package, 25, false, true, blessed).await;
+        assert_eq!(source, Source::Bloom);
+        assert_eq!(
+            corpus.1.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a blessed package in a batch costs no round trip"
+        );
+        // The same package asked about alone is a question somebody reads.
+        let (answer, _) = answer_unheld(Some(&corpus), &package, 25, false, false, blessed).await;
+        assert_eq!(
+            answer.reason.as_deref(),
+            Some("Legitimate admin and diagnostic tooling")
+        );
+    }
 
     fn ask(sha256: &[&str], purl: &[&str], url: &[&str]) -> Result<Ask, Refusal> {
         let owned = |values: &[&str]| values.iter().map(|&v| v.to_owned()).collect::<Vec<_>>();

@@ -68,13 +68,21 @@ impl<'de> serde::Deserialize<'de> for Classification {
     }
 }
 
-impl std::fmt::Display for Classification {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Classification {
+    /// The lowercase word for this class: `benign`, `suspicious` or `hostile`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Benign => write!(f, "benign"),
-            Self::Suspicious => write!(f, "suspicious"),
-            Self::Hostile => write!(f, "hostile"),
+            Self::Benign => "benign",
+            Self::Suspicious => "suspicious",
+            Self::Hostile => "hostile",
         }
+    }
+}
+
+impl fmt::Display for Classification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

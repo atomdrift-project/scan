@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
@@ -58,6 +57,7 @@ pub(crate) use self::progress::{
     PROGRESS_TICK, Progress, SPINNER, bar_active, external_fetch_finished, external_fetch_started,
     format_eta, print_above_bar,
 };
+pub(crate) use self::render_cards::LocalBytes;
 pub(crate) use self::render_context::interpret_user_message;
 pub(crate) use self::run::{
     DetectionCounts, bloom_gate_fresh, detection_counts, detection_counts_from, emit_result,
@@ -560,11 +560,7 @@ pub fn prefetch_cleave_resources_for(paths: &[std::path::PathBuf]) {
 
 /// The current time as an RFC 3339 string in UTC (`2026-10-01T13:02:22Z`).
 pub(crate) fn now_rfc3339() -> String {
-    crate::civil::rfc3339(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    )
+    crate::civil::rfc3339(crate::civil::now_secs())
 }
 
 /// The analysis time a version 8 body is stamped with: `at`, or now when a

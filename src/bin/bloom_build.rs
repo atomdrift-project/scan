@@ -79,11 +79,19 @@ fn parse_fp(raw: &str) -> Result<f64, String> {
 const HOST_GOOD_BINS: &[&str] = &["/bin/ls", "/bin/sh", "/bin/cat", "/usr/bin/env"];
 
 /// `(path, sha256)` for each [`HOST_GOOD_BINS`] entry that exists on the host.
+/// One that exists but cannot be read is skipped too, but said: it is a canary
+/// the safety check silently lost.
 fn host_good_digests() -> Vec<(String, [u8; 32])> {
     HOST_GOOD_BINS
         .iter()
         .filter_map(|path| {
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = std::fs::read(path)
+                .map_err(|e| {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("warning: canary {path} unreadable, not checked: {e}");
+                    }
+                })
+                .ok()?;
             let digest: [u8; 32] = Sha256::digest(&bytes).into();
             Some(((*path).to_owned(), digest))
         })

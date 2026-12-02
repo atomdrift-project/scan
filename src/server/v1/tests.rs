@@ -245,6 +245,7 @@ fn a_finding_omits_what_it_does_not_know() {
         id: "intel/feed/malicious".into(),
         crit: 5,
         desc: Some("Cited as malicious by 3 independent sources.".into()),
+        ..Default::default()
     });
     let json = serde_json::to_value(&corpus).expect("serialize");
     let obj = json.as_object().expect("object");
@@ -493,7 +494,7 @@ fn every_decision_has_the_same_shape() {
         findings: vec![Finding {
             id: "objectives/c2/backdoor".into(),
             crit: 5,
-            desc: None,
+            ..Default::default()
         }],
         ..Record::default()
     };
@@ -811,7 +812,7 @@ fn only_the_strongest_few_findings_reach_the_wire() {
             .map(|i| Finding {
                 id: format!("testing/harness::{i}"),
                 crit: 3,
-                desc: None,
+                ..Default::default()
             })
             .collect(),
         ..Record::default()
@@ -1008,9 +1009,11 @@ fn what_raised_the_level_is_a_finding() {
         wire["findings"],
         serde_json::json!([
             {"id": "intel/reference/dependency", "crit": 5,
-             "desc": "Depends on pkg:npm/evil@1.0.0, which atomscan holds hostile."},
+             "pkg": "pkg:npm/evil@1.0.0", "fires_at": 0,
+             "desc": "Depends on hostile pkg:npm/evil@1.0.0"},
             {"id": "intel/reference/member", "crit": 5,
-             "desc": format!("Contains {}, which threat intelligence convicts.", "b".repeat(64))},
+             "sha256": "b".repeat(64), "fires_at": 0,
+             "desc": format!("Contains threat-cited {}", "b".repeat(64))},
             {"id": "objectives/a::x", "crit": 5},
         ])
     );
@@ -1082,7 +1085,7 @@ fn a_contested_clearing_is_suspicious() {
                 .map(|id| crate::hopper::Finding {
                     id: (*id).into(),
                     crit: 5,
-                    desc: None,
+                    ..Default::default()
                 })
                 .collect(),
             label: Some(crate::hopper::ReviewLabel::Good),

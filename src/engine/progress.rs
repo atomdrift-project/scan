@@ -142,11 +142,7 @@ fn adjust_external(dependencies: usize, urls: usize, op: fn(u32, u32) -> u32) {
         (&inner.external_urls, urls),
     ] {
         let n = u32::try_from(n).unwrap_or(u32::MAX);
-        counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                Some(op(count, n))
-            })
-            .ok();
+        counter.update(Ordering::Relaxed, Ordering::Relaxed, |count| op(count, n));
     }
 }
 

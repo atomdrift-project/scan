@@ -29,18 +29,14 @@ impl LlmGrade {
             .find(|grade| s.eq_ignore_ascii_case(grade.as_str()))
     }
 
-    /// Lowercase label.
+    /// Lowercase label, the same word as its [`Classification`].
     #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Benign => "benign",
-            Self::Suspicious => "suspicious",
-            Self::Hostile => "hostile",
-        }
+    pub const fn as_str(self) -> &'static str {
+        self.classification().as_str()
     }
 
     /// The equivalent ML [`Classification`].
-    pub(super) fn classification(self) -> Classification {
+    pub(super) const fn classification(self) -> Classification {
         match self {
             Self::Benign => Classification::Benign,
             Self::Suspicious => Classification::Suspicious,
@@ -163,7 +159,7 @@ pub struct MlVerdict {
     reason = "serde's `serialize_with` passes the field by reference"
 )]
 fn label<S: serde::Serializer>(class: &Classification, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(class)
+    serializer.serialize_str(class.as_str())
 }
 
 #[expect(

@@ -18,19 +18,18 @@ pub(super) struct FastTreeBackend {
     pub(super) base_values: Vec<f32>,
     pub(super) post_transform: FastPostTransform,
     pub(super) binary_result_layout: bool,
-    /// The logistic post-transform kernel, built once at load. The factory
-    /// behind `tract_linalg::ops().sigmoid_f32` allocates a fresh boxed op on
-    /// every call, and this runs once per route per embedded member — tens of
-    /// thousands of times in a directory scan — to transform `n_classes`
-    /// floats. `ElementWise<f32>` is `Send + Sync`, so one instance serves
-    /// every thread. `None` unless `post_transform` is `Logistic`.
-    pub(super) sigmoid: Option<Box<dyn tract_linalg::element_wise::ElementWise<f32>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) enum FastPostTransform {
     None,
-    Logistic,
+    /// The logistic kernel, built once at load. The factory behind
+    /// `tract_linalg::ops().sigmoid_f32` allocates a fresh boxed op on every
+    /// call, and this runs once per route per embedded member — tens of
+    /// thousands of times in a directory scan — to transform `n_classes`
+    /// floats. `ElementWise<f32>` is `Send + Sync`, so one instance serves
+    /// every thread.
+    Logistic(Box<dyn tract_linalg::element_wise::ElementWise<f32>>),
     Softmax,
 }
 
@@ -353,7 +352,7 @@ impl FastTreeBackend {
 
         let post_transform = match optional_attr_string(node, "post_transform")?.as_deref() {
             None | Some("NONE") => FastPostTransform::None,
-            Some("LOGISTIC") => FastPostTransform::Logistic,
+            Some("LOGISTIC") => FastPostTransform::Logistic((tract_linalg::ops().sigmoid_f32)()),
             Some("SOFTMAX") => FastPostTransform::Softmax,
             Some(other) => anyhow::bail!("unsupported post_transform {other}"),
         };
@@ -369,10 +368,6 @@ impl FastTreeBackend {
             base_values,
             post_transform,
             binary_result_layout,
-            sigmoid: match post_transform {
-                FastPostTransform::Logistic => Some((tract_linalg::ops().sigmoid_f32)()),
-                FastPostTransform::None | FastPostTransform::Softmax => None,
-            },
         })
     }
 
@@ -425,14 +420,12 @@ impl FastTreeBackend {
         for (score, base) in scores.iter_mut().zip(self.base_values.iter()) {
             *score += *base;
         }
-        match self.post_transform {
+        match &self.post_transform {
             FastPostTransform::None => {}
-            FastPostTransform::Logistic => {
-                if let Some(sigmoid) = &self.sigmoid {
-                    sigmoid
-                        .run(scores)
-                        .context("ONNX sigmoid post-transform failed")?;
-                }
+            FastPostTransform::Logistic(sigmoid) => {
+                sigmoid
+                    .run(scores)
+                    .context("ONNX sigmoid post-transform failed")?;
             }
             FastPostTransform::Softmax => {
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -467,9 +460,7 @@ fn onnx_attr<'a>(
     node: &'a tract_onnx::pb::NodeProto,
     name: &str,
 ) -> Result<&'a tract_onnx::pb::AttributeProto> {
-    node.attribute
-        .iter()
-        .find(|attr| attr.name == name)
+    optional_onnx_attr(node, name)
         .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier missing attribute {name}"))
 }
 
@@ -491,19 +482,22 @@ fn attr_usizes(node: &tract_onnx::pb::NodeProto, name: &str) -> Result<Vec<usize
         .collect()
 }
 
+/// `values` of attribute `name`, refused unless there are exactly `expected`.
+fn exact_len<T>(name: &str, values: Vec<T>, expected: usize) -> Result<Vec<T>> {
+    anyhow::ensure!(
+        values.len() == expected,
+        "attribute {name} length {} != expected {expected}",
+        values.len()
+    );
+    Ok(values)
+}
+
 fn attr_usizes_exact(
     node: &tract_onnx::pb::NodeProto,
     name: &str,
     expected: usize,
 ) -> Result<Vec<usize>> {
-    let values = attr_usizes(node, name)?;
-    if values.len() != expected {
-        anyhow::bail!(
-            "attribute {name} length {} != expected {expected}",
-            values.len()
-        );
-    }
-    Ok(values)
+    exact_len(name, attr_usizes(node, name)?, expected)
 }
 
 fn attr_floats_exact(
@@ -511,14 +505,7 @@ fn attr_floats_exact(
     name: &str,
     expected: usize,
 ) -> Result<Vec<f32>> {
-    let values = onnx_attr(node, name)?.floats.clone();
-    if values.len() != expected {
-        anyhow::bail!(
-            "attribute {name} length {} != expected {expected}",
-            values.len()
-        );
-    }
-    Ok(values)
+    exact_len(name, onnx_attr(node, name)?.floats.clone(), expected)
 }
 
 fn attr_strings_exact(
@@ -526,7 +513,7 @@ fn attr_strings_exact(
     name: &str,
     expected: usize,
 ) -> Result<Vec<String>> {
-    let values: Vec<String> = onnx_attr(node, name)?
+    let values = onnx_attr(node, name)?
         .strings
         .iter()
         .map(|bytes| {
@@ -535,13 +522,7 @@ fn attr_strings_exact(
                 .with_context(|| format!("attribute {name} contains non-UTF8 string"))
         })
         .collect::<Result<_>>()?;
-    if values.len() != expected {
-        anyhow::bail!(
-            "attribute {name} length {} != expected {expected}",
-            values.len()
-        );
-    }
-    Ok(values)
+    exact_len(name, values, expected)
 }
 
 fn optional_attr_string(node: &tract_onnx::pb::NodeProto, name: &str) -> Result<Option<String>> {
@@ -562,13 +543,11 @@ fn optional_attr_bools(
     let Some(attr) = optional_onnx_attr(node, name) else {
         return Ok(vec![false; expected]);
     };
-    if attr.ints.len() != expected {
-        anyhow::bail!(
-            "attribute {name} length {} != expected {expected}",
-            attr.ints.len()
-        );
-    }
-    Ok(attr.ints.iter().map(|&value| value != 0).collect())
+    exact_len(
+        name,
+        attr.ints.iter().map(|&value| value != 0).collect(),
+        expected,
+    )
 }
 
 fn onnx_class_count(node: &tract_onnx::pb::NodeProto) -> Result<usize> {

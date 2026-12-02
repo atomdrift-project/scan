@@ -308,7 +308,7 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner)
         {
             Readiness::Failed(message) => Some(message.clone()),
-            _ => None,
+            Readiness::Starting | Readiness::Ready(_) => None,
         }
     }
 
@@ -459,7 +459,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
     // CPU-bound cleave + ONNX work overlaps poorly across many threads, so a
     // smaller pool typically delivers higher aggregate throughput than 1/core.
     let max_concurrent = config.workers;
-    let cores = crate::runtime::cleave_concurrency(max_concurrent);
+    let cores = crate::runtime::cleave_concurrency(max_concurrent, rayon::current_num_threads());
     tracing::info!(max_concurrent, cores, "concurrency limit set");
 
     let (shutdown, _) = watch::channel(false);

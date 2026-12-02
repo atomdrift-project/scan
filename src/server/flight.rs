@@ -75,11 +75,6 @@ impl FlightKey {
         }
     }
 
-    /// Whether this analysis is of bytes a caller uploaded.
-    pub(super) fn is_upload(&self) -> bool {
-        matches!(self.artifact, Artifact::Sha(_))
-    }
-
     /// The URL this analysis fetched, when it was requested by one.
     pub(super) fn url(&self) -> Option<&str> {
         match &self.artifact {

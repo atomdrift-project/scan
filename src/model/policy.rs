@@ -397,8 +397,10 @@ impl BlendPolicy {
 
 #[derive(Debug, serde::Deserialize)]
 struct RoutePoliciesJson {
+    // Ordered: routes are interned as they are read, and their ids order the
+    // `models[]` array, which must not change from one process to the next.
     #[serde(default)]
-    pub(super) routes: HashMap<String, RoutePolicyRouteJson>,
+    pub(super) routes: std::collections::BTreeMap<String, RoutePolicyRouteJson>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -502,34 +504,32 @@ pub(super) fn load_route_policies(
         // policy at the loosest row within `suspicious_ceiling(level, max)`.
         // An explicit `suspicious` block, when the file has one, wins; the
         // level's own hostile is the final fallback.
-        let active = match route.levels.iter().find(|entry| entry.level == level) {
-            Some(entry) => {
-                match policy_severity_from_json(&entry.hostile, names).with_context(context)? {
-                    Some(hostile) => {
-                        let explicit = match &entry.suspicious {
-                            Some(json) => {
-                                policy_severity_from_json(json, names).with_context(context)?
-                            }
-                            None => None,
-                        };
-                        let suspicious = explicit.unwrap_or_else(|| {
-                            let max = route.levels.iter().map(|e| e.level).max().unwrap_or(level);
-                            let ceiling = suspicious_ceiling(level, max);
-                            levels
-                                .iter()
-                                .rev()
-                                .find(|lp| lp.level > level && lp.level <= ceiling)
-                                .map_or_else(|| hostile.clone(), |lp| lp.hostile.clone())
-                        });
-                        Some(RoutePolicy {
-                            suspicious,
-                            hostile,
-                        })
-                    }
-                    None => None,
-                }
-            }
-            None => None,
+        let active = 'active: {
+            let Some(entry) = route.levels.iter().find(|entry| entry.level == level) else {
+                break 'active None;
+            };
+            let Some(hostile) =
+                policy_severity_from_json(&entry.hostile, names).with_context(context)?
+            else {
+                break 'active None;
+            };
+            let explicit = match &entry.suspicious {
+                Some(json) => policy_severity_from_json(json, names).with_context(context)?,
+                None => None,
+            };
+            let suspicious = explicit.unwrap_or_else(|| {
+                let max = route.levels.iter().map(|e| e.level).max().unwrap_or(level);
+                let ceiling = suspicious_ceiling(level, max);
+                levels
+                    .iter()
+                    .rev()
+                    .find(|lp| lp.level > level && lp.level <= ceiling)
+                    .map_or_else(|| hostile.clone(), |lp| lp.hostile.clone())
+            });
+            Some(RoutePolicy {
+                suspicious,
+                hostile,
+            })
         };
         if !levels.is_empty() {
             grid.insert(route.filetype.clone(), levels);

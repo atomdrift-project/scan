@@ -400,8 +400,8 @@ pub(super) fn allot(
 /// A trait id's family: its namespace plus the next `depth` path segments,
 /// e.g. `objectives/command-and-control/infrastructure` at depth 2. A shorter
 /// path is its own family.
-pub(crate) fn trait_family(id: &str, depth: usize) -> &str {
-    let path = id.split_once("::").map_or(id, |(path, _)| path);
+pub(super) fn trait_family(id: &str, depth: usize) -> &str {
+    let path = crate::features::trait_path(id);
     path.match_indices('/')
         .nth(depth)
         .and_then(|(i, _)| path.get(..i))

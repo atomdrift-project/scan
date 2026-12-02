@@ -249,16 +249,6 @@ fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
     })
 }
 
-/// Request Content-Length as a number, for the bytes-in field.
-fn content_length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()
-}
-
 /// Middleware emitting the per-request access line.
 ///
 /// Installed outermost in [`super::build_app`] so it observes every request,
@@ -288,7 +278,10 @@ pub(super) async fn access_log(
     let fwd = peer
         .filter(IpAddr::is_loopback)
         .and_then(|_| forwarded_for(req.headers()));
-    let req_bytes = content_length(req.headers());
+    let req_bytes: Option<u64> = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
     // A caller propagating its own correlation id gets it echoed into the
     // line, which is what joins the two services' logs.
     let trace = loggable(
@@ -298,29 +291,19 @@ pub(super) async fn access_log(
     );
     let ua = loggable(req.headers(), header::USER_AGENT, USER_AGENT_MAX);
 
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
 
     let status = response.status();
     let auth = response.extensions().get::<Auth>().copied();
     let dur_ms = crate::duration_ms(started.elapsed());
 
-    // Server faults are warnings — they are the lines an operator greps for
-    // first — and a missing peer address is an error because it means the
-    // ConnectInfo wiring is broken, not the client.
-    let level = if auth == Some(Auth::NoPeerInfo) {
-        tracing::Level::ERROR
-    } else if status.is_server_error() || auth.is_some_and(Auth::denied) {
-        tracing::Level::WARN
-    } else {
-        tracing::Level::INFO
-    };
-
     let shared = response.extensions().get::<Shared>().map(|_| true);
     let streamed = response.extensions().get::<Streamed>().map(|_| true);
+    // Taken rather than copied: this layer is outermost, so nothing after it
+    // reads the subject.
     let subject = response
-        .extensions()
-        .get::<Subject>()
-        .cloned()
+        .extensions_mut()
+        .remove::<Subject>()
         .unwrap_or_default();
     // Only a rejected credential has these, and only then are they worth a
     // reader's attention: they are what turns "401" into "the client is holding
@@ -358,11 +341,15 @@ pub(super) async fn access_log(
             )
         };
     }
-    match level {
-        tracing::Level::ERROR => emit!(tracing::Level::ERROR),
-        tracing::Level::WARN => emit!(tracing::Level::WARN),
-        tracing::Level::DEBUG => emit!(tracing::Level::DEBUG),
-        _ => emit!(tracing::Level::INFO),
+    // Server faults are warnings — they are the lines an operator greps for
+    // first — and a missing peer address is an error because it means the
+    // ConnectInfo wiring is broken, not the client.
+    if auth == Some(Auth::NoPeerInfo) {
+        emit!(tracing::Level::ERROR);
+    } else if status.is_server_error() || auth.is_some_and(Auth::denied) {
+        emit!(tracing::Level::WARN);
+    } else {
+        emit!(tracing::Level::INFO);
     }
 
     response

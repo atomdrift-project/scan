@@ -87,8 +87,9 @@ pub(super) fn read(path: &Path, allowed: &[PathBuf], limit: usize) -> Result<Loc
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(limit));
     // One byte past the limit is enough to see a file that grew after the
-    // size check.
-    file.take(limit as u64 + 1)
+    // size check. Saturating: the largest limit must not wrap to a read of
+    // nothing.
+    file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| refuse(&e))?;
     if buf.len() > limit {

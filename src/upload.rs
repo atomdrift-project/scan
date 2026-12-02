@@ -467,6 +467,16 @@ impl Uploader {
     /// reports that the uploader stopped; the scan itself still completes.
     #[must_use]
     pub fn new(hopper_url: &str, worker: String) -> Self {
+        if crate::hopper::endpoints(hopper_url).is_empty() {
+            tracing::error!(hopper = %hopper_url, "upload: no hopper address; uploads disabled");
+            return Self {
+                tx: None,
+                worker: None,
+                worker_name: worker,
+                pending: Arc::default(),
+                tally: Arc::default(),
+            };
+        }
         crate::hopper::configure(hopper_url);
         sweep_stale_staging();
         let (tx, jobs) = queue::channel::<Job>(UPLOAD_QUEUE_DEPTH);
@@ -484,7 +494,10 @@ impl Uploader {
                 let Some(http) = crate::hopper::http() else {
                     return;
                 };
-                let hopper = Hopper::new(http.clone(), &url, worker, thread_tally);
+                let Some(hopper) = Hopper::new(http.clone(), &url, worker, thread_tally) else {
+                    tracing::error!(hopper = %url, "upload: no hopper address; uploads disabled");
+                    return;
+                };
                 hopper.serve(jobs, &thread_pending);
             });
         let (tx, worker) = match spawned {
@@ -715,17 +728,15 @@ impl Uploader {
             staged_bytes,
         }) {
             Ok(()) => true,
-            Err(job) => {
-                if let Job::Artifacts {
-                    cleanup_dirs,
-                    staged_bytes,
-                    ..
-                } = job
-                {
-                    cleanup_upload_dirs(cleanup_dirs, staged_bytes);
-                }
+            Err(Job::Artifacts {
+                cleanup_dirs,
+                staged_bytes,
+                ..
+            }) => {
+                cleanup_upload_dirs(cleanup_dirs, staged_bytes);
                 false
             }
+            Err(_) => false,
         }
     }
 }
@@ -763,12 +774,13 @@ impl Hopper {
         hopper_url: &str,
         worker: String,
         tally: Arc<Tally>,
-    ) -> Self {
+    ) -> Option<Self> {
         // Every call here is a write (the held probe is a POST on the
         // intake path), so all of them go to the primary address chosen at
-        // startup.
-        let primary = crate::hopper::primary(hopper_url).unwrap_or_default();
-        Self {
+        // startup. A blank list has none, and routes without a host would
+        // fail every call.
+        let primary = crate::hopper::primary(hopper_url)?;
+        Some(Self {
             http,
             result: format!("{primary}/v1/work/result"),
             known: format!("{primary}/v1/intake/held"),
@@ -776,7 +788,7 @@ impl Hopper {
             token: crate::hopper::token(),
             worker,
             tally,
-        }
+        })
     }
 
     /// The uploader thread's loop: handle every queued job until the sender
@@ -899,11 +911,12 @@ impl Hopper {
         // Drop anything reconciled earlier this run. An artifact counts as
         // reconciled once hopper holds it, or once it was sent: a failed
         // upload stays unseen, so a later batch (a repair) tries it again.
-        let mut fresh: Vec<UploadArtifact> = artifacts
+        // A batch can name one sha more than once, not necessarily adjacent.
+        let mut batch = HashSet::new();
+        let fresh: Vec<UploadArtifact> = artifacts
             .into_iter()
-            .filter(|a| !seen.contains(&a.sha256))
+            .filter(|a| !seen.contains(&a.sha256) && batch.insert(a.sha256.clone()))
             .collect();
-        fresh.dedup_by(|a, b| a.sha256 == b.sha256);
         if fresh.is_empty() {
             return;
         }
@@ -915,7 +928,6 @@ impl Hopper {
 
         for art in fresh {
             if known.contains(&art.sha256) {
-                seen.insert(art.sha256.clone());
                 // hopper has the bytes. For a dependency, (re)send its provenance
                 // so hopper refreshes the registry snapshot — the bytes never
                 // move, only the small sidecar, and hopper preserves the original
@@ -927,6 +939,7 @@ impl Hopper {
                 } else {
                     tracing::debug!(sha256 = %art.sha256, "upload: hopper already has artifact; skipping");
                 }
+                seen.insert(art.sha256);
                 continue;
             }
             if art.size > HOPPER_MAX_UPLOAD_ARTIFACT_BYTES {
@@ -970,7 +983,7 @@ impl Hopper {
                 continue;
             };
             if self.upload(&art, Some(&body)) {
-                seen.insert(art.sha256.clone());
+                seen.insert(art.sha256);
             }
         }
     }
@@ -1380,7 +1393,11 @@ pub fn sync_result_dependencies(
         return;
     }
     // Standalone reconciliation: nothing is watching the tally here.
-    let hopper = Hopper::new(client.clone(), base_url, worker.to_owned(), Arc::default());
+    let Some(hopper) = Hopper::new(client.clone(), base_url, worker.to_owned(), Arc::default())
+    else {
+        tracing::error!(hopper = %base_url, deps = deps.len(), "dependency sync: no hopper address; skipped");
+        return;
+    };
     // A pull worker's dependencies were asked for by nobody: no origin.
     let deps = prepare_dependencies(
         &hopper.worker,

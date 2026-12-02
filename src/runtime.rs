@@ -285,17 +285,13 @@ pub fn default_workers() -> NonZeroUsize {
     NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3) / 2)).unwrap_or(NonZeroUsize::MIN)
 }
 
-/// How many top-level analyses may execute at once: the rayon pool (at least
-/// 2), never more than `slots`.
+/// How many top-level analyses may execute at once: the rayon `pool` width
+/// (at least 2), never more than `slots`.
 ///
 /// Slots bound the requests in flight; this tighter gate bounds the
 /// memory-bandwidth-heavy cleave executions among them, held only around the
 /// blocking classify.
-pub(crate) fn cleave_concurrency(slots: usize) -> usize {
-    cleave_concurrency_from(slots, rayon::current_num_threads())
-}
-
-fn cleave_concurrency_from(slots: usize, pool: usize) -> usize {
+pub(crate) fn cleave_concurrency(slots: usize, pool: usize) -> usize {
     let slots = slots.max(1);
     pool.max(1).clamp(2.min(slots), slots)
 }
@@ -378,15 +374,15 @@ fn extra_cpus() -> ExtraCpus {
 
 #[cfg(test)]
 mod pool_tests {
-    use super::{ExtraCpus, cleave_concurrency_from, pool_cores};
+    use super::{ExtraCpus, cleave_concurrency, pool_cores};
 
     #[test]
     fn cleave_concurrency_scales_with_pool_and_respects_slot_cap() {
-        assert_eq!(cleave_concurrency_from(16, 32), 16);
-        assert_eq!(cleave_concurrency_from(16, 16), 16);
-        assert_eq!(cleave_concurrency_from(16, 8), 8);
-        assert_eq!(cleave_concurrency_from(2, 64), 2);
-        assert_eq!(cleave_concurrency_from(0, 32), 1);
+        assert_eq!(cleave_concurrency(16, 32), 16);
+        assert_eq!(cleave_concurrency(16, 16), 16);
+        assert_eq!(cleave_concurrency(16, 8), 8);
+        assert_eq!(cleave_concurrency(2, 64), 2);
+        assert_eq!(cleave_concurrency(0, 32), 1);
     }
 
     #[test]

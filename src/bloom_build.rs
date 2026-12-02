@@ -149,25 +149,18 @@ mod tests {
 
     #[test]
     fn partitions_by_label_and_counts_what_it_dropped() {
-        let (sets, stats) = read(
-            &[
-                r#"{"purl":"pkg:npm/good@1","sha256":"$C","label":"good"}"#,
-                r#"{"purl":"pkg:npm/bad@1","label":"bad"}"#,
-                r#"{"purl":"pkg:npm/seen@1","label":"sighted-hostile"}"#,
-                r#"{"purl":"pkg:npm/maybe@1","label":"sighted-suspicious"}"#,
-                r#"{"purl":"pkg:npm/future@1","label":"tier-from-the-future"}"#,
-                r#"{"purl":"pkg:npm/shortsha@1","sha256":"abc","label":"good"}"#,
-                r#"{"purl":"not a purl","label":"good"}"#,
-                "not json at all",
-                "",
-            ]
-            .iter()
-            .map(|l| l.replace("$C", CLEAN))
-            .collect::<Vec<_>>()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        );
+        let good = format!(r#"{{"purl":"pkg:npm/good@1","sha256":"{CLEAN}","label":"good"}}"#);
+        let (sets, stats) = read(&[
+            good.as_str(),
+            r#"{"purl":"pkg:npm/bad@1","label":"bad"}"#,
+            r#"{"purl":"pkg:npm/seen@1","label":"sighted-hostile"}"#,
+            r#"{"purl":"pkg:npm/maybe@1","label":"sighted-suspicious"}"#,
+            r#"{"purl":"pkg:npm/future@1","label":"tier-from-the-future"}"#,
+            r#"{"purl":"pkg:npm/shortsha@1","sha256":"abc","label":"good"}"#,
+            r#"{"purl":"not a purl","label":"good"}"#,
+            "not json at all",
+            "",
+        ]);
 
         assert_eq!(stats.records, 8);
         assert_eq!(stats.malformed, 1);

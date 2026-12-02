@@ -88,16 +88,7 @@ pub fn endpoints(raw: &str) -> Vec<String> {
 /// `http://` to anything but loopback. A WireGuard or Tailscale address, which
 /// encrypts on its own, cannot be told apart and so still counts.
 pub(crate) fn is_cleartext(url: &reqwest::Url) -> bool {
-    let host = url
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    url.scheme() == "http" && !loopback
+    url.scheme() == "http" && !crate::hosts::is_loopback(url)
 }
 
 /// Warn, once per address, when the hopper token would cross the network in
@@ -164,7 +155,13 @@ fn chosen(raw: &str, want: &Role) -> Option<String> {
         // On a thread of its own: the blocking client panics when it is built
         // or used on an async runtime's thread, and a caller may be on one.
         std::thread::scope(|s| s.spawn(|| choose(&endpoints, want, probe_role)).join())
-            .unwrap_or_else(|_| endpoints.last().cloned().unwrap_or_default())
+            .unwrap_or_else(|_| {
+                // The choice holds until restart, so a probe that died must
+                // not settle it silently.
+                let fallback = endpoints.last().cloned().unwrap_or_default();
+                tracing::error!(hopper = %fallback, role = want.name(), "hopper address probe panicked; using the last until restart");
+                fallback
+            })
     });
     Some(pick.clone())
 }
@@ -429,10 +426,9 @@ pub struct Record {
 /// or a file it holds, that is hostile.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct Raiser {
-    /// `dependency`, `command` or `url_fetch` for a reference; `member` for a
-    /// file the artifact holds.
+    /// What the artifact's tie to it is.
     #[serde(default)]
-    pub kind: String,
+    pub kind: RaiserKind,
     /// The reference as declared, or a member's release name.
     #[serde(default)]
     pub name: String,
@@ -441,40 +437,82 @@ pub struct Raiser {
     /// The hostile file, when known.
     #[serde(default)]
     pub sha256: Option<String>,
-    /// `detected` when atomscan holds it hostile, `corroborated` when threat
-    /// intelligence convicts it.
+    /// Its own level, when it has one.
     #[serde(default)]
-    pub why: String,
+    pub fires_at: crate::model::Level,
+    /// Who holds it hostile.
+    #[serde(default)]
+    pub why: RaiserWhy,
+}
+
+/// How a [`Raiser`] is tied to the artifact it raised, as hopper names it.
+/// A name this build does not know reads as [`Self::Other`], so a newer
+/// hopper cannot fail the whole lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaiserKind {
+    /// A release the artifact declares it depends on.
+    Dependency,
+    /// A package an install command fetches.
+    Command,
+    /// A URL the artifact downloads.
+    UrlFetch,
+    /// A file the artifact holds.
+    Member,
+    /// Anything else.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Why a [`Raiser`] is hostile, as hopper names it. Anything but
+/// `corroborated` is atomscan's own verdict, which is how it has always read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaiserWhy {
+    /// Threat intelligence convicts it.
+    Corroborated,
+    /// Atomscan holds it hostile.
+    #[default]
+    #[serde(other)]
+    Detected,
 }
 
 impl Raiser {
     /// The raiser as a finding a person can read:
-    /// `intel/reference/dependency`, "Depends on pkg:npm/evil@1.0.0, which
-    /// atomscan holds hostile." An `intel/` finding is one no local rule
-    /// produces, which is how a reader tells evidence from analysis.
+    /// `intel/reference/dependency`, "Depends on hostile pkg:npm/evil@1.0.0".
+    /// The verdict comes before the name, so a row cut to fit a card loses
+    /// neither. An `intel/` finding is one no local rule produces, which is
+    /// how a reader tells evidence from analysis.
     #[must_use]
     pub fn finding(&self) -> Finding {
         let subject = match (self.name.as_str(), self.version.as_str()) {
-            ("", _) => self.sha256.clone().unwrap_or_else(|| "a file".to_owned()),
+            ("", _) => self.sha256.clone().unwrap_or_else(|| "file".to_owned()),
             (name, "") => name.to_owned(),
             (name, version) => format!("{name}@{version}"),
         };
-        let (kind, verb) = match self.kind.as_str() {
-            "dependency" => ("dependency", "Depends on"),
-            "command" => ("command", "Runs a command that fetches"),
-            "url_fetch" => ("url_fetch", "Downloads"),
-            "member" => ("member", "Contains"),
-            _ => ("other", "Points at"),
+        let (kind, verb) = match self.kind {
+            RaiserKind::Dependency => ("dependency", "Depends on"),
+            RaiserKind::Command => ("command", "Runs a command that fetches"),
+            RaiserKind::UrlFetch => ("url_fetch", "Downloads"),
+            RaiserKind::Member => ("member", "Contains"),
+            RaiserKind::Other => ("other", "Points at"),
         };
-        let why = match self.why.as_str() {
-            "detected" => "atomscan holds hostile",
-            "corroborated" => "threat intelligence convicts",
-            _ => "is hostile",
+        let what = match self.why {
+            RaiserWhy::Detected => "hostile",
+            RaiserWhy::Corroborated => "threat-cited",
         };
         Finding {
             id: format!("intel/reference/{kind}"),
             crit: 5,
-            desc: Some(format!("{verb} {subject}, which {why}.")),
+            desc: Some(format!("{verb} {what} {subject}")),
+            // A file the artifact holds has a digest and no name.
+            pkg: (!self.name.is_empty()).then_some(subject),
+            sha256: self.sha256.clone(),
+            fires_at: self.fires_at,
+            // Threat feeds convict it; how many, this answer does not say.
+            feeds: (self.why == RaiserWhy::Corroborated).then_some(0),
+            ..Finding::default()
         }
     }
 }
@@ -599,18 +637,47 @@ impl Status {
     }
 }
 
-/// One of an artifact's strongest traits, as the corpus stores them.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+/// One reason an artifact is at its level: a rule that fired in it, or
+/// outside evidence under `intel/`. Every field but the id is there only
+/// when the answer has it to give.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct Finding {
     /// The trait id.
     pub id: String,
     /// Criticality rank: 4 suspicious, 5 hostile.
     #[serde(default)]
     pub crit: u8,
-    /// A sentence for a person, present only on findings the analyzer did not
-    /// produce. A trait id describes itself; a citation does not.
+    /// A sentence for a person: the rule's own line, or the evidence itself
+    /// for a finding the analyzer did not produce.
     #[serde(default)]
     pub desc: Option<String>,
+    /// A rule: the file inside the artifact it fired in. Absent for the
+    /// artifact's own bytes.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// A rule: the byte in `file` where it first matched.
+    #[serde(default)]
+    pub off: Option<u64>,
+    /// A rule: the 1-based line of that byte, in a text file.
+    #[serde(default)]
+    pub line: Option<u64>,
+    /// A reference (`intel/reference/…`): the package the artifact points at.
+    #[serde(default)]
+    pub pkg: Option<String>,
+    /// A reference: the URL it points at, when that is not a package.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// A reference: the bytes it resolved to.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// A reference: the level of what it points at.
+    #[serde(default)]
+    pub fires_at: crate::model::Level,
+    /// How many independent threat feeds hold it hostile: the artifact
+    /// itself on a citation (`intel/feed/…`), what it points at on a
+    /// reference. Zero when they do and the answer does not count them.
+    #[serde(default)]
+    pub feeds: Option<u32>,
 }
 
 #[cfg(test)]
@@ -618,6 +685,29 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// A raiser kind or reason this build does not know, or one left out,
+    /// still parses: a newer hopper must not fail the whole lookup.
+    #[test]
+    fn an_unknown_raiser_kind_or_reason_still_parses() {
+        let raiser: Raiser =
+            serde_json::from_value(serde_json::json!({"kind": "plugin", "why": "rumoured"}))
+                .expect("parses");
+        assert_eq!(raiser.kind, RaiserKind::Other);
+        assert_eq!(raiser.why, RaiserWhy::Detected);
+        let finding = Raiser {
+            name: "x".into(),
+            ..raiser
+        }
+        .finding();
+        assert_eq!(finding.id, "intel/reference/other");
+        assert_eq!(finding.desc.as_deref(), Some("Points at hostile x"));
+        let bare: Raiser = serde_json::from_value(serde_json::json!({})).expect("parses");
+        assert_eq!(
+            (bare.kind, bare.why),
+            (RaiserKind::Other, RaiserWhy::Detected)
+        );
+    }
 
     /// A list names one hopper several ways, in preference order.
     #[test]

@@ -630,7 +630,7 @@ pub(super) fn ranked_tiered_path_tokens(
 }
 
 /// `crit:` unigrams over the category tokens, then their n-grams.
-pub(super) fn write_crit_ngrams(tokens: &[String], w: &mut FeatureWriter<'_>) {
+pub(super) fn write_crit_ngrams(tokens: &[&str], w: &mut FeatureWriter<'_>) {
     let mut key = String::new();
     for t in tokens {
         key.clear();
@@ -643,9 +643,9 @@ pub(super) fn write_crit_ngrams(tokens: &[String], w: &mut FeatureWriter<'_>) {
 /// Set the pair (`<bi>a + b`) and triple (`<tri>a + b + c`) tokens over
 /// sorted, distinct `tokens`. Pairs are O(n²) and triples O(n³), so a
 /// bloated report skips both past 512 tokens and triples past 128.
-pub(super) fn write_ngrams(
+pub(super) fn write_ngrams<T: std::fmt::Display>(
     w: &mut FeatureWriter<'_>,
-    tokens: &[String],
+    tokens: &[T],
     bi: &str,
     tri: &str,
     what: &str,

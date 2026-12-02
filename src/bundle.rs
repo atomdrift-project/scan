@@ -216,14 +216,6 @@ pub(crate) fn download(http: &Http, url: &str, sha256: &str, out: &mut impl Writ
     Ok(())
 }
 
-/// [`download`] into a new file at `path`, flushed before it returns.
-pub(crate) fn download_to(http: &Http, url: &str, sha256: &str, path: &Path) -> Result<()> {
-    let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    download(http, url, sha256, &mut file)?;
-    file.flush()
-        .with_context(|| format!("writing {}", path.display()))
-}
-
 /// Download each filter `manifest` lists from `<base>/<file>` into `staging`,
 /// and refuse the set unless every one is what the manifest says: a bare
 /// file name, the manifest's sha256, a filter that loads (which refuses any
@@ -251,11 +243,15 @@ pub(crate) fn stage_filters(
             .values()
             .map(|entry| {
                 s.spawn(move || {
-                    download_to(
+                    // Unbuffered: `install` fsyncs the whole staged tree.
+                    let path = staging.join(&entry.file);
+                    let mut file = File::create(&path)
+                        .with_context(|| format!("creating {}", path.display()))?;
+                    download(
                         http,
                         &format!("{base}/{}", entry.file),
                         &entry.sha256,
-                        &staging.join(&entry.file),
+                        &mut file,
                     )
                 })
             })

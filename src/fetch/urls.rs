@@ -412,7 +412,7 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
         // `-qO-`) or the following word.
         let value = if let Some(long) = lowered.strip_prefix("--") {
             match long.split_once('=') {
-                Some(("output" | "output-document", value)) => Some(value.to_string()),
+                Some(("output" | "output-document", value)) => Some(value),
                 None if matches!(long, "output" | "output-document") => None,
                 _ => continue,
             }
@@ -429,11 +429,11 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
                 continue;
             };
             let attached = flag_and_value.get(1..).unwrap_or_default();
-            (!attached.is_empty()).then(|| attached.to_string())
+            (!attached.is_empty()).then_some(attached)
         } else {
             continue;
         };
-        let value = value.or_else(|| words.peek().map(|next| (*next).to_string()));
+        let value = value.or_else(|| words.peek().copied());
         if value.is_some_and(|value| !value.is_empty() && value != "-") {
             return true;
         }

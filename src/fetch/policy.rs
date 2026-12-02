@@ -451,21 +451,18 @@ pub(super) fn off_host_platform(r: &Reference, host: Platform) -> bool {
     };
     // The package path in lowercase alphanumeric segments
     // (`%40biomejs/cli-darwin-arm64` → [40, biomejs, cli, darwin, arm64]).
-    let mut segs: Vec<String> = coordinate
+    // `x86_64` splits at its underscore; the pair is re-joined so cargo/Go
+    // names (`windows_x86_64_gnu`, `linux_x86_64`) carry one arch token.
+    let mut segs: Vec<String> = Vec::new();
+    for seg in coordinate
         .path
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    // `x86_64` splits at its underscore; re-join the pair so cargo/Go names
-    // (`windows_x86_64_gnu`, `linux_x86_64`) carry one arch token.
-    let mut i = 0;
-    while i + 1 < segs.len() {
-        if segs[i] == "x86" && segs[i + 1] == "64" {
-            segs[i] = "x8664".to_string();
-            segs.remove(i + 1);
+    {
+        match segs.last_mut() {
+            Some(prev) if prev == "x86" && seg == "64" => "x8664".clone_into(prev),
+            _ => segs.push(seg.to_ascii_lowercase()),
         }
-        i += 1;
     }
     // An adjacent os+arch pair (either order) marks a platform-specific package;
     // skip it when either token disagrees with the host.

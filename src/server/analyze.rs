@@ -13,8 +13,8 @@ use tokio::runtime::Handle;
 
 use super::corpus::Corpus;
 use super::error::ApiError;
-use super::flight::{Flight, FlightKey, Outcome};
-use super::locate::Reached;
+use super::flight::{Artifact, Flight, FlightKey, Outcome};
+use super::locate::{Reached, index_query};
 use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestGuard};
 use crate::analysis::{Analysis, ModelResources, RequestPhase};
 use crate::engine::{HopperRoute, ScanResult};
@@ -31,13 +31,13 @@ pub(super) struct RequestFollow {
 
 /// Bytes a request uploaded, staged on disk and waiting to be analyzed.
 #[derive(Debug)]
-pub(super) struct Upload {
+struct Upload {
     /// Owns the directory holding [`Self::path`]: dropping it deletes the file.
-    pub(super) _dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     /// The staged file, named so cleave can detect its type from the extension.
-    pub(super) path: PathBuf,
+    path: PathBuf,
     /// Sanitized upload filename, used as the display path.
-    pub(super) filename: String,
+    filename: String,
 }
 
 impl Upload {
@@ -275,7 +275,7 @@ impl Leader {
         // re-analysis (`force`, `refresh`) under a harmless name could grade
         // known malware lower. Answer the caller, but file nothing over a
         // graver verdict already held.
-        let held = if self.flight.key().is_upload() {
+        let held = if matches!(self.flight.key().artifact, Artifact::Sha(_)) {
             held_level(state.corpus.as_deref(), &result.sha256).await
         } else {
             None
@@ -310,10 +310,11 @@ impl Leader {
     }
 }
 
-/// The level held for `sha256`: the local index's, else the corpus's.
+/// The level held for `sha256`: the local index's, else the corpus's. The
+/// index is files, so it is read off the reactor.
 async fn held_level(corpus: Option<&Corpus>, sha256: &str) -> Option<crate::model::Level> {
-    let local = crate::lookup::global().and_then(|index| index.sha(sha256));
-    if let Some(verdict) = local {
+    let key = sha256.to_owned();
+    if let Some(verdict) = index_query(move |index| index.sha(&key)).await.flatten() {
         return Some(verdict.lvl);
     }
     let (reached, _) = corpus?.known_with_source(Some(sha256), None, false).await;
@@ -330,7 +331,7 @@ fn graver(held: crate::model::Level, analyzed: crate::model::Level) -> bool {
     match (held, analyzed) {
         (Level::At(held), Level::At(analyzed)) => held < analyzed,
         (Level::At(_), Level::Clean | Level::Manual) => true,
-        _ => false,
+        (Level::Clean | Level::Manual, _) => false,
     }
 }
 

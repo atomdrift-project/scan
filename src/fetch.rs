@@ -169,13 +169,12 @@ const PYPI_RELEASE_CLOSED_SECS: u64 = 15 * SECS_PER_DAY;
 /// `-SNAPSHOT`, a young PyPI release, anything served from a non-default
 /// repository.
 pub(crate) fn immutable_coordinate(purl: &str, age_secs: Option<u64>) -> bool {
-    let Some(parsed) = fletch::purl::Purl::parse(purl).ok() else {
+    let Ok(parsed) = fletch::purl::Purl::parse(purl) else {
         return false;
     };
     let Some(version) = parsed.version() else {
         return false;
     };
-    let pinned = default_source(&parsed);
     let commit = matches!(parsed.typ(), "github" | "gitlab" | "bitbucket")
         && matches!(hex_len(version), Some(40 | 64));
     let fixed_registry = match parsed.typ() {
@@ -184,7 +183,7 @@ pub(crate) fn immutable_coordinate(purl: &str, age_secs: Option<u64>) -> bool {
         "pypi" => age_secs.is_some_and(|age| age > PYPI_RELEASE_CLOSED_SECS),
         _ => false,
     };
-    pinned && pins_exact_version(purl) && (commit || fixed_registry)
+    default_source(&parsed) && parsed.pins_exact_version() && (commit || fixed_registry)
 }
 
 /// Whether `purl` names one file whose bytes can never change: an
@@ -200,7 +199,7 @@ pub(crate) fn immutable_file(purl: &str) -> bool {
     if immutable_coordinate(purl, None) {
         return true;
     }
-    let Some(parsed) = fletch::purl::Purl::parse(purl).ok() else {
+    let Ok(parsed) = fletch::purl::Purl::parse(purl) else {
         return false;
     };
     parsed.typ() == "pypi"
@@ -208,7 +207,7 @@ pub(crate) fn immutable_file(purl: &str) -> bool {
             .qualifier("file_name")
             .is_some_and(|name| !name.is_empty())
         && default_source(&parsed)
-        && pins_exact_version(purl)
+        && parsed.pins_exact_version()
 }
 
 /// Whether `parsed` is fetched from its type's default registry: no qualifier
@@ -238,6 +237,14 @@ fn report_file_type(label: &str) -> filefacts::FileType {
 
 /// The references `discovery` found in `source`, noting when a recognizer
 /// stopped at one of its budgets and the list may be incomplete.
+///
+/// A PyPI requirement declared under a condition (`extra == "all"`,
+/// `python_version < "3.11"`) arrives with that condition as an
+/// `environment_marker` qualifier. It says when the edge applies, not which
+/// package it reaches, and no registry, filter or corpus keys a package by
+/// it: left in, the same release is fetched once per condition and misses
+/// every known-good and Uplink lookup. It is dropped here, where every
+/// reference enters.
 fn found(discovery: find::Discovery, source: &str) -> Vec<Reference> {
     if discovery.truncated {
         tracing::warn!(
@@ -246,7 +253,36 @@ fn found(discovery: find::Discovery, source: &str) -> Vec<Reference> {
             "reference discovery stopped at a budget; some references may be missing"
         );
     }
-    discovery.references
+    let mut references = discovery.references;
+    for reference in &mut references {
+        if let RefLocator::Purl(purl) = &mut reference.locator
+            && let Some(unconditional) = without_environment_marker(purl)
+        {
+            *purl = unconditional;
+        }
+    }
+    references
+}
+
+/// `purl` without its `environment_marker` qualifier; `None` when it has
+/// none. The marker's value is percent-encoded, so it ends at the next `&`
+/// or at the subpath's `#`.
+fn without_environment_marker(purl: &str) -> Option<String> {
+    const KEY: &str = "environment_marker=";
+    // `head` ends with the separator that introduced the marker: kept when
+    // another qualifier follows, dropped with it otherwise.
+    let (head, marker, bare) = purl.match_indices(KEY).find_map(|(at, _)| {
+        let (head, marker) = purl.split_at_checked(at)?;
+        Some((head, marker, head.strip_suffix(['?', '&'])?))
+    })?;
+    let rest = marker
+        .find(['&', '#'])
+        .and_then(|end| marker.split_at_checked(end))
+        .map_or("", |(_, rest)| rest);
+    Some(match rest.strip_prefix('&') {
+        Some(rest) => format!("{head}{rest}"),
+        None => format!("{bare}{rest}"),
+    })
 }
 
 /// Whether `record`'s bytes matched `reference`'s declared pin; `None` when

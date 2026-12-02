@@ -30,6 +30,14 @@ fn benign_verdict_leads_the_summary() {
     let line = summary_status_line(&summary);
     assert!(line.contains("1 with severe static findings"));
     assert!(!line.contains("scanned") && !line.contains('\u{2713}'));
+    // A file a verdict already counts is not counted a second time for the
+    // findings that earned it.
+    summary.hostile = 1;
+    let line = strip_ansi(&summary_status_line(&summary));
+    assert!(
+        line.contains("1 hostile") && !line.contains("severe"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -53,89 +61,83 @@ fn bloom_mark_from_decision() {
     assert_eq!(BloomMark::KnownGood.tiny_str(), "known-good");
     assert_eq!(BloomMark::KnownBad.tiny_str(), "known-bad");
     assert_eq!(BloomMark::Conflicted.tiny_str(), "conflicted");
-    // Each state is visually distinct.
-    assert_ne!(BloomMark::KnownGood.glyph(), BloomMark::KnownBad.glyph());
-    assert_ne!(BloomMark::KnownBad.glyph(), BloomMark::Conflicted.glyph());
     assert!(!BloomMark::KnownGood.forces_terminal_display());
     assert!(BloomMark::KnownBad.forces_terminal_display());
     assert!(BloomMark::Sighted.forces_terminal_display());
     assert!(BloomMark::Conflicted.forces_terminal_display());
 }
 
-#[test]
-fn hash_line_carries_the_bloom_glyph() {
-    // The bloom verdict rides the hash line's glyph slot — 🚩 supplants 🧬
-    // for a known-bad file — never the verdict badge. (These tests run
-    // uncolored, so the line uses the plain text-marker form.)
-    let plain = terminal_hash_line("deadbeef", None).expect("hash line");
-    let flagged = terminal_hash_line("deadbeef", Some(BloomMark::KnownBad)).expect("hash line");
-    assert!(plain.contains("deadbeef"));
-    assert!(!plain.contains(BloomMark::KnownBad.glyph()));
-    assert!(flagged.contains("deadbeef"));
-    assert!(flagged.contains(BloomMark::KnownBad.glyph()));
-    // An absent hash renders nothing.
-    assert!(terminal_hash_line("", Some(BloomMark::KnownBad)).is_none());
-    // The badge itself carries no bloom glyph.
-    let (badge, _) = terminal_badge(Classification::Hostile, 0.99, 0.65, Level::At(0), None);
-    assert!(!badge.contains(BloomMark::KnownBad.glyph()));
+/// The card of a verdict Uplink answered for a file this run did not
+/// analyze, as plain text.
+fn uplink_card(
+    label: &str,
+    sha256: &str,
+    verdict: &crate::corpus_precheck::Verdict,
+    class: Classification,
+    bloom_mark: Option<BloomMark>,
+) -> String {
+    let _plain = PlainOutput::new();
+    let mut out = Vec::new();
+    write_remote_verdict(
+        &mut out,
+        Remote {
+            label,
+            sha256,
+            purl: None,
+            verdict,
+            class,
+            bloom_mark,
+        },
+        OutputFormat::Terminal,
+    )
+    .expect("write");
+    String::from_utf8(out).expect("utf-8")
 }
 
+/// An Uplink verdict reads like a local result: the file, the verdict with
+/// the flag of the feeds that cite it, the digest. A file the known-malware
+/// list holds is labelled, exactly as a review labels one.
 #[test]
 fn uplink_verdict_renders_as_a_card() {
-    // An Uplink verdict reads like a local result: stamp, artifact, hash,
-    // findings — the hash marked ⚡ with the analysis day, not 🚩 or 🧬.
-    // (These tests run uncolored, so the plain card form is checked.)
     let verdict = crate::corpus_precheck::Verdict {
         fires_at: Level::At(0),
         reason: None,
         findings: vec![crate::hopper::Finding {
             id: "intel/feed/malicious".to_string(),
             crit: 5,
-            desc: None,
+            ..Default::default()
         }],
         analyzed_at: Some("2026-10-22T08:00:00Z".to_string()),
         engine_version: None,
         traits_version: None,
         traits_at: None,
-
         reviewed: None,
         schema: 2,
     };
-    let mut out = Vec::new();
-    write_remote_verdict(
-        &mut out,
-        Remote {
-            label: "/nonexistent/litellm-1.107.0-py3-none-any.whl",
-            sha256: "2befe2a7",
-            purl: None,
-            verdict: &verdict,
-            class: Classification::Hostile,
-            bloom_mark: None,
-        },
-        OutputFormat::Terminal,
-    )
-    .expect("write");
-    let card = String::from_utf8(out).expect("utf-8");
-    let lines: Vec<&str> = card.lines().collect();
-    assert_eq!(lines[0], "", "a card leads with its blank separator");
-    assert!(lines[1].starts_with("HOSTILE["), "{card}");
-    assert!(
-        lines[1].ends_with("litellm-1.107.0-py3-none-any.whl \u{b7} WHL"),
-        "{card}"
-    );
+    let label = "/nonexistent/litellm-1.107.0-py3-none-any.whl";
+    let card = |bloom_mark| {
+        uplink_card(
+            label,
+            "2befe2a7",
+            &verdict,
+            Classification::Hostile,
+            bloom_mark,
+        )
+    };
     assert_eq!(
-        lines[2],
-        "2befe2a7  \u{26a1} uplink \u{b7} analyzed 2026-10-22"
+        card(None),
+        "\n  \u{25cf}  /nonexistent/litellm-1.107.0-py3-none-any.whl\n     Hostile \u{2691}\n     2befe2a7\n"
     );
-    assert!(lines[3].ends_with("intel/feed/malicious"), "{card}");
-    assert!(!card.contains(BloomMark::KnownBad.glyph()));
-    assert!(card.ends_with('\n') && !card.ends_with("\n\n"));
-}
-
-#[test]
-fn artifact_line_omits_unknown_metadata() {
-    assert!(terminal_artifact_line("pkg:npm/x@1", "", 0, false).ends_with("pkg:npm/x@1"));
-    assert!(terminal_artifact_line("a", "", 2048, false).ends_with("a \u{b7} 2.0KB"));
+    assert!(
+        card(Some(BloomMark::KnownBad)).contains("\n     Hostile \u{2713}\n"),
+        "{}",
+        card(Some(BloomMark::KnownBad))
+    );
+    // An answer that counts the feeds shows the count.
+    let mut counted = verdict.clone();
+    counted.findings[0].feeds = Some(23);
+    let card = uplink_card(label, "2befe2a7", &counted, Classification::Hostile, None);
+    assert!(card.contains("\n     Hostile \u{2691}23\n"), "{card}");
 }
 
 #[test]
@@ -144,247 +146,6 @@ fn human_size_compact_units() {
     assert_eq!(human_size(352), "352B");
     assert_eq!(human_size(5 * 1024 + 400), "5.4KB");
     assert_eq!(human_size(44 * 1024 * 1024 / 10 * 10), "44.0MB");
-}
-
-#[test]
-fn card_markers_share_one_content_column() {
-    for marker in [
-        "📦",
-        "📄",
-        "🧬",
-        "🚩",
-        "📡",
-        "🏴",
-        "⚡",
-        "🪪",
-        "✨",
-        "●",
-        "●●",
-        "●●●",
-    ] {
-        let prefix = terminal_marker_prefix(1, marker);
-        assert_eq!(
-            UnicodeWidthStr::width(prefix.as_str()),
-            5,
-            "marker {marker:?} produced prefix {prefix:?}"
-        );
-    }
-}
-
-#[test]
-fn terminal_trait_grid_is_three_rows_and_keeps_location_tail() {
-    let traits = [
-        TerminalTrait {
-            criticality: cleave::Criticality::Hostile,
-            description: "Remote terminal agent".to_string(),
-            location: "very-long-hash-named-member-that-needs-truncation.py:114".to_string(),
-        },
-        TerminalTrait {
-            criticality: cleave::Criticality::Suspicious,
-            description: "Hidden execution".to_string(),
-            location: "runner.py:9".to_string(),
-        },
-        TerminalTrait {
-            criticality: cleave::Criticality::Notable,
-            description: "Third trait".to_string(),
-            location: "manifest.json".to_string(),
-        },
-        TerminalTrait {
-            criticality: cleave::Criticality::Notable,
-            description: "Must not render".to_string(),
-            location: "fourth.txt".to_string(),
-        },
-    ];
-    // Assert on the plain rendering, whatever the environment thinks about
-    // colour: `CLICOLOR_FORCE` outranks the tty check, so on a host that
-    // sets it these rows arrive wrapped in escapes and every prefix and
-    // suffix assertion below reads a different string than the one under
-    // test.
-    let _plain = PlainOutput::new();
-    let rendered = terminal_trait_rows(&traits, 72);
-    assert_eq!(rendered.lines().count(), 3);
-    assert!(rendered.lines().next().unwrap().contains("…"));
-    assert!(rendered.lines().next().unwrap().ends_with("py:114"));
-    assert!(!rendered.contains("Must not render"));
-}
-
-/// A row with no location ends at its description: padding it out to an
-/// empty location column only leaves trailing blanks on the line.
-#[test]
-fn trait_row_without_location_has_no_trailing_blanks() {
-    let _plain = PlainOutput::new();
-    let row = |location: &str| TerminalTrait {
-        criticality: cleave::Criticality::Suspicious,
-        description: "Contacts remote host".to_string(),
-        location: location.to_string(),
-    };
-    let rendered = terminal_trait_rows(&[row("install.js:3"), row("")], 72);
-    let lines: Vec<&str> = rendered.lines().collect();
-    assert!(lines[0].ends_with("install.js:3"));
-    assert!(lines[1].ends_with("Contacts remote host"), "{:?}", lines[1]);
-}
-
-#[test]
-fn embedded_branch_uses_two_lines_without_a_closing_rule() {
-    // See `terminal_trait_grid_is_three_rows_and_keeps_location_tail`.
-    let _plain = PlainOutput::new();
-    let body = " \u{25cf}\u{25cf}\u{25cf} Payload behavior";
-    let rendered = terminal_embedded_branch(
-        Classification::Hostile,
-        "embedded base64 @ 11096",
-        "shell",
-        11_766,
-        body,
-        true,
-    );
-    assert_eq!(rendered.lines().count(), 2);
-    assert!(rendered.contains("   \u{2514}\u{2500} embedded base64 @ 11096"));
-    assert!(rendered.contains("      \u{25cf}\u{25cf}\u{25cf} Payload behavior"));
-    assert!(!rendered.contains('\u{2570}'));
-}
-
-/// Piped output: each renderer's plain form, byte for byte, and no
-/// escape anywhere.
-#[test]
-fn plain_renderers_emit_grep_able_text() {
-    // See `terminal_trait_grid_is_three_rows_and_keeps_location_tail`.
-    let _plain = PlainOutput::new();
-    let hostile = crate::model::Decision {
-        class: Classification::Hostile,
-        probability: 0.97,
-        threshold: 0.5,
-        level: Level::Clean,
-    };
-    let lines = [
-        terminal_artifact_line("pkg.tgz", "npm", 2048, true),
-        terminal_identity_line("lodash 4.17.21").unwrap(),
-        terminal_registry_line("published 3d ago").unwrap(),
-        terminal_trailer(&[crate::explain::Reason {
-            feature: "agg:max_crit".to_string(),
-            importance: 1.0,
-            value: 5.0,
-            description: "aggregate: max crit".to_string(),
-        }])
-        .unwrap(),
-        terminal_dependency_heading(),
-        terminal_dependency_branch(
-            DependencyStatus::Registry("REMOVED"),
-            "pkg:cargo/negentropy@0.5.1",
-            "",
-            "",
-            false,
-            60,
-        ),
-        terminal_dependency_branch(
-            DependencyStatus::Graded(hostile),
-            "pkg:npm/left-pad@1.3.0",
-            "package.json",
-            "body",
-            true,
-            60,
-        ),
-    ];
-    assert_eq!(
-        lines,
-        [
-            "pkg.tgz \u{00b7} NPM \u{00b7} 2.0KB",
-            "   lodash 4.17.21",
-            "   published 3d ago",
-            " \u{00b7}   aggregate: max crit",
-            " Dependencies",
-            " \u{251c}\u{2500} REMOVED       pkg:cargo/negentropy@0.5.1\n",
-            " \u{2514}\u{2500} HOSTILE  97%  pkg:npm/left-pad@1.3.0        package.json\n   body\n",
-        ]
-    );
-    assert!(lines.iter().all(|l| !l.contains('\x1b')));
-}
-
-/// A branch header fills exactly the width it is given: the location column
-/// ends where the finding rows' does, and an over-long locator is cut, never
-/// wrapped.
-#[test]
-fn dependency_branch_header_fits_its_width() {
-    let _plain = PlainOutput::new();
-    let graded = DependencyStatus::Graded(crate::model::Decision {
-        class: Classification::Suspicious,
-        probability: 0.7,
-        threshold: 0.5,
-        level: Level::Clean,
-    });
-    for locator in [
-        "pkg:pypi/ty@0.0.112",
-        &format!("https://example.test/{}", "x".repeat(200)),
-    ] {
-        let rendered = terminal_dependency_branch(graded, locator, "Dockerfile:14", "", true, 80);
-        let header = rendered.lines().next().unwrap();
-        assert_eq!(header.width(), 80, "{header}");
-        assert!(header.ends_with("Dockerfile:14"), "{header}");
-        assert!(header.contains("SUSPECT"), "{header}");
-    }
-}
-
-/// The cause of a verdict rides the rule after the stamp, and the rule keeps
-/// its width whether or not there is one.
-#[test]
-fn rule_note_follows_the_stamp_without_widening_the_rule() {
-    let rule = |note| {
-        strip_ansi(&terminal_rule(
-            Classification::Hostile,
-            0.97,
-            0.5,
-            Level::Clean,
-            None,
-            note,
-            60,
-        ))
-    };
-    let plain = rule(None);
-    let noted = rule(Some("via 2 dependencies"));
-    assert!(
-        noted.contains("97%] \u{2501}\u{2501} via 2 dependencies \u{2501}")
-            || noted.contains("97%  \u{2501}\u{2501} via 2 dependencies \u{2501}"),
-        "{noted}"
-    );
-    assert_eq!(noted.width(), plain.width());
-}
-
-/// The LLM's sentence prints as it wrote it, whatever its grade: agreement is
-/// a review's mark on the stamp, not words added to this line.
-#[test]
-fn interpretation_is_the_llms_own_sentence() {
-    use crate::interpret::{Graded, Interpretation, LlmGrade, MlVerdict};
-    let _plain = PlainOutput::new();
-    let llm = |grade| {
-        Interpretation::Graded(Graded {
-            grade,
-            outcome: Classification::Hostile,
-            blended: 0.9,
-            interpretation: "legitimate linter tooling".to_string(),
-            model: "m".to_string(),
-            analyzer_directed: false,
-            before: MlVerdict {
-                class: Classification::Hostile,
-                prob: 0.9,
-                lvl: Level::Manual,
-            },
-            corroborated: false,
-            suspicious_finding: false,
-            readable: true,
-            may_soften: true,
-            cached: false,
-        })
-    };
-    for grade in [LlmGrade::Benign, LlmGrade::Suspicious, LlmGrade::Hostile] {
-        let line = terminal_interpretation(Some(&llm(grade))).unwrap();
-        assert!(
-            line.ends_with("\u{2728} legitimate linter tooling"),
-            "{grade:?}: {line}"
-        );
-    }
-    assert!(
-        terminal_uplink_reason("legitimate file watcher")
-            .ends_with("\u{26a1} legitimate file watcher")
-    );
 }
 
 /// The home directory reads as `~`, and only as a whole path component; piped
@@ -404,7 +165,11 @@ fn artifact_line_spells_home_as_tilde_on_a_terminal_only() {
     let sibling = format!("{home}2/x.tgz");
     assert_eq!(home_relative(&sibling), sibling);
     let _plain = PlainOutput::new();
-    assert_eq!(terminal_artifact_line(&path, "", 0, true), path);
+    let heading = card::render(
+        &card::Card::new(card::Verdict::standing("Unrated"), &*path),
+        80,
+    );
+    assert!(heading.contains(&path), "{heading}");
 }
 
 #[test]
@@ -490,28 +255,16 @@ fn display_confidence_is_absent_for_unflagged_levels() {
 }
 
 #[test]
-fn unflagged_badge_reports_distance_to_cutoff_not_zero() {
+fn an_unflagged_verdict_reports_distance_to_cutoff_not_zero() {
     // Regression: an npm package whose raw probability was 0.998 against a
     // higher cutoff rendered as `BENIGN[0%]`, printed directly above
     // cleave's own hostile finding for the same file. Zero asserted a
     // certainty the model never expressed. The honest number is how near
     // the deciding cutoff the sample actually sat — here, right on it.
-    //
-    // Asserted with `contains` so the test holds in both the plain and the
-    // colored badge form.
-    let (unflagged, _) = terminal_badge(Classification::Benign, 0.998, 0.999, Level::Clean, None);
-    assert!(
-        unflagged.contains("BENIGN") && unflagged.contains("50%"),
-        "unflagged badge should show the threshold-relative percentage, got {unflagged:?}"
-    );
-
+    assert_eq!(verdict_percent(0.998, 0.999, Level::Clean), "50%");
     // A level that IS on the grid still reports its calibrated confidence,
     // so the fix does not disturb the flagged path.
-    let (flagged, _) = terminal_badge(Classification::Hostile, 0.99, 0.65, Level::At(0), None);
-    assert!(
-        flagged.contains("HOSTILE") && flagged.contains("99%"),
-        "flagged badge should keep the level-derived confidence, got {flagged:?}"
-    );
+    assert_eq!(verdict_percent(0.99, 0.65, Level::At(0)), "99%");
 }
 
 #[test]
@@ -633,42 +386,59 @@ fn pids_line_lists_a_few_and_counts_the_rest() {
     assert!(many.ends_with("(deleted)"), "{many}");
 }
 
-/// A reviewed verdict's stamp carries the review where a measured one carries
-/// its confidence: reviewed when the label is the verdict shown, contested
-/// when the rules still hold a cleared file at suspicious, and dual-use under
-/// its own word. (Uncolored here, so the plain forms are checked.)
+/// A verdict Uplink settled carries its mark where a measured one carries
+/// its confidence: confirmed, raised or lowered, whoever settled it, and a
+/// dual-use ruling under its own word.
 #[test]
-fn a_reviewed_stamp_carries_the_review_not_a_confidence() {
-    let badge = |class, review| terminal_badge(class, 0.99, 0.65, Level::At(0), Some(review)).0;
-    assert_eq!(
-        badge(Classification::Hostile, ReviewLabel::Bad),
-        "HOSTILE[reviewed]"
+fn a_settled_verdict_carries_its_mark_not_a_confidence() {
+    let judged = |class, review, settled| {
+        let decision = crate::model::Decision {
+            class,
+            probability: 0.99,
+            threshold: 0.65,
+            level: Level::At(0),
+        };
+        let verdict = card::Verdict::of(&decision, review, Some(settled), false);
+        format!("{} {}", verdict.word, verdict.mark)
+    };
+    let (bad, good, dual_use) = (
+        Some(ReviewLabel::Bad),
+        Some(ReviewLabel::Good),
+        Some(ReviewLabel::DualUse),
     );
     assert_eq!(
-        badge(Classification::Benign, ReviewLabel::Good),
-        "BENIGN[reviewed]"
+        judged(Classification::Hostile, bad, Settled::Confirmed),
+        "Hostile \u{2713}"
     );
     assert_eq!(
-        badge(Classification::Suspicious, ReviewLabel::Good),
-        "SUSPECT[contested]"
+        judged(Classification::Hostile, bad, Settled::Raised),
+        "Hostile \u{2191}"
+    );
+    // A known-good vouch overruling the model: no review, the same mark.
+    assert_eq!(
+        judged(Classification::Benign, None, Settled::Lowered),
+        "Benign \u{2193}"
     );
     assert_eq!(
-        badge(Classification::Suspicious, ReviewLabel::DualUse),
-        "DUAL-USE[reviewed]"
+        judged(Classification::Suspicious, good, Settled::Lowered),
+        "Suspicious \u{2193}"
+    );
+    assert_eq!(
+        judged(Classification::Suspicious, dual_use, Settled::Confirmed),
+        "Dual-use \u{2713}"
     );
 }
 
-/// An Uplink card for a reviewed file leads with the review, keeps the
-/// analysis's reason, and names each finding by its rule rather than its id:
-/// by the rule's description when the answer carries one, beside its path
-/// either way. A cleared file the rules still contest lists only the severe
-/// findings.
+/// An Uplink card for a reviewed file leads with the review's mark and the
+/// analysis's reason, and names each severe finding by its rule rather than
+/// its id: by the rule's description when the answer carries one. A hint is
+/// not evidence and stays off, whatever the review said.
 #[test]
 fn a_reviewed_uplink_card_shows_the_reason_and_its_findings() {
     let finding = |id: &str, crit| crate::hopper::Finding {
         id: id.to_string(),
         crit,
-        desc: None,
+        ..Default::default()
     };
     let card = |label, class| {
         let verdict = crate::corpus_precheck::Verdict {
@@ -681,62 +451,50 @@ fn a_reviewed_uplink_card_shows_the_reason_and_its_findings() {
                     desc: Some("Writes beneath the user's launch agents".to_string()),
                     ..finding("objectives/persistence/launchd::agent-plist", 3)
                 },
+                crate::hopper::Finding {
+                    desc: Some("Tunnels traffic through a disguised TLS session".to_string()),
+                    ..finding("objectives/evasion/network::tls-camouflage", 4)
+                },
             ],
             reviewed: Some(label),
             ..Default::default()
         };
-        let mut out = Vec::new();
-        write_remote_verdict(
-            &mut out,
-            Remote {
-                label: "/nonexistent/sing-box.zip",
-                sha256: "3c6d5fbd",
-                purl: None,
-                verdict: &verdict,
-                class,
-                bloom_mark: None,
-            },
-            OutputFormat::Terminal,
+        uplink_card(
+            "/nonexistent/sing-box.zip",
+            "3c6d5fbd",
+            &verdict,
+            class,
+            None,
         )
-        .expect("write");
-        String::from_utf8(out).expect("utf-8")
     };
 
-    let dual_use = card(ReviewLabel::DualUse, Classification::Suspicious);
-    assert!(dual_use.contains("DUAL-USE[reviewed]"), "{dual_use}");
-    assert!(
-        dual_use.contains("Proxy with traffic obfuscation"),
-        "{dual_use}"
-    );
-    assert!(dual_use.contains("Masked dispatch loader"), "{dual_use}");
-    assert!(dual_use.contains("objectives/evasion/timing"), "{dual_use}");
-    assert!(dual_use.contains("Tmp dir"), "{dual_use}");
-    let described = dual_use
-        .lines()
-        .find(|line| line.contains("Writes beneath the user's launch agents"))
-        .unwrap_or_else(|| panic!("no described row: {dual_use}"));
-    assert!(
-        described.ends_with("objectives/persistence/launchd"),
-        "{described}"
-    );
-    assert!(
-        !dual_use.contains("by review"),
-        "no review sentence: {dual_use}"
+    assert_eq!(
+        card(ReviewLabel::DualUse, Classification::Suspicious),
+        "
+  \u{25cf}  /nonexistent/sing-box.zip
+     Dual-use \u{2713} \u{b7} Proxy with traffic obfuscation
+     3c6d5fbd
+
+     \u{2570} Masked dispatch loader
+     \u{2570} Tunnels traffic through a disguised TLS session
+"
     );
 
     let contested = card(ReviewLabel::Good, Classification::Suspicious);
-    assert!(contested.contains("SUSPECT[contested]"), "{contested}");
-    assert!(contested.contains("cleared by review"), "{contested}");
+    assert!(
+        contested.contains("\n     Suspicious \u{2193} \u{b7} Proxy with traffic obfuscation\n"),
+        "{contested}"
+    );
     assert!(contested.contains("Masked dispatch loader"), "{contested}");
     assert!(
-        !contested.contains("Tmp dir"),
+        !contested.contains("Tmp dir") && !contested.contains("launch agents"),
         "hints stay off: {contested}"
     );
 }
 
-/// A second file of the same bytes keeps its verdict and its name and points
-/// at the first card instead of repeating it, even when the file is named by
-/// its own digest.
+/// A second file of the same bytes keeps its heading and points at the
+/// first card instead of repeating the evidence, even when the file is
+/// named by its own digest.
 #[test]
 fn a_copy_points_at_the_first_card() {
     let sha = "c3db495d24b0c7a2ec13713307c166906c68930c766286c8b117290b680462e1";
@@ -747,34 +505,21 @@ fn a_copy_points_at_the_first_card() {
         findings: vec![crate::hopper::Finding {
             id: "objectives/evasion/timing::masked-dispatch-loader".to_string(),
             crit: 5,
-            desc: None,
+            ..Default::default()
         }],
         reviewed: Some(ReviewLabel::Bad),
         ..Default::default()
     };
-    let mut out = Vec::new();
-    write_remote_verdict(
-        &mut out,
-        Remote {
-            label: &label,
-            sha256: sha,
-            purl: None,
-            verdict: &verdict,
-            class: Classification::Hostile,
-            bloom_mark: None,
-        },
-        OutputFormat::Terminal,
-    )
-    .expect("write");
-    let card = String::from_utf8(out).expect("utf-8");
+    let card = uplink_card(&label, sha, &verdict, Classification::Hostile, None);
+    assert!(card.contains("Masked dispatch loader"), "{card}");
+    let _plain = PlainOutput::new();
     let copy = copy_card(&card, sha, "first.sample").expect("the card has a hash line");
-    assert!(copy.starts_with('\n'), "{copy:?}");
-    assert!(copy.contains("HOSTILE[reviewed]"), "{copy}");
-    assert!(copy.contains(&label), "{copy}");
-    assert!(copy.ends_with("same bytes as first.sample\n"), "{copy:?}");
-    assert!(!copy.contains("Packed loader"), "{copy}");
-    assert!(!copy.contains("Masked dispatch loader"), "{copy}");
-    assert_eq!(copy.lines().count(), 3, "{copy:?}");
+    assert_eq!(
+        copy,
+        format!(
+            "\n  \u{25cf}  {label}\n     Hostile \u{2713} \u{b7} Packed loader\n     {sha}\n     same bytes as first.sample\n"
+        )
+    );
 
     assert_eq!(copy_card("no digest here\n", sha, "first"), None);
 
@@ -783,7 +528,7 @@ fn a_copy_points_at_the_first_card() {
     let row = long.lines().last().expect("the pointer row");
     assert!(row.contains('\u{2026}') && row.ends_with(".gz"), "{row}");
     assert!(
-        UnicodeWidthStr::width(row) <= MAX_ROW_WIDTH,
+        UnicodeWidthStr::width(row) <= card::MAX_WIDTH,
         "{}",
         UnicodeWidthStr::width(row)
     );

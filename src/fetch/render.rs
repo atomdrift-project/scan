@@ -1,9 +1,9 @@
-//! What a fetch says on the terminal: live progress, one row per
-//! dependency, and the summary line.
+//! What a fetch says on the terminal: live progress while it works, and
+//! afterwards only the rows that need a reader's attention.
 
 use std::collections::HashSet;
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cleave::types::ARCHIVE_DELIMITER;
 use fletch::fetch::{Coverage, FetchError, FetchRecord, Outcome, Served, Unresolved};
@@ -28,14 +28,17 @@ use super::{Coordinate, SECS_PER_DAY, coverage_text, locator};
 /// [`crate::deptree`]), listing the whole known set up front and animating each
 /// row through its lifecycle.
 ///
+/// Either way the same rows are left on the terminal when the phase ends:
+/// the actionable ones. The tree is progress, and is erased.
+///
 /// The methods take `&self` so the fetch completion callback — invoked
 /// concurrently from fletch's pool — can share one reporter with the sequential
 /// orchestration.
 pub(super) enum Reporter {
     Off,
     Stream {
-        external_dependencies: AtomicU32,
-        external_urls: AtomicU32,
+        external_dependencies: AtomicUsize,
+        external_urls: AtomicUsize,
         budget_notice: AtomicBool,
         /// Rows already printed, as `outcome + target`. One dependency named by
         /// many manifests is one fact, not one line per manifest.
@@ -45,7 +48,11 @@ pub(super) enum Reporter {
     },
     Tree {
         tree: DepTree,
-        budget_notice: std::sync::Mutex<Option<String>>,
+        budget_notice: AtomicBool,
+        /// As the stream's.
+        printed: std::sync::Mutex<HashSet<String>>,
+        /// As the stream's, printed once the tree is erased.
+        shown: std::sync::Mutex<String>,
     },
 }
 
@@ -58,15 +65,17 @@ impl Reporter {
         }
         DepTree::activate().map_or_else(
             || Self::Stream {
-                external_dependencies: AtomicU32::new(0),
-                external_urls: AtomicU32::new(0),
+                external_dependencies: AtomicUsize::new(0),
+                external_urls: AtomicUsize::new(0),
                 budget_notice: AtomicBool::new(false),
                 printed: std::sync::Mutex::new(HashSet::new()),
                 shown: std::sync::Mutex::default(),
             },
             |tree| Self::Tree {
                 tree,
-                budget_notice: std::sync::Mutex::new(None),
+                budget_notice: AtomicBool::new(false),
+                printed: std::sync::Mutex::new(HashSet::new()),
+                shown: std::sync::Mutex::default(),
             },
         )
     }
@@ -82,10 +91,8 @@ impl Reporter {
             } => {
                 let urls = refs.iter().filter(|r| r.kind == RefKind::UrlFetch).count();
                 let dependencies = refs.len().saturating_sub(urls);
-                let dependencies_u32 = u32::try_from(dependencies).unwrap_or(u32::MAX);
-                let urls_u32 = u32::try_from(urls).unwrap_or(u32::MAX);
-                external_dependencies.fetch_add(dependencies_u32, Ordering::Relaxed);
-                external_urls.fetch_add(urls_u32, Ordering::Relaxed);
+                external_dependencies.fetch_add(dependencies, Ordering::Relaxed);
+                external_urls.fetch_add(urls, Ordering::Relaxed);
                 crate::engine::external_fetch_started(dependencies, urls);
             }
             Self::Tree { tree, .. } => {
@@ -112,36 +119,29 @@ impl Reporter {
         }
     }
 
-    /// Print an actionable streamed fetch line (stream only); successful fetches
-    /// are represented by the aggregate header and final summary. The tree
-    /// already moved this row in [`Reporter::landed`].
+    /// Say an actionable fetch outcome: above the scan bar as it happens
+    /// (stream), or once the tree is erased. The tree already moved this row
+    /// in [`Reporter::landed`].
     ///
-    /// Successful rows are intentionally omitted; failures, skips, and pin
-    /// mismatches remain visible because they need attention.
+    /// Successful rows are intentionally omitted; failures and pin
+    /// mismatches remain visible because they need attention. A reference
+    /// the budget stopped short of is logged, once.
     pub(super) fn report(&self, rec: &FetchRecord, budget_notice: &str) {
         if matches!(rec.outcome, Outcome::BudgetExceeded) {
-            match self {
-                Self::Off => {}
-                Self::Stream {
-                    budget_notice: emitted,
-                    ..
-                } => {
-                    if !emitted.swap(true, Ordering::Relaxed) {
-                        tracing::debug!(
-                            message = budget_notice,
-                            "fetch budget exceeded; remaining references skipped"
-                        );
-                    }
-                }
-                Self::Tree {
-                    budget_notice: stored,
-                    ..
-                } => {
-                    stored
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get_or_insert_with(|| budget_notice.to_owned());
-                }
+            if let Self::Stream {
+                budget_notice: emitted,
+                ..
+            }
+            | Self::Tree {
+                budget_notice: emitted,
+                ..
+            } = self
+                && !emitted.swap(true, Ordering::Relaxed)
+            {
+                tracing::debug!(
+                    message = budget_notice,
+                    "fetch budget exceeded; remaining references skipped"
+                );
             }
             return;
         }
@@ -163,41 +163,42 @@ impl Reporter {
             }
             return;
         }
-        if let Self::Stream { .. } = self {
-            // The streamed log is the attention channel: successes are carried
-            // by the aggregate header and the final summary, and only failures,
-            // pin trouble and flagged candidates — a finding about something
-            // this artifact may load — earn a line.
-            if matches!(rec.outcome, Outcome::Ok) && !candidate_flagged(rec) {
-                return;
-            }
-            if !self.claim_row(rec) {
-                return;
-            }
+        // This is the attention channel: only failures, pin trouble and
+        // flagged candidates — a finding about something this artifact may
+        // load — earn a line.
+        if matches!(rec.outcome, Outcome::Ok) && !candidate_flagged(rec) {
+            return;
+        }
+        if self.claim_row(rec) {
             self.say(&fetch_rows(rec));
         }
     }
 
-    /// Print `rows` (whole lines) above the scan bar and remember them
-    /// (stream only).
+    /// Remember `rows` (whole lines) as left on the terminal. The stream
+    /// prints them now, above the scan bar; the tree holds the terminal, so
+    /// its rows wait for [`Reporter::finish`].
     fn say(&self, rows: &str) {
-        if let Self::Stream { shown, .. } = self {
-            crate::engine::print_above_bar(|| eprint!("{rows}"));
-            shown
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_str(rows);
-        }
+        let shown = match self {
+            Self::Off => return,
+            Self::Stream { shown, .. } => {
+                crate::engine::print_above_bar(|| eprint!("{rows}"));
+                shown
+            }
+            Self::Tree { shown, .. } => shown,
+        };
+        shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_str(rows);
     }
 
     /// Whether this row is the first of its kind, claiming it if so. A row is
     /// its outcome over its target, because that pair is the whole of what the
     /// line says: one dependency named by many manifests fails identically
     /// once per manifest, and a monorepo would spend most of its output
-    /// restating it. Non-stream reporters never dedup — the tree already keys
-    /// its rows by locator, and `Off` prints nothing.
+    /// restating it. `Off` prints nothing, and claims nothing.
     pub(super) fn claim_row(&self, rec: &FetchRecord) -> bool {
-        let Self::Stream { printed, .. } = self else {
+        let (Self::Stream { printed, .. } | Self::Tree { printed, .. }) = self else {
             return true;
         };
         printed
@@ -214,45 +215,27 @@ impl Reporter {
         }
     }
 
-    /// A dependency was skipped at the age gate. An aged-out dep (the common
-    /// case, only a metadata lookup ran) is dropped entirely, in both the stream
-    /// and the tree; a withdrawn version is surfaced in both; a known-good
-    /// coordinate reaches the tree but not the streamed log. The tree wasn't
-    /// told about aged-outs (`announce` sees only the kept set), so it adds a
-    /// row here for the skips it does surface.
+    /// A dependency was skipped at the age gate: a settled row in the live
+    /// tree for a known-good coordinate or a withdrawn version, which the
+    /// tree was not told about (`announce` sees only the kept set). An
+    /// aged-out dependency, the common case, gets none. No skip is left on
+    /// the terminal: each is logged where it is decided.
     pub(super) fn skipped(&self, r: &Reference, reg: &Registry, now: u64, reason: SkipReason) {
-        if matches!(reason, SkipReason::AgedOut) {
-            return;
-        }
-        match self {
-            Self::Off => {}
-            // A known-good coordinate is the common case in any real lockfile —
-            // hundreds of them, each saying the same nothing-to-see — so the
-            // streamed log keeps only the withdrawn versions, which are a
-            // finding. The tree still shows both: its rows are bounded and
-            // rewritten in place.
-            Self::Stream { .. } if matches!(reason, SkipReason::KnownGood) => {
-                tracing::debug!(
-                    locator = %locator(r),
-                    age_days = reg.age_secs(now).unwrap_or(0) / SECS_PER_DAY,
-                    "fetch: known-good dependency skipped"
-                );
-            }
-            // Aged-out returned above and known-good is the arm before, so
-            // only a withdrawn version reaches the stream.
-            Self::Stream { .. } => self.say(&removed_row(r, reg, now)),
-            Self::Tree { tree, .. } => {
-                tree.add(locator(r), &dep_display_name(r), "");
-                tree.set(locator(r), skip_state(reg, now, reason));
-            }
+        if let Self::Tree { tree, .. } = self
+            && !matches!(reason, SkipReason::AgedOut)
+        {
+            tree.add(locator(r), &dep_display_name(r), "");
+            tree.set(locator(r), skip_state(reg, now, reason));
         }
     }
 
-    /// Close out the phase: the stream prints its one-line tally (only if it ever
-    /// printed a row); the tree settles and prints the same tally beneath the
-    /// dependency rows. Returns what the phase leaves on stderr, so a replay
-    /// of the scan can show it again.
-    pub(super) fn finish(&self, records: &[FetchRecord]) -> String {
+    /// Close out the phase: the stream stops counting, the tree is erased
+    /// and its actionable rows printed in its place. Returns what the phase
+    /// leaves on stderr, so a replay of the scan can show it again.
+    pub(super) fn finish(&self) -> String {
+        let take = |shown: &std::sync::Mutex<String>| {
+            std::mem::take(&mut *shown.lock().unwrap_or_else(PoisonError::into_inner))
+        };
         match self {
             Self::Off => String::new(),
             Self::Stream {
@@ -263,23 +246,13 @@ impl Reporter {
             } => {
                 let dependencies = external_dependencies.swap(0, Ordering::Relaxed);
                 let urls = external_urls.swap(0, Ordering::Relaxed);
-                crate::engine::external_fetch_finished(dependencies as usize, urls as usize);
-                std::mem::take(&mut *shown.lock().unwrap_or_else(PoisonError::into_inner))
+                crate::engine::external_fetch_finished(dependencies, urls);
+                take(shown)
             }
-            Self::Tree {
-                tree,
-                budget_notice,
-            } => {
-                let mut left = tree.finish(&summary_line(records));
-                let message = budget_notice
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                if let Some(message) = message {
-                    let line = format!("    {message}\n");
-                    eprint!("{line}");
-                    left.push_str(&line);
-                }
+            Self::Tree { tree, shown, .. } => {
+                tree.finish();
+                let left = take(shown);
+                eprint!("{left}");
                 left
             }
         }
@@ -306,19 +279,15 @@ pub(super) fn label() -> Rgb {
     palette().label
 }
 
-/// The source manifest's path as the dep tree shows it, led by the scanned
-/// artifact so a nested manifest reads plainly as a file *inside* it:
-/// `demo.zip!!vexium-1.0.tgz!!package/package.json` →
-/// `demo.zip/vexium-1.0.tgz/package/package.json`. The root is reduced to its
-/// basename (`/tmp/demo.zip` → `demo.zip`) and deeper archive boundaries become
-/// `/`. A bare path with no archive nesting (a plain manifest scanned directly)
-/// shows just its basename.
+/// The source manifest's path as the dep tree shows it: where it sits inside
+/// the scanned artifact, which the tree's one artifact need not name on every
+/// row. `demo.zip!!vexium-1.0.tgz!!package/package.json` →
+/// `vexium-1.0.tgz/package/package.json`, deeper archive boundaries becoming
+/// `/`. A bare path with no archive nesting (a plain manifest scanned
+/// directly) shows just its basename.
 pub(super) fn manifest_relpath(path: &str) -> String {
     match path.split_once(ARCHIVE_DELIMITER) {
-        Some((root, rest)) => {
-            let root_base = root.rsplit(['/', '\\']).next().unwrap_or(root);
-            format!("{root_base}/{}", rest.replace(ARCHIVE_DELIMITER, "/"))
-        }
+        Some((_, inside)) => inside.replace(ARCHIVE_DELIMITER, "/"),
         None => path.rsplit(['/', '\\']).next().unwrap_or(path).to_string(),
     }
 }
@@ -401,8 +370,8 @@ pub(super) fn done_state(rec: &FetchRecord) -> Status {
     }
 }
 
-/// The settled tree state for an age-gate skip, mirroring [`removed_row`]'s
-/// glyph and colour with a concise reason as the detail.
+/// The settled tree state for an age-gate skip: a glyph, and a concise
+/// reason as the detail.
 fn skip_state(reg: &Registry, now: u64, reason: SkipReason) -> Status {
     let age_days = reg.age_secs(now).unwrap_or(0) / SECS_PER_DAY;
     let (glyph, color, detail) = match reason {
@@ -524,12 +493,7 @@ fn candidate_flagged(rec: &FetchRecord) -> bool {
 pub(crate) fn dependency_attention(records: &[FetchRecord]) -> crate::engine::DependencyAttention {
     let flagged = records
         .iter()
-        .filter(|record| {
-            record
-                .coverage
-                .iter()
-                .any(|fact| matches!(fact, Coverage::CandidateFlagged { .. }))
-        })
+        .filter(|record| candidate_flagged(record))
         .count();
     crate::engine::DependencyAttention {
         flagged_candidates: u32::try_from(flagged).unwrap_or(u32::MAX),
@@ -703,81 +667,4 @@ pub(super) fn failure_detail(why: &FetchError) -> String {
         // message is short.
         _ => why.to_string(),
     }
-}
-
-/// Render one withdrawn dependency (no artifact to fetch) to stderr in the
-/// fetch progress block: the package, its age in days, and the strongest
-/// reputation signal the registry gave (downloads, else votes/rating). The
-/// other skips never reach the stream: aged-out and known-good stay at debug.
-fn removed_row(r: &Reference, reg: &Registry, now: u64) -> String {
-    let age_days = reg.age_secs(now).unwrap_or(0) / SECS_PER_DAY;
-    let signal = reg
-        .downloads_recent
-        .or(reg.downloads_total)
-        .map(|d| format!("{d} dl"))
-        .or_else(|| reg.rating_count.map(|v| format!("{v} votes")));
-    let detail = signal.map_or_else(String::new, |signal| {
-        format!("  {}", Ink::stderr().fg(muted(), &signal))
-    });
-    format!(
-        "    {} {}  {}{detail}\n",
-        Ink::stderr().fg(muted(), &format!("\u{00b7} {:<10}", "removed")),
-        Ink::stderr().fg(muted(), &format!("{:>10}", format!("{age_days}d old"))),
-        crate::output::tty_text(locator(r))
-    )
-}
-
-pub(super) fn summary_line(records: &[FetchRecord]) -> String {
-    let mut live = 0u32;
-    let mut cached = 0u32;
-    let mut failed = 0u32;
-    let mut bytes = 0u64;
-    let mut pending = 0u32;
-    let mut local = 0u32;
-    for rec in records {
-        bytes += rec.size.unwrap_or(0);
-        let has = |pick: fn(&Coverage) -> bool| rec.coverage.iter().any(pick);
-        if matches!(rec.outcome, Outcome::BudgetExceeded)
-            || has(|fact| matches!(fact, Coverage::Pending { .. }))
-        {
-            pending += 1;
-        }
-        if has(|fact| matches!(fact, Coverage::Supplied { .. })) {
-            local += 1;
-        }
-        match &rec.outcome {
-            Outcome::Ok | Outcome::PinMismatch | Outcome::UnverifiablePin if rec.is_cached() => {
-                cached += 1;
-            }
-            Outcome::Ok | Outcome::PinMismatch | Outcome::UnverifiablePin => live += 1,
-            Outcome::Failed(_) => failed += 1,
-            // Not a byte transfer, or an outcome newer than this build.
-            _ => {}
-        }
-    }
-    // Only the counts that actually happened, so a warm run reads
-    // `2 cached  ·  160.5 MB` instead of padding a `0 live` nobody asked about.
-    // Bytes always show — the total pulled is the headline the tally exists for.
-    let mut parts = Vec::new();
-    for (count, label) in [
-        (live, "live"),
-        (cached, "cached"),
-        (failed, "failed"),
-        (pending, "pending"),
-        (local, "supplied locally"),
-    ] {
-        if count > 0 {
-            parts.push(format!("{count} {label}"));
-        }
-    }
-    parts.push(crate::output::human_size(bytes));
-    format!(
-        "  {}  {}",
-        if failed + pending > 0 {
-            Ink::stderr().fg(caution(), "!")
-        } else {
-            Ink::stderr().fg(good(), "\u{2713}")
-        },
-        Ink::stderr().fg(label(), &parts.join("  \u{b7}  "))
-    )
 }

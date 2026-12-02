@@ -255,8 +255,11 @@ impl Model {
             .default_severity_level
             .unwrap_or(DEFAULT_SEVERITY_LEVEL);
         let cfg = EnsembleConfig::new(config, diagnostic_level);
+        // Interned in name order: a route's id orders the `models[]` array.
         let mut names = RouteNames::default();
-        for route in cfg.route_thresholds.keys() {
+        let mut routes: Vec<&String> = cfg.route_thresholds.keys().collect();
+        routes.sort_unstable();
+        for route in routes {
             names.intern(route);
         }
 
@@ -454,7 +457,7 @@ impl Model {
                 class: classify(RouteId::GENERAL, probability, Some(&self.thresholds)),
             })
         };
-        let score_specialist = |entry: Option<&(RouteId, Arc<Route>)>| -> Result<Option<Scored>> {
+        let score_specialist = |entry: Option<(RouteId, &Route)>| -> Result<Option<Scored>> {
             let Some((id, route)) = entry else {
                 return Ok(None);
             };
@@ -463,9 +466,9 @@ impl Model {
             route.tables.spec.standardize(&mut features);
             let probability = route.backend.predict(&features)?;
             Ok(Some(Scored {
-                route: *id,
+                route: id,
                 probability,
-                class: classify(*id, probability, route.thresholds.as_ref()),
+                class: classify(id, probability, route.thresholds.as_ref()),
             }))
         };
         // Files (including embedded members) already score in parallel. These
@@ -473,14 +476,14 @@ impl Model {
         // waiting there can steal a long, unrelated archive task and delay the
         // otherwise completed file. Keep the same result and error ordering.
         let general = score_general();
-        let group_score = score_specialist(group.as_ref());
-        let filetype_score = score_specialist(filetype.as_ref());
+        let group_score = score_specialist(group);
+        let filetype_score = score_specialist(filetype);
         let additional = self
             .routes
             .additional_policy_routes(file_type, &type_key, group_key);
         let additional_scores = additional
             .iter()
-            .map(|entry| score_specialist(Some(entry)))
+            .map(|&entry| score_specialist(Some(entry)))
             .collect::<Result<Vec<_>>>()?;
 
         let mut route_probs = Vec::with_capacity(3);
@@ -535,12 +538,7 @@ impl Model {
         let mut best = self.thresholds.decide(general_prob);
         for score in scores {
             let candidate = self.thresholds.decide(score.probability);
-            let better = match candidate.class.cmp(&best.class) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => candidate.probability > best.probability,
-                std::cmp::Ordering::Less => false,
-            };
-            if better {
+            if (candidate.class, candidate.probability) > (best.class, best.probability) {
                 best = candidate;
             }
         }

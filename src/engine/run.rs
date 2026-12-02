@@ -783,7 +783,7 @@ impl<'a> Session<'a> {
             && let Some(digest) = burton::parse_sha256_hex(&report.target.sha256)
         {
             let decision = lookup.decide_sha256(&digest);
-            tally_bloom(decision, false, &report.target.path);
+            tally_bloom(decision, &report.target.path);
             bloom_mark = BloomMark::from_decision(decision);
         }
 
@@ -846,11 +846,7 @@ impl<'a> Session<'a> {
         if let Some(lookup) = self.config.bloom()
             && let Some(digest) = burton::parse_sha256_hex(&replay.sha256)
         {
-            tally_bloom(
-                lookup.decide_sha256(&digest),
-                false,
-                &path.display().to_string(),
-            );
+            tally_bloom(lookup.decide_sha256(&digest), &path.display().to_string());
         }
         tracing::info!(path = %path.display(), sha256 = %replay.sha256, "scan replayed");
         self.tally.count(replay.class, replay.dual_use);
@@ -902,14 +898,19 @@ impl<'a> Session<'a> {
             BloomMark::from_decision(lookup.decide_sha256(&digest))
         };
         let known_bad = |sha: &str| mark(sha).is_some_and(BloomMark::is_known_bad);
+        // Uplink's filters pass over what this machine's would: a walked
+        // file, untouched for the hour.
+        let vouchable = |path: &Path| role == Role::Found && !touched_within_the_hour(path);
         let (answered, rest) =
-            crate::remote::answer_known(files, shas, limit, passed_over, known_bad);
+            crate::remote::answer_known(files, shas, limit, passed_over, known_bad, vouchable);
         for (path, sha, verdict) in &answered {
-            // A known-bad file keeps its mark, and is shown, whatever Uplink
-            // says.
+            // A known-bad file keeps its mark, and is shown, whatever Uplink's
+            // analysis says. Not against a review that cleared it: the ruling
+            // is live, and the filters are a snapshot that has yet to learn it.
             self.advance();
             let label = path.display().to_string();
-            self.account_remote(&label, sha, None, verdict, Some(role), mark(sha));
+            let mark = mark(sha).filter(|_| verdict.reviewed != Some(ReviewLabel::Good));
+            self.account_remote(&label, sha, None, verdict, Some(role), mark);
         }
         rest
     }
@@ -1049,9 +1050,13 @@ impl<'a> Session<'a> {
         let review = result.review();
         self.tally
             .count(result.classification, review == Some(ReviewLabel::DualUse));
-        self.tally
-            .static_flags
-            .fetch_add(u32::from(result.has_severe_findings()), Ordering::Relaxed);
+        // Severe findings a review or the known-good filters answered for are
+        // not news: the footer counts what still wants a look.
+        let cleared = result.cleared();
+        self.tally.static_flags.fetch_add(
+            u32::from(!cleared && result.has_severe_findings()),
+            Ordering::Relaxed,
+        );
         self.tally.flagged_candidates.fetch_add(
             result.dependency_attention.flagged_candidates,
             Ordering::Relaxed,
@@ -1062,10 +1067,14 @@ impl<'a> Session<'a> {
         // interpret are machine/LLM payload formats: they emit every scanned
         // file. Severe static findings also admit a terminal result, even when
         // the model's verdict is benign; `--show` selects their severity. Not
-        // for a file a review cleared: a person answered for those findings,
-        // where the model only failed to weigh them.
-        let cleared =
-            review == Some(ReviewLabel::Good) && result.classification == Classification::Benign;
+        // for a file Uplink's word leaves benign: a review or the known-good
+        // filters answered for those findings, where the model only failed to
+        // weigh them. One it lowered there from hostile is shown regardless,
+        // as the one line its card then is: the analysis here was overruled,
+        // and that is worth seeing.
+        let benign = result.classification == Classification::Benign;
+        let uplink = result.uplink.as_ref();
+        let overruled = benign && uplink.is_some_and(|o| o.local == Classification::Hostile);
         let sidecar = if target.sidecar {
             let policy = SidecarPolicy::new(result.classification, result.has_severe_findings());
             tracing::debug!(
@@ -1088,6 +1097,7 @@ impl<'a> Session<'a> {
                     .bloom_mark
                     .is_some_and(BloomMark::forces_terminal_display)
                 || self.config.filter().shows(result.classification)
+                || (overruled && self.config.filter().hostile)
                 || (!cleared
                     && findings_match_filter(
                         self.config.filter(),
@@ -1471,10 +1481,9 @@ fn bloom_gate(
 ) -> Option<u32> {
     let fast = config.mode() == Mode::Fast;
     // Known-good/unscanned are benign-tier: print the per-file line only when
-    // benign output is requested, so a large directory scan isn't spammed. The
-    // aggregate tally always reports them in the summary regardless.
+    // benign output is requested, so a large directory scan isn't spammed.
     let show_quiet = config.format().is_json() || config.filter().shows(Classification::Benign);
-    tally_bloom(decision, fast && decision == BloomDecision::Unknown, label);
+    tally_bloom(decision, label);
     match decision {
         BloomDecision::Skip => {
             if show_quiet {
@@ -1506,10 +1515,10 @@ fn bloom_gate(
     }
 }
 
-/// Count one bloom decision in the end-of-scan tally (`unscanned`: a
-/// fast-mode unknown left unanalyzed), and say so loudly on a conflict.
-fn tally_bloom(decision: BloomDecision, unscanned: bool, label: &str) {
-    crate::bloom_repo::record(decision, unscanned);
+/// Note one bloom decision: a filter that could not be read is warned of
+/// once, a conflict every time.
+fn tally_bloom(decision: BloomDecision, label: &str) {
+    crate::bloom_repo::record(decision);
     if decision == BloomDecision::Conflicted {
         // Build-time subtraction removes bad keys from good, so a conflict can
         // only mean filter version skew or a producer bug. The file is
@@ -1556,9 +1565,7 @@ pub(crate) fn bloom_gate_fresh(
     decision: BloomDecision,
     emit: impl FnOnce(&str, BloomVerdict),
 ) -> Option<u32> {
-    if decision == BloomDecision::Skip
-        && file_touched_within(path, KNOWN_GOOD_FRESH, SystemTime::now())
-    {
+    if decision == BloomDecision::Skip && touched_within_the_hour(path) {
         return None;
     }
     bloom_gate(config, &path.display().to_string(), decision, emit)
@@ -1599,7 +1606,7 @@ fn bloom_passes_over(
     };
     let decision = lookup.decide(&burton::Artifact::sha256(&digest));
     if decision.may_skip() {
-        let fresh = file_touched_within(path, KNOWN_GOOD_FRESH, SystemTime::now());
+        let fresh = touched_within_the_hour(path);
         (decision, fresh, !fresh)
     } else {
         (decision, false, fast && decision == BloomDecision::Unknown)
@@ -1806,6 +1813,12 @@ impl Tally {
             duration_ms: crate::duration_ms(scan_start.elapsed()),
         }
     }
+}
+
+/// Whether the file at `path` is too fresh for a known-good vouch to settle:
+/// touched within [`KNOWN_GOOD_FRESH`].
+pub(super) fn touched_within_the_hour(path: &Path) -> bool {
+    file_touched_within(path, KNOWN_GOOD_FRESH, SystemTime::now())
 }
 
 /// Whether the file at `path` was created (btime), status-changed (ctime), or

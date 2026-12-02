@@ -255,11 +255,11 @@ impl ExtractContext {
         }
         // Only tokens the vocabularies name: any other forms no feature, and
         // left in, it would count toward the n-gram size caps.
-        let crit: Vec<String> = parsed
+        let crit: Vec<&str> = parsed
             .crit_tokens
             .iter()
-            .filter(|t| self.crit_tokens.contains(t.as_str()))
-            .cloned()
+            .map(String::as_str)
+            .filter(|t| self.crit_tokens.contains(*t))
             .collect();
         write_crit_ngrams(&crit, w);
         write_ngrams(w, &parsed.attack_codes, "atkbi:", "atktri:", "ATT&CK");

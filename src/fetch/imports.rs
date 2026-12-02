@@ -5,6 +5,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use cleave::types::{ARCHIVE_DELIMITER, ENCODING_DELIMITER};
 use cleave::{AnalysisOptions, AnalysisReport};
@@ -14,6 +15,10 @@ use fletch::{RefKind, RefLocator, Reference, find};
 
 use super::discover::{PYPROJECT_LOCKS, ancestors, npm_import_name, virtual_parent};
 use super::{Group, report_file_type};
+
+/// The [`Reference::source`] of a static ES module import, which scan reads
+/// from filefacts' runtime-import facts; a dynamic one is fletch's `ast-call`.
+pub(super) const AST_IMPORT: &str = "ast-import";
 
 /// Turn parser-observed static ES module edges into the same package
 /// references as literal dynamic imports. Type-only edges were excluded by
@@ -53,7 +58,7 @@ pub(super) fn static_es_module_refs(
         .collect();
     let mut refs = find::import_calls(file_type, &symbols);
     for reference in &mut refs {
-        reference.source = "ast-import".into();
+        reference.source = AST_IMPORT.into();
     }
     refs
 }
@@ -145,7 +150,7 @@ pub(super) fn is_package_import(reference: &Reference) -> bool {
     reference.kind == RefKind::Command
         && matches!(
             reference.source.as_str(),
-            "ast-python-import-candidate" | "ast-call" | "ast-import"
+            "ast-python-import-candidate" | "ast-call" | AST_IMPORT
         )
 }
 
@@ -324,11 +329,12 @@ pub(super) fn npm_import_is_package_or_framework_provided(
 }
 
 /// Match imports to the nearest manifest in this hop. Shared source hashes
-/// must agree on the declaration across every occurrence.
+/// must agree on the declaration across every occurrence. Files under one
+/// manifest share its map; only a disagreement copies it.
 pub(super) fn declared_npm_imports_in_hop(
     report: &AnalysisReport,
     worklist: &[Group],
-) -> HashMap<String, HashMap<String, Reference>> {
+) -> HashMap<String, Rc<HashMap<String, Reference>>> {
     let manifests: HashMap<&str, &cleave::types::FileAnalysis> = report
         .files
         .iter()
@@ -353,7 +359,11 @@ pub(super) fn declared_npm_imports_in_hop(
             }
         }
     }
-    let mut result: HashMap<String, HashMap<String, Reference>> = HashMap::new();
+    let declarations: HashMap<&str, Rc<HashMap<String, Reference>>> = declarations
+        .into_iter()
+        .map(|(sha, names)| (sha, Rc::new(names)))
+        .collect();
+    let mut result: HashMap<String, Rc<HashMap<String, Reference>>> = HashMap::new();
     for file in &report.files {
         if !matches!(
             report_file_type(&file.file_type),
@@ -372,10 +382,20 @@ pub(super) fn declared_npm_imports_in_hop(
                 Some(declarations.get(manifest.sha256.as_str()))
             })
             .flatten();
+        let agrees = |name: &String, reference: &Reference| {
+            names.and_then(|names| names.get(name)) == Some(reference)
+        };
         match result.entry(file.sha256.clone()) {
-            Entry::Occupied(mut existing) => existing.get_mut().retain(|name, reference| {
-                names.and_then(|names| names.get(name)) == Some(reference)
-            }),
+            Entry::Occupied(mut existing) => {
+                if !existing
+                    .get()
+                    .iter()
+                    .all(|(name, reference)| agrees(name, reference))
+                {
+                    Rc::make_mut(existing.get_mut())
+                        .retain(|name, reference| agrees(name, reference));
+                }
+            }
             Entry::Vacant(slot) => {
                 slot.insert(names.cloned().unwrap_or_default());
             }
@@ -410,22 +430,23 @@ fn python_distribution_name(reference: &Reference) -> Option<String> {
 /// distribution name, each list reconciled with the lock pins beside it.
 type PythonOwners = HashMap<String, HashMap<String, Vec<Reference>>>;
 
-/// The package contexts one Python source occurs in.
+/// The package contexts one Python source occurs in, borrowed from the
+/// [`PythonOwners`] it was read against.
 #[derive(Default)]
-struct PythonContext {
+struct PythonContext<'a> {
     /// How many times the source occurs.
     occurrences: usize,
     /// What those occurrences declare, by distribution name.
-    names: HashMap<String, NameDeclarations>,
+    names: HashMap<&'a str, NameDeclarations<'a>>,
 }
 
 /// One distribution name's declarations across a source's occurrences.
 #[derive(Default)]
-struct NameDeclarations {
+struct NameDeclarations<'a> {
     /// How many occurrences declare the name: all of them, or the binding is
     /// incomplete.
     occurrences: usize,
-    declarations: Vec<Reference>,
+    declarations: Vec<&'a Reference>,
 }
 
 /// Python declarations constrain matching distribution-name candidates. This
@@ -454,8 +475,8 @@ pub(super) fn reconcile_python_imports(
                 .then(|| python_distribution_name(&reference))
                 .flatten()
                 .and_then(|name| {
-                    let context = contexts.get(source)?;
-                    let named = context.names.get(&name)?;
+                    let context = contexts.get(source.as_str())?;
+                    let named = context.names.get(name.as_str())?;
                     Some((
                         named.occurrences == context.occurrences,
                         &named.declarations,
@@ -543,12 +564,12 @@ fn python_owners(report: &AnalysisReport, worklist: &[Group]) -> PythonOwners {
 /// boundary above each of its occurrences. A content hash can occur in
 /// several packages: every applicable constraint is kept, and an occurrence
 /// with no declaration for a name leaves that name incomplete.
-fn python_contexts(
-    report: &AnalysisReport,
+fn python_contexts<'a>(
+    report: &'a AnalysisReport,
     candidate_sources: &HashSet<&str>,
-    owners: &PythonOwners,
-) -> HashMap<String, PythonContext> {
-    let mut contexts: HashMap<String, PythonContext> = HashMap::new();
+    owners: &'a PythonOwners,
+) -> HashMap<&'a str, PythonContext<'a>> {
+    let mut contexts: HashMap<&str, PythonContext<'_>> = HashMap::new();
     for file in &report.files {
         if report_file_type(&file.file_type) != FileType::Python
             || file.path.ends_with(".pyi")
@@ -559,12 +580,12 @@ fn python_contexts(
         let start = virtual_parent(&file.path).unwrap_or_else(|| ".".into());
         let names = std::iter::successors(Some(start), |dir| virtual_parent(dir))
             .find_map(|dir| owners.get(&dir));
-        let context = contexts.entry(file.sha256.clone()).or_default();
+        let context = contexts.entry(file.sha256.as_str()).or_default();
         context.occurrences += 1;
         for (name, declarations) in names.into_iter().flatten() {
-            let named = context.names.entry(name.clone()).or_default();
+            let named = context.names.entry(name.as_str()).or_default();
             named.occurrences += 1;
-            named.declarations.extend(declarations.iter().cloned());
+            named.declarations.extend(declarations);
         }
     }
     contexts
@@ -594,13 +615,20 @@ pub(super) fn undeclared_npm_imports(
         .as_ref()
         .and_then(|i| i.name.as_ref())
         .map(|n| n.value.as_str());
-    let declared: Vec<Reference> = worklist
-        .iter()
-        .filter(|(sha, _)| sha == &manifest.sha256)
-        .flat_map(|(_, refs)| refs.iter())
+    // Indexed once: a large package has thousands of files, each looked up.
+    let mut by_sha: HashMap<&str, Vec<&Reference>> = HashMap::new();
+    for (sha, refs) in worklist {
+        by_sha.entry(sha).or_default().extend(refs);
+    }
+    let refs_of = |sha: &str| by_sha.get(sha).into_iter().flatten().copied();
+    // One buffer for every file: the manifest's declarations up front, each
+    // file's imports appended after them and truncated away again, so the
+    // declarations are cloned once rather than once per source file.
+    let mut refs: Vec<Reference> = refs_of(&manifest.sha256)
         .filter(|r| r.kind == RefKind::Dependency)
         .cloned()
         .collect();
+    let declared = refs.len();
     let mut result = BTreeMap::new();
     for file in &report.files {
         let Some(member) = file.path.strip_prefix(&prefix) else {
@@ -621,15 +649,12 @@ pub(super) fn undeclared_npm_imports(
         {
             continue;
         }
-        let mut refs = declared.clone();
+        refs.truncate(declared);
         refs.extend(
-            worklist
-                .iter()
-                .filter(|(sha, _)| sha == &file.sha256)
-                .flat_map(|(_, refs)| refs.iter())
+            refs_of(&file.sha256)
                 .filter(|r| {
                     r.kind == RefKind::Command
-                        && matches!(r.source.as_str(), "ast-call" | "ast-import")
+                        && matches!(r.source.as_str(), "ast-call" | AST_IMPORT)
                 })
                 .filter(|r| npm_import_name(r).is_some_and(|n| Some(n.as_str()) != package_name))
                 .cloned(),
@@ -646,9 +671,19 @@ pub(super) fn undeclared_npm_imports(
 }
 
 pub(super) fn attribute_undeclared_npm_imports(report: &mut AnalysisReport, worklist: &[Group]) {
+    let undeclared = undeclared_npm_imports(report, worklist);
+    // Each sha's first file, found in one pass rather than one per sha.
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (at, file) in report.files.iter().enumerate() {
+        first.entry(file.sha256.as_str()).or_insert(at);
+    }
+    let undeclared: Vec<(usize, String, Vec<Reference>)> = undeclared
+        .into_iter()
+        .filter_map(|(sha, refs)| Some((*first.get(sha.as_str())?, sha, refs)))
+        .collect();
     let mut sources = Vec::new();
-    for (sha, refs) in undeclared_npm_imports(report, worklist) {
-        let Some(file) = report.files.iter_mut().find(|f| f.sha256 == sha) else {
+    for (at, sha, refs) in undeclared {
+        let Some(file) = report.files.get_mut(at) else {
             continue;
         };
         file.filefacts_metrics

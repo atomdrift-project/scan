@@ -839,8 +839,18 @@ fn interpret_context_puts_provenance_before_each_packages_traits() {
     );
 }
 
+/// What the terminal nests under a card for `fetched`: each dependency's
+/// own card, as plain text.
+fn dependency_text(fetched: Fetched<'_>, report: &cleave::AnalysisReport, cleared: bool) -> String {
+    let index = ReportIndex::new(report);
+    crate::engine::render_cards::dependency_cards(fetched, report, &index, cleared)
+        .iter()
+        .map(|card| crate::output::strip_ansi(&crate::output::card::render(card, 100)))
+        .collect()
+}
+
 #[test]
-fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
+fn a_dependency_card_puts_provenance_before_its_rules() {
     let (report, edges, deps, mut registries) = provenance_fixture();
     let record = &mut registries[0].provenance.record;
     record.age_days = Some(3);
@@ -851,36 +861,28 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
         deps: &deps,
         registries: &registries,
     };
-    let terminal = crate::engine::render_cards::render_terminal_fetch_context(
-        fetched,
-        &report,
-        &ReportIndex::new(&report),
-        false,
-    )
-    .expect("hostile dependency is shown");
-    let terminal = crate::output::strip_ansi(&terminal);
-    // One heading, one line per dependency, then the rows that explain it:
-    // provenance first, findings after.
-    assert!(
-        terminal.starts_with("\n Dependencies\n \u{2514}\u{2500} HOSTILE "),
-        "{terminal}"
+    let terminal = dependency_text(fetched, &report, false);
+    // A card like any other: the dependency, its verdict and what it does,
+    // the digest of what was fetched; then where it came from, and last the
+    // rule that fired.
+    let heading = format!(
+        "\n  \u{25cf}  pkg:test/dep@1\n     Hostile 97% \u{b7} dependency package finding\n     {}\n",
+        "d".repeat(64)
     );
-    let header = terminal.lines().nth(2).unwrap();
-    assert!(header.ends_with("pkg:test/dep@1"), "{header}");
+    assert!(terminal.starts_with(&heading), "{terminal}");
     let origin = terminal
-        .find("\n    \u{00b7}   served from https://example.test/dep.tgz\n")
+        .find("\n     served from https://example.test/dep.tgz\n")
         .unwrap_or_else(|| panic!("an unrecognized download host is named: {terminal}"));
     let registry = terminal
-        .find("\n    \u{00b7}   3d old \u{00b7} 12,345 downloads \u{00b7} install script\n")
+        .find("\n     3d old \u{00b7} 12,345 downloads \u{00b7} install script\n")
         .unwrap_or_else(|| panic!("registry standing and signals share one row: {terminal}"));
     let finding = terminal
-        .find("\n    \u{25cf}\u{25cf}\u{25cf} dependency package finding")
-        .unwrap_or_else(|| panic!("finding row: {terminal}"));
+        .find("\u{2570} dependency package finding\n")
+        .unwrap_or_else(|| panic!("the rule that fired: {terminal}"));
     assert!(origin < registry && registry < finding, "{terminal}");
     assert_eq!(terminal.matches("pkg:test/dep@1").count(), 1);
-    // The bytes' hash, the registry's URLs, and the transfer stay in the JSON;
-    // so does the registry sidecar's notable whole-file fact.
-    assert!(!terminal.contains(&"d".repeat(64)), "{terminal}");
+    // The registry's URLs and the transfer stay in the JSON; so does the
+    // registry sidecar's notable whole-file fact.
     assert!(!terminal.contains("registry.example"), "{terminal}");
     assert!(!terminal.contains("new package"), "{terminal}");
     assert!(!terminal.contains("cache"), "{terminal}");
@@ -899,25 +901,14 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
         deps: &deps,
         registries: &registries,
     };
-    let terminal = crate::engine::render_cards::render_terminal_fetch_context(
-        fetched,
-        &report,
-        &ReportIndex::new(&report),
-        false,
-    )
-    .expect("suspicious static dependency finding must be shown");
-    assert!(terminal.contains("dependency package finding"));
-    assert!(terminal.contains("pkg:test/dep@1"));
-    report.files[1].findings[0].crit = cleave::Criticality::Notable;
+    let terminal = dependency_text(fetched, &report, false);
+    assert!(terminal.contains("\u{2570} dependency package finding"));
     assert!(
-        crate::engine::render_cards::render_terminal_fetch_context(
-            fetched,
-            &report,
-            &ReportIndex::new(&report),
-            false,
-        )
-        .is_none()
+        terminal.contains("pkg:test/dep@1\n     Benign "),
+        "{terminal}"
     );
+    report.files[1].findings[0].crit = cleave::Criticality::Notable;
+    assert_eq!(dependency_text(fetched, &report, false), "");
 
     // Under a card a review cleared, a dependency the model alone grades
     // hostile is not listed; one with a severe finding still is.
@@ -928,21 +919,24 @@ fn terminal_fetch_context_puts_provenance_before_each_packages_traits() {
         deps: &deps,
         registries: &registries,
     };
-    let branch = |report: &cleave::AnalysisReport, cleared| {
-        crate::engine::render_cards::render_terminal_fetch_context(
-            fetched,
-            report,
-            &ReportIndex::new(report),
-            cleared,
-        )
-    };
+    // A verdict alone is listed, and says that nothing backs it.
+    let alone = dependency_text(fetched, &report, false);
     assert!(
-        branch(&report, false).is_some(),
-        "a verdict alone is listed"
+        alone.contains("\u{25cb}  pkg:test/dep@1\n     Hostile ")
+            && alone.contains("\u{b7} No behaviour identified\n"),
+        "{alone}"
     );
-    assert!(branch(&report, true).is_none(), "but not under a ruling");
+    assert_eq!(
+        dependency_text(fetched, &report, true),
+        "",
+        "not under a ruling"
+    );
     report.files[1].findings[0].crit = cleave::Criticality::Suspicious;
-    assert!(branch(&report, true).is_some(), "a severe finding still is");
+    assert_ne!(
+        dependency_text(fetched, &report, true),
+        "",
+        "a severe finding still is"
+    );
 }
 
 /// The grader sees the package's whole registry identity — every signal a

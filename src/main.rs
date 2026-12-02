@@ -418,17 +418,6 @@ fn resolve_hopper(hopper: Option<String>) -> Option<String> {
     hopper
 }
 
-/// The hopper a scan reports to: none under `--offline` or `--local`, which
-/// send files nowhere, whatever `--hopper` or `SCAN_HOPPER` says.
-fn local_hopper(global: &GlobalArgs, hopper: Option<String>) -> Option<String> {
-    let hopper = hopper.filter(|_| !global.offline)?;
-    if global.local {
-        tracing::warn!("--local: not reporting to hopper");
-        return None;
-    }
-    Some(hopper)
-}
-
 fn resolve_hopper_value(hopper: Option<String>, env: Option<String>) -> Option<String> {
     hopper.or(env).filter(|url| !url.trim().is_empty())
 }
@@ -1090,6 +1079,12 @@ fn scan_config(
     // resolving triggers the auto-clone.
     let model_dir = scan::cli::resolve_model_dir(None)?;
     let level = scan::cli::operating_level(global.level, false, &model_dir);
+    // No hopper under `--offline` or `--local`, which send files nowhere,
+    // whatever `--hopper` or `SCAN_HOPPER` says.
+    let mut hopper = resolve_hopper(hopper).filter(|_| !global.offline);
+    if global.local && hopper.take().is_some() {
+        tracing::warn!("--local: not reporting to hopper");
+    }
     scan::ScanConfig::new(model_dir, global.format, None)?
         .with_filter(global.display_filter())
         .with_extra(global.extra)
@@ -1097,7 +1092,7 @@ fn scan_config(
         .with_interpret(interpret)
         .with_fetch(fetch)
         .with_zip_passwords(global.zip_passwords.clone())
-        .with_hopper(local_hopper(global, resolve_hopper(hopper)))
+        .with_hopper(hopper)
         .with_all_members(global.all_members)
 }
 
@@ -1186,14 +1181,14 @@ fn serve(
             .process_ceiling()
             .map_or(0, std::num::NonZeroU64::get),
     );
-    // `resolve` also refreshes rules on restart. That is the step that
-    // installs the traits on a fresh deploy — without it the server starts,
-    // reports healthy, and fails every analysis on a tree that never got
-    // created.
     // The token goes to replicas too.
     if let Some(replica) = args.hopper_replica.as_deref() {
         scan::hopper::warn_if_cleartext(replica);
     }
+    // `resolve` also refreshes rules on restart. That is the step that
+    // installs the traits on a fresh deploy — without it the server starts,
+    // reports healthy, and fails every analysis on a tree that never got
+    // created.
     let config = scan::server::Startup {
         bind: args.bind,
         max_size_mb: args.max_size_mb,

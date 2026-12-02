@@ -91,7 +91,6 @@ pub fn feed_refusal(error: &anyhow::Error) -> Option<&str> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::looks_like_traits;
 

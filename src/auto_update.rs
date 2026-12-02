@@ -17,6 +17,7 @@
 //! simply vanishes — the mechanism stays invisible unless it had something to
 //! report.
 
+use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -54,16 +55,23 @@ fn stamp_file_name(feed: cleave::feed::Feed) -> String {
     )
 }
 
-/// Stamp the current time (best-effort; failures are non-fatal).
+/// Stamp the current time. Best-effort: a failure only means the next run
+/// refreshes again, so it is logged at debug and the run goes on.
 fn write_stamp() {
     let Some(path) = stamp_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = toml::to_string(&Stamp {
+    let stamp = Stamp {
         checked_unix: crate::civil::now_secs(),
-    }) {
-        let _ = std::fs::write(&path, text);
+    };
+    let written = toml::to_string(&stamp)
+        .map_err(std::io::Error::other)
+        .and_then(|text| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, text)
+        });
+    if let Err(error) = written {
+        tracing::debug!(path = %path.display(), %error, "rules refresh stamp not written");
     }
 }
 
@@ -289,7 +297,7 @@ fn status_line(
             .unwrap_or(u64::MAX)
             .max(1);
         let rate = done.saturating_mul(1000) / millis;
-        stats.push_str(&format!(" \u{b7} {}/s", size(rate)));
+        let _ = write!(stats, " \u{b7} {}/s", size(rate));
         if let Some(total) = total {
             #[expect(
                 clippy::cast_precision_loss,
@@ -297,7 +305,7 @@ fn status_line(
             )]
             let eta = total.saturating_sub(done) as f64 / rate.max(1) as f64;
             if eta > ETA_ABOVE_SECS {
-                stats.push_str(&format!(" \u{b7} {} left", crate::engine::format_eta(eta)));
+                let _ = write!(stats, " \u{b7} {} left", crate::engine::format_eta(eta));
             }
         }
     }
@@ -412,7 +420,7 @@ fn print_checkmark(mode: Mode, fetched: Option<&str>) {
         None => String::new(),
     };
     if let Some(fetched) = fetched {
-        tail.push_str(&format!(" \u{b7} fetched {fetched}"));
+        let _ = write!(tail, " \u{b7} fetched {fetched}");
     }
     eprint!(
         "\r\x1b[2K \x1b[38;2;80;220;80m\u{2713}\x1b[0m \x1b[38;2;160;160;160mupdated {}{tail}\x1b[0m\n",

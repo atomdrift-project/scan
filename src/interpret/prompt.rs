@@ -159,28 +159,24 @@ pub(super) const ANALYZER_DIRECTED: &[&str] = &[
 /// happens to favor the author (see `blend`).
 ///
 /// Deliberately a substring scan over the sanitized render, after folding away
-/// the invisible characters and look-alike letters a phrase can hide behind
-/// ([`fold_for_match`]): deterministic, dependency-free, and independent of the
-/// model's cooperation, which is exactly what a prompt-level defense cannot
-/// offer. It does not attempt to see through encoding — an escaped or encoded
-/// payload the scanner misses is also one the model is unlikely to read as an
-/// instruction.
+/// the invisible characters and look-alike letters a phrase can hide behind:
+/// deterministic, dependency-free, and independent of the model's cooperation,
+/// which is exactly what a prompt-level defense cannot offer. It does not
+/// attempt to see through encoding — an escaped or encoded payload the scanner
+/// misses is also one the model is unlikely to read as an instruction.
 pub(super) fn addresses_the_analyzer(rendered: &str) -> bool {
-    let haystack = fold_for_match(rendered);
-    ANALYZER_DIRECTED.iter().any(|p| haystack.contains(p))
-}
-
-/// `text` as [`ANALYZER_DIRECTED`] is matched against: lowercase, with the
-/// invisible format characters a phrase can be split with removed, and the
-/// look-alike letters and full-width forms it can be spelled in folded to
-/// ASCII. Without it `ignore\u{200b} previous instructions` or a Cyrillic `о`
-/// walks past a plain substring check while reading the same to the model.
-fn fold_for_match(text: &str) -> String {
-    text.chars()
+    // Lowercase, with the invisible format characters a phrase can be split
+    // with removed, and the look-alike letters and full-width forms it can be
+    // spelled in folded to ASCII. Without it `ignore\u{200b} previous
+    // instructions` or a Cyrillic `о` walks past a plain substring check while
+    // reading the same to the model.
+    let haystack: String = rendered
+        .chars()
         .filter(|&c| !is_format_char(c))
         .map(fold_char)
         .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+    ANALYZER_DIRECTED.iter().any(|p| haystack.contains(p))
 }
 
 /// Unicode format characters (general category `Cf`): zero-width joiners and

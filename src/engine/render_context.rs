@@ -258,10 +258,10 @@ fn shed_findings(report: &mut AnalysisReport, rendered: &mut String, budget: usi
         // Kept aside so a batch that does not shrink the render is undone.
         // The prompt is the render; a finding removed only from the report
         // would be announced as omitted while still sitting in the text.
-        let snapshot: Vec<(u32, Vec<cleave::Finding>)> = report
+        let snapshot: Vec<Vec<cleave::Finding>> = report
             .files
             .iter()
-            .map(|file| (file.id, file.findings.clone()))
+            .map(|file| file.findings.clone())
             .collect();
         for file in &mut report.files {
             if let Some(indexes) = drop_at.get(&file.id) {
@@ -275,10 +275,8 @@ fn shed_findings(report: &mut AnalysisReport, rendered: &mut String, budget: usi
         }
         let next = crate::interpret::payload::render(report);
         if next.len() >= rendered.len() {
-            for file in &mut report.files {
-                if let Some((_, findings)) = snapshot.iter().find(|(id, _)| *id == file.id) {
-                    file.findings.clone_from(findings);
-                }
+            for (file, findings) in report.files.iter_mut().zip(snapshot) {
+                file.findings = findings;
             }
             break;
         }
@@ -607,7 +605,7 @@ fn render_fetched_subject(
     let mut block = String::new();
     let class = subject
         .verdict()
-        .map_or_else(|| "not-evaluated".to_string(), |v| v.class.to_string());
+        .map_or("not-evaluated", |v| v.class.as_str());
     let kind = if subject.edge.kind == fletch::RefKind::Dependency {
         "DEP"
     } else {
@@ -626,16 +624,9 @@ fn render_fetched_subject(
         .map(|file| file.path.as_str());
     let provenance = dependency_provenance(subject.edge, subject.registry, source_path, now_secs);
     let _ = writeln!(block, "provenance={provenance}");
-    if block.len().saturating_add(BUDGET_NOTE) >= room {
-        return String::new();
-    }
-    let mut view = report_view(report, |f| {
+    with_context(block, report, room, |f| {
         subject.files.contains(&f.id) || subject.registry.is_some_and(|r| r.file_id == f.id)
-    });
-    let cut = budget_primary_context(&mut view, room - block.len() - BUDGET_NOTE);
-    block.push_str(&cut.text);
-    write_budget_omission(&mut block, &cut);
-    block
+    })
 }
 
 /// A dependency known only from its registry record, trimmed to `room` bytes.
@@ -654,10 +645,22 @@ fn render_registry_subject(
         "provenance={}",
         registry_provenance(&registry.provenance, now_secs)
     );
+    with_context(block, report, room, |f| f.id == registry.file_id)
+}
+
+/// A dependency's `block` (its header and provenance) followed by the context
+/// of the files `keep` selects, trimmed so the whole fits in `room` bytes.
+/// Empty when the header alone leaves no room.
+fn with_context(
+    mut block: String,
+    report: &AnalysisReport,
+    room: usize,
+    keep: impl Fn(&FileAnalysis) -> bool,
+) -> String {
     if block.len().saturating_add(BUDGET_NOTE) >= room {
         return String::new();
     }
-    let mut view = report_view(report, |f| f.id == registry.file_id);
+    let mut view = report_view(report, keep);
     let cut = budget_primary_context(&mut view, room - block.len() - BUDGET_NOTE);
     block.push_str(&cut.text);
     write_budget_omission(&mut block, &cut);

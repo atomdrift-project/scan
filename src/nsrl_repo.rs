@@ -32,19 +32,23 @@ pub fn installed_manifest() -> Option<Manifest> {
     let manifest = burton::read_manifest(&install_dir().ok()?)
         .inspect_err(|error| tracing::warn!(%error, "NSRL manifest unreadable"))
         .ok()??;
-    validate_manifest(&manifest).ok()?;
+    validate_manifest(&manifest)
+        .inspect_err(|error| tracing::warn!(%error, "NSRL manifest refused"))
+        .ok()?;
     Some(manifest)
 }
 
-/// Upstream NSRL release version, independent of Scan and the ADBL layout.
+/// Upstream NSRL release version, independent of Scan and the ADBL layout,
+/// of a bundle [`installed_manifest`] accepts: a release is never reported
+/// for filters the lookup would refuse to load.
 #[must_use]
 pub fn installed_release() -> Option<String> {
-    let manifest = burton::read_manifest(install_dir().ok()?).ok()??;
-    source_release(&manifest).map(str::to_owned)
+    source_release(&installed_manifest()?).map(str::to_owned)
 }
 
 /// The NIST release Pulsar recorded in the manifest's provenance, if valid.
-fn source_release(manifest: &Manifest) -> Option<&str> {
+#[must_use]
+pub fn source_release(manifest: &Manifest) -> Option<&str> {
     let version = manifest.provenance.get("release")?.as_str()?;
     release_key(version)?;
     Some(version)
@@ -136,8 +140,17 @@ impl Bundle for Nsrl {
     type Installed = Release;
     type Remote = Release;
 
+    /// A sidecar that is there but does not parse reads as nothing installed,
+    /// so the refresh reinstalls without the rollback guard: said aloud.
     fn installed(dir: &Path) -> Option<Release> {
-        Release::parse(std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?).ok()
+        Release::parse(std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "installed NSRL manifest unusable"
+                );
+            })
+            .ok()
     }
 
     fn fetch(http: &bundle::Http) -> Result<Release> {

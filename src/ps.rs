@@ -154,7 +154,7 @@ pub fn run(config: &ScanConfig) -> Result<ScanSummary> {
     let scan_start = Instant::now();
     let is_terminal = matches!(config.format(), OutputFormat::Terminal);
 
-    let proc_result = proclist::enumerate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let proc_result = proclist::enumerate()?;
     let perm_denied = proc_result.stats.permission_denied;
     if perm_denied > 0 && !is_root() {
         output::print_permission_warning(perm_denied);

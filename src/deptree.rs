@@ -8,6 +8,9 @@
 //! failed — as it completes. Transitive dependencies surfaced by a later hop
 //! append to the list, so the tree grows to the full graph as it is walked.
 //!
+//! The tree is progress, not a result: it is erased when the work is done.
+//! What a dependency means for the verdict is on the artifact's card.
+//!
 //! This is the counterpart to `crate::engine::Progress`: that bar owns the
 //! terminal for a multi-file scan (one line, a file-count denominator), so the
 //! tree steps aside there and the fetch log streams above the bar instead (see
@@ -20,6 +23,7 @@
 //! State changes only mark the tree dirty; one heartbeat thread does all the
 //! drawing, at most once a tick, so network threads never wait on the terminal.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
@@ -252,7 +256,7 @@ impl DepTree {
                         // Spinners animate; a settled tree redraws only on change.
                         (state.dirty
                             || state.entries.iter().any(|e| e.status.is_active()))
-                        .then(|| render(&mut state, false))
+                        .then(|| render(&mut state))
                     };
                     if let Some(frame) = frame {
                         draw(&frame);
@@ -280,31 +284,17 @@ impl DepTree {
         self.inner.lock().set(key, status);
     }
 
-    /// Stop the heartbeat, render the settled tree one last time, and print
-    /// `summary` on the line beneath it. After this the tree is inert scrollback.
-    /// A tree that never saw a dependency (nothing was fetched) prints nothing —
-    /// the phase stays silent, matching the streamed log. Returns the lines
-    /// left on screen.
-    pub(crate) fn finish(&self, summary: &str) -> String {
+    /// Stop the heartbeat and erase the tree, leaving the cursor where it
+    /// began: the work it showed is done.
+    pub(crate) fn finish(&self) {
         self.stop();
         let mut state = self.inner.lock();
-        if state.entries.is_empty() {
-            return String::new();
-        }
-        let mut frame = render(&mut state, true);
-        let mut left: String = compose(&state, true)
-            .iter()
-            .flat_map(|line| [line.as_str(), "\n"])
-            .collect();
+        let drawn = std::mem::take(&mut state.drawn);
         drop(state);
-        if !summary.is_empty() {
-            for text in [&mut frame, &mut left] {
-                text.push_str(summary);
-                text.push('\n');
-            }
+        if drawn > 0 {
+            // Up to the region's first line, then clear to the screen's end.
+            draw(&format!("\x1b[{drawn}A\x1b[J"));
         }
-        draw(&frame);
-        left
     }
 
     /// Stop and join the heartbeat, so no redraw can follow.
@@ -341,8 +331,8 @@ fn draw(frame: &str) {
 /// The frame that repaints the region in place from the top down and leaves
 /// the cursor on the blank line just beneath it. Records what it drew, so the
 /// next frame knows how far up to move.
-fn render(state: &mut State, finished: bool) -> String {
-    let lines = compose(state, finished);
+fn render(state: &mut State) -> String {
+    let lines = compose(state);
     let mut out = String::new();
     // Move up to the top of the previously drawn region.
     if state.drawn > 0 {
@@ -374,7 +364,7 @@ fn render(state: &mut State, finished: bool) -> String {
 /// now*, with the rest folded into a one-line footer count. The focus is the
 /// point: on a large graph the answer to "what is it doing" is the handful of
 /// in-flight rows, not a scroll of already-settled ones.
-fn compose(state: &State, finished: bool) -> Vec<String> {
+fn compose(state: &State) -> Vec<String> {
     let visible: Vec<usize> = state
         .entries
         .iter()
@@ -413,7 +403,7 @@ fn compose(state: &State, finished: bool) -> Vec<String> {
     let draw = |i: usize| row(&state.entries[i], state.tick, namew, state.cols);
 
     let mut lines = Vec::with_capacity(cap);
-    lines.push(header(done, total, active, finished, state.cols));
+    lines.push(header(done, total, active, state.cols));
     let body = cap - 1;
 
     if total <= body {
@@ -447,22 +437,25 @@ fn compose(state: &State, finished: bool) -> Vec<String> {
     // Render in discovery order so rows hold a stable position frame to frame.
     chosen.sort_unstable();
     lines.extend(chosen.iter().map(|&i| draw(i)));
+    // The footer: how many rows aren't shown (the settled and not-yet-started
+    // remainder). Dim, so the eye stays on the active rows above.
     let hidden = total - chosen.len();
     if hidden > 0 {
-        lines.push(footer(hidden, state.cols));
+        let text = format!("\u{2026} {hidden} more");
+        lines.push(clip(
+            format!("    {}", Ink::stderr().fg(palette().dim, &text)),
+            4 + text.width(),
+            state.cols,
+        ));
     }
     lines
 }
 
-/// The region's header: an arrow (or a check, once finished), the running
-/// `done/total` count, and how many references are in flight right now.
-fn header(done: usize, total: usize, active: usize, finished: bool, cols: usize) -> String {
+/// The region's header: an arrow, the running `done/total` count, and how
+/// many references are in flight right now.
+fn header(done: usize, total: usize, active: usize, cols: usize) -> String {
     let (ink, p) = (Ink::stderr(), palette());
-    let (glyph, color) = if finished {
-        ('\u{2713}', p.benign)
-    } else {
-        ('\u{2b07}', p.live)
-    };
+    let (glyph, color) = ('\u{2b07}', p.live);
     let mut text = format!("dependencies  {done}/{total}");
     if active > 0 {
         let _ = write!(text, "  \u{b7}  {active} in flight");
@@ -472,42 +465,32 @@ fn header(done: usize, total: usize, active: usize, finished: bool, cols: usize)
         ink.fg(color, glyph.encode_utf8(&mut [0; 4])),
         ink.fg(p.label, &text)
     );
-    clip(&line, 4 + char_width(glyph) + text.width(), cols)
-}
-
-/// The focused view's footer: how many rows aren't shown (the settled and
-/// not-yet-started remainder). Dim, so the eye stays on the active rows above.
-fn footer(hidden: usize, cols: usize) -> String {
-    let text = format!("\u{2026} {hidden} more");
-    clip(
-        &format!("    {}", Ink::stderr().fg(palette().dim, &text)),
-        4 + text.width(),
-        cols,
-    )
+    clip(line, 4 + char_width(glyph) + text.width(), cols)
 }
 
 /// One dependency row: a status glyph (spinner while in flight), the name padded
 /// to the shared column, and a dim trailing detail.
 fn row(entry: &Entry, tick: u32, namew: usize, cols: usize) -> String {
     let (ink, p) = (Ink::stderr(), palette());
+    // Redrawn every tick: the fixed details borrow rather than allocate.
     let (glyph, color, detail) = match &entry.status {
-        Status::Pending => ('\u{00b7}', p.dim, "pending".to_string()),
+        Status::Pending => ('\u{00b7}', p.dim, Cow::Borrowed("pending")),
         Status::Fetching => (
             SPINNER[tick as usize % SPINNER.len()],
             p.live,
-            "fetching\u{2026}".to_string(),
+            Cow::Borrowed("fetching\u{2026}"),
         ),
         Status::Analyzing => (
             SPINNER[tick as usize % SPINNER.len()],
             p.live,
-            "analyzing\u{2026}".to_string(),
+            Cow::Borrowed("analyzing\u{2026}"),
         ),
-        Status::Hidden => (' ', p.dim, String::new()),
+        Status::Hidden => (' ', p.dim, Cow::Borrowed("")),
         Status::Done {
             glyph,
             color,
             detail,
-        } => (*glyph, *color, tty_text(detail).into_owned()),
+        } => (*glyph, *color, tty_text(detail)),
     };
     // Names, sources and details come from hostile manifests and servers.
     let name = elide(&tty_text(&entry.name), namew, Keep::Ends);
@@ -545,7 +528,7 @@ fn row(entry: &Entry, tick: u32, namew: usize, cols: usize) -> String {
         )
     };
     clip(
-        &format!(
+        format!(
             "    {} {name}{pad}{detail_col}{source_col}",
             ink.fg(color, glyph.encode_utf8(&mut [0; 4]))
         ),
@@ -564,13 +547,13 @@ fn char_width(c: char) -> usize {
 /// it's returned untouched; when it doesn't, the ANSI-bearing tail is dropped
 /// wholesale and the plain text is re-truncated with an ellipsis — details are
 /// short, so this only bites pathologically narrow terminals.
-fn clip(line: &str, visible: usize, cols: usize) -> String {
+fn clip(line: String, visible: usize, cols: usize) -> String {
     if visible <= cols {
-        return line.to_string();
+        return line;
     }
     // Fall back to a plain, hard-truncated form; colour is sacrificed for
     // correctness of the region geometry.
-    elide(&strip_ansi(line), cols, Keep::Head)
+    elide(&strip_ansi(&line), cols, Keep::Head)
 }
 
 #[cfg(test)]
@@ -628,7 +611,7 @@ mod tests {
     #[test]
     fn small_graph_renders_every_entry_plus_header() {
         let s = state(vec![done("a"), pending("b"), pending("c")], 40);
-        let lines = compose(&s, false);
+        let lines = compose(&s);
         // header + 3 entries, no footer.
         assert_eq!(lines.len(), 4);
         assert!(strip_ansi(&lines[0]).contains("1/3"));
@@ -640,7 +623,7 @@ mod tests {
             vec![done("a"), entry("b", Status::Hidden, 1), pending("c")],
             40,
         );
-        let body = strip_ansi(&compose(&s, false).join("\n"));
+        let body = strip_ansi(&compose(&s).join("\n"));
         assert!(body.contains("1/2"));
         assert!(!body.contains('b'));
         assert!(body.contains('a') && body.contains('c'));
@@ -651,7 +634,7 @@ mod tests {
         let mut e = pending("react-dropzone");
         e.source = "vexium-1.0.tgz/package/package.json".to_string();
         let s = state(vec![e], 40);
-        let body = strip_ansi(&compose(&s, false).join("\n"));
+        let body = strip_ansi(&compose(&s).join("\n"));
         assert!(body.contains("react-dropzone"));
         assert!(body.contains("package.json"), "source manifest not shown");
     }
@@ -665,7 +648,7 @@ mod tests {
         entries[51] = active("d51", 501);
         let rows = 12;
         let s = state(entries, rows);
-        let lines = compose(&s, false);
+        let lines = compose(&s);
         assert!(
             lines.len() <= rows - RESERVE_ROWS,
             "region exceeds viewport"
@@ -681,7 +664,7 @@ mod tests {
     fn a_whole_batch_in_flight_stays_within_the_cap() {
         let entries: Vec<Entry> = (0..50).map(|i| active(&format!("a{i}"), i)).collect();
         let rows = 12;
-        let lines = compose(&state(entries, rows), false);
+        let lines = compose(&state(entries, rows));
         assert!(
             lines.len() <= rows - RESERVE_ROWS,
             "region exceeds viewport"
@@ -693,7 +676,7 @@ mod tests {
     #[test]
     fn done_and_total_track_status() {
         let s = state(vec![done("a"), done("b"), pending("c")], 40);
-        let lines = compose(&s, false);
+        let lines = compose(&s);
         assert!(strip_ansi(&lines[0]).contains("2/3"));
     }
 
@@ -717,7 +700,7 @@ mod tests {
             40,
         );
         s.cols = 40;
-        for line in compose(&s, false) {
+        for line in compose(&s) {
             let width = strip_ansi(&line).width();
             assert!(width <= 40, "{width} columns: {line}");
         }

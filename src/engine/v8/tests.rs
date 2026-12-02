@@ -892,6 +892,21 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
         Err(OpinionError::NotSettable(Juror::Ml))
     );
     assert_eq!(
+        OpinionError::NotSettable(Juror::Ml).to_string(),
+        "ml is scan's own juror and is not set from outside",
+        "the error names the juror as the wire does"
+    );
+    for juror in [
+        Juror::Ml,
+        Juror::Floor,
+        Juror::Llm,
+        Juror::DriftHeuristic,
+        Juror::DriftLlm,
+        Juror::Uplink,
+    ] {
+        assert_eq!(serde_json::json!(juror), juror.as_str());
+    }
+    assert_eq!(
         doc.set_juror(
             Juror::DriftHeuristic,
             serde_json::json!({"class": "malicious"})
@@ -1029,10 +1044,10 @@ fn uplink_is_a_juror_in_shown_output_only() {
             engine_version: Some("2.8.0-beta.2".into()),
             traits_version: None,
             traits_at: None,
-
             reviewed: None,
             schema: 2,
         },
+        local: Classification::Benign,
         moved_to: None,
     };
     let stamp = Stamp {
@@ -1077,6 +1092,7 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
         id: id.into(),
         crit: 5,
         desc: Some("cited".into()),
+        ..Default::default()
     };
     let opinion = crate::remote::Opinion {
         verdict: crate::corpus_precheck::Verdict {
@@ -1089,10 +1105,10 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
             engine_version: Some("3.0.0-beta.4".into()),
             traits_version: Some("e9489".into()),
             traits_at: None,
-
             reviewed: None,
             schema: 2,
         },
+        local: Classification::Benign,
         moved_to: Some((Classification::Hostile, Level::At(7))),
     };
     let stamp = Stamp {

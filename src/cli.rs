@@ -132,20 +132,6 @@ pub fn operating_level(
     )
 }
 
-/// Whether `url` names this machine: `localhost`, or a loopback address.
-fn is_loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-}
-
 /// One link of an `--llm` chain, with its key and model, or why it cannot be
 /// used.
 ///
@@ -474,10 +460,10 @@ impl GlobalArgs {
         // `--local`: an endpoint on this machine still answers; files go to
         // no other.
         let (targets, pinned): (Vec<_>, Vec<_>) = if self.local {
-            let (kept, dropped): (Vec<_>, Vec<_>) = targets
-                .into_iter()
-                .zip(pinned)
-                .partition(|(base_url, _)| is_loopback_url(base_url));
+            let (kept, dropped): (Vec<_>, Vec<_>) =
+                targets.into_iter().zip(pinned).partition(|(base_url, _)| {
+                    reqwest::Url::parse(base_url).is_ok_and(|url| crate::hosts::is_loopback(&url))
+                });
             if !dropped.is_empty() {
                 let dropped: Vec<_> = dropped.into_iter().map(|(url, _)| url).collect();
                 tracing::warn!(

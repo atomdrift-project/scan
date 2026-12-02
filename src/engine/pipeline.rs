@@ -17,9 +17,7 @@ use cleave::types::{CompactFile, CompactReport, CompactTrait, Facts};
 use cleave::{AnalysisReport, Criticality, FileAnalysis};
 use fletch::fetch::FetchRecord;
 
-use super::render_cards::{
-    CardHead, CardProvenance, raised_by, render_terminal_context, render_terminal_fetch_context,
-};
+use super::render_cards::{CardHead, CardProvenance, dependency_cards, terminal_card};
 use super::render_context::{
     Fetched, ReportIndex, interpret_user_message, render_dependency_context,
 };
@@ -40,7 +38,7 @@ use crate::features::{ExtractContext, ParsedReport, RawNeeds};
 use crate::interpret::Interpretation;
 use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRoute};
 
-use super::juror::{hostile_rules, uplink_note, uplink_opinion};
+use super::juror::{hostile_rules, uplink_opinion};
 pub use super::llm::{CpuLease, PendingLlm, apply_pending_interpretation};
 use super::llm::{blend_interpretation, blend_upload, interpret};
 
@@ -269,23 +267,54 @@ pub(crate) fn classify_report(
     let installed = crate::corpus_precheck::installed_traits();
     let uplink_started = Instant::now();
     let (ml, hostile) = (scored.decision.level, hostile_rules(&prepared.compact));
-    let (uplink, uplink_reason, shown) =
-        uplink_opinion(&sha256, &decision, ml, hostile, installed.as_ref(), &req);
+    // Whether anything can say why the verdict is what it is: a suspicious or
+    // hostile rule (which prints a file's card whatever its verdict, and so
+    // is worth asking Uplink about), or an LLM that raised it. Without one
+    // the verdict is the model's number alone.
+    let named = decision.class > scored.decision.class
+        || prepared
+            .compact
+            .files
+            .iter()
+            .flat_map(|file| &file.findings)
+            .any(|finding| compact_crit(finding) >= cleave::Criticality::Suspicious);
+    let (uplink, uplink_reason, shown) = uplink_opinion(
+        &sha256,
+        &decision,
+        ml,
+        hostile,
+        named,
+        installed.as_ref(),
+        &req,
+    );
     let review = uplink.as_ref().and_then(|opinion| opinion.verdict.reviewed);
+    let settled = uplink.as_ref().and_then(|o| o.settled(shown.class));
+    // What Uplink raised the verdict on leads the card's rows; a review that
+    // cleared the file outranks this machine's older filter snapshot.
+    let citations: Vec<crate::hopper::Finding> = uplink
+        .iter()
+        .filter(|_| settled == Some(crate::remote::Settled::Raised))
+        .flat_map(|o| &o.verdict.findings)
+        .filter(|f| f.id.starts_with(crate::remote::INTEL_PREFIX))
+        .cloned()
+        .collect();
+    let bloom_mark = req
+        .bloom_mark
+        .filter(|_| review != Some(crate::hopper::ReviewLabel::Good));
 
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
         let card = CardHead {
             decision: &shown,
             own: scored.root.verdict.class,
-            raised_by: uplink_note(review, shown.class, decision.class),
+            settled,
             review,
-            reasons: &scored.reasons,
             interpretation: llm.interpretation.as_ref(),
             uplink_reason: uplink_reason.as_deref(),
+            citations: &citations,
             sha256: &sha256,
             label: req.label,
-            bloom_mark: req.bloom_mark,
+            bloom_mark,
             provenance: CardProvenance::default(),
         };
         render(
@@ -356,7 +385,7 @@ pub(crate) fn classify_report(
             analysis_cached: prepared.analysis_cached,
             interpret_ms: crate::duration_ms(llm.elapsed),
             dependency_results,
-            bloom_mark: req.bloom_mark,
+            bloom_mark,
             uplink,
             uplink_reason,
             hopper_route: HopperRoute::Normal,
@@ -1401,19 +1430,8 @@ fn render(
             .filter(|file| !index.is_fetched(file.id) && !registry_ids.contains(&file.id))
             .collect();
         card.provenance = card_provenance(req);
-        if card.raised_by.is_none() {
-            card.raised_by = raised_by(&card, members, fetched, index);
-        }
-        let mut rendered = render_terminal_context(&own, &card, members);
-        if let Some(account) = render_terminal_fetch_context(fetched, typed, index, card.cleared())
-        {
-            // The card ends flush; the account opens with its own blank line.
-            if !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str(&account);
-        }
-        return rendered;
+        let dependencies = dependency_cards(fetched, typed, index, card.cleared());
+        return terminal_card(&own, &card, members, dependencies);
     }
     // The dependency appendix goes to every text format: it is the only place a
     // render states that a verdict was inherited from something the sample

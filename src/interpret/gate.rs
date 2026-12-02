@@ -490,24 +490,20 @@ pub fn admit(
     // No size veto: a large sample that admitted itself is read like any
     // other. Refusing big ML-benign samples would reject exactly the large
     // packages a compromised release hides in.
-    let decision = if !reasons.is_empty() {
-        Some(LlmAdmission::Required)
+    let (decision, label, why) = if !reasons.is_empty() {
+        (Some(LlmAdmission::Required), "required", "admitted")
     } else if placed {
-        Some(LlmAdmission::Optional)
+        (
+            Some(LlmAdmission::Optional),
+            "optional",
+            "level placement only",
+        )
     } else {
-        None
-    };
-    let why = match decision {
-        Some(LlmAdmission::Required) => "admitted",
-        Some(LlmAdmission::Optional) => "level placement only",
-        None => "no admission fired",
+        (None, "skipped", "no admission fired")
     };
     tracing::info!(
         subject,
-        decision = decision.map_or("skipped", |d| match d {
-            LlmAdmission::Required => "required",
-            LlmAdmission::Optional => "optional",
-        }),
+        decision = label,
         why,
         admissions = %reasons.join(","),
         ml_class = %ml_class,

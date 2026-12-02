@@ -304,21 +304,17 @@ struct Entry<'a> {
 /// the same code. Only an architecture may tell those paths apart: two
 /// executables that merely share a name (`bin/helper`, `payload/helper`) each
 /// keep their own slot, so a decoy cannot take the payload's.
-fn context_files(
-    files: &[&FileAnalysis],
+fn context_files<'a>(
+    files: &[&'a FileAnalysis],
     container_paths: &HashSet<&str>,
     legs: &HashMap<u32, BTreeSet<&str>>,
 ) -> HashSet<u32> {
-    let mut ranked: Vec<&FileAnalysis> = files
+    let mut ranked: Vec<&'a FileAnalysis> = files
         .iter()
         .copied()
         .filter(|f| !f.context.is_empty() && !container_paths.contains(f.path.as_str()))
         .collect();
-    let host_of = |f: &FileAnalysis| {
-        f.path
-            .split_once(ENCODING_DELIMITER)
-            .map(|(host, _)| host.to_string())
-    };
+    let host_of = |f: &'a FileAnalysis| f.path.split_once(ENCODING_DELIMITER).map(|(host, _)| host);
     let host_score: HashMap<&str, u32> = files
         .iter()
         .filter(|f| !f.path.contains(ENCODING_DELIMITER))
@@ -326,16 +322,14 @@ fn context_files(
         .collect();
     // Only a layer that can take the slot (it captured windows) displaces its
     // host; otherwise the host's slot would go to some unrelated file.
-    let decoded_hosts: HashSet<String> = ranked.iter().filter_map(|f| host_of(f)).collect();
-    let rank_score = |f: &FileAnalysis| match host_of(f) {
-        Some(host) => f
-            .score
-            .max(host_score.get(host.as_str()).copied().unwrap_or(0)),
+    let decoded_hosts: HashSet<&str> = ranked.iter().filter_map(|f| host_of(f)).collect();
+    let rank_score = |f: &'a FileAnalysis| match host_of(f) {
+        Some(host) => f.score.max(host_score.get(host).copied().unwrap_or(0)),
         None => f.score,
     };
     ranked.sort_by_key(|f| {
         std::cmp::Reverse((
-            !decoded_hosts.contains(&f.path),
+            !decoded_hosts.contains(f.path.as_str()),
             legs.contains_key(&f.id),
             is_install_hook(&f.path),
             rank_score(f),
@@ -414,18 +408,13 @@ fn architecture_free(path: &str) -> String {
         .join("/")
 }
 
-/// A path's last component, past both `/` and the archive delimiter.
-fn base_name(path: &str) -> &str {
-    path.rsplit_once(ARCHIVE_DELIMITER)
-        .map_or(path, |(_, member)| member)
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-}
-
-/// Whether `path` names an installer hook script ([`INSTALL_HOOKS`]).
+/// Whether `path` names an installer hook script ([`INSTALL_HOOKS`]), judged
+/// by its last component, past both `/` and the archive delimiter.
 fn is_install_hook(path: &str) -> bool {
-    let name = base_name(path);
+    let member = path
+        .rsplit_once(ARCHIVE_DELIMITER)
+        .map_or(path, |(_, member)| member);
+    let name = member.rsplit_once('/').map_or(member, |(_, name)| name);
     INSTALL_HOOKS.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 

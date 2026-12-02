@@ -350,7 +350,7 @@ struct LazyRoute {
 
 #[derive(Debug)]
 enum RouteLoad {
-    Loaded(Arc<Route>),
+    Loaded(Box<Route>),
     Failed(String),
 }
 
@@ -372,7 +372,7 @@ impl LazyRoute {
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("specialist build panicked")))
             });
             match built {
-                Ok(route) => RouteLoad::Loaded(Arc::new(route)),
+                Ok(route) => RouteLoad::Loaded(Box::new(route)),
                 Err(error) => {
                     let message = format!("{error:#}");
                     tracing::warn!(
@@ -403,9 +403,9 @@ impl LazyRoute {
         })
     }
 
-    fn get(&self) -> Option<Arc<Route>> {
+    fn get(&self) -> Option<&Route> {
         match self.load_once() {
-            RouteLoad::Loaded(route) => Some(Arc::clone(route)),
+            RouteLoad::Loaded(route) => Some(route.as_ref()),
             RouteLoad::Failed(_) => None,
         }
     }
@@ -436,7 +436,7 @@ pub(super) struct RouteStore {
 impl RouteStore {
     /// The named specialist, loading it on first use; `None` when absent or
     /// when it failed to load.
-    pub(super) fn get(&self, name: &str) -> Option<(RouteId, Arc<Route>)> {
+    pub(super) fn get(&self, name: &str) -> Option<(RouteId, &Route)> {
         let lazy = self.lazy.get(name)?;
         Some((lazy.id, lazy.get()?))
     }
@@ -592,7 +592,7 @@ impl RouteSet {
         file_type: &str,
         type_key: &str,
         group_key: Option<&str>,
-    ) -> Vec<(RouteId, Arc<Route>)> {
+    ) -> Vec<(RouteId, &Route)> {
         self.policies
             .route_ids_for(file_type)
             .into_iter()

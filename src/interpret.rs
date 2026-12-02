@@ -355,7 +355,19 @@ pub fn openrouter_token_path() -> Option<PathBuf> {
 #[must_use]
 pub fn read_token_file(path: &Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    // A missing file is the ordinary "no token configured"; any other failure
+    // is a token the operator put there and is not getting used, which says so.
+    let unreadable = |error: std::io::Error| {
+        tracing::warn!(path = %path.display(), error = %error, "cannot read token file");
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            unreadable(e);
+            return None;
+        }
+    };
     #[cfg(unix)]
     if let Ok(meta) = file.metadata() {
         use std::os::unix::fs::MetadataExt;
@@ -368,7 +380,10 @@ pub fn read_token_file(path: &Path) -> Option<String> {
         }
     }
     let mut text = String::new();
-    file.take(64 * 1024).read_to_string(&mut text).ok()?;
+    if let Err(e) = file.take(64 * 1024).read_to_string(&mut text) {
+        unreadable(e);
+        return None;
+    }
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())

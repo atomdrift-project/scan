@@ -232,22 +232,35 @@ pub(crate) fn refresh_with(
 
 /// Refresh every rule source as a long-lived process starts, unless
 /// [`Refresh::Skip`]; [`Refresh::IfStale`] still fetches, since a daemon only
-/// starts on deploy or restart. Every failure but one is ridden out on the installed rules: a
-/// host in a disconnected environment must still start.
+/// starts on deploy or restart.
 ///
 /// This is also what installs the traits on a fresh deploy; without it a
 /// server comes up healthy and fails every analysis.
 ///
 /// # Errors
-/// The one failure that is fatal: a feed named with `--feed` cannot be had —
-/// no token, or one refused for it. A daemon that came up anyway would serve
-/// rules nobody deployed it with.
+/// When the traits could not be refreshed, for any reason. A daemon is
+/// deployed to analyze with the current rules, and one that cannot fetch them
+/// is unhealthy, not quietly stale: it exits, so a rollout sees the host fail
+/// and its supervisor keeps retrying. A host meant to run on the rules it
+/// already has, a disconnected one, starts with `--no-update`. The models and
+/// filters are ridden out on what is installed: they change rarely, and their
+/// outage is not a reason to stop analyzing.
 pub fn refresh_rules_at_startup(refresh: Refresh) -> Result<()> {
     if refresh == Refresh::Skip {
         tracing::warn!("--no-update: skipping the startup rules refresh");
         return Ok(());
     }
-    let refreshed = self::refresh(&Source::ALL, None, refresh == Refresh::Force, true);
+    startup_verdict(&self::refresh(
+        &Source::ALL,
+        None,
+        refresh == Refresh::Force,
+        true,
+    ))
+}
+
+/// Whether a daemon may start after `refreshed`: see
+/// [`refresh_rules_at_startup`]. Every failure is logged either way.
+fn startup_verdict(refreshed: &Refreshed) -> Result<()> {
     for (source, e) in refreshed.failures() {
         tracing::warn!(
             source = source.name(),
@@ -255,8 +268,18 @@ pub fn refresh_rules_at_startup(refresh: Refresh) -> Result<()> {
             "startup rules refresh failed"
         );
     }
-    match refreshed.feed_refusal() {
-        Some(why) => anyhow::bail!("{} unavailable: {why}", cleave::feed::current()),
+    if let Some(why) = refreshed.feed_refusal() {
+        anyhow::bail!("{} unavailable: {why}", cleave::feed::current());
+    }
+    match refreshed
+        .failures()
+        .find(|(source, _)| *source == Source::Traits)
+    {
+        Some((_, e)) => Err(anyhow::anyhow!(
+            "the {} rules could not be refreshed; refusing to start on stale rules \
+             (--no-update runs on the installed ones): {e:#}",
+            cleave::feed::current()
+        )),
         None => Ok(()),
     }
 }
@@ -286,11 +309,52 @@ pub fn list() -> String {
     out.push_str(&match crate::nsrl_repo::installed_manifest() {
         Some(m) => format!(
             "  nsrl       {} {} entries, built {}\n",
-            crate::nsrl_repo::installed_release().unwrap_or_default(),
+            crate::nsrl_repo::source_release(&m).unwrap_or_default(),
             m.filter.values().map(|e| e.n).sum::<u64>(),
             m.built
         ),
         None => "  nsrl       not installed\n".to_string(),
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refreshed(failed: &[Source]) -> Refreshed {
+        Refreshed(
+            Source::ALL
+                .iter()
+                .map(|&source| {
+                    let result = if failed.contains(&source) {
+                        Err(anyhow::anyhow!("GET …/{}: 404 Not Found", source.name()))
+                    } else {
+                        Ok(false)
+                    };
+                    (source, result)
+                })
+                .collect(),
+        )
+    }
+
+    /// A daemon that cannot fetch the traits does not start on stale ones, and
+    /// says which rules and why; any other source's outage is ridden out.
+    #[test]
+    fn only_the_traits_failing_stops_a_daemon_from_starting() {
+        assert!(startup_verdict(&refreshed(&[])).is_ok());
+        for source in [Source::Models, Source::Bloom, Source::Nsrl] {
+            assert!(
+                startup_verdict(&refreshed(&[source])).is_ok(),
+                "{} failing stopped the start",
+                source.name()
+            );
+        }
+        let error = startup_verdict(&refreshed(&[Source::Traits, Source::Bloom]))
+            .expect_err("started on stale traits");
+        let error = format!("{error:#}");
+        assert!(error.contains("could not be refreshed"), "{error}");
+        assert!(error.contains("traits: 404 Not Found"), "{error}");
+        assert!(error.contains("--no-update"), "{error}");
+    }
 }

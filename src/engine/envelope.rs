@@ -285,10 +285,6 @@ impl From<&CompactTrait> for TopFinding {
     }
 }
 
-#[allow(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's `serialize_with` passes the field by reference"
-)]
 fn serialize_rank<S: serde::Serializer>(
     crit: &cleave::Criticality,
     serializer: S,
@@ -402,6 +398,17 @@ impl ScanResult {
             .and_then(|opinion| opinion.verdict.reviewed)
     }
 
+    /// Whether Uplink's word leaves the file benign: a review or the
+    /// known-good filters answered for its findings, where the model only
+    /// failed to weigh them.
+    pub(crate) fn cleared(&self) -> bool {
+        self.classification == Classification::Benign
+            && self
+                .uplink
+                .as_ref()
+                .is_some_and(|opinion| opinion.settled(self.classification).is_some())
+    }
+
     /// Static findings remain attention-worthy when the model grades benign.
     pub(crate) fn has_severe_findings(&self) -> bool {
         self.finding_counts.hostile > 0
@@ -466,5 +473,25 @@ pub(super) mod tests {
             hopper_route: HopperRoute::Normal,
             upload: None,
         }
+    }
+
+    /// A benign file Uplink's word settled is cleared: what the footer and
+    /// the card filter take as answered for. One Uplink did not move, or
+    /// left flagged, is not.
+    #[test]
+    fn a_file_uplinks_word_leaves_benign_is_cleared() {
+        let mut result = base_result();
+        assert!(!result.cleared(), "nobody was asked");
+        result.uplink = Some(crate::remote::Opinion {
+            verdict: crate::corpus_precheck::Verdict {
+                fires_at: Level::Clean,
+                ..Default::default()
+            },
+            local: Classification::Hostile,
+            moved_to: Some((Classification::Benign, Level::Clean)),
+        });
+        assert!(result.cleared(), "the known-good filters lowered it");
+        result.classification = Classification::Suspicious;
+        assert!(!result.cleared(), "still flagged");
     }
 }
