@@ -487,11 +487,10 @@ pub(super) fn merge_payload(
         let Some(view) = &file.filefacts else {
             continue;
         };
-        let values = filefacts::Values::from(view.values.clone());
         let mut refs = found(
             find::references_from_facts(
                 report_file_type(&file.file_type),
-                &values,
+                &view.values,
                 &view.symbols,
                 &view.references,
             ),

@@ -712,7 +712,10 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
         .iter_mut()
         .find(|f| f.path.ends_with("!!package.json"))
         .unwrap();
-    root.filefacts.as_mut().unwrap().values["packageManager"] = serde_json::json!("npm@10");
+    let facts = root.filefacts.as_mut().unwrap();
+    let mut values = facts.values.as_json().clone();
+    values["packageManager"] = serde_json::json!("npm@10");
+    facts.values = values.into();
     assert!(
         LocalNpmPackages::from_report(&other_manager)
             .workspace_coverage(&sources(&other_manager, &app_sha), reference)
@@ -738,8 +741,10 @@ fn ambiguous_yarn_workspaces_stay_unresolved() {
         .iter_mut()
         .find(|f| f.path.ends_with("!!package.json"))
         .unwrap();
-    root.filefacts.as_mut().unwrap().values["workspaces"] =
-        serde_json::json!(["app", "server", "!server"]);
+    let facts = root.filefacts.as_mut().unwrap();
+    let mut values = facts.values.as_json().clone();
+    values["workspaces"] = serde_json::json!(["app", "server", "!server"]);
+    facts.values = values.into();
     assert!(
         LocalNpmPackages::from_report(&excluded)
             .workspace_coverage(&sources(&excluded, &app_sha), reference)

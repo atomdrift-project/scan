@@ -279,9 +279,8 @@ fn declared_references(report: &AnalysisReport, ci: CiRefs) -> Vec<Group> {
         };
         // Declared references plus the value-driven hunt (npm lifecycle hooks).
         let file_type = report_file_type(&file.file_type);
-        let values = filefacts::Values::from(view.values.clone());
         let mut refs = found(
-            find::references_from_facts(file_type, &values, &view.symbols, &view.references),
+            find::references_from_facts(file_type, &view.values, &view.symbols, &view.references),
             &file.path,
         );
         if let Some(lock) = colocated_lock(&file.path, &by_path) {

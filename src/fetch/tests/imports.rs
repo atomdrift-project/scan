@@ -528,12 +528,13 @@ fn imports_use_only_nearest_manifest_declarations() {
 
 #[test]
 fn static_es_module_references_keep_locations_and_skip_builtins() {
-    let values = serde_json::json!({"source":{"js":{"runtime_imports":[
+    let values: filefacts::Values = serde_json::json!({"source":{"js":{"runtime_imports":[
         {"specifier":"axios", "offset":12},
         {"specifier":"@scope/dep/subpath", "offset":42},
         {"specifier":"node:fs", "offset":70},
         {"specifier":"./local.js", "offset":90}
-    ]}}});
+    ]}}})
+    .into();
     let refs = static_es_module_refs(
         "root!!package/dist/index.js",
         filefacts::FileType::JavaScript,

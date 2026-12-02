@@ -26,7 +26,7 @@ pub(super) const AST_IMPORT: &str = "ast-import";
 pub(super) fn static_es_module_refs(
     path: &str,
     file_type: filefacts::FileType,
-    values: &serde_json::Value,
+    values: &filefacts::Values,
 ) -> Vec<Reference> {
     if !matches!(
         file_type,
@@ -38,7 +38,7 @@ pub(super) fn static_es_module_refs(
         return Vec::new();
     }
     let Some(rows) = values
-        .pointer("/source/js/runtime_imports")
+        .get("source.js.runtime_imports")
         .and_then(serde_json::Value::as_array)
     else {
         return Vec::new();
