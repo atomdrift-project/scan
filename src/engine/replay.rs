@@ -12,7 +12,10 @@
 //! what was printed depends on: the configuration, how it came to be scanned
 //! (see [`Role`]), both terminals, and the environment variables the stack
 //! reads. It lives in the analysis cache's namespace, so a rules, engine,
-//! bloom or model change starts from nothing.
+//! bloom or model change starts from nothing. A run that keeps no cache on
+//! disk (`SCAN_NO_ANALYSIS_CACHE=1`) keeps its replays in memory until it
+//! ends: it reads no earlier scan, and still analyzes a file it holds nine
+//! copies of once.
 //!
 //! The path the file is shown under is no part of that name. A file is its
 //! bytes: a copy kept under another name is the same scan, printed under its
@@ -33,8 +36,10 @@
 //! cut short by a deadline or built on a fetch that failed by accident.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +61,12 @@ const RESOLUTION_TTL: Duration = Duration::from_hours(2);
 /// Environment variables whose names start with one of these can change an
 /// analysis or its output, so all of them are part of the key.
 const ENV_PREFIXES: [&str; 5] = ["SCAN_", "CLEAVE_", "ATOMDRIFT_", "FLETCH_", "STNG_"];
+
+/// The replays of a run that keeps no cache on disk, each under its [`key`].
+/// A copy of a file is that file's scan in any run, so a tree that holds the
+/// same header nine times analyzes it once. Such a run reads nothing an
+/// earlier one left, and what it keeps here ends with it.
+static THIS_RUN: LazyLock<Mutex<HashMap<String, Replay>>> = LazyLock::new(Mutex::default);
 
 /// How a file came to be scanned, which decides what its scan prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +90,7 @@ pub(super) struct Hashed {
 
 /// What a finished scan contributed: its line in the tally, and what it
 /// printed.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Replay {
     /// When the scan finished, in seconds since the Unix epoch (UTC).
     at: u64,
@@ -157,9 +168,8 @@ impl Replay {
 
     /// The file at `path`, hashed, with the replay of an earlier scan of
     /// its bytes as `role` under `config` if one is kept and has not expired.
-    /// `None` when nothing is kept at all, or the file cannot be read.
+    /// `None` when the file cannot be read.
     pub(super) fn load(path: &Path, role: Role, config: &ScanConfig) -> Option<Hashed> {
-        AnalysisCache::shared()?;
         let sha256 = crate::digest::sha256_file(path).ok()?;
         let replay = Self::find(&sha256, &path.display().to_string(), role, config);
         Some(Hashed { sha256, replay })
@@ -170,10 +180,8 @@ impl Replay {
     /// expired: a scan of the same bytes under any name when its output can
     /// be shown under another, else the scan under this very name.
     pub(super) fn find(sha256: &str, label: &str, role: Role, config: &ScanConfig) -> Option<Self> {
-        let cache = AnalysisCache::shared()?;
         let kept = |named: Option<&str>| {
-            cache
-                .read::<Self>(&key(sha256, named, role, config))
+            Self::kept(AnalysisCache::shared(), &key(sha256, named, role, config))
                 .filter(|replay| {
                     let fresh = replay.fresh(now_secs());
                     tracing::debug!(path = label, shown_as = %replay.label, sha256, ?role, at = replay.at, fresh, "scan replay found");
@@ -261,12 +269,36 @@ impl Replay {
     /// under any name when its output can be shown under another, else
     /// under the name it was shown as.
     pub(super) fn store(&self, role: Role, config: &ScanConfig) {
-        if let Some(cache) = AnalysisCache::shared() {
-            let named = self
-                .mentions(config.format())
-                .is_none()
-                .then_some(self.label.as_str());
-            cache.write(&key(&self.sha256, named, role, config), self);
+        let named = self
+            .mentions(config.format())
+            .is_none()
+            .then_some(self.label.as_str());
+        self.keep(
+            AnalysisCache::shared(),
+            &key(&self.sha256, named, role, config),
+        );
+    }
+
+    /// Keep this replay under `key`: in `cache`, or by this run when it
+    /// keeps none on disk.
+    fn keep(&self, cache: Option<&AnalysisCache>, key: &str) {
+        match cache {
+            Some(cache) => cache.write(key, self),
+            None => {
+                let mut kept = THIS_RUN.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.insert(key.to_string(), self.clone());
+            }
+        }
+    }
+
+    /// The replay kept under `key`, where [`Self::keep`] put it.
+    fn kept(cache: Option<&AnalysisCache>, key: &str) -> Option<Self> {
+        match cache {
+            Some(cache) => cache.read(key),
+            None => {
+                let kept = THIS_RUN.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.get(key).cloned()
+            }
         }
     }
 }
@@ -327,30 +359,25 @@ fn spelled(text: &str, format: OutputFormat) -> Cow<'_, str> {
     }
 }
 
-/// The cache key for a scan of the bytes `sha256` as `role` under `config`:
-/// the hash, and a digest of every other input to the output. `named` is the
-/// path of a scan that answers for that path alone.
-fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> String {
+/// A digest of what this process's terminals and environment say, of all
+/// that a scan's output depends on: the width cards are wrapped to, whether
+/// each stream is a terminal, whether the fetch phase draws a tree or streams
+/// rows, and every variable the stack reads ([`ENV_PREFIXES`]).
+///
+/// Asked once. Each answer is a system call or a copy of the environment,
+/// and a walk makes a key or two for every file: a hundred thousand files
+/// hashed on every core spent seven seconds asking the terminal its width.
+/// A terminal resized under a scan keeps the width the scan began with.
+static SURROUNDINGS: LazyLock<[u8; 32]> = LazyLock::new(|| {
     let mut digest = Sha256::new();
-    for part in [
-        config.fingerprint(),
-        // A path cannot hold a NUL, so no path reads as "no path".
-        named.map_or_else(|| "\0".to_string(), str::to_string),
-        format!(
-            "{role:?}|{}|{:?}|{}|{}|{}|{}|{}",
-            crate::remote::asking(),
-            crate::settings::current(),
-            cleave::output::terminal_width(),
-            crate::output::color_enabled(),
-            std::io::stdout().is_terminal(),
-            std::io::stderr().is_terminal(),
-            // Whether the fetch phase draws a tree or streams rows.
-            crate::deptree::room().is_some(),
-        ),
-    ] {
-        digest.update(part.as_bytes());
-        digest.update([0]);
-    }
+    digest.update(format!(
+        "{}|{}|{}|{}",
+        cleave::output::terminal_width(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        crate::deptree::room().is_some(),
+    ));
+    digest.update([0]);
     let mut env: Vec<_> = std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
@@ -364,6 +391,29 @@ fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> St
         digest.update(value.as_encoded_bytes());
         digest.update([0]);
     }
+    digest.finalize().into()
+});
+
+/// The cache key for a scan of the bytes `sha256` as `role` under `config`:
+/// the hash, and a digest of every other input to the output. `named` is the
+/// path of a scan that answers for that path alone.
+fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> String {
+    let mut digest = Sha256::new();
+    for part in [
+        config.fingerprint(),
+        // A path cannot hold a NUL, so no path reads as "no path".
+        named.map_or_else(|| "\0".to_string(), str::to_string),
+        format!(
+            "{role:?}|{}|{:?}|{}",
+            crate::remote::asking(),
+            crate::settings::current(),
+            crate::output::color_enabled(),
+        ),
+    ] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    digest.update(*SURROUNDINGS);
     let rest = crate::digest::hex(&digest.finalize()[..8]);
     format!("{sha256}-{rest}.replay")
 }
@@ -774,6 +824,25 @@ mod tests {
         );
         // Hashed all the same, so files of the same bytes can be told.
         assert_eq!(named.iter().flatten().count(), 3);
+    }
+
+    /// A run that keeps no cache on disk still has what it scanned, so a
+    /// copy of a file is not analyzed again; nothing else is kept under
+    /// that key.
+    #[test]
+    fn a_run_without_a_cache_keeps_its_own_replays() {
+        let scanned = Replay {
+            sha256: "ab".repeat(32),
+            ..shown("a/first.h", "", Some("{\"path\":\"a/first.h\"}\n"))
+        };
+        let key = "a-run-without-a-cache.replay";
+        assert!(Replay::kept(None, key).is_none(), "nothing scanned yet");
+        scanned.keep(None, key);
+        let kept = Replay::kept(None, key).expect("scanned a moment ago");
+        assert_eq!(kept.label, scanned.label);
+        assert_eq!(kept.output, scanned.output);
+        assert_eq!(kept.class, scanned.class);
+        assert!(Replay::kept(None, "another.replay").is_none());
     }
 
     /// The key names the file by its hash and nothing else in the clear: the

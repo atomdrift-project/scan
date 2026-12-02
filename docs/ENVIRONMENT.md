@@ -33,7 +33,7 @@ does not parse is a startup error, not a silent default.
 | Variable | Meaning |
 | --- | --- |
 | `SCAN_MODELS_DIR` | Use the model bundle in this directory, and never update it. |
-| `SCAN_NO_ANALYSIS_CACHE` | `1` disables every analysis cache in the stack (scan, cleave, filefacts, stng) while keeping compiled rules, for honest benchmarks. |
+| `SCAN_NO_ANALYSIS_CACHE` | `1` disables every analysis cache in the stack (scan, cleave, filefacts, stng) while keeping compiled rules, for honest benchmarks. Nothing is read from or left for another run; a file the run holds several copies of is still analyzed once. |
 | `SCAN_NO_UPDATE_CHECK` | `1` skips the once-a-day check for a newer release. |
 | `SCAN_NO_UPLOAD` | `1` disables CLI result and artifact uploads; Hopper corpus lookups continue. |
 | `CLEAVE_RAYON_THREADS` | Width of the analysis thread pool. Default: the physical core count; on x86-64 hosts with SMT, every logical CPU below 8 cores and half again the physical count from 8 up. |

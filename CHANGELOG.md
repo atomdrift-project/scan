@@ -29,6 +29,9 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 - A walked file the known-good filters vouch for (the bloom bundle or NSRL) is never analyzed and never asked about on Uplink, whenever it was written. It used to be analyzed for an hour after it was written, copied or unpacked; `--mode slow` still analyzes every file.
 - Uplink is asked about a directory's large files eight requests at a time, while the rest of the tree is analyzed, instead of one request after another before analysis starts.
+- A file a scan holds several copies of is analyzed once whether or not a cache is kept on disk: with `SCAN_NO_ANALYSIS_CACHE=1` the copies are answered from memory for that run.
+- Looking for a file's earlier scan no longer asks the terminal its size and reads the environment for every file; both are read once.
+- A directory's files are analyzed largest first whatever their number, so the biggest binaries of a tree of more than fifty thousand files no longer start late and finish alone.
 
 ## 3.0.0-rc.1 (2026-11-30)
 

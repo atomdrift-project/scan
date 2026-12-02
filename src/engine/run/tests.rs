@@ -165,6 +165,24 @@ fn static_dependency_findings_survive_benign_verdict_display_filter() {
     assert!(findings_match_filter(hostile_only, &[], &members));
 }
 
+/// A walk's files start largest first, those Uplink is asked about apart
+/// from the rest, and files of one length keep the order of the walk.
+#[test]
+fn walked_files_start_largest_first() {
+    let sized = |name: &str, size, ask| (size, ask, PathBuf::from(name));
+    let (asked, rest) = largest_first(vec![
+        sized("small.h", 10, false),
+        sized("large-asked", 3 << 20, true),
+        sized("giant", 9 << 20, false),
+        sized("same.h", 10, false),
+        sized("giant-asked", 8 << 20, true),
+        sized("empty", 0, false),
+    ]);
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    assert_eq!(asked, paths(&["giant-asked", "large-asked"]));
+    assert_eq!(rest, paths(&["giant", "small.h", "same.h", "empty"]));
+}
+
 /// A walked file the filters vouch for, this machine's own or NSRL's, is
 /// neither analyzed nor asked about, however lately it was written: both
 /// files here were written this instant, and are large enough that Uplink is

@@ -252,6 +252,18 @@ fn replays_apply(
     registry_map.is_none() && config.hopper().is_none() && config.upload_hopper().is_none()
 }
 
+/// Files, each with its length and whether Uplink is asked about it, as
+/// those it is asked about and the rest: each largest first, files of one
+/// length in the order they came.
+fn largest_first(mut sized: Vec<(u64, bool, PathBuf)>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    sized.sort_by_key(|(size, ..)| std::cmp::Reverse(*size));
+    let (asked, rest): (Vec<_>, Vec<_>) = sized.into_iter().partition(|(_, ask, _)| *ask);
+    let paths = |sized: Vec<(u64, bool, PathBuf)>| -> Vec<PathBuf> {
+        sized.into_iter().map(|(.., path)| path).collect()
+    };
+    (paths(asked), paths(rest))
+}
+
 /// Threads that hash the files Uplink is asked about while the rest of a
 /// walk is analyzed.
 const UPLINK_HASHERS: usize = 4;
@@ -477,10 +489,14 @@ fn scan_partitioned(
             })?;
         }
         // A copy of a file whose scan is kept by now is not read again.
-        let again: Vec<PathBuf> = again
-            .into_iter()
-            .filter(|path| !shas.get(path).is_some_and(|sha| replayed(path, sha, false)))
-            .collect();
+        // An SDK holds tens of thousands of them, shown several at a time.
+        let again: Vec<PathBuf> = {
+            use rayon::prelude::*;
+            again
+                .into_par_iter()
+                .filter(|path| !shas.get(path).is_some_and(|sha| replayed(path, sha, false)))
+                .collect()
+        };
         // What the second follows is kept once every file of its release
         // that took a turn has passed it on, and then it takes none: it is
         // left for the turn only while one of them still has it.
@@ -903,8 +919,15 @@ impl<'a> Session<'a> {
     }
 
     /// Part the walked `files` into those Uplink is asked about before they
-    /// are analyzed ([`crate::remote::worth_asking`]) and the rest, each in
-    /// its order. A run that asks nobody keeps them all in the rest.
+    /// are analyzed ([`crate::remote::worth_asking`]) and the rest, each
+    /// largest first. A run that asks nobody keeps them all in the rest.
+    ///
+    /// The largest files take longest, so they start first and the small
+    /// ones fill the cores around them: left in the order of the walk, a
+    /// tree's biggest binaries were met late and finished alone. cleave
+    /// orders a list this way itself only up to fifty thousand files, where
+    /// asking each its size one after another stops paying; here they are
+    /// asked several at a time.
     fn worth_asking(
         &self,
         files: Vec<PathBuf>,
@@ -912,21 +935,21 @@ impl<'a> Session<'a> {
         limit: u64,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
         use rayon::prelude::*;
-        if !crate::remote::asking() {
-            return (Vec::new(), files);
-        }
-        let asks: Vec<bool> = files
-            .par_iter()
+        let asking = crate::remote::asking();
+        let sized: Vec<(u64, bool, PathBuf)> = files
+            .into_par_iter()
             .map(|path| {
-                let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
-                let convicted = shas.get(path).is_some_and(|sha| {
-                    bloom_mark(self.config, sha).is_some_and(BloomMark::is_known_bad)
-                });
-                crate::remote::worth_asking(size, limit, convicted)
+                let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                let ask = asking && {
+                    let convicted = shas.get(&path).is_some_and(|sha| {
+                        bloom_mark(self.config, sha).is_some_and(BloomMark::is_known_bad)
+                    });
+                    crate::remote::worth_asking(size, limit, convicted)
+                };
+                (size, ask, path)
             })
             .collect();
-        let mut asks = asks.into_iter();
-        files.into_iter().partition(|_| asks.next() == Some(true))
+        largest_first(sized)
     }
 
     /// Hand files to Atomdrift Uplink, and return the ones left to analyze
