@@ -982,7 +982,7 @@ fn init_logging(global: &GlobalArgs, daemon: bool) {
     // main.rs (rule refresh, authentication, LLM configuration) are not in the
     // `scan` library and were being filtered out of the daemons' logs.
     let explicit = global.verbose || scan::env::text(scan::env::RUST_LOG).is_some();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         if global.verbose {
             tracing_subscriber::EnvFilter::new("atomscan=debug,scan=debug,cleave=debug")
         } else if daemon {
@@ -991,6 +991,13 @@ fn init_logging(global: &GlobalArgs, daemon: bool) {
             tracing_subscriber::EnvFilter::new("atomscan=warn,scan=warn,cleave=error")
         }
     });
+    // `DEBUG_HTTP=1` adds every HTTP exchange, scan's and fletch's, whatever
+    // else the filter lets through.
+    if scan::http_debug::requested()
+        && let Ok(directive) = format!("{}=info", scan::http_debug::TARGET).parse()
+    {
+        filter = filter.add_directive(directive);
+    }
     let layer = tracing_subscriber::fmt::layer()
         .with_thread_names(true)
         .with_writer(|| scan::engine::LogWriter);

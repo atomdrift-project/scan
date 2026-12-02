@@ -1,8 +1,9 @@
 # Integrating with Atomdrift Scan
 
 Atomdrift Scan reads a file and calls it **benign**, **suspicious**, or
-**hostile**. It works offline and gives the same answer every time. It makes
-no network calls unless you ask it to.
+**hostile**. For a given rules version, the answer is the same every time.
+[Privacy and network behavior](privacy.md) lists the connections it makes,
+and the flags that turn them off.
 
 This guide is for wiring it into a pipeline: a registry gating uploads, a CI
 check, an ingestion pipeline.
@@ -224,3 +225,51 @@ from a model bundle, then call `scan_bytes` or `scan_file`. Call
 `scan::runtime::install_rayon_pool()` at startup, so analysis runs on a pool
 with the deep stacks nested archives need. Results serialize to the same JSON
 envelope as every other path.
+
+## CI recipes
+
+> **To be written**
+>
+> - A complete job for GitHub Actions, GitLab CI and Jenkins: install, cache
+>   the rules between runs, scan, act on the exit status.
+> - Signing a runner in with `SCAN_TOKEN`.
+> - Failing only on what a change introduces
+>   ([isomer-action](https://github.com/atomdrift-project/isomer-action)).
+> - A pre-commit hook.
+> - A container image, if one is published.
+
+## Gate policies
+
+> **To be written**
+>
+> - A policy table by pipeline type: which exit status blocks, which warns,
+>   which retries.
+> - A recommended level for each: pull-request check, release gate, registry
+>   upload, triage queue.
+> - Handling a suspicious result without blocking the team.
+> - Recording an accepted finding, so it does not block again.
+
+## Reproducible gates
+
+> **To be written**
+>
+> - Pinning the atomscan version and the rules version.
+> - A fixed network boundary: which flags, and what each costs in detection.
+> - Storing `atomscan version` output and the JSON report with the build.
+
+## Sizing
+
+> **To be written**
+>
+> - Measured scans per minute for the CLI and the server on reference
+>   hardware.
+> - When to move from the CLI to the server, with numbers.
+> - Memory and disk needed by a runner.
+
+## Other output formats
+
+> **To be written**
+>
+> - Mapping the JSON decision to SARIF or to a code-scanning dashboard, or a
+>   plain statement that this is not supported.
+> - Sending results to a SIEM.

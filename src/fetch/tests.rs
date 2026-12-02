@@ -620,7 +620,7 @@ fn unresolved_fetches_stay_out_of_the_terminal_view() {
     assert!(matches!(landed_state(&rec), Status::Hidden));
     assert!(matches!(done_state(&rec), Status::Hidden));
 
-    rec.outcome = Outcome::Failed(FetchError::Transport("connection reset".to_string()));
+    rec.outcome = Outcome::Failed(FetchError::Internal("parser fault".to_string()));
     assert!(terminal_fetch_row_visible(&rec));
     assert!(matches!(done_state(&rec), Status::Done { .. }));
 }
@@ -802,27 +802,35 @@ fn unavailable_commands_are_typed_and_attributed_to_the_declaring_file() {
     assert_eq!(metrics["references.unavailable_command_count"], 2.0);
 }
 
-/// A 404 says the coordinate names nothing the registry carries — a fact
-/// about the manifest, not the artifact being scanned — and a big lockfile
-/// produces them by the dozen. A failure that should have worked stays.
+/// A server that refused, timed out, dropped the connection or answered with
+/// an error status says something about that server, not about the file being
+/// scanned, so none of them earns a row. A failure on this machine still does.
 #[test]
-fn absent_artifacts_stay_out_of_the_terminal_view() {
+fn network_failures_stay_out_of_the_terminal_view() {
     let mut rec = fetched_record();
-    rec.outcome = Outcome::Failed(FetchError::Status(404));
-    rec.status = Some(404);
-    assert!(!terminal_fetch_row_visible(&rec));
-    assert!(matches!(done_state(&rec), Status::Hidden));
+    for (why, status) in [
+        (FetchError::Status(404), Some(404)),
+        (FetchError::Status(401), Some(401)),
+        (FetchError::Status(503), Some(503)),
+        (FetchError::Timeout, None),
+        (FetchError::Transport("connection reset".to_string()), None),
+        (FetchError::Refused("private address".to_string()), None),
+    ] {
+        rec.outcome = Outcome::Failed(why);
+        rec.status = status;
+        assert!(!terminal_fetch_row_visible(&rec), "{:?}", rec.outcome);
+        assert!(matches!(done_state(&rec), Status::Hidden));
+    }
 
-    rec.status = Some(503);
-    assert!(terminal_fetch_row_visible(&rec));
-
-    // Only the typed status says the artifact is absent; error text is
-    // never parsed for one.
     rec.status = None;
-    assert!(terminal_fetch_row_visible(&rec));
-
-    rec.outcome = Outcome::Failed(FetchError::Transport("connection reset".to_string()));
-    assert!(terminal_fetch_row_visible(&rec), "transport failure");
+    for why in [
+        FetchError::TooLarge,
+        FetchError::Io("disk full".to_string()),
+        FetchError::Internal("parser fault".to_string()),
+    ] {
+        rec.outcome = Outcome::Failed(why);
+        assert!(terminal_fetch_row_visible(&rec), "{:?}", rec.outcome);
+    }
 }
 
 /// A dependency whose verdict came from the corpus is never analyzed, so it
@@ -902,23 +910,25 @@ fn an_unverifiable_pin_is_analyzed_and_tallied_like_any_delivered_bytes() {
     assert_eq!(fetch_row(&rec).label, "pin?");
 }
 
-/// One dependency named by forty manifests fails identically forty times.
-/// The streamed log states each distinct outcome once, as the tree does in
-/// what it leaves behind; `Off`, which prints nothing, does not filter.
+/// One dependency named by forty manifests, or by every copy of an artifact
+/// a run analyzes, fails identically each time. A run states each distinct
+/// outcome once, whichever artifact's fetch met it; `Off`, which prints
+/// nothing, does not filter.
 #[test]
 fn the_streamed_log_states_each_distinct_row_once() {
-    let stream = Reporter::Stream {
+    let reporter = || Reporter::Stream {
         external_dependencies: AtomicUsize::new(0),
         external_urls: AtomicUsize::new(0),
         budget_notice: AtomicBool::new(false),
-        printed: std::sync::Mutex::new(HashSet::new()),
         shown: std::sync::Mutex::default(),
     };
+    let stream = reporter();
 
     let mut rec = fetched_record();
     rec.outcome = Outcome::Failed(FetchError::Status(404));
     assert!(stream.claim_row(&rec), "the first row must print");
     assert!(!stream.claim_row(&rec), "a repeat of it must not");
+    assert!(!reporter().claim_row(&rec), "nor another artifact's");
 
     // A different outcome over the same target is a different fact.
     let mut other_outcome = rec.clone();

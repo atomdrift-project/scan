@@ -163,6 +163,13 @@ pub enum Theme {
 
 /// Color palette tuned for a specific background theme. Every coloured
 /// terminal line takes its colours from here, so a theme is one table.
+///
+/// "Graphite & Vermilion": an editorial palette set in OKLCH. The verdicts
+/// come from the warm side of the wheel (vermilion, saffron) against a
+/// viridian, Uplink speaks in cerulean opposite them, and every neutral is
+/// graphite tinted toward the same warm hue, so the greys belong with the
+/// accents. The light theme is the same hues darkened to hold their
+/// contrast on white.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Palette {
     // Classification colors — high-vis on both backgrounds.
@@ -170,7 +177,7 @@ pub(crate) struct Palette {
     pub(crate) suspicious: Rgb,
     pub(crate) benign: Rgb,
     /// A review's dual-use ruling: its own yellow, apart from suspicious
-    /// amber, because no analysis grades it — a person labelled it.
+    /// saffron, because no analysis grades it — a person labelled it.
     pub(crate) dual_use: Rgb,
 
     // Live activity: the progress bar, spinners, in-flight fetches.
@@ -186,62 +193,102 @@ pub(crate) struct Palette {
     pub(crate) header_path: Rgb,
     pub(crate) warning: Rgb,
 
-    // The result card's text, brightest first: matched code, the sentence
-    // that says what an artifact does, and the facts noted beside it.
-    pub(crate) code: Rgb,
-    pub(crate) body: Rgb,
+    // The result card.
+    /// A matched line of code, on its verdict's wash: the brightest ink.
+    pub(crate) hit: Rgb,
+    /// What Uplink says of an artifact: its sentence.
+    pub(crate) voice: Rgb,
+    /// What settled a verdict, or how sure it is: ✓ ↑ ↓ ⚑ or a percentage.
+    pub(crate) mark: Rgb,
+    /// Facts noted beside a verdict, and what a card left out.
     pub(crate) note: Rgb,
+    /// The gutter's rule between a line's number and its code.
+    pub(crate) rule: Rgb,
+    /// The background this palette is drawn for: what a card's rail and a
+    /// matched line's wash mix their verdict's colour into.
+    pub(crate) canvas: Rgb,
+    /// How much of the verdict's colour a card's rail keeps, in percent.
+    pub(crate) rail_mix: u8,
+    /// How much of the verdict's colour a matched line's wash keeps.
+    pub(crate) wash_mix: u8,
 }
 
 impl Palette {
     const fn dark() -> Self {
         Self {
-            // cleave's severity hues, so a verdict here and a finding
-            // there are one colour.
-            hostile: Rgb(215, 95, 95),
-            suspicious: Rgb(255, 175, 0),
-            benign: Rgb(95, 175, 95),
-            dual_use: Rgb(234, 179, 8),
+            hostile: Rgb(239, 91, 54),
+            suspicious: Rgb(234, 176, 47),
+            benign: Rgb(76, 172, 145),
+            dual_use: Rgb(202, 194, 86),
 
-            live: Rgb(100, 180, 255),
-            bar: Rgb(80, 160, 220),
+            live: Rgb(97, 173, 228),
+            bar: Rgb(72, 148, 201),
 
-            dot_sep: Rgb(50, 50, 50),
-            label: Rgb(160, 160, 160),
-            dim: Rgb(100, 100, 100),
-            very_dim: Rgb(80, 80, 80),
-            path_name: Rgb(230, 230, 230),
-            header_path: Rgb(180, 180, 180),
-            warning: Rgb(180, 180, 60),
+            dot_sep: Rgb(49, 45, 42),
+            label: Rgb(162, 157, 153),
+            dim: Rgb(138, 133, 129),
+            very_dim: Rgb(92, 87, 84),
+            path_name: Rgb(246, 241, 237),
+            header_path: Rgb(200, 195, 191),
+            warning: Rgb(174, 177, 100),
 
-            code: Rgb(205, 214, 221),
-            body: Rgb(190, 201, 209),
-            note: Rgb(120, 134, 144),
+            hit: Rgb(253, 247, 243),
+            voice: Rgb(97, 173, 228),
+            mark: Rgb(240, 197, 81),
+            note: Rgb(126, 121, 118),
+            rule: Rgb(59, 55, 52),
+            canvas: Rgb(23, 19, 16),
+            rail_mix: 50,
+            wash_mix: 14,
         }
     }
 
     const fn light() -> Self {
         Self {
-            hostile: Rgb(200, 30, 30),
-            suspicious: Rgb(180, 120, 0),
-            benign: Rgb(30, 140, 30),
-            dual_use: Rgb(202, 138, 4),
+            hostile: Rgb(203, 56, 13),
+            suspicious: Rgb(182, 119, 3),
+            benign: Rgb(32, 121, 99),
+            dual_use: Rgb(133, 125, 11),
 
-            live: Rgb(0, 110, 200),
-            bar: Rgb(30, 120, 190),
+            live: Rgb(25, 110, 169),
+            bar: Rgb(41, 122, 182),
 
-            dot_sep: Rgb(180, 180, 180),
-            label: Rgb(90, 90, 90),
-            dim: Rgb(120, 120, 120),
-            very_dim: Rgb(150, 150, 150),
-            path_name: Rgb(30, 30, 30),
-            header_path: Rgb(80, 80, 80),
-            warning: Rgb(140, 140, 0),
+            dot_sep: Rgb(214, 208, 203),
+            label: Rgb(92, 87, 83),
+            dim: Rgb(115, 109, 105),
+            very_dim: Rgb(157, 151, 146),
+            path_name: Rgb(35, 30, 27),
+            header_path: Rgb(71, 65, 61),
+            warning: Rgb(120, 121, 43),
 
-            code: Rgb(40, 44, 52),
-            body: Rgb(60, 66, 74),
-            note: Rgb(110, 118, 126),
+            hit: Rgb(17, 12, 9),
+            voice: Rgb(25, 110, 169),
+            mark: Rgb(177, 112, 0),
+            note: Rgb(109, 104, 99),
+            rule: Rgb(201, 195, 190),
+            canvas: Rgb(254, 249, 245),
+            rail_mix: 55,
+            wash_mix: 12,
         }
+    }
+}
+
+impl Rgb {
+    /// This colour mixed into `under`, keeping `percent` of this one.
+    pub(crate) fn over(self, under: Self, percent: u8) -> Self {
+        let mix = |top: u8, bottom: u8| {
+            let (top, bottom, keep) = (
+                u16::from(top),
+                u16::from(bottom),
+                u16::from(percent.min(100)),
+            );
+            u8::try_from((top * keep + bottom * (100 - keep)) / 100).unwrap_or(u8::MAX)
+        };
+        Self(
+            mix(self.0, under.0),
+            mix(self.1, under.1),
+            mix(self.2, under.2),
+        )
     }
 }
 
@@ -359,6 +406,15 @@ impl Ink {
     pub(crate) fn fg_bold(self, Rgb(r, g, b): Rgb, text: &str) -> String {
         if self.color {
             format!("\x1b[1;38;2;{r};{g};{b}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// `text` in truecolor foreground on a truecolor background, or plain.
+    pub(crate) fn fg_on(self, Rgb(r, g, b): Rgb, Rgb(br, bg, bb): Rgb, text: &str) -> String {
+        if self.color {
+            format!("\x1b[38;2;{r};{g};{b};48;2;{br};{bg};{bb}m{text}\x1b[0m")
         } else {
             text.to_owned()
         }
@@ -786,6 +842,10 @@ fn remote_card(remote: Remote<'_>) -> String {
         .unwrap_or_default()
         .to_owned();
     card.sha256 = sha256.to_owned();
+    card.size = std::fs::metadata(label)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map_or(0, |meta| meta.len());
     // The answer says where each rule matched; a file this machine holds
     // shows what is there, read without analyzing it.
     let local = crate::engine::LocalBytes::new(std::path::Path::new(label));
@@ -816,16 +876,15 @@ pub(crate) fn copy_card(card: &str, sha256: &str, first: &str) -> Option<String>
             .any(|word| word == sha256)
     })?;
     let mut out: String = card.split_inclusive('\n').take(hash_line + 1).collect();
-    let note = "same bytes as ";
-    let room = cleave::output::terminal_width()
-        .min(card::MAX_WIDTH)
-        .saturating_sub(INDENT + note.len());
-    let name = elide(&tty_text(first), room, Keep::Ends);
+    // The first name whole, never cut, so it can be copied.
     let _ = writeln!(
         out,
         "{}{}",
         " ".repeat(INDENT),
-        fg(palette().note, &format!("{note}{name}"))
+        fg(
+            palette().note,
+            &format!("same bytes as {}", tty_text(first))
+        )
     );
     Some(out)
 }

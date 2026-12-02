@@ -57,6 +57,7 @@ vars! {
     CLEAVE_RAYON_THREADS: Number, "Width of the analysis thread pool.";
     CLEAVE_TRAITS_DIR: Text, "Read traits from this directory instead of the installed ones.";
     RUST_LOG: Text, "Log filter.";
+    DEBUG_HTTP: Flag, "Log every HTTP exchange to the console.";
     MALLOC_CONF: Text, "FreeBSD's allocator settings, checked for a known-bad option.";
 }
 

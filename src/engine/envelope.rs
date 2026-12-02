@@ -409,20 +409,54 @@ impl ScanResult {
                 .is_some_and(|opinion| opinion.settled(self.classification).is_some())
     }
 
-    /// Static findings remain attention-worthy when the model grades benign.
+    /// Static findings that stay worth a look when the model grades benign:
+    /// a hostile rule, or [`MIN_SUSPICIOUS_RULES`] suspicious ones.
     pub(crate) fn has_severe_findings(&self) -> bool {
-        self.finding_counts.hostile > 0
-            || self.finding_counts.suspicious > 0
-            || self
-                .top_findings
+        let weight = RuleWeight::of(
+            self.top_findings
                 .iter()
-                .any(|finding| finding.crit >= cleave::Criticality::Suspicious)
-            || self.embedded_files.values().any(|member| {
-                member
-                    .top_findings
-                    .iter()
-                    .any(|finding| finding.crit >= cleave::Criticality::Suspicious)
-            })
+                .chain(self.embedded_files.values().flat_map(|m| &m.top_findings)),
+        );
+        self.finding_counts.hostile > 0
+            || usize::try_from(self.finding_counts.suspicious)
+                .is_ok_and(|rules| rules >= MIN_SUSPICIOUS_RULES)
+            || weight.hostile
+            || weight.suspicious >= MIN_SUSPICIOUS_RULES
+    }
+}
+
+/// Fewest distinct suspicious rules that put a file the model grades benign
+/// in front of a reader. One alone is a hint the verdict outweighs; two
+/// rules agreeing are worth a look.
+pub(crate) const MIN_SUSPICIOUS_RULES: usize = 2;
+
+/// What rules a file's findings name, at the severities that can argue with
+/// a benign verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuleWeight {
+    /// Some rule is hostile.
+    pub(crate) hostile: bool,
+    /// Distinct suspicious rules: one that fired in two members counts once.
+    pub(crate) suspicious: usize,
+}
+
+impl RuleWeight {
+    pub(crate) fn of<'a>(findings: impl IntoIterator<Item = &'a TopFinding>) -> Self {
+        let mut hostile = false;
+        let mut suspicious = std::collections::HashSet::new();
+        for finding in findings {
+            match finding.crit {
+                cleave::Criticality::Hostile => hostile = true,
+                cleave::Criticality::Suspicious => {
+                    suspicious.insert(finding.id.as_str());
+                }
+                _ => {}
+            }
+        }
+        Self {
+            hostile,
+            suspicious: suspicious.len(),
+        }
     }
 }
 
@@ -493,5 +527,36 @@ pub(super) mod tests {
         assert!(result.cleared(), "the known-good filters lowered it");
         result.classification = Classification::Suspicious;
         assert!(!result.cleared(), "still flagged");
+    }
+
+    /// A benign file's findings put it in front of a reader at a hostile
+    /// rule, or at two distinct suspicious rules; one suspicious rule, even
+    /// fired twice, is outweighed.
+    #[test]
+    fn one_suspicious_rule_is_outweighed_and_two_are_not() {
+        let rule = |id: &str, crit| TopFinding {
+            id: id.into(),
+            crit,
+            conf: 0.9,
+            desc: String::new(),
+        };
+        let mut result = base_result();
+        result.finding_counts.suspicious = 1;
+        result.top_findings = vec![rule("a::masked", cleave::Criticality::Suspicious)];
+        assert!(!result.has_severe_findings());
+
+        result
+            .top_findings
+            .push(rule("a::masked", cleave::Criticality::Suspicious));
+        assert!(!result.has_severe_findings(), "the same rule twice");
+
+        result
+            .top_findings
+            .push(rule("b::other", cleave::Criticality::Suspicious));
+        assert!(result.has_severe_findings());
+
+        result.top_findings = vec![rule("c::backdoor", cleave::Criticality::Hostile)];
+        result.finding_counts.suspicious = 0;
+        assert!(result.has_severe_findings());
     }
 }

@@ -482,7 +482,7 @@ fn post(
         if let Some(key) = at.api_key.filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
-        req.send()
+        crate::http_debug::send(req)
             .with_context(|| format!("posting to {url}"))
             .map_err(transport)
     };
@@ -614,8 +614,7 @@ pub fn discover_model(base_url: &str, api_key: Option<&str>) -> Result<String> {
     if let Some(key) = key {
         req = req.bearer_auth(key);
     }
-    let resp = req
-        .send()
+    let resp = crate::http_debug::send(req)
         .map_err(|e| anyhow!("GET {url} failed ({e}); is the endpoint running?"))?;
     let status = resp.status();
     if !status.is_success() {

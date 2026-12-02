@@ -123,7 +123,7 @@ pub(crate) fn send(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let outcome = build(attempt).send();
+        let outcome = crate::http_debug::send(build(attempt));
         let (retry_after, failure) = match &outcome {
             Ok(resp) if !is_transient(resp.status()) => return outcome,
             Ok(resp) => (parse_retry_after(resp.headers()), resp.status().to_string()),

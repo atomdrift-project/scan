@@ -15,7 +15,7 @@ mod bundle;
 
 /// A turn at the platform data directory. On Windows it is a Known Folder
 /// that no fixture's `HOME` or `XDG_DATA_HOME` redirects, so every test shares
-/// it, and `update-rules` installing bloom and NSRL sets there changes the
+/// it, and `rules update` installing bloom and NSRL sets there changes the
 /// analysis cache's namespace under any test that scans twice: its second
 /// scan looks in a new, empty namespace. Tests that install there, or that
 /// compare one scan with the next, take turns.
@@ -90,7 +90,7 @@ impl Fixture {
             .env("SCAN_LOCAL", "1")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            // Never refresh rules in the background; `update-rules` still does.
+            // Never refresh rules in the background; `rules update` still does.
             .arg("--no-update")
             .args(args);
         cmd
@@ -556,7 +556,7 @@ fn update_rules_installs_models_and_traits() {
     // the models install into the platform data directory. Elsewhere that
     // follows the fixture's `HOME`/`XDG_DATA_HOME`; Windows resolves it as a
     // Known Folder that ignores both, so this process finds the same one.
-    let mut cmd = fixture.command(&["update-rules"]);
+    let mut cmd = fixture.command(&["rules", "update"]);
     cmd.env_remove("SCAN_MODELS_DIR");
     fixture.run(&mut cmd, 0, Duration::from_secs(600));
     let data = if cfg!(windows) {
@@ -602,7 +602,7 @@ fn update_rules_installs_models_and_traits() {
     );
 
     // A second run finds everything current and reinstalls nothing.
-    let mut cmd = fixture.command(&["update-rules"]);
+    let mut cmd = fixture.command(&["rules", "update"]);
     cmd.env_remove("SCAN_MODELS_DIR");
     fixture.run(&mut cmd, 0, Duration::from_secs(180));
     assert_eq!(fs::read(&model_meta).unwrap(), model_before);

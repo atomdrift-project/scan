@@ -40,21 +40,22 @@ pub(super) enum Reporter {
         external_dependencies: AtomicUsize,
         external_urls: AtomicUsize,
         budget_notice: AtomicBool,
-        /// Rows already printed, as `outcome + target`. One dependency named by
-        /// many manifests is one fact, not one line per manifest.
-        printed: std::sync::Mutex<HashSet<String>>,
         /// Every row printed, in order: what [`Reporter::finish`] returns.
         shown: std::sync::Mutex<String>,
     },
     Tree {
         tree: DepTree,
         budget_notice: AtomicBool,
-        /// As the stream's.
-        printed: std::sync::Mutex<HashSet<String>>,
         /// As the stream's, printed once the tree is erased.
         shown: std::sync::Mutex<String>,
     },
 }
+
+/// Rows already printed in this run, as `outcome + target`. One dependency
+/// named by many manifests, or by every copy of an artifact a run analyzes,
+/// is one fact, not one line each.
+static PRINTED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl Reporter {
     /// Choose a channel: the live tree when it can own the terminal, else the
@@ -68,13 +69,11 @@ impl Reporter {
                 external_dependencies: AtomicUsize::new(0),
                 external_urls: AtomicUsize::new(0),
                 budget_notice: AtomicBool::new(false),
-                printed: std::sync::Mutex::new(HashSet::new()),
                 shown: std::sync::Mutex::default(),
             },
             |tree| Self::Tree {
                 tree,
                 budget_notice: AtomicBool::new(false),
-                printed: std::sync::Mutex::new(HashSet::new()),
                 shown: std::sync::Mutex::default(),
             },
         )
@@ -152,7 +151,8 @@ impl Reporter {
                     url = rec.resolved_url.as_deref(),
                     status = ?rec.status,
                     why = %why,
-                    "fetch: artifact absent from its registry"
+                    absent = artifact_absent(rec),
+                    "fetch: failed on the network; no row shown"
                 ),
                 Outcome::Skipped if rec.content_sha256.is_some() => tracing::debug!(
                     locator = %rec.locator,
@@ -196,12 +196,13 @@ impl Reporter {
     /// its outcome over its target, because that pair is the whole of what the
     /// line says: one dependency named by many manifests fails identically
     /// once per manifest, and a monorepo would spend most of its output
-    /// restating it. `Off` prints nothing, and claims nothing.
+    /// restating it. Claimed for the run ([`PRINTED`]). `Off` prints nothing,
+    /// and claims nothing.
     pub(super) fn claim_row(&self, rec: &FetchRecord) -> bool {
-        let (Self::Stream { printed, .. } | Self::Tree { printed, .. }) = self else {
+        if matches!(self, Self::Off) {
             return true;
-        };
-        printed
+        }
+        PRINTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(format!("{:?}\x1f{}", rec.outcome, fetch_target(rec)))
@@ -469,13 +470,26 @@ pub(super) fn fetch_rows(rec: &FetchRecord) -> String {
 ///
 /// A corpus hit (see [`corpus_hit_record`](super::merge::corpus_hit_record)) is quiet for the same reason: the
 /// corpus already judged those bytes, so there is nothing here to look at.
+///
+/// A network failure is quiet too: a server that refused, timed out, broke
+/// the connection or answered with an error status says something about that
+/// server, not about the file being scanned, and a URL scraped from a font's
+/// copyright notice or a decade-old changelog fails that way often. Only a
+/// failure on this machine (disk, a fault in fletch, a response too big to
+/// examine) still earns a row.
 pub(super) fn terminal_fetch_row_visible(rec: &FetchRecord) -> bool {
     if candidate_flagged(rec) {
         return true;
     }
-    match rec.outcome {
+    match &rec.outcome {
         Outcome::Unresolved(_) | Outcome::Skipped => false,
-        Outcome::Failed(_) => !artifact_absent(rec),
+        Outcome::Failed(why) => !matches!(
+            why,
+            FetchError::Refused(_)
+                | FetchError::Status(_)
+                | FetchError::Timeout
+                | FetchError::Transport(_)
+        ),
         _ => true,
     }
 }
@@ -532,10 +546,9 @@ pub(crate) fn settled(records: &[FetchRecord]) -> bool {
 /// `404` (never published, or a name the registry doesn't carry) or `410`
 /// (withdrawn). Neither says anything about the artifact being scanned — a
 /// manifest naming a package no registry ever had is a fact about the manifest
-/// — and a large lockfile produces them by the dozen, so they are recorded and
-/// logged at debug rather than printed. Every other failure (transport,
+/// — so a later run will get the same answer. Every other failure (transport,
 /// timeout, `5xx`, a `403` that may be an authenticated mirror) is a fetch that
-/// *should* have worked, and stays visible.
+/// *should* have worked, and leaves the result unsettled.
 pub(super) fn artifact_absent(rec: &FetchRecord) -> bool {
     rec.status.is_some_and(gone_status)
 }

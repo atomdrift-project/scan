@@ -21,6 +21,7 @@ use super::{
     DisplayFilter, ScanConfig, ScanResult, ScanSummary, add_zip_passwords,
     prefetch_cleave_resources_for,
 };
+use crate::analysis::MIN_MEANINGFUL_BYTES;
 use crate::bloom_repo::{Decision as BloomDecision, Gate, Lookup};
 use crate::corpus_precheck::Verdict;
 use crate::explain::ShapImportance;
@@ -829,6 +830,7 @@ impl<'a> Session<'a> {
         // SHA-256 line.
         let mut bloom_mark = None;
         if let (Some(lookup), Ok(report)) = (self.config.bloom(), &analyzed)
+            && report.target.size_bytes >= MIN_MEANINGFUL_BYTES
             && let Some(digest) = burton::parse_sha256_hex(&report.target.sha256)
         {
             let decision = lookup.decide_sha256(&digest);
@@ -1141,7 +1143,8 @@ impl<'a> Session<'a> {
         // known-bad file the model happens to rate benign. JSON, tiny, and
         // interpret are machine/LLM payload formats: they emit every scanned
         // file. Severe static findings also admit a terminal result, even when
-        // the model's verdict is benign; `--show` selects their severity. Not
+        // the model's verdict is benign: a hostile rule, or two suspicious
+        // ones (one alone is outweighed); `--show` selects their severity. Not
         // for a file Uplink's word leaves benign: a review or the known-good
         // filters answered for those findings, where the model only failed to
         // weigh them. One it lowered there from hostile is shown regardless,
@@ -1179,6 +1182,19 @@ impl<'a> Session<'a> {
                         &result.top_findings,
                         &result.embedded_files,
                     )));
+        tracing::debug!(
+            path = %target.origin.path.display(),
+            classification = ?result.classification,
+            cleared,
+            rules = ?super::envelope::RuleWeight::of(
+                result
+                    .top_findings
+                    .iter()
+                    .chain(result.embedded_files.values().flat_map(|m| &m.top_findings)),
+            ),
+            shown,
+            "terminal display decision",
+        );
         let mut written = None;
         if shown {
             self.write_result(|| {
@@ -1327,20 +1343,23 @@ fn reached_a_verdict(summary: &ScanSummary) -> bool {
         || cleave::yara_engine::yara_degradation().is_some()
 }
 
-/// Static issues remain reviewable when the model grades the artifact benign.
-/// Member findings include fetched dependencies, which need not be inherited
-/// onto the root file's own findings. This affects display, never the verdict.
+/// Static issues remain reviewable when the model grades the artifact benign:
+/// a hostile rule, or at least [`super::envelope::MIN_SUSPICIOUS_RULES`]
+/// distinct suspicious ones; a lone suspicious rule is a hint the verdict
+/// outweighs. Member findings include fetched dependencies, which need not be
+/// inherited onto the root file's own findings. This affects display, never
+/// the verdict.
 fn findings_match_filter(
     filter: DisplayFilter,
     root: &[super::TopFinding],
     members: &super::MemberEvals,
 ) -> bool {
-    root.iter()
-        .chain(members.values().flat_map(|member| &member.top_findings))
-        .any(|finding| {
-            (filter.hostile && finding.crit == cleave::Criticality::Hostile)
-                || (filter.suspicious && finding.crit == cleave::Criticality::Suspicious)
-        })
+    let weight = super::envelope::RuleWeight::of(
+        root.iter()
+            .chain(members.values().flat_map(|member| &member.top_findings)),
+    );
+    (filter.hostile && weight.hostile)
+        || (filter.suspicious && weight.suspicious >= super::envelope::MIN_SUSPICIOUS_RULES)
 }
 
 /// What an attached capture record's result does under `--enable-sidecar`.
@@ -1720,7 +1739,9 @@ fn bloom_skip_predicate(
 /// Only a directory named exactly `.git` is skipped: `.github/workflows`,
 /// `.gitlab-ci.yml` and `.gitmodules` are where CI supply-chain changes land.
 /// Every entry the walk cannot read is logged and counted in `errors`, so an
-/// unreadable subtree fails the scan instead of passing as clean.
+/// unreadable subtree fails the scan instead of passing as clean. A file
+/// shorter than [`MIN_MEANINGFUL_BYTES`] is passed over; one whose size cannot
+/// be read is kept, so its analysis reports the failure.
 fn discover_files(dir: &Path, errors: &AtomicU32) -> Vec<PathBuf> {
     walkdir::WalkDir::new(dir)
         .follow_links(false)
@@ -1739,6 +1760,13 @@ fn discover_files(dir: &Path, errors: &AtomicU32) -> Vec<PathBuf> {
             }
         })
         .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            let tiny = e.metadata().is_ok_and(|m| m.len() < MIN_MEANINGFUL_BYTES);
+            if tiny {
+                tracing::debug!(path = %e.path().display(), "passing over a file too short to analyze");
+            }
+            !tiny
+        })
         .map(walkdir::DirEntry::into_path)
         .collect()
 }

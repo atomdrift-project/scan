@@ -54,6 +54,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::hopper::{Finding, Record, ReviewLabel, Status};
 use crate::model::Level;
 
@@ -79,8 +81,38 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// PURLs per `/v1/lookup` request: hopper's documented cap.
 const PURL_BATCH: usize = 50;
-/// Digest lookups in flight at once ([`Precheck::shas`]).
+/// Lookups in flight at once ([`Precheck::ask`]).
 const LOOKUPS_AT_ONCE: usize = 8;
+
+/// How long an answer from Uplink is given again before Uplink is asked
+/// again: as long as a saved result that rests on Uplink, so a repeat scan
+/// asks no more than it replays.
+const ANSWER_TTL_SECS: u64 = 2 * 3600;
+
+/// What a lookup asks by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Sha256,
+    Purl,
+}
+
+impl Key {
+    /// The query parameter that names one.
+    const fn param(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Purl => "purl",
+        }
+    }
+}
+
+/// An Uplink answer kept on this machine: when it was given, and the item as
+/// Uplink sent it, or none when it had nothing for the key.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    at: u64,
+    item: Option<Box<serde_json::value::RawValue>>,
+}
 
 /// How fresh a benign verdict must be to stand in for a re-analysis.
 ///
@@ -93,6 +125,13 @@ const LOOKUPS_AT_ONCE: usize = 8;
 /// catches up with. A package whose dependency records change is not
 /// refreshed by anything here.
 const DEFAULT_MAX_AGE_DAYS: u64 = 30;
+
+/// Oldest an Uplink analysis that flags the bytes may be and still stand.
+/// Rules move fast: an analysis made months ago judged with rules no build
+/// ships any more, and one of them flagging an Apple-signed framework is how
+/// this limit came about. Past it the bytes are analyzed here. A review, and
+/// a filter's vouch, carry no date and are always respected.
+const MAX_FLAG_AGE_DAYS: u64 = 90;
 
 /// Consecutive transport failures, kept as a half-open circuit breaker. At
 /// [`BREAKER_LIMIT`] it opens: a dead replica must cost one log line, not a
@@ -174,6 +213,9 @@ pub(crate) struct Precheck {
     /// Where a spent quota's end is remembered between runs, so the next run
     /// does not ask only to be refused again. `None` remembers nothing.
     quota_file: Option<std::path::PathBuf>,
+    /// Where answers are kept between runs ([`ANSWER_TTL_SECS`]): Uplink's
+    /// only. A hopper is the operator's own and is asked every time.
+    answers: Option<&'static crate::analysis_cache::AnalysisCache>,
 }
 
 /// Who answers, which decides how it is authenticated and whose judgment an
@@ -422,6 +464,7 @@ impl Precheck {
             breaker: Breaker::default(),
             backend: Backend::Hopper,
             quota_file: None,
+            answers: None,
         })
     }
 
@@ -445,6 +488,7 @@ impl Precheck {
             breaker: Breaker::default(),
             backend: Backend::Uplink(token),
             quota_file: crate::cache_dir().map(|dir| dir.join(quota)),
+            answers: crate::analysis_cache::AnalysisCache::shared(),
         }
     }
 
@@ -494,7 +538,7 @@ impl Precheck {
         request: reqwest::blocking::RequestBuilder,
         what: &str,
     ) -> Option<reqwest::blocking::Response> {
-        match self.authed(request).send() {
+        match crate::http_debug::send(self.authed(request)) {
             // An unwell hopper (5xx, 408, 429) answered nothing about the
             // artifact: it counts toward opening the breaker like a dropped
             // connection, so a failing corpus stops costing every file a
@@ -670,43 +714,13 @@ impl Precheck {
     /// failure — unreachable, non-200, unparseable, or an answer about bytes
     /// other than `content_sha` — also means analyze.
     pub(crate) fn standing(&self, content_sha: &str) -> Standing {
-        if content_sha.len() != 64 || !self.breaker.allows(crate::civil::now_secs()) {
+        if content_sha.len() != 64 {
             return Standing::Analyze;
         }
-        let Some(http) = self.http() else {
+        let asked = [content_sha.to_owned()];
+        let Some((_, Some(rec))) = self.ask(Key::Sha256, &asked, "corpus precheck").pop() else {
             return Standing::Analyze;
         };
-        CHECKS.fetch_add(1, Ordering::Relaxed);
-        let request = http
-            .get(&self.lookup_url)
-            .timeout(self.timeout())
-            .query(&[("sha256", content_sha)]);
-        let Some(resp) = self.send(request, "corpus precheck") else {
-            return Standing::Analyze;
-        };
-        if !self.answered(resp.status(), retry_after(&resp), "corpus precheck") {
-            return Standing::Analyze; // 404 unknown, 401/5xx — all "scan it".
-        }
-        let rec = match crate::body::blocking_json::<Record>(resp, crate::body::LOOKUP_MAX) {
-            Ok(rec) => rec,
-            Err(e) => {
-                tracing::debug!(error = %e, "corpus precheck: unreadable lookup answer; analyzing");
-                return Standing::Analyze;
-            }
-        };
-        if rec
-            .sha256
-            .as_deref()
-            .is_none_or(|sha| !sha.eq_ignore_ascii_case(content_sha))
-        {
-            tracing::warn!(
-                event = "remote.lookup",
-                asked = content_sha,
-                answered = rec.sha256.as_deref().unwrap_or(""),
-                "answer does not name the digest asked; analyzing"
-            );
-            return Standing::Analyze;
-        }
         let standing = self.judge(rec, Lookup::DownloadedBytes);
         if standing.skips_analysis() {
             SKIPS.fetch_add(1, Ordering::Relaxed);
@@ -717,157 +731,26 @@ impl Precheck {
     /// Batch digest negotiation: which of these artifacts — local files, named
     /// by their content — does the backend already judge? Returns
     /// `sha256 → standing` for every one it answers with a standing verdict,
-    /// under the same policy as [`Self::standing`]. An answer is paired by its
-    /// own `sha256` and must name a digest that was asked, so an answer about
-    /// other bytes can never stand in for this file. Also the digests the
-    /// backend did answer for, with nothing that stands: what it does not know,
-    /// as opposed to what was never asked, never answered, or answered
-    /// `unavailable`. Fail-open everywhere; an open breaker stops the batch.
-    pub(crate) fn shas(&self, shas: &[String]) -> (HashMap<String, Standing>, Vec<String>) {
-        let (mut out, mut unknown) = (HashMap::new(), Vec::new());
-        let Some(http) = self.http() else {
-            return (out, unknown);
-        };
-        // Uplink answers a repeated `sha256` as a batch; hopper's lookup
-        // reads only the first, so every further digest in a chunk would go
-        // unanswered and be fetched and analyzed for nothing.
-        let batch = if self.is_uplink() { PURL_BATCH } else { 1 };
-        let chunks: Vec<&[String]> = shas.chunks(batch).collect();
-        // The backend looks a batch's digests up one after another, so a
-        // request takes seconds and the requests of a large scan, sent in
-        // turn, took minutes. It answers several at once as fast as one.
-        let next = AtomicUsize::new(0);
-        let ask = || {
-            let (mut out, mut unknown) = (HashMap::new(), Vec::new());
-            while let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if !self.breaker.allows(crate::civil::now_secs()) {
-                    break;
-                }
-                self.ask_shas(http, chunk, &mut out, &mut unknown);
-            }
-            (out, unknown)
-        };
-        let askers = chunks.len().min(LOOKUPS_AT_ONCE);
-        if askers <= 1 {
-            return ask();
-        }
-        std::thread::scope(|scope| {
-            let spawned: Vec<_> = (1..askers)
-                .filter_map(|_| {
-                    std::thread::Builder::new()
-                        .name("uplink-lookup".into())
-                        .spawn_scoped(scope, ask)
-                        .ok()
-                })
-                .collect();
-            // This thread asks too, so the batch is answered even when no
-            // thread could be started.
-            let mut answers = vec![ask()];
-            answers.extend(spawned.into_iter().filter_map(|asker| asker.join().ok()));
-            for (known, unknowns) in answers {
-                out.extend(known);
-                unknown.extend(unknowns);
-            }
-        });
-        (out, unknown)
+    /// under the same policy as [`Self::standing`]. Fail-open everywhere; an
+    /// open breaker stops the batch.
+    pub(crate) fn shas(&self, shas: &[String]) -> HashMap<String, Standing> {
+        self.standings(self.ask(Key::Sha256, shas, "sha precheck"))
     }
 
-    /// One request of [`Self::shas`]: ask about `chunk`, and fold what stands
-    /// into `out` and what the backend does not know into `unknown`.
-    fn ask_shas(
-        &self,
-        http: &reqwest::blocking::Client,
-        chunk: &[String],
-        out: &mut HashMap<String, Standing>,
-        unknown: &mut Vec<String>,
-    ) {
-        CHECKS.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        let lookup = http.get(&self.lookup_url).timeout(self.timeout());
-        let request = chunk
-            .iter()
-            .fold(lookup, |req, sha| req.query(&[("sha256", sha.as_str())]));
-        let started = std::time::Instant::now();
-        let Some(resp) = self.send(request, "sha precheck") else {
-            return;
-        };
-        let status = resp.status();
-        if !self.answered(status, retry_after(&resp), "sha precheck") {
-            tracing::debug!(
-                keys = chunk.len(),
-                status = status.as_u16(),
-                "sha precheck: no answer"
-            );
-            return;
-        }
-        let before = out.len();
-        let unanswered = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
-            Ok(body) => self.collect_sha_hits(chunk, &body, out),
-            Err(e) => {
-                tracing::debug!(error = %e, "sha precheck: unreadable lookup answer");
-                None
-            }
-        };
-        if let Some(unanswered) = unanswered {
-            unknown.extend(
-                chunk
-                    .iter()
-                    .filter(|sha| {
-                        let sha = sha.to_ascii_lowercase();
-                        !out.contains_key(&sha) && !unanswered.contains(&sha)
-                    })
-                    .cloned(),
-            );
-        }
-        let hits = out.len() - before;
-        SKIPS.fetch_add(hits as u64, Ordering::Relaxed);
-        tracing::info!(
-            event = "remote.lookup",
-            kind = "sha256",
-            keys = chunk.len(),
-            hits,
-            misses = chunk.len() - hits,
-            status = status.as_u16(),
-            ms = crate::duration_ms(started.elapsed()),
-        );
-    }
-
-    /// Fold one digest batch answer into `out`, keyed by the answer's own
-    /// `sha256`, which must be one that was asked.
-    /// Returns the asked digests the backend said it could not answer for
-    /// (`unavailable`: an outage, not ignorance), or `None` when the answer
-    /// could not be read at all.
-    fn collect_sha_hits(
-        &self,
-        asked: &[String],
-        body: &[u8],
-        out: &mut HashMap<String, Standing>,
-    ) -> Option<Vec<String>> {
-        let Some(items) = answer_items(body) else {
-            tracing::debug!("sha precheck: unreadable lookup answer");
-            return None;
-        };
-        let mut unanswered = Vec::new();
-        for item in items {
-            let Ok(mut answer) = serde_json::from_str::<Record>(item.get()) else {
+    /// The digests among `answers` whose verdict stands, keyed in lower case.
+    fn standings(&self, answers: Vec<(String, Option<Record>)>) -> HashMap<String, Standing> {
+        let mut out = HashMap::new();
+        for (sha, answer) in answers {
+            let Some(rec) = answer else {
                 continue;
             };
-            let Some(sha) = answer.sha256.take().map(|d| d.to_ascii_lowercase()) else {
-                continue;
-            };
-            if !asked.iter().any(|a| a.eq_ignore_ascii_case(&sha)) {
-                tracing::warn!(event = "remote.lookup", mismatched = %sha, "answer names a digest that was not asked; ignored");
-                continue;
-            }
-            if answer.status == Some(Status::Unavailable) {
-                unanswered.push(sha);
-                continue;
-            }
-            let standing = self.judge(answer, Lookup::DownloadedBytes);
+            let standing = self.judge(rec, Lookup::DownloadedBytes);
             if standing.skips_analysis() {
-                out.insert(sha, standing);
+                SKIPS.fetch_add(1, Ordering::Relaxed);
+                out.insert(sha.to_ascii_lowercase(), standing);
             }
         }
-        Some(unanswered)
+        out
     }
 
     /// Batch PURL negotiation: which of these dependency PURLs does hopper hold a
@@ -879,77 +762,255 @@ impl Precheck {
     /// must stay recordable — so the dependency falls through to a normal fetch.
     /// Fail-open everywhere; an open breaker stops the batch.
     pub(crate) fn purls(&self, purls: &[String]) -> HashMap<String, PurlHit> {
+        self.purl_hits(self.ask(Key::Purl, purls, "purl precheck"))
+    }
+
+    /// The packages among `answers` whose verdict stands and names its bytes.
+    fn purl_hits(&self, answers: Vec<(String, Option<Record>)>) -> HashMap<String, PurlHit> {
         let mut out = HashMap::new();
-        if purls.is_empty() {
-            return out;
-        }
-        let Some(http) = self.http() else {
-            return out;
-        };
-        for chunk in purls.chunks(PURL_BATCH) {
-            // Re-checked per chunk: a trip here or on another thread stops the
-            // rest, which would only time out too.
-            if !self.breaker.allows(crate::civil::now_secs()) {
-                break;
-            }
-            PURL_CHECKS.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            let lookup = http.get(&self.lookup_url).timeout(self.timeout());
-            let request = chunk
-                .iter()
-                .fold(lookup, |req, purl| req.query(&[("purl", purl.as_str())]));
-            let Some(resp) = self.send(request, "purl precheck") else {
+        for (purl, answer) in answers {
+            let Some(mut rec) = answer else {
                 continue;
             };
-            if !self.answered(resp.status(), retry_after(&resp), "purl precheck") {
+            let sha = rec.sha256.take();
+            let standing = self.judge(rec, Lookup::PackageCoordinate);
+            let Some(sha) = sha.filter(|d| crate::digest::is_sha256(d)) else {
                 continue;
-            }
-            match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
-                Ok(body) => self.collect_hits(chunk, &body, &mut out),
-                Err(e) => tracing::debug!(error = %e, "purl precheck: unreadable lookup answer"),
+            };
+            if standing.skips_analysis() {
+                PURL_SKIPS.fetch_add(1, Ordering::Relaxed);
+                let sha = sha.to_ascii_lowercase();
+                out.insert(purl, PurlHit { sha, standing });
             }
         }
         out
     }
 
-    /// Fold one batch answer into `out`, keyed by the purl as asked. A lone
-    /// purl's answer is about it whatever spelling hopper echoes back (it
-    /// canonicalizes); in a batch, unknown purls are omitted, so position means
-    /// nothing and an answer counts only when it names a purl that was asked.
-    /// Each item is parsed on its own, so one malformed answer costs only its
-    /// dependency.
-    fn collect_hits(&self, asked: &[String], body: &[u8], out: &mut HashMap<String, PurlHit>) {
-        let Some(items) = answer_items(body) else {
-            tracing::debug!("purl precheck: unreadable lookup answer");
-            return;
-        };
-        for item in &items {
-            let Ok(mut answer) = serde_json::from_str::<Record>(item.get()) else {
-                continue;
-            };
-            let (sha, purl) = (answer.sha256.take(), answer.purl.take());
-            let standing = self.judge(answer, Lookup::PackageCoordinate);
-            if !standing.skips_analysis() {
-                continue;
+    /// The backend's answer for each of `keys`, asked by `by` a batch at a
+    /// time. A key it could not answer — unreachable, refused, `unavailable`,
+    /// an unreadable reply — is left out; one it answered with nothing is
+    /// `None`. An answer pairs with the key it names, which must
+    /// be one asked; a lone package's answer is about it whatever spelling
+    /// comes back (hopper canonicalizes).
+    ///
+    /// An Uplink answer is kept on this machine and given again for
+    /// [`ANSWER_TTL_SECS`] instead of asking, unless it may change sooner:
+    /// bytes held but not yet analyzed.
+    fn ask(&self, by: Key, keys: &[String], what: &str) -> Vec<(String, Option<Record>)> {
+        let now = crate::civil::now_secs();
+        let (mut out, mut rest) = (Vec::new(), Vec::new());
+        for key in keys {
+            match self.saved(by, key, now) {
+                Some(answer) => out.push((key.clone(), answer)),
+                None => rest.push(key.clone()),
             }
-            let Some(sha) = sha.filter(|d| crate::digest::is_sha256(d)) else {
-                continue;
-            };
-            let purl = match asked {
-                [only] => only.clone(),
-                _ => match purl.filter(|p| asked.contains(p)) {
-                    Some(purl) => purl,
-                    None => continue,
-                },
-            };
-            PURL_SKIPS.fetch_add(1, Ordering::Relaxed);
-            out.insert(
-                purl,
-                PurlHit {
-                    sha: sha.to_ascii_lowercase(),
-                    standing,
-                },
+        }
+        if !out.is_empty() {
+            tracing::debug!(
+                what,
+                kind = by.param(),
+                saved = out.len(),
+                asking = rest.len(),
+                "Uplink answers reused from this machine"
             );
         }
+        let Some(http) = self.http().filter(|_| !rest.is_empty()) else {
+            return out;
+        };
+        // Uplink answers a repeated `sha256` as a batch; hopper's lookup
+        // reads only the first, so every further digest in a chunk would go
+        // unanswered and be fetched and analyzed for nothing.
+        let batch = if by == Key::Sha256 && !self.is_uplink() {
+            1
+        } else {
+            PURL_BATCH
+        };
+        let chunks: Vec<&[String]> = rest.chunks(batch).collect();
+        // The backend looks a batch's keys up one after another, so a request
+        // takes seconds and the requests of a large scan, sent in turn, took
+        // minutes. It answers several at once as fast as one.
+        let next = AtomicUsize::new(0);
+        let asker = || {
+            let mut out = Vec::new();
+            while let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Re-checked per chunk: a trip here or on another thread stops
+                // the rest, which would only time out too.
+                if !self.breaker.allows(crate::civil::now_secs()) {
+                    break;
+                }
+                out.extend(self.ask_chunk(http, by, chunk, what));
+            }
+            out
+        };
+        let askers = chunks.len().min(LOOKUPS_AT_ONCE);
+        if askers <= 1 {
+            out.extend(asker());
+            return out;
+        }
+        std::thread::scope(|scope| {
+            let spawned: Vec<_> = (1..askers)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("uplink-lookup".into())
+                        .spawn_scoped(scope, asker)
+                        .ok()
+                })
+                .collect();
+            // This thread asks too, so the batch is answered even when no
+            // thread could be started.
+            out.extend(asker());
+            for answers in spawned.into_iter().filter_map(|asker| asker.join().ok()) {
+                out.extend(answers);
+            }
+        });
+        out
+    }
+
+    /// One request of [`Self::ask`]: the backend's answer for each key of
+    /// `chunk` it could answer.
+    fn ask_chunk(
+        &self,
+        http: &reqwest::blocking::Client,
+        by: Key,
+        chunk: &[String],
+        what: &str,
+    ) -> Vec<(String, Option<Record>)> {
+        let counter = match by {
+            Key::Sha256 => &CHECKS,
+            Key::Purl => &PURL_CHECKS,
+        };
+        counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let lookup = http.get(&self.lookup_url).timeout(self.timeout());
+        let request = chunk
+            .iter()
+            .fold(lookup, |req, key| req.query(&[(by.param(), key.as_str())]));
+        let started = std::time::Instant::now();
+        let Some(resp) = self.send(request, what) else {
+            return Vec::new();
+        };
+        let status = resp.status();
+        if !self.answered(status, retry_after(&resp), what) {
+            tracing::debug!(
+                what,
+                keys = chunk.len(),
+                status = status.as_u16(),
+                "no answer"
+            );
+            return Vec::new();
+        }
+        let body = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::debug!(what, error = %e, "unreadable lookup answer");
+                return Vec::new();
+            }
+        };
+        let Some(answers) = self.answers_in(by, chunk, &body) else {
+            tracing::debug!(what, "unreadable lookup answer");
+            return Vec::new();
+        };
+        let answered = answers.len();
+        tracing::info!(
+            event = "remote.lookup",
+            kind = by.param(),
+            keys = chunk.len(),
+            answered,
+            status = status.as_u16(),
+            ms = crate::duration_ms(started.elapsed()),
+        );
+        answers
+    }
+
+    /// The answer in `body` for each key `asked`, kept as [`Self::ask`] says.
+    /// Each item is parsed on its own, so one malformed answer costs only its
+    /// key; an item names its key by its own digest or package, which must be
+    /// one asked, and an `unavailable` one leaves its key out — an outage is
+    /// never remembered as ignorance. `None` when the body is no answer.
+    fn answers_in(
+        &self,
+        by: Key,
+        asked: &[String],
+        body: &[u8],
+    ) -> Option<Vec<(String, Option<Record>)>> {
+        let mut out = Vec::new();
+        let mut named = Vec::new();
+        for item in answer_items(body)? {
+            let Ok(rec) = serde_json::from_str::<Record>(item.get()) else {
+                continue;
+            };
+            let key = match (by, asked) {
+                (Key::Purl, [only]) => Some(only),
+                (Key::Purl, _) => rec
+                    .purl
+                    .as_ref()
+                    .and_then(|p| asked.iter().find(|k| *k == p)),
+                (Key::Sha256, _) => rec
+                    .sha256
+                    .as_ref()
+                    .and_then(|d| asked.iter().find(|k| k.eq_ignore_ascii_case(d))),
+            };
+            let Some(key) = key else {
+                tracing::warn!(
+                    event = "remote.lookup",
+                    named = rec.sha256.as_deref().or(rec.purl.as_deref()).unwrap_or(""),
+                    "answer names a key that was not asked; ignored"
+                );
+                continue;
+            };
+            named.push(key);
+            if rec.status == Some(Status::Unavailable) {
+                continue;
+            }
+            if rec.status != Some(Status::Unanalyzed) && !rec.is_pending() {
+                self.save(by, key, Some(item));
+            }
+            out.push((key.clone(), Some(rec)));
+        }
+        for key in asked.iter().filter(|key| !named.contains(key)) {
+            self.save(by, key, None);
+            out.push((key.clone(), None));
+        }
+        Some(out)
+    }
+
+    /// The answer kept for `key` from an earlier ask, while it is fresh at
+    /// `now`. Only an Uplink precheck keeps any.
+    fn saved(&self, by: Key, key: &str, now: u64) -> Option<Option<Record>> {
+        let saved: Saved = self.answers?.read(&self.answer_key(by, key))?;
+        // A stamp from the future is a clock that moved, and is not believed.
+        if now
+            .checked_sub(saved.at)
+            .is_none_or(|age| age > ANSWER_TTL_SECS)
+        {
+            return None;
+        }
+        match saved.item {
+            None => Some(None),
+            Some(item) => serde_json::from_str(item.get()).ok().map(Some),
+        }
+    }
+
+    /// Keep the answer to `key`, as sent, or that there was none.
+    fn save(&self, by: Key, key: &str, item: Option<&serde_json::value::RawValue>) {
+        if let Some(store) = self.answers {
+            let saved = Saved {
+                at: crate::civil::now_secs(),
+                item: item.map(serde_json::value::RawValue::to_owned),
+            };
+            store.write(&self.answer_key(by, key), &saved);
+        }
+    }
+
+    /// Where the answer to `key` is kept: per service and answer shape (both
+    /// in the lookup URL), so the open and the subscribers' hosts never answer
+    /// for each other.
+    fn answer_key(&self, by: Key, key: &str) -> String {
+        let key = match by {
+            Key::Sha256 => key.to_ascii_lowercase(),
+            Key::Purl => key.to_owned(),
+        };
+        let digest = Sha256::digest(format!("{}\n{}={key}", self.lookup_url, by.param()));
+        format!("uplink-answer-{}", crate::digest::hex(&digest[..16]))
     }
 }
 
@@ -985,26 +1046,36 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
 
 /// Uplink's policy, pure for the same reason as [`standing_of`]: an
 /// analyzed verdict is adopted — the service's judgment is what a paid
-/// scan asked for — except a clean analysis older than `max_age_s`, which is
-/// analyzed again rather than trusted past its freshness. A review and a
-/// filter's vouch ([`Verdict::vouches`]) carry no such date. Anything not
-/// `analyzed`, or with no level, is analyzed here.
+/// scan asked for — except one past its age, which is analyzed again rather
+/// than trusted: a clean analysis older than `max_age_s`, or one that flags
+/// the bytes older than [`MAX_FLAG_AGE_DAYS`]. A review and a filter's vouch
+/// ([`Verdict::vouches`]) carry no such date. Anything not `analyzed`, or
+/// with no level, is analyzed here.
 pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
+    const MAX_FLAG_AGE_S: u64 = MAX_FLAG_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs();
     if rec.status != Some(Status::Analyzed) || rec.fires_at == Level::Manual {
         return Standing::Analyze;
     }
     let verdict = Verdict::from(rec);
-    // Only a clean analysis ages: a review rules on the bytes, and a vouch is
-    // membership the filters revoke by rebuilding.
-    let ages = verdict.fires_at == Level::Clean && verdict.reviewed.is_none() && !verdict.vouches();
-    let fresh = || {
-        verdict
-            .analyzed_at
-            .as_deref()
-            .and_then(parse_rfc3339_epoch)
-            .is_some_and(|at| crate::civil::fresh_at(at, max_age_s, now))
+    // A review rules on the bytes, and a vouch is membership the filters
+    // revoke by rebuilding: neither ages. An analysis does.
+    if verdict.reviewed.is_some() || verdict.vouches() {
+        return Standing::Adopt(verdict);
+    }
+    let analyzed_at = verdict.analyzed_at.as_deref().and_then(parse_rfc3339_epoch);
+    let stale = if verdict.fires_at == Level::Clean {
+        // A clean answer must show it is fresh.
+        analyzed_at.is_none_or(|at| !crate::civil::fresh_at(at, max_age_s, now))
+    } else {
+        // A flag ages only by a date it gives.
+        analyzed_at.is_some_and(|at| !crate::civil::fresh_at(at, MAX_FLAG_AGE_S, now))
     };
-    if ages && !fresh() {
+    if stale {
+        tracing::debug!(
+            fires_at = ?verdict.fires_at,
+            analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
+            "Uplink's analysis is past its age; analyzing here instead"
+        );
         return Standing::Analyze;
     }
     Standing::Adopt(verdict)
@@ -1240,8 +1311,11 @@ mod tests {
         let asked: Vec<String> = ["pkg:npm/a@1", "pkg:npm/x@1", "pkg:npm/c@1", "pkg:npm/d@1"]
             .map(String::from)
             .to_vec();
-        let mut out = HashMap::new();
-        precheck.collect_hits(&asked, body.as_bytes(), &mut out);
+        let out = precheck.purl_hits(
+            precheck
+                .answers_in(Key::Purl, &asked, body.as_bytes())
+                .expect("an answer"),
+        );
         // Hopper omits unknown purls from a batch, so position names nothing:
         // an answer about a purl nobody asked, or naming none, pairs with no
         // one. An unusable sha and a malformed item each drop only themselves.
@@ -1258,19 +1332,23 @@ mod tests {
         };
         // A batch echoes each purl as the caller spelled it.
         let asked = ["pkg:npm/a@1", "pkg:npm/b@1"].map(String::from).to_vec();
-        let mut out = HashMap::new();
+        let hits = |asked: &[String], body: &str| {
+            precheck.purl_hits(
+                precheck
+                    .answers_in(Key::Purl, asked, body.as_bytes())
+                    .expect("an answer"),
+            )
+        };
         let body = format!(r#"{{"records":[{}]}}"#, answer("pkg:npm/b@1"));
-        precheck.collect_hits(&asked, body.as_bytes(), &mut out);
+        let out = hits(&asked, &body);
         assert_eq!(out.keys().collect::<Vec<_>>(), ["pkg:npm/b@1"]);
         // A lone purl comes back canonicalized; it still answers what was asked.
         let asked = vec!["npm/c@1".to_string()];
-        let mut out = HashMap::new();
-        precheck.collect_hits(&asked, answer("pkg:npm/c@1").as_bytes(), &mut out);
+        let out = hits(&asked, &answer("pkg:npm/c@1"));
         assert_eq!(out.keys().collect::<Vec<_>>(), ["npm/c@1"]);
         // Bytes held but never analyzed are no verdict, whatever else it says.
         let pending = answer("pkg:npm/c@1").replacen('{', r#"{"state":"pending","#, 1);
-        let mut out = HashMap::new();
-        precheck.collect_hits(&asked, pending.as_bytes(), &mut out);
+        let out = hits(&asked, &pending);
         assert!(out.is_empty(), "a pending record was taken as a verdict");
     }
 
@@ -1459,6 +1537,7 @@ mod tests {
                 cleave::feed::Token::parse("i13_test_token").expect("a token"),
             )),
             quota_file: None,
+            answers: None,
         }
     }
 
@@ -1507,8 +1586,8 @@ mod tests {
     }
 
     /// Uplink is the judge the scan asked for: an analyzed verdict
-    /// stands whatever produced it, but a stale clean one, an unanalyzed one,
-    /// or one with no level is analyzed here.
+    /// stands whatever produced it, but a stale clean one, a flag past three
+    /// months, an unanalyzed one, or one with no level is analyzed here.
     #[test]
     fn uplink_adopts_analyzed_verdicts_but_not_stale_clean_ones() {
         let now = parse_rfc3339_epoch("2026-10-22T00:00:00Z").unwrap();
@@ -1523,6 +1602,30 @@ mod tests {
         let stale = "2026-08-01T00:00:00Z";
         assert!(matches!(
             service_standing(rec("analyzed", Level::At(3), stale), month, now),
+            Standing::Adopt(v) if v.fires_at == Level::At(3)
+        ));
+        // A flag older than three months judged with rules no build ships:
+        // the bytes are analyzed here, unless a review labelled them.
+        let ancient = "2026-06-28T07:45:36Z";
+        assert!(matches!(
+            service_standing(rec("analyzed", Level::At(3), ancient), month, now),
+            Standing::Analyze
+        ));
+        let labelled = Record {
+            label: Some(ReviewLabel::Bad),
+            ..rec("analyzed", Level::At(3), ancient)
+        };
+        assert!(matches!(
+            service_standing(labelled, month, now),
+            Standing::Adopt(v) if v.reviewed == Some(ReviewLabel::Bad)
+        ));
+        // A flag that gives no date has nothing to age by.
+        let undated = Record {
+            analyzed_at: None,
+            ..rec("analyzed", Level::At(3), ancient)
+        };
+        assert!(matches!(
+            service_standing(undated, month, now),
             Standing::Adopt(v) if v.fires_at == Level::At(3)
         ));
         assert!(matches!(
@@ -1581,11 +1684,18 @@ mod tests {
                 {{"status":"analyzed","sha256":"{other}","fires_at":3,"analyzed_at":"{fresh}"}}]"#,
             a.to_uppercase()
         );
-        let mut out = HashMap::new();
-        let unanswered = precheck.collect_sha_hits(&[a.clone(), b], body.as_bytes(), &mut out);
+        let answers = precheck
+            .answers_in(Key::Sha256, &[a.clone(), b.clone()], body.as_bytes())
+            .expect("an answer");
+        assert!(
+            answers
+                .iter()
+                .any(|(key, answer)| *key == b && answer.is_some()),
+            "unanalyzed is an answer"
+        );
+        let out = precheck.standings(answers);
         assert_eq!(out.keys().collect::<Vec<_>>(), vec![&a]);
         assert!(matches!(&out[&a], Standing::Adopt(v) if v.fires_at == Level::At(3)));
-        assert_eq!(unanswered, Some(Vec::new()), "unanalyzed is an answer");
     }
 
     /// A digest the backend could not answer for is told apart from one it
@@ -1598,10 +1708,12 @@ mod tests {
             r#"[{{"status":"unavailable","sha256":"{a}","severity":"unknown","findings":[]}},
                 {{"status":"unanalyzed","sha256":"{b}"}}]"#
         );
-        let mut out = HashMap::new();
-        let unanswered = precheck.collect_sha_hits(&[a.clone(), b], body.as_bytes(), &mut out);
-        assert!(out.is_empty());
-        assert_eq!(unanswered, Some(vec![a]));
+        let answers = precheck
+            .answers_in(Key::Sha256, &[a.clone(), b.clone()], body.as_bytes())
+            .expect("an answer");
+        assert!(answers.iter().all(|(key, _)| *key != a), "{answers:?}");
+        assert!(answers.iter().any(|(key, _)| *key == b));
+        assert!(precheck.standings(answers).is_empty());
     }
 
     /// A held breaker lets nothing out before its time, one probe after it,
@@ -1715,6 +1827,66 @@ mod tests {
         }
     }
 
+    /// Uplink is asked about a key once in two hours: its answer, or that it
+    /// had none, is kept and given again until then, and never from a clock
+    /// that moved back. Answers are kept per service and per kind of key. A
+    /// key nothing was kept for is asked, and one that cannot be answered is
+    /// left out rather than called unknown.
+    #[test]
+    fn uplink_answers_are_kept_for_two_hours() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Box::leak(Box::new(crate::analysis_cache::AnalysisCache::at(
+            dir.path().to_owned(),
+        )));
+        let precheck = Precheck {
+            // Nothing listens on a reserved port of this machine.
+            base: "https://127.0.0.1:1".into(),
+            lookup_url: "https://127.0.0.1:1/v1/lookup".into(),
+            answers: Some(store),
+            ..uplink()
+        };
+        let (known, unknown, never) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let item = serde_json::value::RawValue::from_string(format!(
+            r#"{{"sha256":"{known}","status":"analyzed","fires_at":-1,"analyzed_at":"2026-12-01T00:00:00Z"}}"#
+        ))
+        .expect("an item");
+        precheck.save(Key::Sha256, &known, Some(&item));
+        precheck.save(Key::Sha256, &unknown, None);
+
+        let now = crate::civil::now_secs();
+        let saved = |key: &str, at| precheck.saved(Key::Sha256, key, at);
+        assert!(matches!(
+            saved(&known.to_ascii_uppercase(), now),
+            Some(Some(_))
+        ));
+        assert!(matches!(saved(&unknown, now + ANSWER_TTL_SECS), Some(None)));
+        assert!(
+            saved(&unknown, now + ANSWER_TTL_SECS + 1).is_none(),
+            "stale"
+        );
+        assert!(saved(&unknown, now - 60).is_none(), "from the future");
+        assert!(precheck.saved(Key::Purl, &known, now).is_none(), "per kind");
+        let other = Precheck {
+            lookup_url: "https://api.atomdrift.org/v1/lookup?min_schema=3".into(),
+            answers: Some(store),
+            ..uplink()
+        };
+        assert!(
+            other.saved(Key::Sha256, &known, now).is_none(),
+            "per service"
+        );
+
+        let keys = [known.clone(), unknown.clone(), never];
+        let answers = precheck.ask(Key::Sha256, &keys, "test");
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(matches!(&answers[0], (key, Some(_)) if *key == known));
+        assert!(matches!(&answers[1], (key, None) if *key == unknown));
+        assert!(
+            precheck.shas(&keys).contains_key(&known),
+            "a kept verdict stands"
+        );
+    }
+
     /// An Uplink that cannot be reached costs one failed ask: nothing more
     /// goes out for the rest of the run, and every artifact is analyzed here.
     #[test]
@@ -1729,9 +1901,7 @@ mod tests {
         assert!(matches!(precheck.standing(&sha), Standing::Analyze));
         let far = crate::civil::now_secs() + 100 * BREAKER_COOLDOWN_SECS;
         assert!(!precheck.breaker.allows(far), "held for the run");
-        let (standings, unknown) = precheck.shas(std::slice::from_ref(&sha));
-        assert!(standings.is_empty());
-        assert!(unknown.is_empty(), "unanswered is not unknown");
+        assert!(precheck.shas(std::slice::from_ref(&sha)).is_empty());
         assert!(
             precheck
                 .purls(&["pkg:npm/left-pad@1.3.0".to_string()])

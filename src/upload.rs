@@ -1145,7 +1145,7 @@ impl Hopper {
                 request = request.header(ORIGIN_HEADER, origin.as_str());
             }
             retry_after = None;
-            match request.send() {
+            match crate::http_debug::send(request) {
                 Ok(resp) if resp.status().is_success() => {
                     tracing::info!(sha256 = %art.sha256, kind, file = %art.filename, size = art.size, origin, "upload: stored on hopper");
                     return true;

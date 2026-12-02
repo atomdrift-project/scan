@@ -203,7 +203,10 @@ pub(crate) struct DepTree {
 /// The terminal rows a live tree may use, or `None` when stderr cannot hold
 /// one whoever else is drawing: see [`DepTree::activate`].
 pub(crate) fn room() -> Option<usize> {
-    if !std::io::stderr().is_terminal() || tracing::enabled!(target: "scan", tracing::Level::INFO) {
+    if !std::io::stderr().is_terminal()
+        || tracing::enabled!(target: "scan", tracing::Level::INFO)
+        || tracing::enabled!(target: "http", tracing::Level::INFO)
+    {
         return None;
     }
     term_rows().filter(|&rows| rows >= MIN_TERM_ROWS)

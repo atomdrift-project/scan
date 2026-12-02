@@ -395,6 +395,13 @@ pub struct ModelResources {
     pub zip_passwords: crate::ArchivePasswords,
 }
 
+/// Files shorter than this say nothing: an empty `__init__.py`, a newline, a
+/// two-byte `{}`. Countless unrelated files share each such digest, so no
+/// hash reputation (bloom filters, intel feeds, Uplink) can speak for one,
+/// and a directory walk passes them over. Named on the command line, one is
+/// still analyzed, by its rules alone.
+pub(crate) const MIN_MEANINGFUL_BYTES: u64 = 8;
+
 /// Payloads at or below this many bytes count as small, for
 /// `whale_lane_for` and for the daemons' admission lanes alike.
 pub const SMALL_JOB_MAX_BYTES: u64 = 1024 * 1024;

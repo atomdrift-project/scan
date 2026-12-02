@@ -2,6 +2,8 @@
 
 [![Latest release](https://img.shields.io/github/v/release/atomdrift-project/scan)](https://github.com/atomdrift-project/scan/releases/latest)
 [![License](https://img.shields.io/github/license/atomdrift-project/scan)](LICENSE)
+[![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/atomdrift-project/scan/badge)](https://scorecard.dev/viewer/?uri=github.com/atomdrift-project/scan)
 
 Atomdrift Scan is a modern ML-based malware scanner designed to detect 0-day attacks against the software supply-chain. 
 
@@ -44,6 +46,12 @@ To check a download yourself instead, fetch an archive, `SHA256SUMS` and
 ```bash
 # Provenance: these exact bytes were built by this repository's release workflow.
 gh attestation verify atomscan-<version>-<target>.tar.gz --repo atomdrift-project/scan
+
+# SLSA Build Level 3 provenance, with slsa-verifier and atomscan.intoto.jsonl
+# from the same release.
+slsa-verifier verify-artifact atomscan-<version>-<target>.tar.gz \
+  --provenance-path atomscan.intoto.jsonl \
+  --source-uri github.com/atomdrift-project/scan --source-tag v<version>
 
 # Or, without gh: verify the signed checksum list, then the archive against it.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -227,8 +235,26 @@ needs a good match. Slow mode continues to analyze all inputs.
 
 ## Documentation
 
-- [Integration guide](docs/INTEGRATION.md) — CLI, server, library, exit codes,
+Start at the [documentation index](docs/README.md).
+
+- [Getting started](docs/getting-started.md) — install, first scan, common
+  commands
+- [Understanding results](docs/results.md) — what a verdict means, and what to
+  do when a file is flagged
+- [Scanning packages and dependencies](docs/packages.md) — `purl`, `url` and
+  `--follow`
+- [CI and automation](docs/INTEGRATION.md) — CLI, server, library, exit codes,
   and deployment choices
+- [Privacy and network behavior](docs/privacy.md) — every connection, and how
+  to turn it off
+- [How it works](docs/how-it-works.md) — the pipeline, reproducibility, and
+  the limits
+- [Fixing a wrong verdict](docs/wrong-verdicts.md) — report or fix a false
+  positive or a miss
+- [FAQ](docs/faq.md)
+
+Reference:
+
 - [JSON report schema](docs/JSON.md) — machine-readable output fields
 - [Server API](docs/SERVER_API.md) — long-running HTTP service
 - [Environment variables](docs/ENVIRONMENT.md) — the few settings read from the

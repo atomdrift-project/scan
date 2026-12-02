@@ -302,6 +302,7 @@ fn copy_capped(
         .and_then(reqwest::blocking::Response::error_for_status)
         .with_context(|| format!("GET {url}"))?;
     let size = resp.content_length();
+    let exchange = crate::http_debug::of(&resp);
     let mut body = resp.take(max + 1);
     let copied = match meter {
         Some(bundle) => io::copy(
@@ -314,6 +315,9 @@ fn copy_capped(
         None => io::copy(&mut body, out),
     }
     .with_context(|| format!("reading {url}"))?;
+    if let Some(exchange) = exchange {
+        exchange.received(usize::try_from(copied).unwrap_or(usize::MAX));
+    }
     if copied > max {
         bail!("{url} is larger than {max} bytes");
     }

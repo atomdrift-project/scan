@@ -230,7 +230,19 @@ fn captured_answers_blend_into_the_card_and_decision_they_should() {
 
             let card = card(&body, &verdict, class);
             let lines: Vec<&str> = card.lines().collect();
-            let judged = lines[2].trim_start();
+            // The verdict follows the name, and the identity when that stands
+            // on a line of its own beneath a long name.
+            let judged = lines
+                .iter()
+                .skip(2)
+                .take(2)
+                .map(|line| line.trim_start())
+                .find(|line| {
+                    ["Hostile", "Suspicious", "Benign", "Dual-use"]
+                        .iter()
+                        .any(|word| line.starts_with(word))
+                })
+                .unwrap_or_else(|| panic!("{at}: no verdict line\n{card}"));
             assert!(judged.starts_with(case.verdict), "{at}: verdict\n{card}");
             let sentence = judged.split_once(" \u{b7} ").map(|(_, sentence)| sentence);
             assert_eq!(sentence, case.sentence, "{at}: sentence\n{card}");

@@ -456,14 +456,6 @@ pub(crate) fn remembered(sha: &str) -> Option<Verdict> {
         .cloned()
 }
 
-/// Whether Uplink, asked about `sha` within [`UNKNOWN_TTL_SECS`], knew
-/// nothing of it.
-fn recently_unknown(cache: Option<&crate::analysis_cache::AnalysisCache>, sha: &str) -> bool {
-    cache
-        .and_then(|cache| cache.read::<Unknown>(&unknown_key(sha)))
-        .is_some_and(|unknown| unknown.fresh(crate::civil::now_secs()))
-}
-
 /// Uplink's verdict on a local file this run flagged (known-bad or sighted by
 /// the bloom filters, or graded suspicious or hostile), when asking and it holds one.
 /// Any size: a flagged file is worth the question.
@@ -472,22 +464,12 @@ pub(crate) fn second_opinion(sha: &str) -> Option<Verdict> {
     if let Some(verdict) = remembered(sha) {
         return Some(verdict);
     }
-    let cache = crate::analysis_cache::AnalysisCache::shared();
-    if recently_unknown(cache, sha) {
+    let mut known = precheck.shas(&[sha.to_string()]);
+    let Some(Standing::Adopt(verdict)) = known.remove(&sha.to_ascii_lowercase()) else {
         return None;
-    }
-    // Asked as a batch of one, which tells "does not know" from "could not
-    // answer": only the first is worth remembering.
-    let (mut known, unknown) = precheck.shas(&[sha.to_string()]);
-    if let Some(Standing::Adopt(verdict)) = known.remove(&sha.to_ascii_lowercase()) {
-        remember(sha, &verdict);
-        return Some(verdict);
-    }
-    if let Some(cache) = cache.filter(|_| !unknown.is_empty()) {
-        let at = crate::civil::now_secs();
-        cache.write(&unknown_key(sha), &Unknown { at });
-    }
-    None
+    };
+    remember(sha, &verdict);
+    Some(verdict)
 }
 
 /// The process's client for Uplink: TLS only, and no redirects, so a
@@ -588,10 +570,14 @@ fn explained(verdict: &Verdict) -> bool {
 /// Whether a local file of `size` bytes is one Uplink is asked about before
 /// it is analyzed: of at least [`crate::analysis::SMALL_JOB_MAX_BYTES`], where
 /// an answer saves more than asking costs, or one the bloom filters convict
-/// (`convicted`), and, when `limit` is not zero, of at most `limit` bytes: a
-/// file the scan will not analyze is not worth a question.
+/// (`convicted`), never one shorter than
+/// [`crate::analysis::MIN_MEANINGFUL_BYTES`], and, when `limit` is not zero,
+/// of at most `limit` bytes: a file the scan will not analyze is not worth a
+/// question.
 pub(crate) fn worth_asking(size: u64, limit: u64, convicted: bool) -> bool {
-    (limit == 0 || size <= limit) && (size >= crate::analysis::SMALL_JOB_MAX_BYTES || convicted)
+    size >= crate::analysis::MIN_MEANINGFUL_BYTES
+        && (limit == 0 || size <= limit)
+        && (size >= crate::analysis::SMALL_JOB_MAX_BYTES || convicted)
 }
 
 /// The digest Uplink is asked about for each of `paths`, in their order:
@@ -658,21 +644,10 @@ pub(crate) fn answer_known(
     if asked.is_empty() {
         return (Vec::new(), paths);
     }
-    // What Uplink did not know a little while ago it is not asked again: a
-    // scan whose every file is saved, judged or unknown makes no request.
-    let cache = crate::analysis_cache::AnalysisCache::shared();
-    asked.retain(|sha| !recently_unknown(cache, sha));
-    let (known, unknown) = if asked.is_empty() {
-        Default::default()
-    } else {
-        precheck.shas(&asked)
-    };
-    if let Some(cache) = cache {
-        let now = crate::civil::now_secs();
-        for sha in &unknown {
-            cache.write(&unknown_key(sha), &Unknown { at: now });
-        }
-    }
+    // What Uplink answered a little while ago, known or not, it is not
+    // asked again (the precheck keeps its answers): a scan whose every file
+    // is saved, judged or answered makes no request.
+    let known = precheck.shas(&asked);
     let mut answered = Vec::new();
     let mut rest = Vec::with_capacity(paths.len());
     for (path, digest) in paths.into_iter().zip(digests) {
@@ -733,7 +708,7 @@ pub(crate) fn referenced(
         }
     }
     if !digests.is_empty() {
-        for (sha, standing) in precheck.shas(&digests).0 {
+        for (sha, standing) in precheck.shas(&digests) {
             if let Standing::Adopt(verdict) = standing {
                 out.insert(sha, verdict);
             }
@@ -753,31 +728,6 @@ pub(crate) fn referenced(
         "looked up what an answer's references point at"
     );
     out
-}
-
-/// How long Uplink not knowing a digest is believed: as long as a saved result
-/// that rests on Uplink, so a repeat scan asks no more than it replays.
-const UNKNOWN_TTL_SECS: u64 = 2 * 3600;
-
-/// That Uplink, asked about some bytes at `at` (Unix seconds), knew nothing
-/// of them.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Unknown {
-    at: u64,
-}
-
-impl Unknown {
-    /// Whether this is still believed at `now`. A stamp from the future is a
-    /// clock that moved, and is not.
-    fn fresh(&self, now: u64) -> bool {
-        now.checked_sub(self.at)
-            .is_some_and(|age| age <= UNKNOWN_TTL_SECS)
-    }
-}
-
-/// The cache entry recording that Uplink did not know `sha256`.
-fn unknown_key(sha256: &str) -> String {
-    format!("{sha256}-uplink-unknown")
 }
 
 /// The traits this run analyzes with, which an answer must match or follow
@@ -913,21 +863,6 @@ mod tests {
             std::os::unix::fs::symlink(&checkout, &link).expect("symlink");
             assert!(!asks(false, Some(&link)));
         }
-    }
-
-    /// Uplink not knowing some bytes is believed for as long as a saved
-    /// result resting on it, and not from a clock that moved back.
-    #[test]
-    fn an_unknown_answer_is_believed_for_two_hours() {
-        let at = 1_000_000;
-        let unknown = Unknown { at };
-        assert!(unknown.fresh(at));
-        assert!(unknown.fresh(at + 2 * 3600));
-        assert!(!unknown.fresh(at + 2 * 3600 + 1));
-        assert!(!unknown.fresh(at - 1), "from the future");
-        let sha = "f".repeat(64);
-        assert!(unknown_key(&sha).starts_with(&sha), "{}", unknown_key(&sha));
-        assert_ne!(unknown_key(&sha), sha);
     }
 
     #[test]

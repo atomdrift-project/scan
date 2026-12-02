@@ -226,7 +226,7 @@ fn probe_role(endpoint: &str) -> Role {
     let request = http
         .get(format!("{endpoint}/_/replica"))
         .timeout(ROLE_PROBE_TIMEOUT);
-    let response = match bearer(request, token()).send() {
+    let response = match crate::http_debug::send(bearer(request, token())) {
         Ok(response) => response,
         Err(e) => return Role::Unknown(error_chain(&e)),
     };
@@ -434,6 +434,11 @@ pub struct Raiser {
     pub name: String,
     #[serde(default)]
     pub version: String,
+    /// Where a member sits inside the artifact: its path in each archive on
+    /// the way down, joined by `!!`. Empty for a reference, and from a hopper
+    /// older than the field.
+    #[serde(default)]
+    pub path: String,
     /// The hostile file, when known.
     #[serde(default)]
     pub sha256: Option<String>,
@@ -520,7 +525,11 @@ impl Raiser {
     /// how a reader tells evidence from analysis.
     #[must_use]
     pub fn finding(&self) -> Finding {
+        let member = self.kind == RaiserKind::Member && !self.path.is_empty();
         let subject = match (self.name.as_str(), self.version.as_str()) {
+            // A file inside is named where it sits; its release name, when it
+            // has one, says less.
+            _ if member => self.path.clone(),
             ("", _) => self.sha256.clone().unwrap_or_else(|| "file".to_owned()),
             (name, "") => name.to_owned(),
             (name, version) => format!("{name}@{version}"),
@@ -540,8 +549,9 @@ impl Raiser {
             id: format!("intel/reference/{kind}"),
             crit: 5,
             desc: Some(format!("{verb} {what} {subject}")),
-            // A file the artifact holds has a digest and no name.
-            pkg: (!self.name.is_empty()).then_some(subject),
+            // A file the artifact holds is a place in it, not a package.
+            file: member.then(|| self.path.clone()),
+            pkg: (!member && !self.name.is_empty()).then_some(subject),
             sha256: self.sha256.clone(),
             fires_at: self.fires_at,
             // Threat feeds convict it; how many, this answer does not say.
@@ -736,6 +746,19 @@ mod tests {
         .finding();
         assert_eq!(finding.id, "intel/reference/other");
         assert_eq!(finding.desc.as_deref(), Some("Points at hostile x"));
+        // A file inside is named by where it sits.
+        let member: Raiser = serde_json::from_value(serde_json::json!({
+            "kind": "member", "path": "koi_handler/listener.py", "sha256": "05".repeat(32),
+            "fires_at": 1, "why": "detected"
+        }))
+        .expect("parses");
+        let finding = member.finding();
+        assert_eq!(finding.file.as_deref(), Some("koi_handler/listener.py"));
+        assert_eq!(finding.pkg, None);
+        assert_eq!(
+            finding.desc.as_deref(),
+            Some("Contains hostile koi_handler/listener.py")
+        );
         let bare: Raiser = serde_json::from_value(serde_json::json!({})).expect("parses");
         assert_eq!(
             (bare.kind, bare.why),

@@ -82,6 +82,9 @@ pub mod freebsd_malloc;
 pub mod heap_sample;
 #[doc(hidden)]
 pub mod hopper;
+/// `DEBUG_HTTP=1` exchange logging. Public only for the binary's log filter.
+#[doc(hidden)]
+pub mod http_debug;
 #[doc(hidden)]
 pub mod interpret;
 #[doc(hidden)]

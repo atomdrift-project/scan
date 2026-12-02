@@ -150,7 +150,7 @@ impl Corpus {
             if let Some(token) = crate::hopper::token() {
                 request = request.bearer_auth(token);
             }
-            let mut response = match request.send().await {
+            let mut response = match crate::http_debug::send_async(request).await {
                 Ok(response) => response,
                 Err(error) => {
                     last = format!("Hopper sample request failed: {error}");
@@ -316,7 +316,7 @@ impl Corpus {
             if let Some(token) = crate::hopper::token() {
                 request = request.bearer_auth(token);
             }
-            let response = match request.send().await {
+            let response = match crate::http_debug::send_async(request).await {
                 Ok(response) => response,
                 Err(error) if attempt < READ_RETRIES => {
                     tracing::warn!(

@@ -1,0 +1,66 @@
+# Dependency policy, checked in CI by
+# `cargo deny --locked check advisories bans licenses sources`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported, not fatal: a dependency can go quiet with
+# no drop-in successor. Security advisories and yanked releases always fail.
+unmaintained = "workspace"
+yanked = "deny"
+# Advisories with no fix reachable from here. Each names the crate that pulls
+# it in and why scan is not affected; remove the entry when the bump lands.
+ignore = [
+    # sevenz-rust via cleave: abandoned upstream, and `decompress_impl` does
+    # not confine paths. cleave extracts through its own callback, which
+    # sanitizes every entry path, and carries the same ignore.
+    { id = "RUSTSEC-2026-0245", reason = "cleave never calls decompress_impl" },
+    # ruzstd 0.8 via cleave -> rust-fs-squashfs, which has no release on 0.9.
+    { id = "RUSTSEC-2026-0344", reason = "ruzstd via rust-fs-squashfs; no release with the fix" },
+    # tract-nnef: the overflow is in the NNEF `.dat` tensor reader. scan loads
+    # only ONNX (src/model), whose tensors tract-onnx parses itself. The fixed
+    # 0.21.16 pins libm =0.2.11, which wasmtime (via yara-x) cannot share;
+    # the way out is tract 0.22.2+.
+    { id = "RUSTSEC-2026-0217", reason = "NNEF DatLoader only; scan loads ONNX" },
+]
+
+[licenses]
+# Keep in step with about.toml, which writes the notices for these licenses.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Our own crates, plus the forks cleave patches in.
+allow-git = [
+    "https://github.com/copper-project/cu-bincode",
+    "https://github.com/tstromberg/regex",
+    "https://github.com/tstromberg/tree-sitter",
+    "https://github.com/tstromberg/tree-sitter-bash",
+]
+
+[sources.allow-org]
+github = ["atomdrift-project"]

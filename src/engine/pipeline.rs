@@ -278,8 +278,11 @@ pub(crate) fn classify_report(
             .iter()
             .flat_map(|file| &file.findings)
             .any(|finding| compact_crit(finding) >= cleave::Criticality::Suspicious);
+    // A file too short to mean anything shares its digest with countless
+    // others: no Uplink answer, intel feeds included, speaks for it.
+    let meaningful = root.is_some_and(|f| f.size >= crate::analysis::MIN_MEANINGFUL_BYTES);
     let (uplink, uplink_reason, shown) = uplink_opinion(
-        &sha256,
+        if meaningful { &sha256 } else { "" },
         &decision,
         ml,
         hostile,

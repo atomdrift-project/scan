@@ -318,8 +318,9 @@ pub struct GlobalArgs {
     pub level: Option<u16>,
 
     /// Verdicts or severe static findings to display in the terminal view:
-    /// hostile, suspicious, sus, benign, all (comma-separated). Suspicious and
-    /// hostile findings remain visible even with a benign model verdict.
+    /// hostile, suspicious, sus, benign, all (comma-separated). A file with a
+    /// benign model verdict stays visible when a hostile rule fired, or two
+    /// different suspicious rules.
     /// The machine formats (json, tiny, interpret) emit every scanned file
     /// regardless.
     #[arg(long, global = true, value_delimiter = ',', default_values = ["hostile", "sus"])]

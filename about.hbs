@@ -1,0 +1,16 @@
+Third-party licenses for atomscan
+
+atomscan links the following third-party crates. Each section names a license,
+the crates distributed under it, and its full text.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} <{{{crate.repository}}}>{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

@@ -53,6 +53,7 @@ const NAMESPACE_PREFIX: &str = "dependency-v4-";
 const ZSTD_LEVEL: i32 = 3;
 
 /// Handle to the cache directory for the current ruleset version.
+#[derive(Debug)]
 pub(crate) struct AnalysisCache {
     dir: PathBuf,
 }
@@ -89,6 +90,12 @@ impl AnalysisCache {
             return None;
         }
         Some(Self { dir })
+    }
+
+    /// A cache in `dir`, for a test.
+    #[cfg(test)]
+    pub(crate) const fn at(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     /// Reuse a prior analysis under `key` (see [`entry_key`]), or `None` on a miss (no

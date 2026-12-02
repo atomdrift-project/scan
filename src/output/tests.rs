@@ -523,15 +523,11 @@ fn a_copy_points_at_the_first_card() {
 
     assert_eq!(copy_card("no digest here\n", sha, "first"), None);
 
-    // A name too long for the row is cut in the middle, never wrapped.
-    let long = copy_card(&card, sha, &format!("{}.gz", "x".repeat(400))).expect("copy");
+    // A name too long for the row stays whole, so it can be copied.
+    let first = format!("/tmp/{}.gz", "x".repeat(400));
+    let long = copy_card(&card, sha, &first).expect("copy");
     let row = long.lines().last().expect("the pointer row");
-    assert!(row.contains('\u{2026}') && row.ends_with(".gz"), "{row}");
-    assert!(
-        UnicodeWidthStr::width(row) <= card::MAX_WIDTH,
-        "{}",
-        UnicodeWidthStr::width(row)
-    );
+    assert_eq!(row, format!("     same bytes as {first}"));
 }
 
 /// Files a review ruled dual-use are counted as that in the footer.

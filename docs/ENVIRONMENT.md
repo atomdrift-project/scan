@@ -39,4 +39,5 @@ does not parse is a startup error, not a silent default.
 | `CLEAVE_RAYON_THREADS` | Width of the analysis thread pool. Default: the physical core count; on x86-64 hosts with SMT, every logical CPU below 8 cores and half again the physical count from 8 up. |
 | `CLEAVE_TRAITS_DIR` | Read traits from this directory instead of the installed ones (shared with cleave). |
 | `RUST_LOG` | Log filter, e.g. `scan=debug`. |
+| `DEBUG_HTTP` | `1` logs every HTTP exchange to the console, scan's and fletch's alike (Uplink and hopper lookups, uploads, LLM calls, downloads, dependency fetches): method, URL, bytes sent and received, total and time-to-headers latency, and status. A URL's user name and password are never logged; its query is. |
 | `MALLOC_CONF` | Not read for configuration; on FreeBSD, scan warns about an option known to break allocation. |

@@ -17,8 +17,12 @@ pub(crate) const EXCERPT_MAX: usize = 4 << 10;
 /// # Errors
 /// A failed read, or a body longer than `max`.
 pub(crate) fn blocking(resp: reqwest::blocking::Response, max: usize) -> Result<Vec<u8>> {
+    let exchange = crate::http_debug::of(&resp);
     let mut out = Vec::new();
     resp.take(cap(max)).read_to_end(&mut out)?;
+    if let Some(exchange) = exchange {
+        exchange.received(out.len());
+    }
     if out.len() > max {
         bail!("response body over {max} bytes");
     }
@@ -39,8 +43,12 @@ pub(crate) fn blocking_json<T: serde::de::DeserializeOwned>(
 /// The start of an error response's body, for a log line; empty when it
 /// cannot be read.
 pub(crate) fn excerpt(resp: reqwest::blocking::Response) -> String {
+    let exchange = crate::http_debug::of(&resp);
     let mut out = Vec::new();
     let _ = resp.take(cap(EXCERPT_MAX)).read_to_end(&mut out);
+    if let Some(exchange) = exchange {
+        exchange.received(out.len());
+    }
     out.truncate(EXCERPT_MAX);
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -50,12 +58,16 @@ pub(crate) fn excerpt(resp: reqwest::blocking::Response) -> String {
 /// # Errors
 /// A failed read, or a body longer than `max`.
 pub(crate) async fn read(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    let exchange = crate::http_debug::of_async(&resp);
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if out.len() + chunk.len() > max {
             bail!("response body over {max} bytes");
         }
         out.extend_from_slice(&chunk);
+    }
+    if let Some(exchange) = exchange {
+        exchange.received(out.len());
     }
     Ok(out)
 }

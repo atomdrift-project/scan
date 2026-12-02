@@ -186,7 +186,8 @@ impl CardHead<'_> {
 }
 
 /// What the card claims this artifact *is*, beside its name: an identity
-/// cleave read out of the bytes themselves.
+/// cleave read out of the bytes themselves, and who signed it
+/// (`AppleMediaServicesKit 2025.2.1 · signed by Apple Inc.`).
 fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String> {
     let identity = root.identity.as_ref()?;
     let (what, title) = if let Some(claim) = &identity.title {
@@ -195,26 +196,39 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
         let mut name = claim.value.clone();
         if let Some(version) = &identity.version {
             name.push(' ');
-            name.push_str(&version.value);
+            name.push_str(short_version(&version.value));
         }
         (name, false)
     } else if let Some(claim) = &identity.identifier {
         (claim.value.clone(), false)
     } else {
-        return None;
+        (String::new(), false)
     };
     let what = terminal_safe_text(&what);
-    if what.is_empty() {
-        return None;
-    }
 
-    let detail = identity
+    // Who stands behind it. A signature is said whenever the format carries
+    // one, absent included: identity a signature vouches for and identity a
+    // file merely claims read differently. A claimed company the signature
+    // does not already name stays beside it, as a claim.
+    let signed = terminal_signature(identity, &root.file_type);
+    let signer = identity.signer.as_ref().and_then(|signer| {
+        signer
+            .organization
+            .as_deref()
+            .or(signer.common_name.as_deref())
+    });
+    let claimed = identity
         .organization
         .as_ref()
         .map(|c| c.value.as_str())
         .or_else(|| identity.producer.as_ref().map(|c| c.value.as_str()))
         .map(terminal_safe_text)
-        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&what));
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&what))
+        .filter(|d| signed.is_none() || signer.is_none_or(|s| !d.eq_ignore_ascii_case(s)));
+    let detail = match (claimed, signed) {
+        (Some(claimed), Some(signed)) => Some(format!("claims {claimed} \u{b7} {signed}")),
+        (claimed, signed) => claimed.or(signed),
+    };
 
     // A package name/version already spelled by its filename contributes
     // nothing. Compare semantic tokens so archive punctuation and suffixes do
@@ -225,11 +239,62 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
         return None;
     }
 
-    let what = if title { format!("“{what}”") } else { what };
-    Some(match detail {
-        Some(d) => format!("{what} · {d}"),
-        None => what,
+    let what = if title {
+        format!("\u{201c}{what}\u{201d}")
+    } else {
+        what
+    };
+    match (what.is_empty(), detail) {
+        (true, None) => None,
+        (true, Some(detail)) => Some(detail),
+        (false, Some(detail)) => Some(format!("{what} \u{b7} {detail}")),
+        (false, None) => Some(what),
+    }
+}
+
+/// How a binary is signed, in words: by whom when a signature verified, and
+/// plainly `unsigned` when the format carries signatures and this one has
+/// none. `None` for formats that are not code-signed, where silence is not a
+/// finding.
+fn terminal_signature(identity: &filefacts::Identity, file_type: &str) -> Option<String> {
+    use filefacts::Trust;
+    let signer = identity
+        .signer
+        .as_ref()
+        .and_then(|signer| {
+            signer
+                .organization
+                .as_deref()
+                .or(signer.common_name.as_deref())
+        })
+        .map(terminal_safe_text)
+        .filter(|signer| !signer.is_empty());
+    let by = |phrase: &str| match &signer {
+        Some(signer) => format!("{phrase} by {signer}"),
+        None => phrase.to_owned(),
+    };
+    Some(match identity.trust {
+        Trust::Unsigned if matches!(file_type, "macho" | "pe") => "unsigned".to_owned(),
+        Trust::Unsigned => return None,
+        Trust::AdHoc => "ad-hoc signed".to_owned(),
+        Trust::SelfSigned => by("self-signed"),
+        Trust::CaSigned | Trust::DeveloperId | Trust::Platform | Trust::System => by("signed"),
+        // Unverified, and any tier this build does not know: a signature is
+        // there, and nothing more is claimed for it.
+        _ => by("unverified signature"),
     })
+}
+
+/// A version without the zero components a build stamps past the third
+/// (`2025.2.1.0.0` reads `2025.2.1`).
+fn short_version(version: &str) -> &str {
+    let mut short = version;
+    while short.matches('.').count() > 2
+        && let Some(rest) = short.strip_suffix(".0")
+    {
+        short = rest;
+    }
+    short
 }
 
 /// A file's name as a location names it: the last component of its path
@@ -362,7 +427,8 @@ fn described(finding: &Finding) -> String {
 /// The evidence a card shows for the artifact whose files are `files` (the
 /// first is its root): its strongest rules at `floor` or above, each beneath
 /// the lines it matched, grouped under the file that holds them; a line is
-/// shown once, under the first rule that matched it.
+/// shown once, with the first rule that matched it, and a rule that matched
+/// only lines already shown is left out.
 fn evidence(files: &[&FileAnalysis], floor: Criticality) -> Vec<Evidence> {
     let Some(root) = files.first().copied() else {
         return Vec::new();
@@ -379,11 +445,15 @@ fn evidence(files: &[&FileAnalysis], floor: Criticality) -> Vec<Evidence> {
         };
         let path = evidence_path(root, &home.path);
         match shown.iter_mut().find(|e| e.path == path) {
-            // A line an earlier rule already shows is not printed again:
-            // the rule hangs beneath what is there.
+            // A line shows the first rule that matched it: a rule whose
+            // lines are all shown already adds nothing to read.
             Some(evidence) => {
                 let seen: Vec<&Line> = evidence.traits.iter().flat_map(|t| &t.lines).collect();
+                let placed = !found.lines.is_empty();
                 found.lines.retain(|line| !seen.contains(&line));
+                if placed && found.lines.is_empty() {
+                    continue;
+                }
                 evidence.traits.push(found);
             }
             None => shown.push(Evidence {
@@ -765,6 +835,7 @@ pub(super) fn terminal_card(
         .and_then(|root| terminal_identity_summary(root, head.label))
         .unwrap_or_default();
     head.sha256.clone_into(&mut card.sha256);
+    card.size = root.map_or(0, |root| root.size);
     card.notes.extend(head.provenance.registry.clone());
     if labelled_bad && verdict == Classification::Benign {
         card.notes.push("labelled malware".to_owned());
@@ -805,7 +876,39 @@ pub(super) fn terminal_card(
     // What this run fetched leads; what Uplink cites follows, unless this
     // run already shows it.
     // Only what no rule here produces is cited: nothing of it has a place.
-    card.cite(head.citations, &|_| None, head.known);
+    // A member Uplink names only by its digest was unpacked here: its path
+    // is in this analysis.
+    let citations: Vec<crate::hopper::Finding> = head
+        .citations
+        .iter()
+        .cloned()
+        .map(|mut finding| {
+            let unnamed = finding.id.starts_with(crate::remote::REFERENCE_PREFIX)
+                && finding.file.as_deref().is_none_or(str::is_empty);
+            let held = root
+                .zip(finding.digest())
+                .filter(|_| unnamed)
+                .and_then(|(root, digest)| {
+                    let file = files
+                        .iter()
+                        .skip(1)
+                        .find(|f| f.sha256.eq_ignore_ascii_case(digest))?;
+                    Some(evidence_path(root, &file.path)).filter(|path| !path.is_empty())
+                });
+            if held.is_some() {
+                finding.file = held;
+            }
+            finding
+        })
+        .collect();
+    card.cite(&citations, &|_| None, head.known);
+    for nested in &mut card.nested {
+        if let Some(file) = files.iter().find(|file| {
+            !nested.sha256.is_empty() && file.sha256.eq_ignore_ascii_case(&nested.sha256)
+        }) {
+            nested.size = file.size;
+        }
+    }
     let cited = std::mem::replace(&mut card.nested, dependencies);
     for reference in cited {
         if !card
@@ -933,6 +1036,7 @@ pub(super) fn dependency_cards(
         };
         card.identity = declared_at(rec, index);
         card.sha256 = rec.content_sha256.clone().unwrap_or_default();
+        card.size = rec.size.unwrap_or_default();
         card.notes.extend(unusual_origin(rec));
         let mut signals = Vec::new();
         if matches!(rec.outcome, fletch::fetch::Outcome::PinMismatch) {
@@ -1411,7 +1515,7 @@ mod tests {
     }
 
     /// Each rule sits beneath the lines it matched; a line two rules matched
-    /// is printed once, under the first.
+    /// is printed once, with the first, and the second is left out.
     #[test]
     fn a_rule_carries_the_lines_it_matched_and_a_line_is_shown_once() {
         let mut report = terminal_report(serde_json::json!({
@@ -1436,7 +1540,7 @@ mod tests {
             .iter()
             .map(|t| t.lines.iter().map(|line| line.number).collect())
             .collect();
-        assert_eq!(numbers, [vec![Some(13)], vec![Some(12)], vec![]]);
+        assert_eq!(numbers, [vec![Some(13)], vec![Some(12)]]);
     }
 
     /// A rule that fired in a decoded region shows what it matched there
@@ -1580,6 +1684,112 @@ mod tests {
             terminal_identity_summary(&report.files[0], "agent-1.2.3.tgz").as_deref(),
             Some("agent 1.2.3 · Example Labs")
         );
+    }
+
+    /// A binary's identity says who signed it, and an unsigned one says so:
+    /// identity a signature vouches for reads apart from one it only claims.
+    /// Formats that are never code-signed say nothing of it.
+    #[test]
+    fn terminal_identity_says_who_signed_a_binary() {
+        let identity = |file_type: &str, label: &str, identity: serde_json::Value| {
+            let report = terminal_report(serde_json::json!({
+                "version": "3",
+                "files": [{
+                    "id": 0, "path": label, "depth": 0,
+                    "file_type": file_type, "sha256": "root", "size": 10,
+                    "identity": identity
+                }]
+            }));
+            terminal_identity_summary(&report.files[0], label)
+        };
+        let claim =
+            |value: &str| serde_json::json!({"value": value, "source": "t", "verified": false});
+        let apple = serde_json::json!({
+            "common_name": "Apple Mac OS Application Signing",
+            "organization": "Apple Inc.",
+            "source": "macho.code_signature.cms"
+        });
+        assert_eq!(
+            identity(
+                "macho",
+                "AppleMediaServicesKit",
+                serde_json::json!({
+                    "name": claim("AppleMediaServicesKit"),
+                    "version": claim("2025.2.1.0.0"),
+                    "organization": claim("Apple Inc."),
+                    "signer": apple,
+                    "trust": "ca_signed"
+                })
+            )
+            .as_deref(),
+            Some("AppleMediaServicesKit 2025.2.1 \u{b7} signed by Apple Inc.")
+        );
+        // A company the signature does not name stays, as a claim.
+        assert_eq!(
+            identity(
+                "pe",
+                "setup.exe",
+                serde_json::json!({
+                    "name": claim("Setup"),
+                    "version": claim("1.0"),
+                    "organization": claim("Microsoft Corporation"),
+                    "trust": "unsigned"
+                })
+            )
+            .as_deref(),
+            Some("Setup 1.0 \u{b7} claims Microsoft Corporation \u{b7} unsigned")
+        );
+        // Unsigned is said even when the filename already names the binary.
+        assert_eq!(
+            identity(
+                "macho",
+                "helper",
+                serde_json::json!({
+                    "name": claim("helper"),
+                    "trust": "unsigned"
+                })
+            )
+            .as_deref(),
+            Some("helper \u{b7} unsigned")
+        );
+        assert_eq!(
+            identity("macho", "a.out", serde_json::json!({"trust": "ad_hoc"})).as_deref(),
+            Some("ad-hoc signed")
+        );
+        assert_eq!(
+            identity(
+                "macho",
+                "tool",
+                serde_json::json!({
+                    "signer": {"common_name": "Mallory", "source": "t"},
+                    "trust": "self_signed"
+                })
+            )
+            .as_deref(),
+            Some("self-signed by Mallory")
+        );
+        // A script is never code-signed: its silence is not a finding.
+        assert_eq!(
+            identity(
+                "javascript",
+                "index.js",
+                serde_json::json!({"trust": "unsigned"})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn short_version_drops_zero_components_past_the_third() {
+        for (version, short) in [
+            ("2025.2.1.0.0", "2025.2.1"),
+            ("487.60.2", "487.60.2"),
+            ("1.0.0", "1.0.0"),
+            ("10.0.19041.0", "10.0.19041"),
+            ("1.2.3.4", "1.2.3.4"),
+        ] {
+            assert_eq!(short_version(version), short, "{version}");
+        }
     }
 
     #[test]
@@ -1822,7 +2032,7 @@ mod tests {
             "
   \u{25cf}  tool.py
      Suspicious \u{2193} \u{b7} Remote administration tool
-     root
+     root \u{b7} 10 B
 
      \u{2570} Builds a reverse shell
      \u{2570} Posts stored credentials
@@ -1838,7 +2048,7 @@ mod tests {
         );
         assert_eq!(
             cleared,
-            "\n  \u{25cf}  tool.py\n     Benign \u{2713} \u{b7} Remote administration tool\n     root\n"
+            "\n  \u{25cf}  tool.py\n     Benign \u{2713} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
         );
 
         // Lowered to benign: the heading, with Uplink's account of the file.
@@ -1850,7 +2060,7 @@ mod tests {
         );
         assert_eq!(
             overruled,
-            "\n  \u{25cf}  tool.py\n     Benign \u{2193} \u{b7} Remote administration tool\n     root\n"
+            "\n  \u{25cf}  tool.py\n     Benign \u{2193} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
         );
         // One hostile rule does not contest a clearance, and stays under it.
         let one_rule = tool(&serde_json::json!([
@@ -1909,7 +2119,7 @@ mod tests {
         let alone = card(&quiet, &head(&decision), &MemberEvals::new());
         assert_eq!(
             alone,
-            "\n  \u{25cb}  tool.py\n     Hostile 99% \u{b7} Resembles malware; no behaviour identified\n     root\n"
+            "\n  \u{25cb}  tool.py\n     Hostile 99% \u{b7} Resembles malware; no behaviour identified\n     root \u{b7} 10 B\n"
         );
 
         // The known-malware list is built from reviews: a label, and a ✓.
@@ -1919,7 +2129,7 @@ mod tests {
         };
         assert_eq!(
             card(&quiet, &labelled, &MemberEvals::new()),
-            "\n  \u{25cf}  tool.py\n     Hostile \u{2713}\n     root\n"
+            "\n  \u{25cf}  tool.py\n     Hostile \u{2713}\n     root \u{b7} 10 B\n"
         );
 
         // Threat feeds cite it: flagged with their count, in their words.
@@ -2067,7 +2277,7 @@ mod tests {
                 "
   \u{25cf}  tool.py
      Hostile \u{2191} \u{b7} Hostile dependency
-     root
+     root \u{b7} 10 B
 
      \u{25cb}  pkg:golang/example.com/pass@v1.17.5
         Hostile 99%
@@ -2076,5 +2286,39 @@ mod tests {
                 "c1".repeat(32)
             )
         );
+    }
+
+    /// A member Uplink names only by its digest is named by the path this
+    /// analysis unpacked it from.
+    #[test]
+    fn a_member_cited_by_digest_is_named_by_its_path() {
+        let digest = "bd".repeat(32);
+        let archive = terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [
+                {"id": 0, "path": "plugin.zip", "depth": 0,
+                 "file_type": "zip", "sha256": "root", "size": 10},
+                {"id": 1, "path": "plugin.zip!!src/share.c", "depth": 1, "parent_id": 0,
+                 "file_type": "c", "sha256": digest, "size": 10}
+            ]
+        }));
+        let decision = decided(Classification::Hostile);
+        let citations = [crate::hopper::Finding {
+            id: "intel/reference/member".to_owned(),
+            crit: 5,
+            desc: Some(format!("Contains hostile {digest}")),
+            sha256: Some(digest.clone()),
+            fires_at: Level::At(4),
+            ..Default::default()
+        }];
+        let head = CardHead {
+            label: "plugin.zip",
+            settled: Some(Settled::Raised),
+            citations: &citations,
+            ..head(&decision)
+        };
+        let shown = card(&archive, &head, &MemberEvals::new());
+        assert!(shown.contains("\u{25cb}  src/share.c\n"), "{shown}");
+        assert!(!shown.contains(&format!("\u{25cb}  {digest}")), "{shown}");
     }
 }

@@ -28,8 +28,8 @@ use cleave::Criticality;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Keep, Rgb, class_color, color_enabled, elide, fg, fg_bold, home_relative, palette, rule_name,
-    tty_text, verdict_percent,
+    Ink, Keep, Rgb, class_color, color_enabled, elide, fg, fg_bold, home_relative, palette,
+    rule_name, tty_text, verdict_percent,
 };
 use crate::hopper::{Finding, ReviewLabel};
 use crate::model::{Classification, Decision, Level};
@@ -166,6 +166,8 @@ pub(crate) struct Card {
     pub(crate) sentence: String,
     /// Empty when the bytes were never seen.
     pub(crate) sha256: String,
+    /// How many bytes it is; 0 when not known.
+    pub(crate) size: u64,
     /// Facts about the artifact that are not findings: its registry
     /// standing, where its bytes were served from.
     pub(crate) notes: Vec<String>,
@@ -191,6 +193,7 @@ impl Card {
             identity: String::new(),
             sentence: String::new(),
             sha256: String::new(),
+            size: 0,
             notes: Vec::new(),
             evidence: Vec::new(),
             nested: Vec::new(),
@@ -253,13 +256,18 @@ impl Card {
                 };
                 match self.evidence.iter_mut().find(|e| e.path == path) {
                     Some(evidence) => {
-                        // A line an earlier rule in the file shows is not
-                        // shown again.
+                        // A line shows the first rule that matched it, and a
+                        // place named without its line is one place: a rule
+                        // with nowhere new to point adds nothing to read.
                         let shown = |line: &Line| {
                             let mut lines = evidence.traits.iter().flat_map(|t| &t.lines);
                             lines.any(|l| (l.number, l.offset) == (line.number, line.offset))
                         };
+                        let placed = !found.lines.is_empty() || finding.line.is_some();
                         found.lines.retain(|line| !shown(line));
+                        if placed && found.lines.is_empty() {
+                            continue;
+                        }
                         evidence.traits.push(found);
                     }
                     None => self.evidence.push(Evidence {
@@ -352,12 +360,21 @@ fn reference(
     let p = palette();
     let described = finding.desc.as_deref().unwrap_or_default();
     let digest = finding.digest();
-    let name = [finding.locator(), digest, Some(described)]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .unwrap_or(&finding.id);
+    let inside = finding
+        .file
+        .as_deref()
+        .map(|file| file.replace(cleave::types::ARCHIVE_DELIMITER, "/"));
+    let name = [
+        finding.locator(),
+        inside.as_deref(),
+        digest,
+        Some(described),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|name| !name.is_empty())
+    .unwrap_or(&finding.id);
     let held = digest
         .and_then(|digest| known.get(&digest.to_ascii_lowercase()))
         .or_else(|| finding.locator().and_then(|locator| known.get(locator)));
@@ -420,9 +437,23 @@ fn reference(
 /// that sets it off from what came before, ended by a newline. Everything a
 /// sample supplied is escaped ([`tty_text`]) before it is measured or
 /// printed.
+///
+/// In colour, a rail runs down the card's first column in its verdict's
+/// colour, mixed into the background: a card reads as one block, and its
+/// verdict shows wherever it is scrolled to.
 pub(crate) fn render(card: &Card, width: usize) -> String {
+    let mut body = String::new();
+    write_card(&mut body, card, MARGIN, width.min(MAX_WIDTH));
     let mut out = String::from("\n");
-    write_card(&mut out, card, MARGIN, width.min(MAX_WIDTH));
+    if !color_enabled() {
+        out.push_str(&body);
+        return out;
+    }
+    let p = palette();
+    let rail = fg(card.verdict.ink.over(p.canvas, p.rail_mix), "\u{258f}");
+    for line in body.lines() {
+        let _ = writeln!(out, "{rail}{}", line.strip_prefix(' ').unwrap_or(line));
+    }
     out
 }
 
@@ -433,13 +464,16 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
     let verdict = &card.verdict;
 
     let dot = if card.weak { "\u{25cb}" } else { "\u{25cf}" };
+    let (named, identity) = title(&card.name, &card.identity, room);
     let _ = writeln!(
         out,
-        "{}{}  {}",
+        "{}{}  {named}",
         " ".repeat(margin),
         fg_bold(verdict.ink, dot),
-        title(&card.name, &card.identity, room),
     );
+    if let Some(identity) = identity {
+        let _ = writeln!(out, "{pad}{identity}");
+    }
 
     // One mark: the strongest reason the verdict stands. A label, then a
     // verdict Uplink lowered, then threat feeds, then a raise or the
@@ -450,15 +484,21 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
         Some(feeds) => format!("\u{2691}{feeds}"),
         None => verdict.mark.clone(),
     };
+    // The word in the verdict's colour; the mark in its own, being what
+    // settled the verdict rather than the verdict.
+    let paint = |ink: Rgb, text: &str| {
+        if card.weak {
+            fg(ink, text)
+        } else {
+            fg_bold(ink, text)
+        }
+    };
     let mut head = verdict.word.to_owned();
+    let mut judged = paint(verdict.ink, verdict.word);
     if !mark.is_empty() {
         let _ = write!(head, " {mark}");
+        let _ = write!(judged, " {}", paint(p.mark, &mark));
     }
-    let judged = if card.weak {
-        fg(verdict.ink, &head)
-    } else {
-        fg_bold(verdict.ink, &head)
-    };
     let sentence = tty_text(card.sentence.trim());
     if sentence.is_empty() {
         let _ = writeln!(out, "{pad}{judged}");
@@ -468,12 +508,19 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
             out,
             "{pad}{judged}{}{}",
             fg(p.very_dim, " \u{b7} "),
-            fg(p.body, &elide(&sentence, left, Keep::Head)),
+            fg(p.voice, &elide(&sentence, left, Keep::Head)),
         );
     }
 
+    // The bytes' own facts on one quiet line: the digest, then their size
+    // when the line has room for it.
     if !card.sha256.is_empty() {
-        let _ = writeln!(out, "{pad}{}", digest(&card.sha256));
+        let mut facts = digest(&card.sha256);
+        let size = size(card.size);
+        if !size.is_empty() && card.sha256.width() + 3 + size.width() <= room {
+            let _ = write!(facts, "{}{}", fg(p.very_dim, " \u{b7} "), fg(p.dim, &size));
+        }
+        let _ = writeln!(out, "{pad}{facts}");
     }
     for note in &card.notes {
         let _ = writeln!(
@@ -485,7 +532,7 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
 
     for evidence in &card.evidence {
         out.push('\n');
-        write_evidence(out, evidence, &pad, room);
+        write_evidence(out, evidence, verdict.ink, &pad, room);
     }
     for nested in &card.nested {
         out.push('\n');
@@ -504,38 +551,64 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
 }
 
 /// The card's first line after its dot: the name, bright and whole, then
-/// what it claims to be when that fits beside it. On a terminal
-/// the name is spelled from `~` and cut in the middle before it would wrap;
-/// piped output keeps it whole, so a script reads real paths from it.
-fn title(name: &str, identity: &str, room: usize) -> String {
-    /// The narrowest a name is cut to, however narrow the terminal.
-    const MIN_NAME: usize = 24;
-    /// The narrowest an identity is cut to before it is left out.
-    const MIN_IDENTITY: usize = 16;
+/// what it claims to be when that fits beside it. The name is never cut,
+/// however wide, because it is copied to be pasted: a terminal wraps it
+/// rather than lose a folder. On a terminal it is spelled from `~`; piped
+/// output keeps the real path for scripts.
+///
+/// An identity with no room beside the name is too important to drop: it is
+/// returned to stand on its own line beneath.
+fn title(name: &str, identity: &str, room: usize) -> (String, Option<String>) {
     let p = palette();
     let name = if color_enabled() {
-        elide(
-            &tty_text(&home_relative(name)),
-            room.max(MIN_NAME),
-            Keep::Ends,
-        )
+        tty_text(&home_relative(name)).into_owned()
     } else {
         tty_text(name).into_owned()
     };
-    let left = room.saturating_sub(name.width() + 2);
     let identity = tty_text(identity.trim());
-    let identity = if identity.width() <= left {
-        identity.into_owned()
-    } else if left >= MIN_IDENTITY {
-        elide(&identity, left, Keep::Head)
-    } else {
-        String::new()
-    };
     let mut out = fg_bold(p.path_name, &name);
-    if !identity.is_empty() {
-        let _ = write!(out, "  {}", fg(p.dim, &identity));
+    if identity.is_empty() {
+        return (out, None);
     }
-    out
+    // Beside the name only whole: a signer cut short says less than one on a
+    // line of its own.
+    if name.width() + 2 + identity.width() <= room {
+        let _ = write!(out, "  {}", quiet(&identity));
+        return (out, None);
+    }
+    (out, Some(quiet(&elide(&identity, room, Keep::Head))))
+}
+
+/// A line of facts in the card's quiet tone, its ` · ` separators fainter
+/// still, as the digest line draws them.
+fn quiet(text: &str) -> String {
+    let p = palette();
+    text.split(" \u{b7} ")
+        .map(|part| fg(p.dim, part))
+        .collect::<Vec<_>>()
+        .join(&fg(p.very_dim, " \u{b7} "))
+}
+
+/// A byte size as a person says it: `352 B`, `5.4 KB`, `513 KB`, `44 MB`.
+/// A decimal only while it says something, under 10 of a unit. Empty for 0,
+/// a size not known. (Live progress keeps [`super::human_size`], whose fixed
+/// precision holds a bar's width steady.)
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    match bytes {
+        0 => String::new(),
+        1..1024 => format!("{bytes} B"),
+        _ => {
+            let mut size = bytes as f64 / 1024.0;
+            let mut unit = 0;
+            while size >= 1023.5 && unit + 1 < UNITS.len() {
+                size /= 1024.0;
+                unit += 1;
+            }
+            let digits = usize::from(size < 9.95);
+            format!("{size:.digits$} {}", UNITS[unit])
+        }
+    }
 }
 
 /// The SHA-256, quiet, and on a terminal a link to what is known of it:
@@ -550,13 +623,19 @@ fn digest(sha256: &str) -> String {
     }
 }
 
-fn write_evidence(out: &mut String, evidence: &Evidence, pad: &str, room: usize) {
+/// The files and rules behind a verdict drawn in `ink`: each matched line
+/// sits on a faint wash of that colour, in the brightest ink, so the eye
+/// finds the evidence before it reads anything.
+fn write_evidence(out: &mut String, evidence: &Evidence, ink: Rgb, pad: &str, room: usize) {
     let p = palette();
+    let wash = ink.over(p.canvas, p.wash_mix);
+    let matched = |text: &str| Ink::stdout().fg_on(p.hit, wash, text);
+    let gutter = |number: &str| format!("{} {}", fg(p.very_dim, number), fg(p.rule, "\u{2502}"));
     if !evidence.path.is_empty() {
         // A file inside the artifact heads its lines in one quiet tone:
-        // below the card's own name, above the code.
-        let shown = elide(&tty_text(&evidence.path), room, Keep::Tail);
-        let _ = writeln!(out, "{pad}{}", fg(p.header_path, &shown));
+        // below the card's own name, above the code. Whole, like the name,
+        // so it can be copied.
+        let _ = writeln!(out, "{pad}{}", fg(p.header_path, &tty_text(&evidence.path)));
     }
     // Where a line sits: its number, or for bytes their offset.
     let place = |line: &Line| match (line.number, line.offset) {
@@ -578,10 +657,17 @@ fn write_evidence(out: &mut String, evidence: &Evidence, pad: &str, room: usize)
     let any_lines = evidence.traits.iter().any(|t| !t.lines.is_empty());
     for found in &evidence.traits {
         let description = tty_text(found.description.trim());
-        let paint = |text: &str| match found.criticality {
-            Criticality::Hostile => fg_bold(p.hostile, text),
-            Criticality::Suspicious => fg(p.suspicious, text),
-            _ => fg(p.note, text),
+        let (rule_ink, bold) = match found.criticality {
+            Criticality::Hostile => (p.hostile, true),
+            Criticality::Suspicious => (p.suspicious, false),
+            _ => (p.note, false),
+        };
+        let paint = |text: &str| {
+            if bold {
+                fg_bold(rule_ink, text)
+            } else {
+                fg(rule_ink, text)
+            }
         };
         // With no line to show anywhere in the file, a rule hangs off the
         // file itself; otherwise every rule hangs in the gutter.
@@ -589,7 +675,7 @@ fn write_evidence(out: &mut String, evidence: &Evidence, pad: &str, room: usize)
             let _ = writeln!(
                 out,
                 "{pad}{} {}",
-                fg(p.very_dim, "\u{2570}"),
+                fg(rule_ink, "\u{2570}"),
                 paint(&elide(&description, room.saturating_sub(2), Keep::Head)),
             );
             continue;
@@ -599,33 +685,30 @@ fn write_evidence(out: &mut String, evidence: &Evidence, pad: &str, room: usize)
             if !line.text.is_empty() {
                 let number = place(line);
                 // An encoded line is context for what it decodes to.
-                let (ink, focus) = match decoded {
-                    Some(_) => (p.dim, 0),
-                    None => (p.code, line.focus),
+                let shown = match decoded {
+                    Some(_) => fg(p.dim, &excerpt(&tty_text(&line.text), 0, code_room)),
+                    None => matched(&excerpt(&tty_text(&line.text), line.focus, code_room)),
                 };
                 let _ = writeln!(
                     out,
-                    "{pad}{} {}",
-                    fg(p.very_dim, &format!("{number:>digits$} \u{2502}")),
-                    fg(ink, &excerpt(&tty_text(&line.text), focus, code_room)),
+                    "{pad}{} {shown}",
+                    gutter(&format!("{number:>digits$}")),
                 );
             }
             if let Some(decoded) = decoded {
                 let _ = writeln!(
                     out,
-                    "{pad}{} {}",
-                    fg(p.very_dim, &format!("{blank} \u{2502} \u{2192}")),
-                    fg(
-                        p.code,
-                        &excerpt(&decoded, line.focus, code_room.saturating_sub(2))
-                    ),
+                    "{pad}{} {} {}",
+                    gutter(&blank),
+                    fg(p.very_dim, "\u{2192}"),
+                    matched(&excerpt(&decoded, line.focus, code_room.saturating_sub(2))),
                 );
             }
         }
         let _ = writeln!(
             out,
-            "{pad}{} {}",
-            fg(p.very_dim, &format!("{blank} \u{2570}")),
+            "{pad}{blank} {} {}",
+            fg(rule_ink, "\u{2570}"),
             paint(&elide(&description, code_room, Keep::Head)),
         );
     }
@@ -740,6 +823,7 @@ mod tests {
         card.identity = long.clone();
         card.sentence = long.clone();
         card.sha256 = "ab".repeat(32);
+        card.size = u64::MAX;
         card.notes = vec![long.clone()];
         card.evidence = vec![Evidence {
             path: format!("a/{long}.js"),
@@ -759,13 +843,116 @@ mod tests {
         card.trailer = vec![long];
         for width in [80, 100, 200] {
             for row in strip_ansi(&render(&card, width)).lines() {
-                // Piped output keeps the name whole; every other row is cut.
-                if row.contains("/tmp/") {
+                // Paths are never cut; every other row is.
+                if row.contains("/tmp/") || row.contains("a/x") {
                     continue;
                 }
                 assert!(row.width() <= width.min(MAX_WIDTH), "{width}: {row}");
             }
         }
+    }
+
+    /// A path is copied to be pasted, so the card never cuts one: the name
+    /// and the file its lines come from stay whole however narrow the
+    /// terminal, and the identity moves to its own line instead.
+    #[test]
+    fn paths_are_never_cut() {
+        let _plain = PlainOutput::new();
+        let name = "/Applications/Shure/MOTIV Mix/MOTIV Mix.app/Contents/Resources/phoenix-server/config/FD.dat";
+        let member = "Contents/Resources/phoenix-server/node_modules/some-package/lib/index.js";
+        let mut card = Card::new(hostile(), name);
+        card.identity = "FD.dat \u{b7} unsigned".into();
+        card.evidence = vec![Evidence {
+            path: member.into(),
+            traits: vec![],
+        }];
+        let shown = render(&card, 60);
+        assert!(shown.contains(&format!("\u{25cf}  {name}\n")), "{shown}");
+        assert!(shown.contains(&format!("{member}\n")), "{shown}");
+        assert!(shown.contains("     FD.dat \u{b7} unsigned\n"), "{shown}");
+        assert!(!shown.contains('\u{2026}'), "{shown}");
+    }
+
+    /// An identity with no room beside a long name stands whole on a line of
+    /// its own beneath it, before the verdict, rather than being cut short.
+    #[test]
+    fn an_identity_too_long_for_the_title_line_gets_its_own() {
+        let _plain = PlainOutput::new();
+        let mut card = Card::new(
+            hostile(),
+            "/Applications/Additions/Signal.app/Contents/MacOS/Signal",
+        );
+        card.identity = "signal-desktop \u{b7} signed by Signal Messenger, LLC".into();
+        let shown = render(&card, 80);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(
+            lines[1],
+            "  \u{25cf}  /Applications/Additions/Signal.app/Contents/MacOS/Signal"
+        );
+        assert_eq!(
+            lines[2],
+            "     signal-desktop \u{b7} signed by Signal Messenger, LLC"
+        );
+        assert!(lines[3].starts_with("     Hostile 99%"), "{shown}");
+
+        card.name = "/bin/ls".into();
+        card.identity = "ls 487.60.2 \u{b7} signed by Apple Inc.".into();
+        let shown = render(&card, 80);
+        assert!(
+            shown.contains(
+                "\u{25cf}  /bin/ls  ls 487.60.2 \u{b7} signed by Apple Inc.\n     Hostile"
+            ),
+            "{shown}"
+        );
+    }
+
+    /// A size reads as a person says it, with a decimal only while it says
+    /// something.
+    #[test]
+    fn a_size_reads_as_a_person_says_it() {
+        for (bytes, said) in [
+            (0, ""),
+            (352, "352 B"),
+            (5 * 1024 + 400, "5.4 KB"),
+            (525_722, "513 KB"),
+            (1_048_000, "1023 KB"),
+            (1_048_575, "1.0 MB"),
+            (14_050_000, "13 MB"),
+            (3 << 40, "3.0 TB"),
+        ] {
+            assert_eq!(size(bytes), said, "{bytes}");
+        }
+    }
+
+    /// The size follows the digest on its quiet line, and is left out where
+    /// the line has no room for it rather than wrapping the digest.
+    #[test]
+    fn the_digest_line_carries_the_size_where_it_fits() {
+        let _plain = PlainOutput::new();
+        let mut card = Card::new(hostile(), "fsevents-1.0.6.tgz");
+        card.sha256 = "b7".repeat(32);
+        card.size = 1_153_434;
+        let digest = "b7".repeat(32);
+        assert!(
+            render(&card, 80).contains(&format!("\n     {digest} \u{b7} 1.1 MB\n")),
+            "{}",
+            render(&card, 80)
+        );
+        assert!(render(&card, 72).contains(&format!("\n     {digest}\n")));
+        card.size = 0;
+        assert!(render(&card, 80).contains(&format!("\n     {digest}\n")));
+    }
+
+    /// A rail and a wash are a verdict's colour mixed into the background.
+    #[test]
+    fn a_colour_mixes_into_another_by_the_share_it_keeps() {
+        let (red, black) = (Rgb(240, 90, 50), Rgb(20, 20, 20));
+        let Rgb(r, g, b) = red.over(black, 50);
+        assert_eq!((r, g, b), (130, 55, 35));
+        let Rgb(r, g, b) = red.over(black, 100);
+        assert_eq!((r, g, b), (240, 90, 50));
+        let Rgb(r, g, b) = red.over(black, 0);
+        assert_eq!((r, g, b), (20, 20, 20));
     }
 
     /// A long line is cut around the match, not from its start: minified
@@ -1051,7 +1238,6 @@ mod tests {
      internal/agent.go
        53 \u{2502} printf >> authorized_keys
           \u{2570} Installs an SSH key
-          \u{2570} Starts the agent twice
 
      bin/payload
      0x10ffbe \u{2502} 4d5a9000 03000000  MZ......
@@ -1066,7 +1252,6 @@ mod tests {
 
      internal/agent.go:53
      \u{2570} Installs an SSH key
-     \u{2570} Starts the agent twice
 
      bin/payload
      \u{2570} Packed executable
