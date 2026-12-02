@@ -413,6 +413,8 @@ jobs:
     if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      hashes: ${{ steps.assets.outputs.hashes }}
     # Add `environment: release` here to gate the upload on a human approval.
     permissions:
       contents: write      # create the release, upload assets
@@ -426,7 +428,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/publish-assets
+      - id: assets
+        uses: ./.github/actions/publish-assets
         with:
           version: ${{ needs.verify.outputs.version }}
           tag: ${{ needs.verify.outputs.tag }}
@@ -443,3 +446,31 @@ jobs:
             x86_64-pc-windows-msvc
             x86_64-unknown-freebsd x86_64-unknown-openbsd
             x86_64-unknown-netbsd
+
+  # SLSA Build Level 3 provenance for every archive on the release. The
+  # attestation in publish-assets is signed by this workflow, the same one that
+  # builds, so it reaches Level 2. Here the signing happens in the SLSA
+  # generator's own reusable workflow, which nothing in this repository can
+  # influence. It uploads atomscan.intoto.jsonl beside the archives, which
+  # slsa-verifier and OpenSSF Scorecard both look for.
+  #
+  # The subjects come from publish-late's SHA256SUMS, so they cover both waves.
+  # Tag pushes only: a recovery dispatch runs from main, and provenance naming
+  # main as the source of a tagged release would be misleading (see the note
+  # on the attestation step in publish-assets).
+  #
+  # The generator must be referenced by its release tag, not a commit SHA: it
+  # verifies its own ref and refuses to run otherwise.
+  provenance:
+    name: provenance (SLSA 3)
+    needs: [publish-late]
+    if: ${{ always() && needs.publish-late.result == 'success' && needs.publish-late.outputs.hashes != '' && startsWith(github.ref, 'refs/tags/') }}
+    permissions:
+      actions: read        # the generator reads this run to describe the build
+      id-token: write      # OIDC identity for provenance signing
+      contents: write      # upload the provenance to the release
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: ${{ needs.publish-late.outputs.hashes }}
+      provenance-name: atomscan.intoto.jsonl
+      upload-assets: true

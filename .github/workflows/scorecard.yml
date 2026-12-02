@@ -1,0 +1,74 @@
+# OpenSSF Scorecard: an outside grade of this repository's supply-chain
+# hygiene, published to api.scorecard.dev (the README badge) and to the
+# Security tab as code scanning alerts.
+#
+# Publishing imposes rules the Scorecard API checks before accepting results,
+# so keep this workflow minimal and separate from ci.yml:
+#
+#   * no top-level env or defaults, and no workflow-level write permissions;
+#   * only the analysis job may hold `id-token: write`;
+#   * that job runs on a GitHub-hosted Ubuntu runner, with no job env,
+#     containers, services, or `run` steps, and only these actions: checkout,
+#     upload-artifact, codeql-action/upload-sarif, scorecard-action,
+#     harden-runner.
+#
+# See https://github.com/ossf/scorecard-action#workflow-restrictions.
+# Adapted from that repository's examples/scorecard.yml.
+
+name: scorecard
+
+on:
+  # Re-score Branch-Protection when the rules change.
+  branch_protection_rule:
+  # Keeps the Maintained check current even in a quiet week.
+  schedule:
+    - cron: "15 14 * * 0"
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Blocks all cache access, so nothing another workflow wrote can reach the
+# job that signs published results. actionlint 1.7.12 and earlier do not know
+# this key yet (added to GitHub Actions in September 2026).
+cache-mode: none
+
+jobs:
+  analysis:
+    name: scorecard analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Scorecard only supports the default branch.
+    if: ${{ github.event.repository.default_branch == github.ref_name }}
+    permissions:
+      security-events: write  # upload SARIF to code scanning
+      id-token: write         # sign results published to api.scorecard.dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+          # A rejected publish means this workflow broke a rule above; say so
+          # loudly rather than letting the badge go stale.
+          fail_on_publish_error: true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: scorecard-sarif
+          path: results.sarif
+          retention-days: 5
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: ${{ always() }}
+        with:
+          sarif_file: results.sarif

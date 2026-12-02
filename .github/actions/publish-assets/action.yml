@@ -37,6 +37,14 @@ inputs:
     description: Name for the dry-run artifact bundle.
     default: release-dry-run
 
+outputs:
+  hashes:
+    description: >-
+      Base64 of the published SHA256SUMS, covering every archive on the release.
+      This is the subject list for release.yml's SLSA provenance job. Empty on a
+      dry run.
+    value: ${{ steps.publish.outputs.hashes }}
+
 runs:
   using: composite
   steps:
@@ -148,6 +156,7 @@ runs:
       # the one job that holds `contents: write`. Add `--draft` if you'd rather
       # review before it goes live.
       - name: Publish release
+        id: publish
         if: ${{ inputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -223,6 +232,7 @@ runs:
             digest_attempt=$((digest_attempt + 1))
           done
           cat dist/SHA256SUMS
+          echo "hashes=$(base64 -w0 dist/SHA256SUMS)" >> "$GITHUB_OUTPUT"
 
           # Keyless GitHub OIDC identity. The bundle carries the signature,
           # short-lived certificate, and transparency-log inclusion proof.
