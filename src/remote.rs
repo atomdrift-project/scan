@@ -15,8 +15,9 @@
 //! What may leave the machine is decided here and nowhere else:
 //!
 //! - the SHA-256 of a local file of at least
-//!   [`crate::analysis::SMALL_JOB_MAX_BYTES`] (1 MiB) — below that, analyzing
-//!   is cheaper than asking, and such files are mostly source nobody else has;
+//!   [`crate::analysis::SMALL_JOB_MAX_BYTES`] (1 MiB) that this machine's
+//!   known-good filters do not vouch for — below that, analyzing is cheaper
+//!   than asking, and such files are mostly source nobody else has;
 //! - the SHA-256 of a local file of any size that the bloom filters mark
 //!   known-bad or sighted, that this run grades suspicious or hostile, or on
 //!   which a suspicious or hostile rule fired: every file whose card prints;
@@ -30,9 +31,9 @@
 //! newer rules (`adopts`), reported as a `"source": "uplink"` record. Any
 //! other answer is a juror after floor, ML and the LLM (`weigh`), shown beside
 //! the local analysis. Uplink's known-good filters vouch as this machine's
-//! own do: a walked file untouched for an hour is passed over, and any other
-//! is analyzed, with the vouch a juror that clears what the rules do not
-//! contest. An analysis of Uplink's lowers a verdict only under newer rules,
+//! own do: a walked file is passed over, and a named one is analyzed, with
+//! the vouch a juror that clears what the rules do not contest. A file this
+//! machine's own filters vouch for is neither analyzed nor asked about. An analysis of Uplink's lowers a verdict only under newer rules,
 //! or where nothing here names a reason for it: no suspicious or hostile rule
 //! fired, so the verdict is a model's number and Uplink's reading of the same
 //! bytes is worth as much. A run that files to a hopper never lets an answer
@@ -584,57 +585,73 @@ fn explained(verdict: &Verdict) -> bool {
         || !verdict.findings.is_empty()
 }
 
-/// The local files Uplink already judges, by path, and the files left to
-/// analyze here, in their original order.
-///
-/// Only files of at least [`crate::analysis::SMALL_JOB_MAX_BYTES`], or that
-/// `known_bad` says the bloom filters convict (by digest), are asked about,
-/// and, when `limit` is not zero, of at most `limit` bytes: a file the scan
-/// will not analyze is not worth a question, and neither is one `passed_over`
-/// says this machine already vouches for (by path and digest).
-/// A digest in `known` is used as it is; any other is hashed by streaming the
-/// file — bounded memory, never a second resident copy — and the digests go
-/// out in batches. A file whose answer stands in for its analysis is answered:
-/// one [`adopts`] accepts, or the filters' vouch for a file `vouchable` says
-/// this machine's own filters would pass over. Everything else, including
-/// every file when lookups are off or the API is unreachable, is analyzed,
-/// and every answer is remembered for the juror that weighs it after.
-pub(crate) fn answer_known(
-    paths: Vec<PathBuf>,
-    known: &std::collections::HashMap<PathBuf, String>,
+/// Whether a local file of `size` bytes is one Uplink is asked about before
+/// it is analyzed: of at least [`crate::analysis::SMALL_JOB_MAX_BYTES`], where
+/// an answer saves more than asking costs, or one the bloom filters convict
+/// (`convicted`), and, when `limit` is not zero, of at most `limit` bytes: a
+/// file the scan will not analyze is not worth a question.
+pub(crate) fn worth_asking(size: u64, limit: u64, convicted: bool) -> bool {
+    (limit == 0 || size <= limit) && (size >= crate::analysis::SMALL_JOB_MAX_BYTES || convicted)
+}
+
+/// The digest Uplink is asked about for each of `paths`, in their order:
+/// `None` for a file that is not [`worth_asking`] about, that cannot be read,
+/// or that `passed_over` says this machine's filters already vouch for (by
+/// digest), which is asked about by nobody. A digest in `known` is used as
+/// it is; any other is hashed by streaming the file — bounded memory, never
+/// a second resident copy — and only when the file's size makes it worth
+/// asking about: a small file is convicted only by a digest already in hand.
+pub(crate) fn digests_to_ask(
+    paths: &[PathBuf],
+    known: &HashMap<PathBuf, String>,
     limit: u64,
-    passed_over: impl Fn(&Path, &str) -> bool + Sync,
+    passed_over: impl Fn(&str) -> bool + Sync,
     known_bad: impl Fn(&str) -> bool + Sync,
-    vouchable: impl Fn(&Path) -> bool,
-) -> (Vec<(PathBuf, String, Verdict)>, Vec<PathBuf>) {
-    let Some(precheck) = crate::corpus_precheck::uplink() else {
-        return (Vec::new(), paths);
-    };
-    let uploading = crate::corpus_precheck::hopper().is_some();
-    let ours = crate::corpus_precheck::installed_traits();
-    let floor = crate::analysis::SMALL_JOB_MAX_BYTES;
-    let digests: Vec<Option<String>> = paths
+) -> Vec<Option<String>> {
+    paths
         .par_iter()
         .map(|path| {
             let size = std::fs::metadata(path)
                 .ok()
                 .filter(std::fs::Metadata::is_file)?
                 .len();
-            if limit != 0 && size > limit {
-                return None;
-            }
-            // A small file is worth hashing only when its digest is already
-            // in hand, to learn whether the bloom filters convict it.
+            let sizable = worth_asking(size, limit, false);
             let sha = known.get(path).cloned().or_else(|| {
-                (size >= floor)
+                sizable
                     .then(|| crate::digest::sha256_file(path).ok())
                     .flatten()
             })?;
-            (size >= floor || known_bad(&sha))
+            (sizable || worth_asking(size, limit, known_bad(&sha)))
                 .then_some(sha)
-                .filter(|sha| !passed_over(path, sha))
+                .filter(|sha| !passed_over(sha))
         })
-        .collect();
+        .collect()
+}
+
+/// The local files Uplink already judges, by path, and the files left to
+/// analyze here, in their original order.
+///
+/// Only the files [`digests_to_ask`] names a digest for are asked about, and
+/// the digests go out in batches. A file whose answer stands in for its
+/// analysis is answered: one [`adopts`] accepts, or the filters' vouch for a
+/// file this machine's own filters would pass over (`vouchable`: a walked
+/// one). Everything else, including every file when lookups are off or the
+/// API is unreachable, is analyzed, and every answer is remembered for the
+/// juror that weighs it after.
+pub(crate) fn answer_known(
+    paths: Vec<PathBuf>,
+    known: &HashMap<PathBuf, String>,
+    limit: u64,
+    passed_over: impl Fn(&str) -> bool + Sync,
+    known_bad: impl Fn(&str) -> bool + Sync,
+    vouchable: bool,
+) -> (Vec<(PathBuf, String, Verdict)>, Vec<PathBuf>) {
+    let Some(precheck) = crate::corpus_precheck::uplink() else {
+        return (Vec::new(), paths);
+    };
+    let uploading = crate::corpus_precheck::hopper().is_some();
+    let ours = crate::corpus_precheck::installed_traits();
+    let digests = digests_to_ask(&paths, known, limit, passed_over, known_bad);
     let mut asked: Vec<String> = digests.iter().flatten().cloned().collect();
     asked.sort_unstable();
     asked.dedup();
@@ -665,7 +682,7 @@ pub(crate) fn answer_known(
         {
             remember(&sha, verdict);
             if (adopts(verdict, ours.as_ref(), uploading) && placed(verdict))
-                || (!uploading && verdict.vouches() && vouchable(&path))
+                || (!uploading && verdict.vouches() && vouchable)
             {
                 answered.push((path, sha, verdict.clone()));
             } else {
@@ -962,9 +979,9 @@ mod tests {
             vec![path.clone()],
             &Default::default(),
             0,
-            |_, _| false,
             |_| false,
-            |_| true,
+            |_| false,
+            true,
         );
         assert!(answered.is_empty());
         assert_eq!(rest, vec![path]);

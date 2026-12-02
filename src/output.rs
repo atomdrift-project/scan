@@ -556,12 +556,12 @@ pub(crate) enum BloomVerdict {
 /// The inline bloom provenance marker for a *scanned* file — the glyph plus its
 /// label, anchored to the field that produced the match (the SHA-256 line for a
 /// content match, the coordinate line for a PURL match) so the "why" is legible.
-/// A file matched known-good yet still scanned (a fresh vouch inside the rescan
-/// window) carries the ✓ marker; unknown files carry none.
+/// A file matched known-good yet still scanned (one the operator named)
+/// carries the ✓ marker; unknown files carry none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BloomMark {
-    /// Matched the known-good set but was scanned anyway (a fresh vouch, inside
-    /// the rescan window) — ✓.
+    /// Matched the known-good set but was scanned anyway (a file the operator
+    /// named) — ✓.
     KnownGood,
     /// Matched the known-bad set — 🚩.
     KnownBad,
@@ -577,8 +577,8 @@ pub enum BloomMark {
 impl BloomMark {
     /// The marker from a raw bloom decision. `None` for unknown — an unremarkable
     /// file that matched neither set carries no mark. Known-good maps to the ✓
-    /// marker; callers that short-circuit a non-fresh known-good simply never
-    /// reach this with `Skip`.
+    /// marker; callers that short-circuit a known-good simply never reach this
+    /// with `Skip`.
     #[must_use]
     pub(crate) const fn from_decision(decision: crate::bloom_repo::Decision) -> Option<Self> {
         match decision {

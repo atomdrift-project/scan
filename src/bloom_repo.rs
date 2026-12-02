@@ -17,15 +17,15 @@ use std::time::Duration;
 
 pub use burton::{Artifact, Decision};
 
-/// How long anything stays too new for a known-good vouch: a registry release
-/// since it was published, a local file since it was last written. Inside the
-/// window it is analyzed on its own merits, whatever the filters say; past it
-/// a vouch by PURL or by SHA-256 stands.
+/// How long a registry release stays too new for a known-good vouch by PURL:
+/// inside the window since it was published it is analyzed on its own merits,
+/// whatever the filters say; past it the vouch stands.
 ///
-/// One window for both. It covers the hour right after a release or a write,
-/// where a compromise is freshest and the filters are most likely to be wrong
-/// about it, and no more: a longer wait re-analyzed every release of the last
-/// week and every file downloaded in the last two days, known-good or not.
+/// It covers the hour right after a release, where a compromise is freshest
+/// and the filters are most likely to be wrong about it, and no more: a
+/// longer wait re-analyzed every release of the last week. A local file has
+/// no such window: a vouch by SHA-256 is for its bytes, whenever they were
+/// written, and a window re-analyzed every tree just copied or unpacked.
 pub const KNOWN_GOOD_FRESH: Duration = Duration::from_hours(1);
 
 /// The PURL canonicalization scan's keys are in.
@@ -268,9 +268,6 @@ pub(crate) fn record(decision: Decision) {
 pub(crate) enum Gate {
     /// A walked file skipped on its SHA-256 vouch.
     FileKnownGood,
-    /// A walked file vouched for but analyzed: written inside
-    /// [`KNOWN_GOOD_FRESH`].
-    FileFresh,
     /// A walked file nothing vouches for.
     FileUnvouched,
     /// A release not fetched: older than the dependency age limit.
@@ -290,7 +287,7 @@ pub(crate) enum Gate {
     PayloadAnalyzed,
 }
 
-static GATES: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
+static GATES: [AtomicU32; 9] = [const { AtomicU32::new(0) }; 9];
 
 /// Count one artifact at `gate`.
 pub(crate) fn met(gate: Gate) {
@@ -306,7 +303,6 @@ pub(crate) fn met_count(gate: Gate) -> u32 {
 pub(crate) fn log_gates() {
     tracing::info!(
         files_known_good = met_count(Gate::FileKnownGood),
-        files_fresh = met_count(Gate::FileFresh),
         files_unvouched = met_count(Gate::FileUnvouched),
         releases_aged_out = met_count(Gate::ReleaseAgedOut),
         releases_removed = met_count(Gate::ReleaseRemoved),
@@ -353,6 +349,28 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+impl Lookup {
+    /// A lookup whose own bundle vouches for the digests in `good` and whose
+    /// NSRL bundle vouches for those in `nsrl`, with the directories that
+    /// hold them: for tests elsewhere in the crate.
+    pub(crate) fn vouching_for(
+        good: &[[u8; 32]],
+        nsrl: &[[u8; 32]],
+    ) -> (Self, [tempfile::TempDir; 2]) {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().expect("tempdir"));
+        let rows: Vec<_> = good
+            .iter()
+            .map(|digest| (burton::Tier::Good, tests::rec(None, Some(*digest))))
+            .collect();
+        tests::publish(dirs[0].path(), &rows);
+        tests::publish_nsrl(dirs[1].path(), nsrl);
+        let mut lookup = Self::load_from(dirs[0].path());
+        lookup.attach_nsrl(dirs[1].path());
+        (lookup, dirs)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use burton::{KeySets, Record, Tier};
@@ -363,7 +381,7 @@ mod tests {
         d
     }
 
-    fn publish(dir: &Path, rows: &[(Tier, Record)]) {
+    pub(super) fn publish(dir: &Path, rows: &[(Tier, Record)]) {
         let mut sets = KeySets::new();
         for (tier, r) in rows {
             sets.insert(*tier, r.clone());
@@ -372,7 +390,7 @@ mod tests {
             .expect("write bundle");
     }
 
-    fn rec(purl: Option<&str>, sha: Option<[u8; 32]>) -> Record {
+    pub(super) fn rec(purl: Option<&str>, sha: Option<[u8; 32]>) -> Record {
         Record {
             purl: purl.and_then(purl_key),
             sha256: sha,
@@ -381,7 +399,7 @@ mod tests {
 
     /// An NSRL-shaped bundle: every slot present, only `sha256-good` keyed,
     /// and every file content-addressed, as Pulsar publishes it.
-    fn publish_nsrl(dir: &Path, digests: &[[u8; 32]]) {
+    pub(super) fn publish_nsrl(dir: &Path, digests: &[[u8; 32]]) {
         let mut sets = KeySets::new();
         for digest in digests {
             sets.insert(Tier::Good, rec(None, Some(*digest)));

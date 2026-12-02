@@ -165,31 +165,51 @@ fn static_dependency_findings_survive_benign_verdict_display_filter() {
     assert!(findings_match_filter(hostile_only, &[], &members));
 }
 
-/// A file written inside the known-good freshness window is analyzed
-/// whatever vouches for it; one written more than an hour ago is not held
-/// back, and neither is one whose metadata cannot be read.
+/// A walked file the filters vouch for, this machine's own or NSRL's, is
+/// neither analyzed nor asked about, however lately it was written: both
+/// files here were written this instant, and are large enough that Uplink is
+/// asked about one nothing vouches for.
 #[test]
-fn file_touched_within_flags_fresh_and_ignores_old_and_missing() {
+fn a_known_good_file_is_neither_analyzed_nor_asked_about() {
     let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("x.txt");
-    std::fs::write(&f, b"hi").unwrap();
-    let now = SystemTime::now();
-    assert_eq!(KNOWN_GOOD_FRESH, Duration::from_hours(1));
-    // Just-written file is within the window, and still is half an hour on.
-    assert!(file_touched_within(&f, KNOWN_GOOD_FRESH, now));
-    let soon = now + Duration::from_mins(30);
-    assert!(file_touched_within(&f, KNOWN_GOOD_FRESH, soon));
-    // Evaluated from a clock two hours ahead, every timestamp is outside
-    // the window — the not-recent (skip-eligible) case.
-    let later = now + Duration::from_hours(2);
-    assert!(!file_touched_within(&f, KNOWN_GOOD_FRESH, later));
-    // Unreadable metadata (e.g. a fetched artifact's synthetic path) is treated
-    // as not-recent, so the normal known-good skip still applies.
-    assert!(!file_touched_within(
-        &dir.path().join("does-not-exist"),
-        KNOWN_GOOD_FRESH,
-        now
-    ));
+    let write = |name: &str, byte: u8| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, vec![byte; (1 << 20) + 1]).unwrap();
+        path
+    };
+    let (blessed, in_nsrl, unknown) = (write("blessed", 1), write("nsrl", 2), write("new", 3));
+    let sha = |path: &Path| crate::digest::sha256_file(path).unwrap();
+    let digest = |path: &Path| burton::parse_sha256_hex(&sha(path)).unwrap();
+    let (lookup, _bundles) = Lookup::vouching_for(&[digest(&blessed)], &[digest(&in_nsrl)]);
+    // The mode a scan runs in unless told otherwise.
+    let config = ScanConfig::new("/tmp/models", OutputFormat::Json, None)
+        .unwrap()
+        .with_bloom(Mode::Balanced, Arc::new(lookup));
+
+    // Not analyzed: cleave skips what the predicate passes over, and the
+    // decision that skipped it is the one it is counted on.
+    let skipped = SkippedByBloom::default();
+    let predicate = bloom_skip_predicate(&config, &skipped).expect("the filters are on");
+    for path in [&blessed, &in_nsrl] {
+        assert!(
+            (predicate.0)(&sha(path), path),
+            "{} is analyzed",
+            path.display()
+        );
+        assert_eq!(skipped.take(path), Some(BloomDecision::Skip));
+    }
+    assert!(!(predicate.0)(&sha(&unknown), &unknown));
+    assert_eq!(skipped.take(&unknown), None);
+
+    // Not asked about: no digest of theirs is among those Uplink is sent.
+    let asked = crate::remote::digests_to_ask(
+        &[blessed, in_nsrl, unknown.clone()],
+        &HashMap::new(),
+        0,
+        |sha| walk_passes_over(&config, sha),
+        |_| false,
+    );
+    assert_eq!(asked, [None, None, Some(sha(&unknown))]);
 }
 
 /// A target the operator named is never handed to cleave with a skip

@@ -301,9 +301,9 @@ fn unskipped<'g>(
     for group in groups {
         if let Some(lookup) = config.bloom()
             && let Some(digest) = burton::parse_sha256_hex(&group.sha256)
-            && let Some(benign) = crate::engine::bloom_gate_fresh(
+            && let Some(benign) = crate::engine::bloom_gate(
                 config,
-                &group.path,
+                &group.path.display().to_string(),
                 lookup.decide_sha256(&digest),
                 |label, verdict| {
                     // As with every other `ps` line, a closed stream is not an error.

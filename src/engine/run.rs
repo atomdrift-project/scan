@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use cleave::{AnalysisOptions, AnalysisReport};
@@ -21,7 +21,7 @@ use super::{
     DisplayFilter, ScanConfig, ScanResult, ScanSummary, add_zip_passwords,
     prefetch_cleave_resources_for,
 };
-use crate::bloom_repo::{Decision as BloomDecision, Gate, KNOWN_GOOD_FRESH, Lookup};
+use crate::bloom_repo::{Decision as BloomDecision, Gate, Lookup};
 use crate::corpus_precheck::Verdict;
 use crate::explain::ShapImportance;
 use crate::hopper::ReviewLabel;
@@ -252,6 +252,10 @@ fn replays_apply(
     registry_map.is_none() && config.hopper().is_none() && config.upload_hopper().is_none()
 }
 
+/// Threads that hash the files Uplink is asked about while the rest of a
+/// walk is analyzed.
+const UPLINK_HASHERS: usize = 4;
+
 /// [`run_paths`] with a model already loaded.
 ///
 /// # Errors
@@ -294,8 +298,37 @@ fn run_paths_with(
     let named = if alone { Role::Alone } else { Role::Named };
     let files = session.judge_remotely(files, &named_shas, 0, named);
     let limit = analysis_options(config).max_scan_file_size;
-    let dir_files = session.judge_remotely(dir_files, &shas, limit, Role::Found);
-    scan_partitioned(&session, &files, dir_files, &shas, registry_map, alone)?;
+    // Uplink takes seconds to answer for a tree's large files, and the rest
+    // of the tree does not wait for it: those are analyzed while it is asked,
+    // and the large files it leaves follow. Asking then costs the scan no
+    // time, and every file answered for is an analysis saved.
+    let (asked, unasked) = session.worth_asking(dir_files, &shas, limit);
+    if asked.is_empty() {
+        scan_partitioned(&session, &files, unasked, &shas, registry_map, alone)?;
+    } else {
+        // The files are hashed on threads of their own: every thread of the
+        // shared pool is analyzing by then, and digests left to it waited for
+        // the last of them, twenty seconds after the answers were wanted.
+        let judge = || {
+            let judge = || session.judge_remotely(asked.clone(), &shas, limit, Role::Found);
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(UPLINK_HASHERS)
+                .thread_name(|i| format!("uplink-hash-{i}"))
+                .build()
+            {
+                Ok(hashers) => hashers.install(judge),
+                Err(_) => judge(),
+            }
+        };
+        std::thread::scope(|scope| {
+            let judged = std::thread::Builder::new()
+                .name("uplink-ask".into())
+                .spawn_scoped(scope, judge);
+            scan_partitioned(&session, &files, unasked, &shas, registry_map, alone)?;
+            let left = joined(judged, judge);
+            scan_partitioned(&session, &[], left, &shas, registry_map, alone)
+        })?;
+    }
     session.finish()
 }
 
@@ -775,8 +808,8 @@ impl<'a> Session<'a> {
             self.advance();
             return;
         }
-        // Everything else was analyzed — a named file, an adverse match, a
-        // fresh known-good — and carries its bloom verdict as a mark on its
+        // Everything else was analyzed — a named file, an adverse match —
+        // and carries its bloom verdict as a mark on its
         // SHA-256 line.
         let mut bloom_mark = None;
         if let (Some(lookup), Ok(report)) = (self.config.bloom(), &analyzed)
@@ -869,6 +902,33 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Part the walked `files` into those Uplink is asked about before they
+    /// are analyzed ([`crate::remote::worth_asking`]) and the rest, each in
+    /// its order. A run that asks nobody keeps them all in the rest.
+    fn worth_asking(
+        &self,
+        files: Vec<PathBuf>,
+        shas: &HashMap<PathBuf, String>,
+        limit: u64,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        use rayon::prelude::*;
+        if !crate::remote::asking() {
+            return (Vec::new(), files);
+        }
+        let asks: Vec<bool> = files
+            .par_iter()
+            .map(|path| {
+                let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+                let convicted = shas.get(path).is_some_and(|sha| {
+                    bloom_mark(self.config, sha).is_some_and(BloomMark::is_known_bad)
+                });
+                crate::remote::worth_asking(size, limit, convicted)
+            })
+            .collect();
+        let mut asks = asks.into_iter();
+        files.into_iter().partition(|_| asks.next() == Some(true))
+    }
+
     /// Hand files to Atomdrift Uplink, and return the ones left to analyze
     /// here: it answers the files it already judges, and a run that does not
     /// ask (`--local`) keeps them all. `shas` holds the digests
@@ -887,20 +947,12 @@ impl<'a> Session<'a> {
         }
         // A walked file the bloom filters let the walk pass over is settled
         // here; a named one is always analyzed.
-        let lookup = self.config.bloom().filter(|_| role == Role::Found);
-        let fast = self.config.mode() == Mode::Fast;
-        let passed_over = |path: &Path, sha: &str| {
-            lookup.is_some_and(|lookup| bloom_passes_over(lookup, fast, sha, path).2)
-        };
-        let mark = |sha: &str| {
-            let lookup = self.config.bloom()?;
-            let digest = burton::parse_sha256_hex(sha)?;
-            BloomMark::from_decision(lookup.decide_sha256(&digest))
-        };
+        let passed_over = |sha: &str| role == Role::Found && walk_passes_over(self.config, sha);
+        let mark = |sha: &str| bloom_mark(self.config, sha);
         let known_bad = |sha: &str| mark(sha).is_some_and(BloomMark::is_known_bad);
         // Uplink's filters pass over what this machine's would: a walked
-        // file, untouched for the hour.
-        let vouchable = |path: &Path| role == Role::Found && !touched_within_the_hour(path);
+        // file.
+        let vouchable = role == Role::Found;
         let (answered, rest) =
             crate::remote::answer_known(files, shas, limit, passed_over, known_bad, vouchable);
         for (path, sha, verdict) in &answered {
@@ -1473,7 +1525,7 @@ pub(crate) fn wants_terminal_card(config: &ScanConfig) -> bool {
 /// short-circuited artifact's verdict line to `emit` (which owns the output
 /// stream and its errors) and returns its benign count (1 for a known-good
 /// skip, 0 for fast mode's bloom-only unscanned); `None` to proceed.
-fn bloom_gate(
+pub(crate) fn bloom_gate(
     config: &ScanConfig,
     label: &str,
     decision: BloomDecision,
@@ -1554,23 +1606,6 @@ impl SkippedByBloom {
     }
 }
 
-/// The bloom short-circuit for a scan target, honoring the local known-good
-/// freshness override: a known-good file created, status-changed, or modified
-/// within the last hour ([`KNOWN_GOOD_FRESH`]) is scanned on its own merits
-/// rather than skipped on its bloom vouch. Returns the benign count (see [`bloom_gate`]) when the target
-/// is short-circuited (counted, not scanned) and `None` when it must be scanned.
-pub(crate) fn bloom_gate_fresh(
-    config: &ScanConfig,
-    path: &Path,
-    decision: BloomDecision,
-    emit: impl FnOnce(&str, BloomVerdict),
-) -> Option<u32> {
-    if decision == BloomDecision::Skip && touched_within_the_hour(path) {
-        return None;
-    }
-    bloom_gate(config, &path.display().to_string(), decision, emit)
-}
-
 /// The analysis options for a target the operator named by path, which is the
 /// shared options with the bloom skip predicate removed.
 ///
@@ -1587,30 +1622,34 @@ fn named_target_opts(opts: &AnalysisOptions) -> AnalysisOptions {
 }
 
 /// What the bloom filters say of a walked file with content `sha_hex`: the
-/// decision, whether the file is fresh, and whether the walk passes it over.
+/// decision, and whether the walk passes the file over.
 ///
-/// Known-good is trusted and passed over, unless the file was created,
-/// status-changed, or modified within the last hour — a fresh known-good is
-/// analyzed on its own merits (recent activity, and a guard against a bloom
-/// false positive on a freshly planted file). Every other decision is
+/// Known-good is passed over, whenever the file was written: the vouch is for
+/// its bytes, and a tree just downloaded, copied or unpacked is the one most
+/// often scanned. `--mode slow` analyzes every file. Every other decision is
 /// analyzed, adverse or not: in fast mode an unknown is passed over as well,
 /// which is what fast mode means. An unparseable digest is analyzed.
-fn bloom_passes_over(
-    lookup: &Lookup,
-    fast: bool,
-    sha_hex: &str,
-    path: &Path,
-) -> (BloomDecision, bool, bool) {
+fn bloom_passes_over(lookup: &Lookup, fast: bool, sha_hex: &str) -> (BloomDecision, bool) {
     let Some(digest) = burton::parse_sha256_hex(sha_hex) else {
-        return (BloomDecision::Unknown, false, false);
+        return (BloomDecision::Unknown, false);
     };
     let decision = lookup.decide(&burton::Artifact::sha256(&digest));
-    if decision.may_skip() {
-        let fresh = touched_within_the_hour(path);
-        (decision, fresh, !fresh)
-    } else {
-        (decision, false, fast && decision == BloomDecision::Unknown)
-    }
+    let skip = decision.may_skip() || (fast && decision == BloomDecision::Unknown);
+    (decision, skip)
+}
+
+/// Whether a walk under `config` passes over a file with content `sha_hex`:
+/// one this machine's filters vouch for is neither analyzed nor asked about.
+fn walk_passes_over(config: &ScanConfig, sha_hex: &str) -> bool {
+    config
+        .bloom()
+        .is_some_and(|lookup| bloom_passes_over(lookup, config.mode() == Mode::Fast, sha_hex).1)
+}
+
+/// The mark the bloom filters put on the content `sha_hex`, when they know it.
+fn bloom_mark(config: &ScanConfig, sha_hex: &str) -> Option<BloomMark> {
+    let digest = burton::parse_sha256_hex(sha_hex)?;
+    BloomMark::from_decision(config.bloom()?.decide_sha256(&digest))
 }
 
 /// Build the cleave skip predicate from the active bloom filters: a file whose
@@ -1627,18 +1666,13 @@ fn bloom_skip_predicate(
     let skipped = skipped.clone();
     Some(cleave::SkipPredicate(Arc::new(
         move |sha_hex: &str, path: &Path| {
-            let (decision, fresh, skip) = bloom_passes_over(&lookup, fast, sha_hex, path);
+            let (decision, skip) = bloom_passes_over(&lookup, fast, sha_hex);
             if decision.may_skip() {
-                crate::bloom_repo::met(if fresh {
-                    Gate::FileFresh
-                } else {
-                    Gate::FileKnownGood
-                });
+                crate::bloom_repo::met(Gate::FileKnownGood);
                 tracing::debug!(
                     path = %path.display(),
                     sha256 = sha_hex,
-                    fresh,
-                    "walked file is known-good by content; analyzed only if fresh"
+                    "walked file is known-good by content; not analyzed"
                 );
             } else {
                 crate::bloom_repo::met(Gate::FileUnvouched);
@@ -1813,42 +1847,6 @@ impl Tally {
             duration_ms: crate::duration_ms(scan_start.elapsed()),
         }
     }
-}
-
-/// Whether the file at `path` is too fresh for a known-good vouch to settle:
-/// touched within [`KNOWN_GOOD_FRESH`].
-pub(super) fn touched_within_the_hour(path: &Path) -> bool {
-    file_touched_within(path, KNOWN_GOOD_FRESH, SystemTime::now())
-}
-
-/// Whether the file at `path` was created (btime), status-changed (ctime), or
-/// modified (mtime) within the last `window` (in whole seconds). A known-good file this
-/// fresh is re-scanned rather than trusted on its bloom vouch — recent activity,
-/// and a guard against a bloom false-positive on a freshly planted file. A
-/// timestamp in the future (clock skew) counts as recent; unreadable metadata
-/// (e.g. a fetched artifact's synthetic path) counts as not-recent.
-fn file_touched_within(path: &Path, window: Duration, now: SystemTime) -> bool {
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    let recent = |t: SystemTime| {
-        now.duration_since(t)
-            .map_or(true, |d| d.as_secs() <= window.as_secs())
-    };
-    // created()/modified() are unsupported on some platforms/filesystems.
-    if md.created().is_ok_and(recent) || md.modified().is_ok_and(recent) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        use std::time::UNIX_EPOCH;
-        let ctime = md.ctime();
-        if ctime >= 0 && recent(UNIX_EPOCH + Duration::from_secs(ctime.unsigned_abs())) {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

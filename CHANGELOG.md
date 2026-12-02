@@ -25,6 +25,11 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 - Escape sequences and bidi overrides in names from a sample are shown escaped on cards, never dropped; OSC sequences (hyperlinks) are recognized.
 
+### Optimizations
+
+- A walked file the known-good filters vouch for (the bloom bundle or NSRL) is never analyzed and never asked about on Uplink, whenever it was written. It used to be analyzed for an hour after it was written, copied or unpacked; `--mode slow` still analyzes every file.
+- Uplink is asked about a directory's large files eight requests at a time, while the rest of the tree is analyzed, instead of one request after another before analysis starts.
+
 ## 3.0.0-rc.1 (2026-11-30)
 
 ### Security

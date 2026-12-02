@@ -65,12 +65,7 @@ pub(super) fn uplink_opinion(
     } else {
         crate::remote::remembered(sha256)
     };
-    // The filters' vouch waits out the hour this machine's own filters give
-    // a file just written: until then it says nothing.
-    let fresh = |v: &crate::corpus_precheck::Verdict| {
-        v.vouches() && super::run::touched_within_the_hour(req.root_path)
-    };
-    let Some(verdict) = verdict.filter(|v| !fresh(v)) else {
+    let Some(verdict) = verdict else {
         return (None, None, *decision);
     };
     let levels = crate::interpret::LevelContext {

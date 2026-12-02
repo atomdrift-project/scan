@@ -50,7 +50,7 @@
 //! passed, in this run and in later ones.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -79,6 +79,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// PURLs per `/v1/lookup` request: hopper's documented cap.
 const PURL_BATCH: usize = 50;
+/// Digest lookups in flight at once ([`Precheck::shas`]).
+const LOOKUPS_AT_ONCE: usize = 8;
 
 /// How fresh a benign verdict must be to stand in for a re-analysis.
 ///
@@ -730,60 +732,103 @@ impl Precheck {
         // reads only the first, so every further digest in a chunk would go
         // unanswered and be fetched and analyzed for nothing.
         let batch = if self.is_uplink() { PURL_BATCH } else { 1 };
-        for chunk in shas.chunks(batch) {
-            if !self.breaker.allows(crate::civil::now_secs()) {
-                break;
-            }
-            CHECKS.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            let lookup = http.get(&self.lookup_url).timeout(self.timeout());
-            let request = chunk
-                .iter()
-                .fold(lookup, |req, sha| req.query(&[("sha256", sha.as_str())]));
-            let started = std::time::Instant::now();
-            let Some(resp) = self.send(request, "sha precheck") else {
-                continue;
-            };
-            let status = resp.status();
-            if !self.answered(status, retry_after(&resp), "sha precheck") {
-                tracing::debug!(
-                    keys = chunk.len(),
-                    status = status.as_u16(),
-                    "sha precheck: no answer"
-                );
-                continue;
-            }
-            let before = out.len();
-            let unanswered = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
-                Ok(body) => self.collect_sha_hits(chunk, &body, &mut out),
-                Err(e) => {
-                    tracing::debug!(error = %e, "sha precheck: unreadable lookup answer");
-                    None
+        let chunks: Vec<&[String]> = shas.chunks(batch).collect();
+        // The backend looks a batch's digests up one after another, so a
+        // request takes seconds and the requests of a large scan, sent in
+        // turn, took minutes. It answers several at once as fast as one.
+        let next = AtomicUsize::new(0);
+        let ask = || {
+            let (mut out, mut unknown) = (HashMap::new(), Vec::new());
+            while let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if !self.breaker.allows(crate::civil::now_secs()) {
+                    break;
                 }
-            };
-            if let Some(unanswered) = unanswered {
-                unknown.extend(
-                    chunk
-                        .iter()
-                        .filter(|sha| {
-                            let sha = sha.to_ascii_lowercase();
-                            !out.contains_key(&sha) && !unanswered.contains(&sha)
-                        })
-                        .cloned(),
-                );
+                self.ask_shas(http, chunk, &mut out, &mut unknown);
             }
-            let hits = out.len() - before;
-            SKIPS.fetch_add(hits as u64, Ordering::Relaxed);
-            tracing::info!(
-                event = "remote.lookup",
-                kind = "sha256",
+            (out, unknown)
+        };
+        let askers = chunks.len().min(LOOKUPS_AT_ONCE);
+        if askers <= 1 {
+            return ask();
+        }
+        std::thread::scope(|scope| {
+            let spawned: Vec<_> = (1..askers)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("uplink-lookup".into())
+                        .spawn_scoped(scope, ask)
+                        .ok()
+                })
+                .collect();
+            // This thread asks too, so the batch is answered even when no
+            // thread could be started.
+            let mut answers = vec![ask()];
+            answers.extend(spawned.into_iter().filter_map(|asker| asker.join().ok()));
+            for (known, unknowns) in answers {
+                out.extend(known);
+                unknown.extend(unknowns);
+            }
+        });
+        (out, unknown)
+    }
+
+    /// One request of [`Self::shas`]: ask about `chunk`, and fold what stands
+    /// into `out` and what the backend does not know into `unknown`.
+    fn ask_shas(
+        &self,
+        http: &reqwest::blocking::Client,
+        chunk: &[String],
+        out: &mut HashMap<String, Standing>,
+        unknown: &mut Vec<String>,
+    ) {
+        CHECKS.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let lookup = http.get(&self.lookup_url).timeout(self.timeout());
+        let request = chunk
+            .iter()
+            .fold(lookup, |req, sha| req.query(&[("sha256", sha.as_str())]));
+        let started = std::time::Instant::now();
+        let Some(resp) = self.send(request, "sha precheck") else {
+            return;
+        };
+        let status = resp.status();
+        if !self.answered(status, retry_after(&resp), "sha precheck") {
+            tracing::debug!(
                 keys = chunk.len(),
-                hits,
-                misses = chunk.len() - hits,
                 status = status.as_u16(),
-                ms = crate::duration_ms(started.elapsed()),
+                "sha precheck: no answer"
+            );
+            return;
+        }
+        let before = out.len();
+        let unanswered = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
+            Ok(body) => self.collect_sha_hits(chunk, &body, out),
+            Err(e) => {
+                tracing::debug!(error = %e, "sha precheck: unreadable lookup answer");
+                None
+            }
+        };
+        if let Some(unanswered) = unanswered {
+            unknown.extend(
+                chunk
+                    .iter()
+                    .filter(|sha| {
+                        let sha = sha.to_ascii_lowercase();
+                        !out.contains_key(&sha) && !unanswered.contains(&sha)
+                    })
+                    .cloned(),
             );
         }
-        (out, unknown)
+        let hits = out.len() - before;
+        SKIPS.fetch_add(hits as u64, Ordering::Relaxed);
+        tracing::info!(
+            event = "remote.lookup",
+            kind = "sha256",
+            keys = chunk.len(),
+            hits,
+            misses = chunk.len() - hits,
+            status = status.as_u16(),
+            ms = crate::duration_ms(started.elapsed()),
+        );
     }
 
     /// Fold one digest batch answer into `out`, keyed by the answer's own
