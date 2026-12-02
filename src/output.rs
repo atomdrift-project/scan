@@ -789,7 +789,9 @@ fn remote_card(remote: Remote<'_>) -> String {
     // The answer says where each rule matched; a file this machine holds
     // shows what is there, read without analyzing it.
     let local = crate::engine::LocalBytes::new(std::path::Path::new(label));
-    card.cite(&verdict.findings, &|finding| local.excerpt(finding));
+    // What each thing it points at does is in Uplink's answer for that thing.
+    let known = crate::remote::referenced(&verdict.findings, card::MAX_NESTED);
+    card.cite(&verdict.findings, &|finding| local.excerpt(finding), &known);
     if bloom_mark == Some(BloomMark::Sighted) {
         card.verdict.feeds.get_or_insert(0);
     }

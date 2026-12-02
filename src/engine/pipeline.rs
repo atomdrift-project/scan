@@ -304,6 +304,12 @@ pub(crate) fn classify_report(
 
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
+        // What each cited thing does is in Uplink's answer for that thing.
+        let known = if citations.is_empty() {
+            HashMap::new()
+        } else {
+            crate::remote::referenced(&citations, crate::output::card::MAX_NESTED)
+        };
         let card = CardHead {
             decision: &shown,
             own: scored.root.verdict.class,
@@ -311,6 +317,7 @@ pub(crate) fn classify_report(
             review,
             interpretation: llm.interpretation.as_ref(),
             uplink_reason: uplink_reason.as_deref(),
+            known: &known,
             citations: &citations,
             sha256: &sha256,
             label: req.label,

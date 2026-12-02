@@ -163,6 +163,9 @@ pub(crate) enum Settled {
 /// Findings no local rule produces: threat-feed and corpus citations.
 pub(crate) const INTEL_PREFIX: &str = "intel/";
 
+/// The ids of the findings that say what an artifact points at or holds.
+pub(crate) const REFERENCE_PREFIX: &str = "intel/reference/";
+
 /// A citation at this criticality is a strong one: the corpus marks one
 /// that rests on a single weak voice at 4.
 const STRONG_INTEL_CRIT: u8 = 5;
@@ -684,6 +687,55 @@ pub(crate) fn answer_known(
         }
     }
     (answered, rest)
+}
+
+/// What Uplink holds for the artifacts the first `limit` references among
+/// `findings` point at, keyed by the digest or package each names: what a
+/// card nesting them says each one does. One request for the digests and one
+/// for the packages; nothing when this run asks nobody, and whatever could
+/// not be answered is simply absent. What is asked came from Uplink's own
+/// answer, so asking tells it nothing new.
+pub(crate) fn referenced(
+    findings: &[crate::hopper::Finding],
+    limit: usize,
+) -> HashMap<String, Verdict> {
+    let mut out = HashMap::new();
+    let Some(precheck) = crate::corpus_precheck::uplink() else {
+        return out;
+    };
+    let references = findings
+        .iter()
+        .filter(|f| f.id.starts_with(REFERENCE_PREFIX))
+        .take(limit);
+    let (mut digests, mut packages) = (Vec::new(), Vec::new());
+    for finding in references {
+        match (finding.digest(), finding.locator()) {
+            (Some(digest), _) => digests.push(digest.to_ascii_lowercase()),
+            (None, Some(purl)) if purl.starts_with("pkg:") => packages.push(purl.to_owned()),
+            _ => {}
+        }
+    }
+    if !digests.is_empty() {
+        for (sha, standing) in precheck.shas(&digests).0 {
+            if let Standing::Adopt(verdict) = standing {
+                out.insert(sha, verdict);
+            }
+        }
+    }
+    if !packages.is_empty() {
+        for (purl, hit) in precheck.purls(&packages) {
+            if let Standing::Adopt(verdict) = hit.standing {
+                out.insert(purl, verdict);
+            }
+        }
+    }
+    tracing::debug!(
+        digests = digests.len(),
+        packages = packages.len(),
+        answered = out.len(),
+        "looked up what an answer's references point at"
+    );
+    out
 }
 
 /// How long Uplink not knowing a digest is believed: as long as a saved result

@@ -21,6 +21,7 @@
 //! is a card of its own, one level in. Nothing here says how a verdict was
 //! computed; the JSON formats carry that.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use cleave::Criticality;
@@ -32,7 +33,7 @@ use super::{
 };
 use crate::hopper::{Finding, ReviewLabel};
 use crate::model::{Classification, Decision, Level};
-use crate::remote::{INTEL_PREFIX, Settled};
+use crate::remote::{INTEL_PREFIX, REFERENCE_PREFIX, Settled};
 
 /// Widest a card grows; a narrower terminal caps it sooner. Past this a line
 /// of code is skimmed, not read.
@@ -45,15 +46,15 @@ const MARGIN: usize = 2;
 /// card's margin is its parent's text column.
 const DOT_WIDTH: usize = 3;
 
+/// Most things a card nests; the rest are counted.
+pub(crate) const MAX_NESTED: usize = 5;
+
 /// The mark a verdict Uplink lowered carries.
 const LOWERED: &str = "\u{2193}";
 
 /// The mark a labelled or confirmed verdict carries where a confidence would
 /// be: ✓.
 const CONFIRMED: &str = "\u{2713}";
-
-/// The ids of the findings that say what an artifact points at.
-const REFERENCE_PREFIX: &str = "intel/reference/";
 
 /// What a card says the artifact is, and how sure.
 #[derive(Debug, Clone)]
@@ -208,15 +209,19 @@ impl Card {
     /// An answer says where a rule matched, never what is there: `excerpt`
     /// reads that place from the artifact when this machine holds it. A
     /// place nothing could be read from is named instead (`agent.go:53`).
+    /// Nor does it say what a thing it points at does: `known` is what
+    /// Uplink holds for each, by the digest or package the finding names
+    /// ([`crate::remote::referenced`]).
     pub(crate) fn cite(
         &mut self,
         findings: &[Finding],
         excerpt: &dyn Fn(&Finding) -> Option<Line>,
+        known: &HashMap<String, crate::corpus_precheck::Verdict>,
     ) {
         for finding in findings {
             let described = finding.desc.as_deref().map(str::trim).unwrap_or_default();
             if let Some(kind) = finding.id.strip_prefix(REFERENCE_PREFIX) {
-                self.nested.push(reference(kind, finding));
+                self.nested.push(reference(kind, finding, known));
             } else if finding.id.starts_with(INTEL_PREFIX) {
                 let feeds = finding.feeds.unwrap_or(0);
                 self.verdict.feeds = Some(self.verdict.feeds.map_or(feeds, |n| n.max(feeds)));
@@ -333,38 +338,56 @@ impl Card {
 }
 
 /// The card of something hostile an artifact points at or holds, from the
-/// finding that names it. An answer that says only that it exists gives a
-/// card that says only that: its name, read out of the finding's sentence
-/// when no field carries it, or failing that the sentence itself.
-fn reference(kind: &str, finding: &Finding) -> Card {
+/// finding that names it and what Uplink holds for it in `known`: named by
+/// its package, URL or digest (read out of the finding's sentence when no
+/// field carries one), at its level, and saying what it does in the words of
+/// its own analysis. An analysis that named nothing says so; with nothing
+/// known of it, it says nothing, since what it does is held elsewhere, not
+/// unidentified.
+fn reference(
+    kind: &str,
+    finding: &Finding,
+    known: &HashMap<String, crate::corpus_precheck::Verdict>,
+) -> Card {
     let p = palette();
-    // An answer older than the fields that name what is pointed at names it
-    // only inside its sentence.
     let described = finding.desc.as_deref().unwrap_or_default();
-    let named = described
-        .split_whitespace()
-        .map(|word| word.trim_end_matches([',', '.', ';', ':', ')']))
-        .find(|word| {
-            ["pkg:", "https://", "http://"]
-                .iter()
-                .any(|scheme| word.starts_with(scheme))
-        });
-    let name = [
-        finding.pkg.as_deref(),
-        finding.url.as_deref(),
-        finding.sha256.as_deref(),
-        named,
-        Some(described),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .find(|name| !name.is_empty())
-    .unwrap_or(&finding.id);
+    let digest = finding.digest();
+    let name = [finding.locator(), digest, Some(described)]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or(&finding.id);
+    let held = digest
+        .and_then(|digest| known.get(&digest.to_ascii_lowercase()))
+        .or_else(|| finding.locator().and_then(|locator| known.get(locator)));
+    // Its own account: what its analysis said of it, else its strongest rule.
+    let account = held.and_then(|verdict| {
+        let said = verdict.reason.as_deref().map(str::trim);
+        said.filter(|said| !said.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let rule = verdict
+                    .findings
+                    .iter()
+                    .filter(|f| !f.id.starts_with(INTEL_PREFIX))
+                    .max_by_key(|f| f.crit)?;
+                let desc = rule.desc.as_deref().map(str::trim).unwrap_or_default();
+                Some(if desc.is_empty() {
+                    rule_name(&rule.id)
+                } else {
+                    desc.to_owned()
+                })
+            })
+    });
+    let level = match finding.fires_at {
+        Level::Manual => held.map_or(Level::Manual, |verdict| verdict.fires_at),
+        level => level,
+    };
     let verdict = Verdict {
         word: "Hostile",
         ink: p.hostile,
-        mark: match finding.fires_at {
+        mark: match level {
             Level::Manual => String::new(),
             level => verdict_percent(0.0, 1.0, level),
         },
@@ -379,10 +402,17 @@ fn reference(kind: &str, finding: &Finding) -> Card {
         _ => "reference",
     };
     // The digest names the card when nothing else does; it is not repeated.
-    if let Some(sha256) = finding.sha256.as_deref().filter(|sha| *sha != name) {
-        sha256.clone_into(&mut card.sha256);
+    if let Some(digest) = digest.filter(|digest| *digest != name) {
+        digest.clone_into(&mut card.sha256);
     }
-    card.conclude(Classification::Hostile, None, finding.feeds.is_some());
+    card.conclude(
+        Classification::Hostile,
+        account.as_deref(),
+        finding.feeds.is_some(),
+    );
+    if held.is_none() {
+        card.sentence.clear();
+    }
     card
 }
 
@@ -844,17 +874,20 @@ mod tests {
 
     /// What an answer says an artifact points at is a card of its own: by
     /// the fields that name it, and for an answer that has only a sentence,
-    /// by the package or URL the sentence names. Its confidence is its
-    /// level's.
+    /// by the package, URL or digest the sentence names. Its confidence is
+    /// its level's, and what it does is what its own analysis said; with
+    /// nothing known of it, it says nothing.
     #[test]
     fn a_reference_is_a_nested_card() {
         let _plain = PlainOutput::new();
-        let reference = |finding: Finding| {
-            let mut card = Card::new(hostile(), "x");
-            card.cite(&[finding], &|_| None);
-            card.conclude(Classification::Hostile, None, false);
-            render(&card, 100)
-        };
+        let known_as =
+            |finding: Finding, known: &HashMap<String, crate::corpus_precheck::Verdict>| {
+                let mut card = Card::new(hostile(), "x");
+                card.cite(&[finding], &|_| None, known);
+                card.conclude(Classification::Hostile, None, false);
+                render(&card, 100)
+            };
+        let reference = |finding: Finding| known_as(finding, &HashMap::new());
         let whole = reference(Finding {
             id: "intel/reference/dependency".into(),
             crit: 5,
@@ -892,8 +925,69 @@ mod tests {
      Hostile 99% \u{b7} Hostile download
 
      \u{25cb}  https://evil.test/a.sh
-        Hostile \u{b7} No behaviour identified
+        Hostile
 "
+        );
+
+        // A member a schema 2 answer names only in its sentence, which
+        // Uplink holds a verdict for: named by its digest, at that verdict's
+        // level, saying what its strongest rule found.
+        let member = "05".repeat(32);
+        let held = crate::corpus_precheck::Verdict {
+            fires_at: Level::At(1),
+            findings: vec![
+                Finding {
+                    id: "objectives/c2/reverse-shell/dev-tcp::python-devtcp-output".into(),
+                    crit: 4,
+                    ..Finding::default()
+                },
+                Finding {
+                    id: "objectives/c2/reverse-shell/dev-tcp::python-interpolated-devtcp-shell"
+                        .into(),
+                    crit: 5,
+                    ..Finding::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let contained = Finding {
+            id: "intel/reference/member".into(),
+            crit: 5,
+            desc: Some(format!("Contains {member}, which atomscan holds hostile.")),
+            ..Finding::default()
+        };
+        let known = HashMap::from([(member.clone(), held.clone())]);
+        assert_eq!(
+            known_as(contained.clone(), &known),
+            format!(
+                "
+  \u{25cf}  x
+     Hostile 99% \u{b7} Hostile file inside
+
+     \u{25cf}  {member}
+        Hostile 91% \u{b7} Python interpolated devtcp shell
+"
+            )
+        );
+        // An analysis that named nothing says so.
+        let unnamed = crate::corpus_precheck::Verdict {
+            fires_at: Level::At(1),
+            ..Default::default()
+        };
+        let known = HashMap::from([(member.clone(), unnamed)]);
+        assert!(
+            known_as(contained.clone(), &known)
+                .contains("Hostile 91% \u{b7} No behaviour identified\n")
+        );
+        // Its own analysis's sentence, when it has one, says it instead.
+        let explained = crate::corpus_precheck::Verdict {
+            reason: Some("Reverse shell to a fixed host".into()),
+            ..held
+        };
+        let known = HashMap::from([(member, explained)]);
+        assert!(
+            known_as(contained, &known)
+                .contains("Hostile 91% \u{b7} Reverse shell to a fixed host\n")
         );
     }
 
@@ -934,7 +1028,7 @@ mod tests {
         ];
         let shown = |excerpt: &dyn Fn(&Finding) -> Option<Line>| {
             let mut card = Card::new(hostile(), "x");
-            card.cite(&findings, excerpt);
+            card.cite(&findings, excerpt, &HashMap::new());
             card.conclude(Classification::Hostile, Some("Backdoor"), false);
             render(&card, 100)
         };
@@ -983,7 +1077,7 @@ mod tests {
         let mut beside = findings.to_vec();
         beside[2].crit = 4;
         let mut card = Card::new(hostile(), "x");
-        card.cite(&beside, &|_| None);
+        card.cite(&beside, &|_| None, &HashMap::new());
         card.conclude(Classification::Hostile, Some("Backdoor"), false);
         assert!(!render(&card, 100).contains("Starts the agent twice"));
     }

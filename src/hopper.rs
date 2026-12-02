@@ -478,6 +478,40 @@ pub enum RaiserWhy {
     Detected,
 }
 
+impl Finding {
+    /// The bytes a reference points at: its `sha256`, or for an answer older
+    /// than that field, the digest its sentence names.
+    #[must_use]
+    pub fn digest(&self) -> Option<&str> {
+        self.sha256.as_deref().or_else(|| {
+            self.words()
+                .find(|word| word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    }
+
+    /// The package or URL a reference points at: its `pkg` or `url`, or for
+    /// an answer older than those fields, the one its sentence names.
+    #[must_use]
+    pub fn locator(&self) -> Option<&str> {
+        self.pkg.as_deref().or(self.url.as_deref()).or_else(|| {
+            self.words().find(|word| {
+                ["pkg:", "https://", "http://"]
+                    .iter()
+                    .any(|scheme| word.starts_with(scheme))
+            })
+        })
+    }
+
+    /// The words of the sentence, trailing punctuation trimmed.
+    fn words(&self) -> impl Iterator<Item = &str> {
+        self.desc
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|word| word.trim_end_matches([',', '.', ';', ':', ')']))
+    }
+}
+
 impl Raiser {
     /// The raiser as a finding a person can read:
     /// `intel/reference/dependency`, "Depends on hostile pkg:npm/evil@1.0.0".

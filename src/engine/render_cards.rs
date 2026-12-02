@@ -21,7 +21,7 @@ use crate::fetch::DependencyRegistry;
 use crate::hopper::ReviewLabel;
 use crate::interpret::{Interpretation, LlmGrade};
 use crate::model::{Classification, Decision, Level};
-use crate::output::card::{Card, Evidence, Line, Trait, Verdict};
+use crate::output::card::{Card, Evidence, Line, MAX_NESTED, Trait, Verdict};
 use crate::output::{self, BloomMark, Ink};
 use crate::remote::Settled;
 
@@ -139,6 +139,9 @@ pub(super) struct CardHead<'a> {
     pub(super) interpretation: Option<&'a Interpretation>,
     /// Uplink's reason, when no LLM interpretation was asked for.
     pub(super) uplink_reason: Option<&'a str>,
+    /// What Uplink holds for the things `citations` point at
+    /// ([`crate::remote::referenced`]).
+    pub(super) known: &'a HashMap<String, crate::corpus_precheck::Verdict>,
     /// The outside evidence Uplink raised the verdict on, which no rule here
     /// produces: what the artifact points at, and who cites it.
     pub(super) citations: &'a [crate::hopper::Finding],
@@ -269,9 +272,6 @@ const MAX_LINES: usize = 3;
 
 /// Most files named for a verdict that no rule shown explains.
 const MAX_FLAGGED: usize = 3;
-
-/// Most dependencies a card nests; the rest are counted.
-const MAX_NESTED: usize = 5;
 
 /// Every finding of `files` at `floor` or above that is the file's own,
 /// strongest first: a finding native at several depths counts where it sits
@@ -805,7 +805,7 @@ pub(super) fn terminal_card(
     // What this run fetched leads; what Uplink cites follows, unless this
     // run already shows it.
     // Only what no rule here produces is cited: nothing of it has a place.
-    card.cite(head.citations, &|_| None);
+    card.cite(head.citations, &|_| None, head.known);
     let cited = std::mem::replace(&mut card.nested, dependencies);
     for reference in cited {
         if !card
@@ -1746,6 +1746,9 @@ mod tests {
     }
 
     /// A head with nothing said of the artifact by anyone.
+    static NOTHING_KNOWN: std::sync::LazyLock<HashMap<String, crate::corpus_precheck::Verdict>> =
+        std::sync::LazyLock::new(HashMap::new);
+
     fn head(decision: &Decision) -> CardHead<'_> {
         CardHead {
             decision,
@@ -1754,6 +1757,7 @@ mod tests {
             settled: None,
             interpretation: None,
             uplink_reason: None,
+            known: &NOTHING_KNOWN,
             citations: &[],
             sha256: "root",
             label: "tool.py",
@@ -2066,7 +2070,7 @@ mod tests {
      root
 
      \u{25cb}  pkg:golang/example.com/pass@v1.17.5
-        Hostile 99% \u{b7} No behaviour identified
+        Hostile 99%
         {}
 ",
                 "c1".repeat(32)
