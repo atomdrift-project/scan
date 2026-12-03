@@ -67,8 +67,8 @@ impl FeatureWriter<'_> {
 /// description keyword families over an explicit `base_feature_abi`; v23 adds
 /// full-ID, pooled ID/description and decoded context keywords; v24 carries
 /// the ensemble aggregation without changing the feature ABI; v25 adds the
-/// fixed package-finding layout.
-pub const EXPECTED_SPEC_VERSION: u32 = 25;
+/// fixed package-finding layout and v26 adds member distributions to it.
+pub const EXPECTED_SPEC_VERSION: u32 = 26;
 
 /// Earliest spec format this build parses: the deployed model's.
 const MIN_LOADABLE_SPEC_VERSION: u32 = 20;
@@ -107,6 +107,7 @@ mod context;
 mod keywords;
 mod names;
 mod package_findings;
+mod package_shapes;
 mod report;
 mod spec;
 mod structure;

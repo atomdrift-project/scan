@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::report::FileSummary;
 
 pub(super) const SPEC_VERSION: u32 = 25;
-const BUCKETS: usize = 1 << 15;
+pub(super) const BUCKETS: usize = 1 << 15;
 
 pub(super) fn feature_names() -> Vec<String> {
     (0..BUCKETS)

@@ -229,7 +229,12 @@ impl ExtractContext {
     /// Allocate and fill this route's feature vector from a shared [`ParsedReport`].
     pub(crate) fn extract_from_parsed(&self, parsed: &ParsedReport) -> Vec<f32> {
         if self.package_findings_v1 {
-            return super::package_findings::extract(&parsed.summaries);
+            let mut vector = super::package_findings::extract(&parsed.summaries);
+            if self.total_features > vector.len() {
+                vector.resize(self.total_features, 0.0);
+                super::package_shapes::write(&parsed.summaries, &self.absolute_lookup, &mut vector);
+            }
+            return vector;
         }
         if parsed.trait_path_depth != self.trait_path_depth {
             let adjusted = parsed.at_trait_path_depth(self.trait_path_depth);

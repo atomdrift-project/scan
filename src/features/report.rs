@@ -81,6 +81,8 @@ pub(super) struct FileSummary {
     pub(super) path: String,
     pub(super) file_type: String,
     pub(super) size_bytes: f64,
+    pub(super) import_count: usize,
+    pub(super) has_facts: bool,
     pub(super) content_is_empty: bool,
     pub(super) overall_entropy: f64,
     pub(super) metrics: HashMap<String, HashMap<String, f64>>,
@@ -399,6 +401,8 @@ impl FileSummary {
             path: file.path.clone(),
             file_type: file.file_type.clone(),
             size_bytes,
+            import_count: facts.imports.len(),
+            has_facts: !facts.is_empty(),
             // Require both size and digest to confirm empty content.
             content_is_empty: file.size == 0
                 && file.sha == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

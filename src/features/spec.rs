@@ -348,15 +348,24 @@ impl FeatureSpec {
             self.total_features
         );
         if self.package_findings_v1 {
+            let prefix = super::package_findings::feature_names();
             anyhow::ensure!(
                 self.version >= super::package_findings::SPEC_VERSION
                     && !self.standardized
-                    && self
-                        .feature_names
-                        .iter()
-                        .eq(super::package_findings::feature_names().iter()),
+                    && self.feature_names.starts_with(&prefix),
                 "package findings require the ordered v25 bucket layout without standardization"
             );
+            let shapes = &self.feature_names[prefix.len()..];
+            if !shapes.is_empty() {
+                let valid = super::package_shapes::feature_names();
+                let unique: HashSet<&str> = shapes.iter().map(String::as_str).collect();
+                anyhow::ensure!(
+                    self.version >= super::package_shapes::SPEC_VERSION
+                        && unique.len() == shapes.len()
+                        && unique.iter().all(|name| valid.contains(*name)),
+                    "package member shapes require unique supported columns in a v26 spec"
+                );
+            }
             return Ok(());
         }
         anyhow::ensure!(
@@ -532,7 +541,9 @@ impl FeatureSpec {
     /// [`FeatureWriter::set`] checks its names against.
     fn expected_feature_names(&self) -> Vec<String> {
         if self.package_findings_v1 {
-            return super::package_findings::feature_names();
+            let mut names = super::package_findings::feature_names();
+            names.extend(super::package_shapes::feature_names());
+            return names;
         }
         fn vocab(names: &mut Vec<String>, prefix: &str, vocab: &[String]) {
             names.extend(vocab.iter().map(|v| format!("{prefix}{v}")));
