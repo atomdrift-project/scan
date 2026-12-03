@@ -195,6 +195,7 @@ fn or_rule(names: &mut RouteNames, thresholds: &[(&str, f32)]) -> PolicySeverity
             .iter()
             .map(|&(route, t)| (names.intern(route), t))
             .collect(),
+        conjunctions: Vec::new(),
         blend: None,
     }
 }
@@ -205,6 +206,23 @@ fn score(names: &mut RouteNames, route: &str, probability: f32) -> RouteProbabil
         route: names.intern(route),
         probability,
     }
+}
+
+#[test]
+fn conjunction_preserves_or_and_requires_every_score() {
+    let mut names = RouteNames::default();
+    let mut policy = or_rule(&mut names, &[("general", 0.99)]);
+    let whl = names.intern("filetypes/whl");
+    let verifier = names.intern("filegroups/whl_check");
+    policy.conjunctions = vec![vec![(whl, 0.75), (verifier, 0.2)]];
+    let scores = [
+        score(&mut names, "filetypes/whl", 0.85),
+        score(&mut names, "filegroups/whl_check", 0.22),
+        score(&mut names, "general", 1.0),
+    ];
+    assert_eq!(policy.fire(&scores[..1]), None);
+    assert_eq!(policy.fire(&scores[..2]), Some((0.22, 0.2)));
+    assert_eq!(policy.fire(&scores[2..]), Some((1.0, 0.99)));
 }
 
 #[test]
@@ -309,6 +327,7 @@ fn general_policy_grid(rows: &[(u16, f32)]) -> Vec<LevelPolicy> {
             level,
             hostile: PolicySeverity {
                 thresholds: vec![(RouteId::GENERAL, thr)],
+                conjunctions: Vec::new(),
                 blend: None,
             },
         })

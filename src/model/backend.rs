@@ -240,6 +240,9 @@ impl Backend {
 }
 
 fn median(scores: &mut [f32]) -> f32 {
+    if scores.iter().any(|score| score.is_nan()) {
+        return f32::NAN;
+    }
     scores.sort_unstable_by(f32::total_cmp);
     let middle = scores.len() / 2;
     if scores.len() % 2 == 1 {
@@ -261,5 +264,6 @@ mod tests {
     fn median_keeps_the_middle_score_and_handles_even_membership() {
         assert!((median(&mut [0.95, 0.15, 0.25]) - 0.25).abs() < f32::EPSILON);
         assert!((median(&mut [0.95, 0.15, 0.25, 0.75]) - 0.5).abs() < f32::EPSILON);
+        assert!(median(&mut [0.15, f32::NAN, 0.25]).is_nan());
     }
 }

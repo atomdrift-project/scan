@@ -143,6 +143,8 @@ pub struct FeatureSpec {
     pub(super) version: u32,
     pub(super) abi_version: u32,
     #[serde(default)]
+    pub(super) package_findings_v1: bool,
+    #[serde(default)]
     pub(super) ensemble_aggregation: EnsembleAggregation,
     #[serde(default)]
     pub(super) base_feature_abi: Option<u32>,
@@ -340,14 +342,23 @@ impl FeatureSpec {
             "trait_path_depth must be positive"
         );
         anyhow::ensure!(
-            !self.presence_vocab.is_empty(),
-            "feature spec missing presence_vocab entries"
-        );
-        anyhow::ensure!(
             self.feature_names.len() == self.total_features,
             "feature spec feature_names length {} does not match total_features {}",
             self.feature_names.len(),
             self.total_features
+        );
+        if self.package_findings_v1 {
+            anyhow::ensure!(
+                self.version >= super::package_findings::SPEC_VERSION
+                    && !self.standardized
+                    && self.feature_names.iter().eq(super::package_findings::feature_names().iter()),
+                "package findings require the ordered v25 bucket layout without standardization"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.presence_vocab.is_empty(),
+            "feature spec missing presence_vocab entries"
         );
         self.validate_metrics()?;
         self.validate_standardization()?;
@@ -517,6 +528,9 @@ impl FeatureSpec {
     /// against. The fixed-name families come from the same tables that
     /// [`FeatureWriter::set`] checks its names against.
     fn expected_feature_names(&self) -> Vec<String> {
+        if self.package_findings_v1 {
+            return super::package_findings::feature_names();
+        }
         fn vocab(names: &mut Vec<String>, prefix: &str, vocab: &[String]) {
             names.extend(vocab.iter().map(|v| format!("{prefix}{v}")));
         }

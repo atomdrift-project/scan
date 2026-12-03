@@ -57,6 +57,7 @@ pub struct ExtractContext {
     /// Group 12: `ghost:` vocab paths that have a slot in this spec.
     pub(super) ghost_slots: Vec<(String, usize)>,
     pub(super) total_features: usize,
+    package_findings_v1: bool,
     /// Optional families this spec carries; their inputs are only gathered
     /// (and their writers only run) when a route needs them.
     pub(super) kv: bool,
@@ -159,6 +160,7 @@ impl ExtractContext {
                 })
                 .collect(),
             total_features: spec.total_features,
+            package_findings_v1: spec.package_findings_v1,
             kv: has_prefix("kv:"),
             kv_shape: spec
                 .kv_vocab
@@ -226,6 +228,9 @@ impl ExtractContext {
 
     /// Allocate and fill this route's feature vector from a shared [`ParsedReport`].
     pub(crate) fn extract_from_parsed(&self, parsed: &ParsedReport) -> Vec<f32> {
+        if self.package_findings_v1 {
+            return super::package_findings::extract(&parsed.summaries);
+        }
         if parsed.trait_path_depth != self.trait_path_depth {
             let adjusted = parsed.at_trait_path_depth(self.trait_path_depth);
             return self.extract_from_parsed(&adjusted);

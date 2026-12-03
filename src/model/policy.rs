@@ -194,12 +194,17 @@ impl RoutePolicies {
             );
         let mut routes: Vec<_> = severities
             .flat_map(|severity| {
-                severity.thresholds.iter().map(|&(route, _)| route).chain(
-                    severity
-                        .blend
-                        .iter()
-                        .flat_map(|blend| blend.routes.iter().copied()),
-                )
+                severity
+                    .thresholds
+                    .iter()
+                    .chain(severity.conjunctions.iter().flatten())
+                    .map(|&(route, _)| route)
+                    .chain(
+                        severity
+                            .blend
+                            .iter()
+                            .flat_map(|blend| blend.routes.iter().copied()),
+                    )
             })
             .collect();
         routes.sort_unstable();
@@ -305,6 +310,8 @@ pub(super) struct PolicySeverity {
     /// Route → threshold, ordered by route name. Routes absent
     /// from this list do not participate in that severity decision.
     pub(super) thresholds: Vec<(RouteId, f32)>,
+    /// Each group fires if every route reaches its threshold.
+    pub(super) conjunctions: Vec<Vec<(RouteId, f32)>>,
     /// Learned-blend policy. When set, `thresholds` is empty and this
     /// severity is evaluated as `sigmoid(intercept + sum(w_i * logit(p_i))) >=
     /// threshold` over the named routes' scores.
@@ -325,6 +332,11 @@ impl PolicySeverity {
     /// it's "route is one of the blend inputs."
     fn references_route(&self, route: RouteId) -> bool {
         self.threshold(route).is_some()
+            || self
+                .conjunctions
+                .iter()
+                .flatten()
+                .any(|&(id, _)| id == route)
             || self
                 .blend
                 .as_ref()
@@ -354,7 +366,35 @@ impl PolicySeverity {
                 }
             }
         }
+        for group in &self.conjunctions {
+            if let Some((p, t)) = Self::fire_conjunction(group, scores)
+                && best.is_none_or(|(bp, bt)| p - t > bp - bt)
+            {
+                best = Some((p, t));
+            }
+        }
         best
+    }
+
+    /// A conjunction's narrowest margin controls how close it is to failing.
+    fn fire_conjunction(
+        group: &[(RouteId, f32)],
+        scores: &[RouteProbability],
+    ) -> Option<(f32, f32)> {
+        let mut narrowest: Option<(f32, f32)> = None;
+        for &(route, threshold) in group {
+            let p = scores
+                .iter()
+                .find(|score| score.route == route)?
+                .probability;
+            if !p.is_finite() || p < threshold {
+                return None;
+            }
+            if narrowest.is_none_or(|(bp, bt)| p - threshold < bp - bt) {
+                narrowest = Some((p, threshold));
+            }
+        }
+        narrowest
     }
 }
 
@@ -427,6 +467,8 @@ struct RoutePolicySeverityJson {
 struct RoutePolicyBestJson {
     #[serde(default)]
     pub(super) thresholds: HashMap<String, f32>,
+    #[serde(default)]
+    pub(super) conjunctions: Vec<HashMap<String, f32>>,
     /// Optional learned-blend variant. When set, `thresholds` is typically
     /// empty and the severity classifies via the blend's combined score.
     pub(super) blend: Option<BlendPolicyJson>,
@@ -550,7 +592,7 @@ pub(super) fn load_route_policies(
 }
 
 /// One severity's policy, or `None` when the search found none at this level
-/// (no `best`, or neither thresholds nor a blend).
+/// (no `best`, or no thresholds, conjunctions, or blend).
 ///
 /// Thresholds outside `[0, 1]` are dropped: the policy search writes one ulp above
 /// 1.0 for a route that must never fire at a level, and a probability can
@@ -579,13 +621,33 @@ fn policy_severity_from_json(
         .into_iter()
         .map(|(route, t)| (names.intern(route), t))
         .collect();
-    // A severity is loadable if either the OR-rule has at least one
-    // threshold OR the blend is well-formed. The two coexist only in
-    // pathological writer output — current code emits one or the other.
-    if thresholds.is_empty() && blend.is_none() {
+    anyhow::ensure!(
+        blend.is_none() || best.conjunctions.is_empty(),
+        "a policy cannot combine a learned blend with conjunctions"
+    );
+    let mut conjunctions = Vec::with_capacity(best.conjunctions.len());
+    for group in &best.conjunctions {
+        anyhow::ensure!(
+            !group.is_empty() && group.values().all(|t| (0.0..=1.0).contains(t)),
+            "conjunction thresholds must be nonempty and within [0, 1]"
+        );
+        let mut terms: Vec<_> = group.iter().collect();
+        terms.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        conjunctions.push(
+            terms
+                .into_iter()
+                .map(|(name, &cut)| (names.intern(name), cut))
+                .collect(),
+        );
+    }
+    if thresholds.is_empty() && conjunctions.is_empty() && blend.is_none() {
         return Ok(None);
     }
-    Ok(Some(PolicySeverity { thresholds, blend }))
+    Ok(Some(PolicySeverity {
+        thresholds,
+        conjunctions,
+        blend,
+    }))
 }
 
 fn blend_policy_from_json(json: &BlendPolicyJson, names: &mut RouteNames) -> Result<BlendPolicy> {
