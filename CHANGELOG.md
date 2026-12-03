@@ -2,36 +2,49 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 3.0.0-rc.2 (2026-12-03)
 
-### Release and repository
+### Security
 
-- Release archives carry THIRD_PARTY_LICENSES (with the UnRAR license) beside LICENSE again.
-- Pre-release versions (`-beta`, `-rc`) are published as GitHub pre-releases, never as "Latest".
-- CI checks advisories, licenses and dependency sources with `cargo deny` (deny.toml).
-- Each `tstromberg/*` crate fork carries a note on what it changes.
-- The LLM grading samples moved out of the repository into a separate corpus (`HOSTILE_CORPUS`).
-- Benchmark targets moved to bench.mk and need an explicit `BENCHMARK_ROOT`.
-- Test environment: `SCAN_ENSEMBLE_BUNDLE` replaces `AZOTH_DIR`; the `KEYWORD_BUNDLE_CASES` alias and the `../collimator/out` fallback are gone.
+- HTTP response bodies are read under a size cap; a hostile endpoint could exhaust memory before.
+- breaking: `--allow-local-paths` requires a token and Unix; tunnels delivered remote callers over loopback, unauthenticated.
+- Uploaded bytes are named by digest alone; an unchecked `?purl=` let callers poison caches under reputable names.
+- Re-analysis of uploaded bytes under a harmless filename no longer files a lower verdict over a graver one.
+- A corpus refusal, or a record for other bytes, answers `unavailable`; gates were failing open.
+- LLM source rows carry a gutter, so sample text cannot pose as the analyzer's annotations.
 
-### Command line
+### Features
 
-- breaking: the hidden `update-rules` command is gone; use `atomscan rules update`.
-- breaking: `--upload` is gone; use `--hopper`.
-- breaking: `purl` answers to `pkg` alone; `package` and `pkgs` are gone.
-- breaking: a scan whose stdout closes before every file is analyzed exits 141, not 0, unless something reached decides the exit.
+- Uplink reviews arrive as `label`: good, bad or dual-use, and a person's ruling outranks both analyses.
+- breaking: a reviewed dual-use file is its own verdict: shown, exit 2, never a `block`.
+- breaking: decisions carry `schema` 3; findings name file, offset and line, and own_fires_at and feed are gone.
+- Terminal cards show each rule beneath the source lines it matched, with base64 decoded beside them.
+- Cards say who signed a binary, and `unsigned` when the format carries signatures and it has none.
+- breaking: `serve` exits when rules cannot be refreshed; pass --no-update to run on installed ones.
+- `DEBUG_HTTP=1` logs every HTTP exchange: method, URL, bytes, latency and status.
+- breaking: `update-rules`, --upload and the package and pkgs aliases are gone.
+- Releases ship SLSA level 3 provenance and third-party license notices; pre-releases are never marked Latest.
 
-### Terminal output
+### Fixes
 
-- Escape sequences and bidi overrides in names from a sample are shown escaped on cards, never dropped; OSC sequences (hyperlinks) are recognized.
+- Directory walks scan `.git` hooks and config; the whole directory was skipped before.
+- Fetch exceptions match one host, never its subdomains; a stranger's `github.io` page went unfetched.
+- A registry-metadata stand-in's verdict is never posted under the real content's digest.
+- Uplink flags older than 90 days are re-analyzed here; reviews and known-good vouches do not age.
+- PyPI `environment_marker` qualifiers are dropped, and a package is no longer its own dependency.
+- Escape sequences and bidi overrides in sample names print escaped, never dropped or obeyed.
+- breaking: a scan whose stdout closes early exits 141, not 0, unless a verdict decides.
+- Upload staging is capped at 2 GiB; a slow hopper could fill the disk.
+- LLM calls wait a bounded time for a slot, and `reasoning_content` is never read as a grade.
 
 ### Optimizations
 
-- A walked file the known-good filters vouch for (the bloom bundle or NSRL) is never analyzed and never asked about on Uplink, whenever it was written. It used to be analyzed for an hour after it was written, copied or unpacked; `--mode slow` still analyzes every file.
-- Uplink is asked about a directory's large files eight requests at a time, while the rest of the tree is analyzed, instead of one request after another before analysis starts.
-- A file a scan holds several copies of is analyzed once whether or not a cache is kept on disk: with `SCAN_NO_ANALYSIS_CACHE=1` the copies are answered from memory for that run.
-- Looking for a file's earlier scan no longer asks the terminal its size and reads the environment for every file; both are read once.
-- A directory's files are analyzed largest first whatever their number, so the biggest binaries of a tree of more than fifty thousand files no longer start late and finish alone.
+- Known-good walked files are never analyzed or sent to Uplink, however recently written.
+- Uplink lookups go eight at a time while the rest of the tree is analyzed.
+- Uplink answers are kept two hours per key; a repeat scan asks nothing.
+- A scan compiles YARA only for the file types it meets, not every set.
+- Copies of one file are analyzed once, even with `SCAN_NO_ANALYSIS_CACHE=1`.
+- Walked files start largest first at any tree size; big binaries no longer finish alone.
 
 ## 3.0.0-rc.1 (2026-11-30)
 
