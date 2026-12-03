@@ -68,7 +68,7 @@ impl FeatureWriter<'_> {
 /// full-ID, pooled ID/description and decoded context keywords; v24 carries
 /// the ensemble aggregation without changing the feature ABI; v25 adds the
 /// fixed package-finding layout and v26 adds member distributions to it.
-pub const EXPECTED_SPEC_VERSION: u32 = 26;
+pub const EXPECTED_SPEC_VERSION: u32 = package_shapes::ADDITIVE_SPEC_VERSION;
 
 /// Earliest spec format this build parses: the deployed model's.
 const MIN_LOADABLE_SPEC_VERSION: u32 = 20;

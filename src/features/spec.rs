@@ -355,19 +355,20 @@ impl FeatureSpec {
                     && self.feature_names.starts_with(&prefix),
                 "package findings require the ordered v25 bucket layout without standardization"
             );
-            let shapes = &self.feature_names[prefix.len()..];
-            if !shapes.is_empty() {
-                let valid = super::package_shapes::feature_names();
-                let unique: HashSet<&str> = shapes.iter().map(String::as_str).collect();
-                anyhow::ensure!(
-                    self.version >= super::package_shapes::SPEC_VERSION
-                        && unique.len() == shapes.len()
-                        && unique.iter().all(|name| valid.contains(*name)),
-                    "package member shapes require unique supported columns in a v26 spec"
-                );
-            }
-            return Ok(());
+            return self.validate_package_shapes(
+                self.feature_names[prefix.len()..]
+                    .iter()
+                    .map(String::as_str),
+                super::package_shapes::SPEC_VERSION,
+            );
         }
+        self.validate_package_shapes(
+            self.feature_names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| name.starts_with("package_shape:")),
+            super::package_shapes::ADDITIVE_SPEC_VERSION,
+        )?;
         anyhow::ensure!(
             !self.presence_vocab.is_empty(),
             "feature spec missing presence_vocab entries"
@@ -375,6 +376,24 @@ impl FeatureSpec {
         self.validate_metrics()?;
         self.validate_standardization()?;
         self.note_unknown_features();
+        Ok(())
+    }
+
+    fn validate_package_shapes<'a>(
+        &self,
+        shapes: impl Iterator<Item = &'a str>,
+        minimum: u32,
+    ) -> Result<()> {
+        let mut shapes = shapes.peekable();
+        if shapes.peek().is_some() {
+            let valid = super::package_shapes::feature_names();
+            let mut unique = HashSet::new();
+            anyhow::ensure!(
+                self.version >= minimum
+                    && shapes.all(|shape| valid.contains(shape) && unique.insert(shape)),
+                "package member shapes require unique supported columns in a v{minimum} spec or later"
+            );
+        }
         Ok(())
     }
 
@@ -606,6 +625,9 @@ impl FeatureSpec {
             if let Some(words) = self.keyword_vocabs.get(&source) {
                 vocab(&mut names, &format!("{}:", source.name()), words);
             }
+        }
+        if self.version >= super::package_shapes::ADDITIVE_SPEC_VERSION {
+            names.extend(super::package_shapes::feature_names());
         }
         names
     }

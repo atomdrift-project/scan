@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use super::report::FileSummary;
 
 pub(super) const SPEC_VERSION: u32 = 26;
+pub(super) const ADDITIVE_SPEC_VERSION: u32 = 27;
 const ROLES: &[&str] = &["container", "manifest", "script", "other"];
 const METRICS: &[(&str, &str)] = &[
     ("binary", "overall_entropy"),

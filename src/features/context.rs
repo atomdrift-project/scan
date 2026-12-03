@@ -58,6 +58,7 @@ pub struct ExtractContext {
     pub(super) ghost_slots: Vec<(String, usize)>,
     pub(super) total_features: usize,
     package_findings_v1: bool,
+    package_shapes: bool,
     /// Optional families this spec carries; their inputs are only gathered
     /// (and their writers only run) when a route needs them.
     pub(super) kv: bool,
@@ -161,6 +162,7 @@ impl ExtractContext {
                 .collect(),
             total_features: spec.total_features,
             package_findings_v1: spec.package_findings_v1,
+            package_shapes: has_prefix("package_shape:"),
             kv: has_prefix("kv:"),
             kv_shape: spec
                 .kv_vocab
@@ -242,6 +244,9 @@ impl ExtractContext {
         }
         let mut vec = vec![0.0f32; self.total_features];
         self.write_features(parsed, &mut vec);
+        if self.package_shapes {
+            super::package_shapes::write(&parsed.summaries, &self.absolute_lookup, &mut vec);
+        }
         vec
     }
 

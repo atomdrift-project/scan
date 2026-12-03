@@ -327,7 +327,7 @@ const TRAIT_FLOOR_MIN_CONFIDENCE: f32 = 0.76;
 const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
     "objectives/impact/crypto-manipulation/hijack-transfer/address::browser-selected-wallet-copy-override",
     "objectives/exfiltration/stealer/financial/payment-card::payment-input-websocket-value-flow",
-    "objectives/exfiltration/stealer/credential/environment/current-process::httpx-credential-env-values-concealed-upload",
+    "objectives/exfiltration/stealer/credential/environment/current-process/selected-value::httpx-credential-env-values-concealed-upload",
     // A model's chat template or prompt layer that carries a fetch-and-run
     // command, orders secrets sent to a URL, or builds a URL from the chat.
     // Each requires a template marker beside its own harmful evidence.
