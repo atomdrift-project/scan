@@ -872,7 +872,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0-rc.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#f4ab3d94c399a161ca14952f42c0a9a149e3070a"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -953,7 +953,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#f4ab3d94c399a161ca14952f42c0a9a149e3070a"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3136,7 +3136,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#f4ab3d94c399a161ca14952f42c0a9a149e3070a"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "lzxd"
@@ -5324,7 +5324,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#f4ab3d94c399a161ca14952f42c0a9a149e3070a"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "tap"
@@ -6256,7 +6256,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#fa6fc539b29b36efefe7210be7306a4238b6adbb"
+source = "git+https://github.com/atomdrift-project/unpack.git#30d459cf15ab855dc4f98a432d8ef3439e995a46"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7174,7 +7174,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#f4ab3d94c399a161ca14952f42c0a9a149e3070a"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "yara-x"
