@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthStr as _;
+
 use crate::output::{ERASE_LINE, Ink, Keep, elide, palette, tty_text};
 
 pub(crate) const SPINNER: &[char] = &[
@@ -330,7 +332,6 @@ impl Spinner {
                 let mut current = String::new();
                 while !flag.load(Ordering::Relaxed) {
                     let frame = SPINNER[tick % SPINNER.len()];
-                    let secs = started.elapsed().as_secs();
                     // One sample of the per-thread breadcrumbs: grow the distinct
                     // member set (the live count) and show the oldest in-flight
                     // member (most likely the slow one holding up the scan).
@@ -343,22 +344,14 @@ impl Spinner {
                     if let Some(oldest) = members.iter().find(|c| c.analyzer == "member") {
                         current.clone_from(&oldest.target);
                     }
-                    let (ink, p) = (Ink::stderr(), palette());
-                    let detail = if seen.is_empty() {
-                        String::new()
-                    } else {
-                        let member = elide(&tty_text(&current), SPINNER_MEMBER_WIDTH, Keep::Tail);
-                        format!(
-                            "  {}  {}",
-                            ink.fg(p.dim, &format!("~{} members", seen.len())),
-                            ink.fg(p.very_dim, &member),
-                        )
-                    };
-                    draw_stderr(&format!(
-                        "{ERASE_LINE} {}  {}{detail}  {}",
-                        ink.fg(p.live, frame.encode_utf8(&mut [0; 4])),
-                        ink.fg(p.label, &format!("scanning {label}")),
-                        ink.fg(p.very_dim, &format!("{secs}s")),
+                    let member = tty_text(&current);
+                    let members = (!seen.is_empty()).then(|| (seen.len(), &*member));
+                    draw_stderr(&spinner_line(
+                        frame,
+                        &label,
+                        members,
+                        started.elapsed().as_secs(),
+                        cleave::output::terminal_width(),
                     ));
                     tick += 1;
                     // `drop` unparks this thread, so stopping costs no tick.
@@ -371,6 +364,65 @@ impl Spinner {
             thread: Some(thread),
         })
     }
+}
+
+/// One spinner frame, `⠋  scanning <label>  ~N members  <member>  12s`,
+/// fitted to `cols` terminal columns. A line that wraps cannot be erased in
+/// place — [`ERASE_LINE`] clears only the row the cursor is on — so every
+/// redraw would leave the wrapped rows behind. The frame, the count and the
+/// elapsed time are always shown; the label is cut before the member path's
+/// share, and the member path is dropped when too little room is left.
+/// `members` is the count seen so far and the member in hand, `None` until
+/// one has been seen.
+fn spinner_line(
+    frame: char,
+    label: &str,
+    members: Option<(usize, &str)>,
+    secs: u64,
+    cols: usize,
+) -> String {
+    const SCANNING: &str = "scanning ";
+    let elapsed = format!("{secs}s");
+    let count = members.map(|(n, _)| format!("~{n} members"));
+    // " ⠋  scanning " and "  12s", "  ~N members" when there is a count, and
+    // the last column left free: filling it parks the cursor past the edge,
+    // which some terminals treat as a wrap.
+    let fixed = 4 + SCANNING.len() + 2 + elapsed.len() + count.as_ref().map_or(0, |c| 2 + c.len());
+    let room = cols.saturating_sub(fixed + 1);
+    let member = members.map_or("", |(_, m)| m);
+    let reserve = if member.is_empty() {
+        0
+    } else {
+        2 + member.width().min(SPINNER_MEMBER_WIDTH)
+    };
+    let label = elide(
+        label,
+        room.saturating_sub(reserve).max(room / 2),
+        Keep::Ends,
+    );
+    let room = room.saturating_sub(label.width());
+    let member = if !member.is_empty() && room >= 2 + MIN_NOTICE_WIDTH {
+        elide(member, (room - 2).min(SPINNER_MEMBER_WIDTH), Keep::Tail)
+    } else {
+        String::new()
+    };
+
+    let (ink, p) = (Ink::stderr(), palette());
+    let mut detail = String::new();
+    if let Some(count) = count {
+        detail.push_str("  ");
+        detail.push_str(&ink.fg(p.dim, &count));
+    }
+    if !member.is_empty() {
+        detail.push_str("  ");
+        detail.push_str(&ink.fg(p.very_dim, &member));
+    }
+    format!(
+        "{ERASE_LINE} {}  {}{detail}  {}",
+        ink.fg(p.live, frame.encode_utf8(&mut [0; 4])),
+        ink.fg(p.label, &format!("{SCANNING}{label}")),
+        ink.fg(p.very_dim, &elapsed),
+    )
 }
 
 impl Drop for Spinner {
@@ -554,6 +606,41 @@ mod tests {
         assert_eq!(
             external_fetch_note(0, 2).as_deref(),
             Some("fetching 2 URLs")
+        );
+    }
+
+    /// The spinner line must never wrap: a wrapped frame cannot be erased, so
+    /// each redraw would stack another row on screen.
+    #[test]
+    fn spinner_line_fits_the_terminal() {
+        let label = "c5cc30c9e8f965cb0be706627912360f6c4253f52d625e27ce97a2a0bc18eac2.zip";
+        let member = format!("{label}→{label}");
+        for cols in [40, 80, 100, 120, 160, 300] {
+            for members in [None, Some((1, member.as_str())), Some((12_345, ""))] {
+                let line =
+                    crate::output::strip_ansi(&spinner_line(SPINNER[1], label, members, 123, cols));
+                let line = line.trim_start_matches('\r');
+                assert!(line.width() < cols, "{cols} cols: {line:?}");
+                assert!(
+                    line.ends_with("123s"),
+                    "elapsed time always shown: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spinner_line_keeps_a_short_label_whole() {
+        let line = crate::output::strip_ansi(&spinner_line(
+            SPINNER[1],
+            "demo.zip",
+            Some((3, "demo.zip→lib/a.js")),
+            2,
+            120,
+        ));
+        assert!(
+            line.contains("scanning demo.zip  ~3 members  demo.zip→lib/a.js  2s"),
+            "{line:?}"
         );
     }
 }

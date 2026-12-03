@@ -585,13 +585,10 @@ fn lines_at<'a>(
         return (Some(home), lines);
     };
     // `encoding@offset`: where in the parent the region was decoded from.
-    let mut encoded = region
-        .rsplit_once('@')
-        .and_then(|(_, offset)| offset.parse().ok())
-        .and_then(|offset| {
-            let parent = files.iter().find(|f| f.path == parent)?;
-            source_line(parent, Anchor::Byte(offset))
-        });
+    let mut encoded = cleave::types::leaf_step(region).and_then(|(_, offset)| {
+        let parent = files.iter().find(|f| f.path == parent)?;
+        source_line(parent, Anchor::Byte(offset))
+    });
     let lines = lines
         .into_iter()
         .map(|line| {
@@ -1552,7 +1549,7 @@ mod tests {
             "version": "3",
             "files": [
                 {"id": 0, "path": "drop.sh", "depth": 0, "file_type": "shell", "sha256": "root", "size": 10},
-                {"id": 1, "parent_id": 0, "path": "drop.sh!!drop.sh##base64@40", "depth": 1,
+                {"id": 1, "parent_id": 0, "path": "drop.sh!!drop.sh##base64@0x28", "depth": 1,
                  "file_type": "shell", "sha256": "region", "size": 8,
                  "findings": [string_rule("objectives/dropper/pipe::curl-sh", "Pipes a download into a shell", "hostile", 12)]}
             ]
@@ -1796,8 +1793,10 @@ mod tests {
     fn collapse_decoded_dup_drops_the_repeated_member() {
         // A decoded region: the member repeats around the archive delimiter.
         assert_eq!(
-            collapse_decoded_dup("root!!pkg.tar!!a/b/server.js!!a/b/server.js##unicode-escape@224"),
-            "root!!pkg.tar!!a/b/server.js##unicode-escape@224"
+            collapse_decoded_dup(
+                "root!!pkg.tar!!a/b/server.js!!a/b/server.js##unicode-escape@0xe0"
+            ),
+            "root!!pkg.tar!!a/b/server.js##unicode-escape@0xe0"
         );
         // No `##` marker, or no doubling: returned unchanged.
         assert_eq!(
@@ -1805,13 +1804,13 @@ mod tests {
             "root!!pkg!!a/b.js"
         );
         assert_eq!(
-            collapse_decoded_dup("root!!pkg!!a/b.js##base64@0"),
-            "root!!pkg!!a/b.js##base64@0"
+            collapse_decoded_dup("root!!pkg!!a/b.js##base64@0x0"),
+            "root!!pkg!!a/b.js##base64@0x0"
         );
         // A decoder may repeat the root itself around the delimiter.
         assert_eq!(
-            collapse_decoded_dup("root.sh!!root.sh##base64@1"),
-            "root.sh##base64@1"
+            collapse_decoded_dup("root.sh!!root.sh##base64@0x1"),
+            "root.sh##base64@0x1"
         );
     }
 
@@ -1825,13 +1824,13 @@ mod tests {
         };
         let path = |path: &str| evidence_path(&root, path);
         assert_eq!(path("/tmp/pkg.tgz"), "");
-        assert_eq!(path("/tmp/pkg.tgz##base64@21"), "");
+        assert_eq!(path("/tmp/pkg.tgz##base64@0x15"), "");
         assert_eq!(
             path("/tmp/pkg.tgz!!package/install.js"),
             "package/install.js"
         );
         assert_eq!(
-            path("/tmp/pkg.tgz!!inner.tar!!a/b.js!!a/b.js##unicode-escape@20"),
+            path("/tmp/pkg.tgz!!inner.tar!!a/b.js!!a/b.js##unicode-escape@0x14"),
             "inner.tar/a/b.js"
         );
     }

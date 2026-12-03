@@ -44,7 +44,7 @@ pub(crate) use self::v8::fixture_result;
 pub use self::v8::{Juror, OpinionError, Scanner, UploadDoc};
 pub use self::verdict::{FloorArm, FloorDecision, level_confidence, synthesized_level};
 
-pub(crate) use self::hopper::artifact_filename;
+pub(crate) use self::hopper::{artifact_filename, collect_leaf_artifacts};
 #[doc(hidden)]
 pub use self::hopper::{
     collect_upload_artifacts, registry_backfill, registry_fallback_artifact, upload_collector,
@@ -622,15 +622,21 @@ pub(crate) fn ranked_findings<'a>(
     relevant
 }
 
-/// The delimiter cleave writes between archive layers in a report path
-/// (`root.zip!!member.tgz!!inner/file`). Directory separators inside one layer
-/// stay `/`.
-const ARCHIVE_DELIMITER: &str = "!!";
+use cleave::types::ARCHIVE_DELIMITER;
 
-/// The innermost layer of an archive path: the member's path inside its own
-/// container. A path with no layers is returned whole.
+/// The innermost layer of a report path: a member's path inside its own
+/// container (`root.zip!!member.tgz!!inner/file` gives `inner/file`), or, for
+/// an anonymous leaf of the artifact itself, the leaf's own step
+/// (`/tmp/drop.elf##elf@0xb0a0` gives `##elf@0xb0a0`), never the local path the
+/// artifact was read from. A path with no layers is returned whole.
 fn archive_leaf(path: &str) -> &str {
-    path.rsplit(ARCHIVE_DELIMITER).next().unwrap_or(path)
+    match path.rsplit_once(ARCHIVE_DELIMITER) {
+        Some((_, leaf)) => leaf,
+        None => path
+            .find(cleave::types::ENCODING_DELIMITER)
+            .and_then(|at| path.get(at..))
+            .unwrap_or(path),
+    }
 }
 
 /// Whether `path` lies inside the archive at `container`, at any depth.
@@ -658,6 +664,23 @@ pub fn render_saved_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member is named by its path inside its container; an anonymous leaf
+    /// of the artifact itself by its own step, never the local path the
+    /// artifact was read from.
+    #[test]
+    fn archive_leaf_never_names_the_local_path() {
+        assert_eq!(archive_leaf("/tmp/a.zip!!b.tgz!!c/d.js"), "c/d.js");
+        assert_eq!(
+            archive_leaf("/tmp/a.zip!!x.elf##elf@0xb0a0"),
+            "x.elf##elf@0xb0a0"
+        );
+        assert_eq!(
+            archive_leaf("/Users/me/drop.elf##elf@0xb0a0"),
+            "##elf@0xb0a0"
+        );
+        assert_eq!(archive_leaf("drop.elf"), "drop.elf");
+    }
 
     /// Every rank cleave can write reads back as the criticality that wrote it,
     /// and a byte outside the ladder is no criticality at all — least of all

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use fletch::fetch::FetchRecord;
 
-use super::{HopperRoute, ScanResult, now_rfc3339};
+use super::{HopperRoute, MemberEvals, ScanResult, now_rfc3339};
 use crate::provenance::{RegistryProvenance, Upload};
 use crate::upload::{ArtifactBytes, UploadArtifact, Uploader};
 
@@ -306,6 +306,97 @@ pub fn collect_upload_artifacts(
     }]
 }
 
+/// The anonymous leaves of a scan (payloads decoded or carved out of a file
+/// it read), offered to hopper from cleave's leaf sink. hopper extracts an
+/// archive member from its archive, but no archive reader produces a leaf, so
+/// a leaf the result lists and nobody uploads is a file hopper never has. A
+/// leaf whose bytes are not in the sink (an analysis served from a cache older
+/// than the sink) is left out, and logged. `root` is the scanned file's display
+/// path, whose name a leaf of the file itself is named after (see
+/// [`leaf_filename`]).
+pub(crate) fn collect_leaf_artifacts(
+    root: &str,
+    members: &MemberEvals,
+    collector: &str,
+) -> Vec<UploadArtifact> {
+    let now = now_rfc3339();
+    let types: std::collections::HashMap<&str, &str> = members
+        .values()
+        .map(|m| (m.path.as_str(), m.file_type.as_str()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    members
+        .values()
+        .filter(|m| m.path.contains(cleave::types::ENCODING_DELIMITER))
+        .filter(|m| seen.insert(m.sha256.as_str()))
+        .filter_map(|m| {
+            let path = cleave::leaves::path(&m.sha256)?;
+            let Ok(meta) = std::fs::metadata(&path) else {
+                tracing::debug!(sha256 = %m.sha256, leaf = %m.path, "upload: leaf bytes not in the sink");
+                return None;
+            };
+            let filename = leaf_filename(root, &m.path, &types);
+            let sidecar = Upload {
+                filename: &filename,
+                sha256: &m.sha256,
+                size_bytes: meta.len(),
+                collector,
+                at: &now,
+                url: "",
+                purl: None,
+            }
+            .sidecar(None, &[])
+            .inspect_err(|error| {
+                tracing::error!(sha256 = %m.sha256, %error, "upload: leaf sidecar not built; not uploading it");
+            })
+            .ok()?;
+            Some(UploadArtifact {
+                sha256: m.sha256.clone(),
+                size: meta.len(),
+                filename,
+                bytes: ArtifactBytes::File(path),
+                sidecar,
+                backfill: false,
+                origin: None,
+            })
+        })
+        .collect()
+}
+
+/// The name a leaf is uploaded under: its holder's name, then one
+/// `-<how>-<type>.<offset>` per step that produced it. `how` is `embedded` for
+/// bytes carried as they are and `decoded` for bytes a transform produced, so
+/// an ELF carved out of `kworker` is `kworker-embedded-elf.0xb0a0` and one
+/// decoded from text at 0x40 is `kworker-decoded-elf.0x40`; the transform
+/// itself is the leaf's `file.encoding`. A name never ends in an executable's
+/// extension, and one too long loses its front, never its own step.
+///
+/// `leaf` is the leaf's path within its holder (`a/x.elf##elf@0xb0a0`, or
+/// `##elf@0xb0a0` for a leaf of the scanned file itself, which `root` names);
+/// `types` maps each such path in the result to its file type.
+fn leaf_filename(root: &str, leaf: &str, types: &std::collections::HashMap<&str, &str>) -> String {
+    use cleave::types::ENCODING_DELIMITER;
+    use std::fmt::Write as _;
+    let (holder, steps) = leaf.split_once(ENCODING_DELIMITER).unwrap_or((leaf, ""));
+    let named = if holder.is_empty() { root } else { holder };
+    let mut name = named.rsplit(['/', '\\']).next().unwrap_or(named).to_owned();
+    let mut prefix = holder.to_owned();
+    for step in steps.split(ENCODING_DELIMITER).filter(|s| !s.is_empty()) {
+        prefix.push_str(ENCODING_DELIMITER);
+        prefix.push_str(step);
+        let (kind, offset) = cleave::types::leaf_step(step).unwrap_or((step, 0));
+        let file_type = types.get(prefix.as_str()).copied().unwrap_or(kind);
+        let how = if kind == file_type {
+            "embedded"
+        } else {
+            "decoded"
+        };
+        let _ = write!(name, "-{how}-{file_type}.{offset:#x}");
+    }
+    let excess = name.chars().count().saturating_sub(MAX_ARTIFACT_FILENAME);
+    sanitize_artifact_filename(&name.chars().skip(excess).collect::<String>())
+}
+
 /// Longest stored filename we will emit. Well under the 255-byte cap every
 /// mainstream filesystem imposes, leaving a consumer room for its own prefix.
 const MAX_ARTIFACT_FILENAME: usize = 128;
@@ -372,6 +463,85 @@ fn sanitize_artifact_filename(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::upload::ArtifactBytes;
+
+    /// A leaf the result lists is offered from cleave's leaf sink, once; a
+    /// named member (hopper extracts it) and a leaf whose bytes are not in
+    /// the sink are not.
+    /// A leaf is named after its holder and each step that made it.
+    #[test]
+    fn leaves_are_named_for_their_holder_and_steps() {
+        let types = std::collections::HashMap::from([
+            ("##elf@0xb0a0", "elf"),
+            ("##base64@0x40", "elf"),
+            ("##base64@0x40##elf@0x1f00", "elf"),
+            ("##upx@0x0", "elf"),
+            ("pkg/run.sh##shell@0x10", "shell"),
+        ]);
+        let name = |leaf| leaf_filename("/home/u/kworker", leaf, &types);
+        assert_eq!(name("##elf@0xb0a0"), "kworker-embedded-elf.0xb0a0");
+        assert_eq!(name("##base64@0x40"), "kworker-decoded-elf.0x40");
+        assert_eq!(
+            name("##base64@0x40##elf@0x1f00"),
+            "kworker-decoded-elf.0x40-embedded-elf.0x1f00"
+        );
+        assert_eq!(name("##upx@0x0"), "kworker-decoded-elf.0x0");
+        assert_eq!(name("pkg/run.sh##shell@0x10"), "run.sh-embedded-shell.0x10");
+        let long = format!("{}.bin", "a".repeat(200));
+        let named = leaf_filename(&long, "##elf@0xb0a0", &types);
+        assert!(named.ends_with("-embedded-elf.0xb0a0"), "{named}");
+        assert_eq!(named.chars().count(), MAX_ARTIFACT_FILENAME);
+    }
+
+    #[test]
+    fn leaves_are_offered_from_the_sink() {
+        use crate::engine::EmbeddedFile;
+        use crate::model::{Classification, Level};
+        // The sink is the process's; set it here unless a test already did.
+        cleave::leaves::set_sink(crate::cache_dir().unwrap().join("leaves"));
+        let digest = |bytes: &[u8]| {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let (carved, member, missing) = (digest(b"carved"), digest(b"member"), digest(b"gone"));
+        for (sha, bytes) in [(&carved, &b"carved"[..]), (&member, &b"member"[..])] {
+            let path = cleave::leaves::path(sha).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let entry = |id: u64, sha: &str, path: &str| EmbeddedFile {
+            id,
+            sha256: sha.to_owned(),
+            path: path.to_owned(),
+            file_type: "elf".to_owned(),
+            classification: Classification::Benign,
+            probability: 0.0,
+            threshold: 0.5,
+            level: Level::At(25),
+            model_scores: Vec::new(),
+            skipped_models: Vec::new(),
+            formula: String::new(),
+            top_findings: Vec::new(),
+            floor: None,
+        };
+        let members: MemberEvals = [
+            entry(1, &carved, "##elf@0xb0a0"),
+            entry(2, &carved, "x.elf##elf@0xb0a0"),
+            entry(3, &member, "pkg/x.so"),
+            entry(4, &missing, "##base64@0x40"),
+        ]
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+        let arts = collect_leaf_artifacts("/home/u/drop/kworker", &members, "scan+test");
+        assert_eq!(arts.len(), 1, "{arts:?}");
+        assert_eq!(arts[0].sha256, carved);
+        assert_eq!(arts[0].size, 6);
+        assert!(matches!(&arts[0].bytes, ArtifactBytes::File(p) if p.ends_with(&carved)));
+        assert_eq!(arts[0].filename, "kworker-embedded-elf.0xb0a0");
+    }
 
     /// A fetched package carries its locator to the uploader; a fetched URL and
     /// a local path carry none, because neither names a package. The verdict's

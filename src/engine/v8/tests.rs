@@ -179,7 +179,8 @@ fn package_members() -> MemberEvals {
 
 /// The header names installed traits by their full commit, with when they
 /// were committed and the feed they came from; a manifest that kept only the
-/// day gives no time, and a git checkout is named by the report's revision.
+/// day gives no time, and a git checkout is named by the report's revision and
+/// dated when it ran, so a reader can tell its rules are newer than its own.
 #[test]
 fn the_header_names_installed_traits_in_full() {
     let report = package();
@@ -222,9 +223,15 @@ fn the_header_names_installed_traits_in_full() {
     assert!(scan.get("ruleset_at").is_none(), "a day is not a time");
     assert_eq!(scan["feed"], "zero-day");
 
+    let before = crate::civil::rfc3339(crate::civil::now_secs());
     let scan = header(None);
+    let after = crate::civil::rfc3339(crate::civil::now_secs());
     assert_eq!(scan["ruleset"], "r1");
-    assert!(scan.get("ruleset_at").is_none());
+    let at = scan["ruleset_at"].as_str().expect("a checkout is dated");
+    assert!(
+        before.as_str() <= at && at <= after.as_str(),
+        "{before} <= {at} <= {after}"
+    );
     assert!(scan.get("feed").is_none());
 }
 

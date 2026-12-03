@@ -332,7 +332,7 @@ const SIGHTED_SUSPICIOUS_LEVEL: u16 = 100;
 /// the 1-based line.
 ///
 /// The offset is the finding's first evidence span. A finding that fired in
-/// a region decoded out of a file (`file##base64@40`) is placed where the
+/// a region decoded out of a file (`file##base64@0x28`) is placed where the
 /// region was decoded from, since the decoded bytes exist in no file.
 fn locate(
     report: &cleave::types::CompactReport,
@@ -349,16 +349,14 @@ fn locate(
         let line = off.and_then(|off| line_at(file, off));
         return (inside(&file.path), off, line);
     };
-    // cleave repeats the member around the delimiter: `a.js!!a.js##base64@40`.
+    // cleave repeats the member around the delimiter: `a.js!!a.js##base64@0x28`.
     let holder = holder
         .rsplit_once(ARCHIVE_DELIMITER)
         .filter(|(before, member)| {
             before == member || before.ends_with(&format!("{ARCHIVE_DELIMITER}{member}"))
         })
         .map_or(holder, |(before, _)| before);
-    let off = region
-        .rsplit_once('@')
-        .and_then(|(_, off)| off.parse().ok());
+    let off = cleave::types::leaf_step(region).map(|(_, off)| off);
     let line = off.and_then(|off| {
         let holder = report.files.iter().find(|f| f.path == holder)?;
         line_at(holder, off)
@@ -1118,7 +1116,7 @@ mod tests {
         }];
         let region = cleave::types::CompactFile {
             id: 1,
-            path: "pkg.tgz!!lib/install.js!!lib/install.js##base64@109".to_string(),
+            path: "pkg.tgz!!lib/install.js!!lib/install.js##base64@0x6d".to_string(),
             ..Default::default()
         };
         let report = cleave::types::CompactReport {

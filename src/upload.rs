@@ -478,6 +478,10 @@ impl Uploader {
             };
         }
         crate::hopper::configure(hopper_url);
+        // Leaves exist in no file; cleave keeps their bytes here for upload.
+        if let Some(dir) = crate::cache_dir() {
+            cleave::leaves::set_sink(dir.join("leaves"));
+        }
         sweep_stale_staging();
         let (tx, jobs) = queue::channel::<Job>(UPLOAD_QUEUE_DEPTH);
         let pending = Arc::new(AtomicUsize::new(0));
@@ -549,9 +553,19 @@ impl Uploader {
         })
     }
 
-    /// Queue `result` for upload, filed under `sha256`. A result classified
+    /// Queue `result` for upload, filed under `sha256`, after the leaves it
+    /// lists whose bytes only this process has (see
+    /// [`crate::engine::collect_leaf_artifacts`]). A result classified
     /// without an upload body, or a failed handoff, is logged and counted.
     pub fn submit(&self, sha256: String, purl: Option<String>, result: &ScanResult) {
+        let leaves = crate::engine::collect_leaf_artifacts(
+            &result.path,
+            &result.embedded_files,
+            crate::engine::upload_collector(),
+        );
+        if !leaves.is_empty() {
+            self.submit_artifacts(leaves, None);
+        }
         let Some(body) = encode_result(result, &sha256, &self.worker_name, None, &self.tally)
         else {
             return;

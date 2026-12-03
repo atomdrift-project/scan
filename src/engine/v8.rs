@@ -152,7 +152,8 @@ pub struct UploadDoc {
     level: Option<u16>,
     ruleset: String,
     /// When the ruleset's traits were committed (Unix seconds) and the feed
-    /// they came from, when the install says: how new the rules are.
+    /// they came from, when the install says: how new the rules are. Rules
+    /// run from a git checkout are dated when the scan ran (see [`Self::new`]).
     committed: Option<u64>,
     feed: Option<String>,
     /// File lines; the artifact is first.
@@ -516,7 +517,14 @@ impl UploadDoc {
 
         let mut doc = Self {
             level: inputs.level,
-            committed: inputs.traits.and_then(|traits| traits.committed),
+            // A checkout's rules are its author's working tree, edits nobody
+            // committed included, so they are as new as the scan that ran
+            // them. Left undated, a verdict from them could never count as
+            // newer than an installed ruleset's, and a reader would raise its
+            // own verdict only a step toward one these rules convicted.
+            committed: inputs
+                .traits
+                .map_or_else(|| Some(crate::civil::now_secs()), |traits| traits.committed),
             feed: inputs.traits.map(|traits| traits.feed.slug().to_owned()),
             ruleset: inputs
                 .traits
@@ -1256,7 +1264,7 @@ fn listing_layers<'a>(path: &'a str, listed: &HashSet<&str>) -> Vec<&'a str> {
 fn relative<'a>(child: &'a str, parent: &str) -> &'a str {
     match child.strip_prefix(parent) {
         Some(rest) => rest.strip_prefix(ARCHIVE_DELIMITER).unwrap_or(rest),
-        None => child.rsplit(ARCHIVE_DELIMITER).next().unwrap_or(child),
+        None => super::archive_leaf(child),
     }
 }
 
