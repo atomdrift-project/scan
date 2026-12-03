@@ -112,9 +112,9 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
+checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
  "libc",
 ]
@@ -873,7 +873,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0-rc.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#8fbb782e626704667cfbc6f16b90b1f96ea69f8a"
+source = "git+https://github.com/atomdrift-project/cleave.git#f508ef77af5f986c2f63e6525a90b53a315b3a5c"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -954,7 +954,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#8fbb782e626704667cfbc6f16b90b1f96ea69f8a"
+source = "git+https://github.com/atomdrift-project/cleave.git#f508ef77af5f986c2f63e6525a90b53a315b3a5c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1849,7 +1849,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.1.1"
-source = "git+https://github.com/atomdrift-project/filefacts.git#791f71790b931d3ac50f09e3fb28aaf4a65df169"
+source = "git+https://github.com/atomdrift-project/filefacts.git#fa1f4a551179e27043fcb5b5f8b7561874eb491e"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -1968,7 +1968,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#af22cbf86b2f761366b38a375c947b2b6b8f8ca8"
+source = "git+https://github.com/atomdrift-project/fletch.git#ae513e5f768a7cc277ab6fb320c423e4f9e2d29e"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -3147,7 +3147,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#8fbb782e626704667cfbc6f16b90b1f96ea69f8a"
+source = "git+https://github.com/atomdrift-project/cleave.git#f508ef77af5f986c2f63e6525a90b53a315b3a5c"
 
 [[package]]
 name = "lzxd"
@@ -4050,9 +4050,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.269"
+version = "2.1.270"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26479a87ea843315db315c144b32ce4a45e0ee4d07309e226d4e97cc11c62285"
+checksum = "7433e777e7ffa2872492c7dcbab0d002c3221da7b561087e22771bafc57a4e03"
 dependencies = [
  "psl-types",
 ]
@@ -5215,7 +5215,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "stng"
 version = "3.0.2"
-source = "git+https://github.com/atomdrift-project/stng.git#8f579d7b3b38f76453e3f456232d43b4a2809a6e"
+source = "git+https://github.com/atomdrift-project/stng.git#fd3a7bad7fb78203b5eecbe6992f5ab7e63fd0a6"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5352,7 +5352,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#8fbb782e626704667cfbc6f16b90b1f96ea69f8a"
+source = "git+https://github.com/atomdrift-project/cleave.git#f508ef77af5f986c2f63e6525a90b53a315b3a5c"
 
 [[package]]
 name = "tap"
@@ -5991,7 +5991,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#791f71790b931d3ac50f09e3fb28aaf4a65df169"
+source = "git+https://github.com/atomdrift-project/filefacts.git#fa1f4a551179e27043fcb5b5f8b7561874eb491e"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -7202,7 +7202,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#8fbb782e626704667cfbc6f16b90b1f96ea69f8a"
+source = "git+https://github.com/atomdrift-project/cleave.git#f508ef77af5f986c2f63e6525a90b53a315b3a5c"
 
 [[package]]
 name = "yara-x"
