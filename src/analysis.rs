@@ -42,6 +42,12 @@ pub struct Analysis<'a> {
     /// Build the version 8 body a hopper renewal sends.
     pub upload: bool,
     pub cpu_lease: Option<CpuLease>,
+    /// Queue work nobody is waiting on: it takes no big-whale slot, so it is
+    /// never refused with [`WhaleSlotBusy`]. A server leaves this unset, and
+    /// its router answers a refusal by trying another host. Nothing reroutes
+    /// a queue worker's job, so the worker bounds its own concurrency and
+    /// sets this.
+    pub background: bool,
 }
 
 impl std::fmt::Debug for Analysis<'_> {
@@ -67,6 +73,7 @@ impl<'a> Analysis<'a> {
             deps_for_upload: false,
             upload: false,
             cpu_lease: None,
+            background: false,
         }
     }
 
@@ -137,7 +144,7 @@ fn on_lane(
 ) -> Result<cleave::AnalysisReport> {
     let mut opts = analysis.options();
     analysis.mark("whale:lane");
-    let lane = whale_lane_for(len)?;
+    let lane = whale_lane_for(len, analysis.background)?;
     let pool = lane.as_ref().and_then(|lane| lane.pool.as_ref());
     opts.dedicated_pool = pool.is_some();
     analysis.mark("cleave:analyze");
@@ -630,7 +637,8 @@ pub fn whale_slot_usage() -> (usize, usize) {
 /// [`small_pool_threads`] wide at or below the small cap, [`whale_pool_threads`]
 /// above it — or the global pool when the request is alone on the box, where
 /// it is the widest lane there is, or when a private pool fails to build. A
-/// big payload holds a slot on either; `None` is the global pool without one.
+/// big payload holds a slot on either unless it is `background` work; `None`
+/// is the global pool without one.
 ///
 /// Built per analysis and dropped after it: parking idle pools for reuse
 /// (warm thread-local caches) gains nothing measurable on latency or
@@ -641,14 +649,16 @@ pub fn whale_slot_usage() -> (usize, usize) {
 /// under load; on a pool of their own each is parallel and exempt
 /// (`dedicated_pool`).
 ///
-/// Background queue work should not take a lane. It belongs on a bounded,
-/// lower-priority pool of its own, and a big background archive would hold
-/// one of the few whale slots for its whole slow run, turning interactive
-/// whales away.
-///
 /// A big whale with every slot taken is refused ([`WhaleSlotBusy`]) rather
 /// than queued; the handler turns that into a retry-later response.
-fn whale_lane_for(bytes: u64) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
+///
+/// `background` queue work takes no slot and so is never refused. A refusal
+/// only helps a caller with another host to try; a queue worker has none, and
+/// reported each one as a failed job (2026-12-03: 581 of 1,419 jobs on one
+/// worker in fifteen minutes, every payload downloaded and then discarded).
+/// It would also hold one of the few slots for a whole slow run, turning
+/// interactive whales away. The worker's own gates bound what it runs.
+fn whale_lane_for(bytes: u64, background: bool) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
     let cfg = whale_config();
     let floor = if bytes <= SMALL_JOB_MAX_BYTES {
         cfg.small_threads
@@ -658,7 +668,7 @@ fn whale_lane_for(bytes: u64) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
     // A big payload holds a slot on whichever lane it takes, the global pool
     // included: otherwise a whale alone on the box would run beside the full
     // count of slotted ones.
-    let slot = if bytes > BIG_JOB_MIN_BYTES {
+    let slot = if bytes > BIG_JOB_MIN_BYTES && !background {
         Some(WhaleSlot::try_acquire(cfg.slots)?)
     } else {
         None
@@ -823,7 +833,7 @@ mod whale_pool_tests {
     }
 
     /// A full slot table refuses instead of waiting, and a dropped slot is
-    /// available again.
+    /// available again. Queue work is admitted past a full table, slotless.
     #[test]
     fn whale_slot_refuses_when_full_and_frees_on_drop() {
         let held = super::WhaleSlot::try_acquire(1).expect("first slot");
@@ -838,6 +848,28 @@ mod whale_pool_tests {
         let again = super::WhaleSlot::try_acquire(1);
         assert!(again.is_ok(), "the slot is free again after drop");
         drop(again);
+        assert_eq!(super::WhaleSlot::in_use(), 0);
+
+        // Here rather than in a test of its own: the slot table is one
+        // process-wide counter, and a second test holding slots would race
+        // the exact counts above.
+        let slots = super::whale_config().slots;
+        let big = super::BIG_JOB_MIN_BYTES + 1;
+        let held: Vec<_> = (0..slots)
+            .map(|_| super::WhaleSlot::try_acquire(slots).expect("a free slot"))
+            .collect();
+        assert_eq!(
+            super::whale_lane_for(big, false).err(),
+            Some(super::WhaleSlotBusy { slots }),
+            "a served whale is refused by a full table"
+        );
+        let lane = super::whale_lane_for(big, true).expect("queue work is never refused");
+        assert!(
+            lane.is_none_or(|lane| lane._slot.is_none()),
+            "queue work holds no slot"
+        );
+        assert_eq!(super::WhaleSlot::in_use(), slots);
+        drop(held);
         assert_eq!(super::WhaleSlot::in_use(), 0);
     }
 }
