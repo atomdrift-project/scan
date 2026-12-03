@@ -47,7 +47,7 @@ fn finding_family(id: &str) -> Option<&str> {
         .match_indices('/')
         .nth(2)
         .map_or(path.len(), |(i, _)| i);
-    Some(&path[..family_end])
+    path.get(..family_end)
 }
 
 /// sklearn FeatureHasher uses signed MurmurHash3 x86_32 with seed zero, and

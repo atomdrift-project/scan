@@ -351,7 +351,10 @@ impl FeatureSpec {
             anyhow::ensure!(
                 self.version >= super::package_findings::SPEC_VERSION
                     && !self.standardized
-                    && self.feature_names.iter().eq(super::package_findings::feature_names().iter()),
+                    && self
+                        .feature_names
+                        .iter()
+                        .eq(super::package_findings::feature_names().iter()),
                 "package findings require the ordered v25 bucket layout without standardization"
             );
             return Ok(());
