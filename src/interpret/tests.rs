@@ -295,35 +295,22 @@ fn gate_admits_legacy_and_current_traits_at_the_same_priority() {
 
 #[test]
 fn gate_validation_accepts_each_taxonomy_layout() {
-    let empty = tempfile::tempdir().expect("tempdir");
-    let missing = validate_gate_prefixes(empty.path()).len();
+    let missing = validate_gate_prefixes([]).len();
     for ids in [OLD_GATE_IDS, CURRENT_GATE_IDS] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for id in ids {
-            let (family, leaf) = id.split_once("::").expect("qualified id");
-            let dir = dir.path().join(family);
-            std::fs::create_dir_all(&dir).expect("create family");
-            std::fs::write(
-                dir.join("rules.yml"),
-                format!("composite_rules:\n- desc: An example\n  id: '{leaf}' # declaration\n"),
-            )
-            .expect("write rule");
-        }
         assert_eq!(
-            validate_gate_prefixes(dir.path()).len(),
+            validate_gate_prefixes(ids).len(),
             missing - ids.len(),
-            "{ids:?}",
+            "{ids:?}"
         );
     }
 }
 
 #[test]
 fn gate_prefix_validation_reports_a_moved_family() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // An empty tree: every traits-backed prefix is missing, and the
-    // synthesized list is correctly not reported at all.
+    // No rules: every traits-backed signal is missing, and the synthesized
+    // list is correctly not reported at all.
     assert_eq!(
-        validate_gate_prefixes(dir.path()).len(),
+        validate_gate_prefixes([]).len(),
         LLM_GATE_PREFIXES
             .iter()
             .chain(LLM_GATE_STRONG_PREFIXES)
@@ -331,35 +318,36 @@ fn gate_prefix_validation_reports_a_moved_family() {
             .len()
     );
 
-    // A family that exists but does not declare the leaf the gate names
-    // is just as broken as one that is gone, and must be reported too.
-    let family = dir
-        .path()
-        .join("micro-behaviors/communications/http/cookie-store");
-    std::fs::create_dir_all(&family).expect("create family");
-    std::fs::write(
-        family.join("javascript.yaml"),
-        "traits:\n  - id: some-other-cookie-trait\n    unless:\n      - id: document-cookie-split-iterate\n",
-    )
-    .expect("write traits");
+    // A family that holds other leaves but not the one the gate names is
+    // just as broken as one that is gone, and must be reported too.
+    let sibling = ["micro-behaviors/communications/http/cookie-store::some-other-cookie-trait"];
     assert!(
-        validate_gate_prefixes(dir.path())
+        validate_gate_prefixes(sibling)
             .iter()
-            .any(|p| p.contains("document-cookie-split-iterate")
-                && p.contains("matches no trait in")),
+            .any(|p| p.contains("document-cookie-split-iterate")),
         "a family missing the named leaf must be reported",
     );
 
-    // Declare it, and that one prefix stops being a problem.
-    std::fs::write(
-        family.join("javascript.yaml"),
-        "traits:\n  - id: document-cookie-split-iterate\n    crit: notable\n",
-    )
-    .expect("write traits");
+    // Load it, and that one signal stops being a problem.
+    let named = ["micro-behaviors/communications/http/cookie-store::document-cookie-split-iterate"];
     assert!(
-        !validate_gate_prefixes(dir.path())
+        !validate_gate_prefixes(named)
             .iter()
             .any(|p| p.contains("document-cookie-split-iterate")),
+    );
+
+    // A leaf moved to another family is reported under its old selector.
+    let moved = ["micro-behaviors/os/env/provider::anthropic-base-url-off-vendor"];
+    assert!(
+        validate_gate_prefixes(moved)
+            .iter()
+            .any(|p| p.contains("base-url-off-vendor")),
+    );
+    let current = ["micro-behaviors/os/env/config/service::anthropic-base-url-off-vendor"];
+    assert!(
+        !validate_gate_prefixes(current)
+            .iter()
+            .any(|p| p.contains("base-url-off-vendor")),
     );
 }
 

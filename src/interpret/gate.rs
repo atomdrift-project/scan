@@ -2,7 +2,6 @@
 //! the admission decision itself.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use super::{InterpretConfig, LevelContext};
 use crate::model::Classification;
@@ -120,7 +119,7 @@ pub(super) const LLM_GATE_STRONG_PREFIXES: &[&[&str]] = &[
     &["micro-behaviors/fs/path/config/app::*project-*"],
     // An off-vendor LLM API base URL assignment can redirect agent traffic;
     // the glob covers every provider's setting of that shape.
-    &["micro-behaviors/os/env/provider::*base-url-off-vendor"],
+    &["micro-behaviors/os/env/config/service::*base-url-off-vendor"],
     // Decoding a payload to a file from a shell command.
     &["micro-behaviors/data/decode/command::*to-file*"],
 ];
@@ -193,85 +192,32 @@ fn prefix_parts(prefix: &str) -> (&str, Option<&str>, bool) {
     }
 }
 
-/// Check each traits-backed signal against the installed Cleave tree. Report
-/// the signal once when none of its selectors matches a declaration.
+/// Check each traits-backed signal against the rules the engine loaded.
+/// Report a signal once when no loaded rule matches any of its selectors.
+///
+/// Reads loaded rule ids rather than a directory, because the installed rules
+/// are usually a packed bundle with no tree to walk. The match is the one
+/// admission uses, so validation and admission cannot disagree.
 #[must_use]
-pub fn validate_gate_prefixes(traits_dir: &Path) -> Vec<String> {
-    let mut problems = Vec::new();
+pub fn validate_gate_prefixes<'a>(rule_ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let ids: Vec<&str> = rule_ids.into_iter().collect();
     let mut checked = HashSet::new();
-    for &selectors in LLM_GATE_PREFIXES.iter().chain(LLM_GATE_STRONG_PREFIXES) {
-        if !checked.insert(selectors) {
-            continue;
-        }
-        // Collecting into Option stops at the first selector that resolves (None).
-        let faults: Option<Vec<_>> = selectors
-            .iter()
-            .map(|prefix| validate_prefix(traits_dir, prefix))
-            .collect();
-        if let Some(faults) = faults {
-            problems.push(faults.join(" or "));
-        }
-    }
-    problems
-}
-
-fn validate_prefix(traits_dir: &Path, prefix: &str) -> Option<String> {
-    let (family, leaf, recursive) = prefix_parts(prefix);
-    let dir = traits_dir.join(family);
-    if !dir.is_dir() {
-        return Some(format!("`{prefix}` names no directory ({})", dir.display()));
-    }
-    if trait_declared(&dir, leaf.unwrap_or("*"), recursive) {
-        return None;
-    }
-    Some(format!("`{prefix}` matches no trait in {}", dir.display()))
-}
-
-#[derive(serde::Deserialize)]
-struct TraitDeclarations {
-    #[serde(default)]
-    traits: Vec<TraitDeclaration>,
-    #[serde(default)]
-    composite_rules: Vec<TraitDeclaration>,
-}
-
-#[derive(serde::Deserialize)]
-struct TraitDeclaration {
-    id: String,
-}
-
-fn trait_declared(dir: &Path, pattern: &str, recursive: bool) -> bool {
-    let mut files = walkdir::WalkDir::new(dir).min_depth(1);
-    if !recursive {
-        files = files.max_depth(1);
-    }
-    let options = serde_saphyr::options! { strict_booleans: true };
-    for file in files.into_iter().flatten() {
-        let path = file.path();
-        if path
-            .extension()
-            .is_none_or(|ext| ext != "yaml" && ext != "yml")
-        {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(declarations) =
-            serde_saphyr::from_str_with_options::<TraitDeclarations>(&contents, options.clone())
-        else {
-            continue;
-        };
-        if declarations
-            .traits
-            .iter()
-            .chain(&declarations.composite_rules)
-            .any(|rule| leaf_matches(pattern, &rule.id))
-        {
-            return true;
-        }
-    }
-    false
+    LLM_GATE_PREFIXES
+        .iter()
+        .chain(LLM_GATE_STRONG_PREFIXES)
+        .filter(|&&selectors| checked.insert(selectors))
+        .filter(|selectors| {
+            !ids.iter()
+                .any(|id| prefix_admits(selectors.iter().copied(), id))
+        })
+        .map(|selectors| {
+            selectors
+                .iter()
+                .map(|selector| format!("`{selector}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        })
+        .collect()
 }
 
 /// What cleave's own findings say about a sample, read from the structured

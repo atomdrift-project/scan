@@ -27,7 +27,6 @@ const SLOW_FIXTURE_THRESHOLD: Duration = Duration::from_secs(15);
 /// analyzed, or any fixture grades hostile.
 pub fn run(config: &ScanConfig) -> Result<()> {
     let model = load_model(config)?;
-    check_gate_prefixes();
 
     let targets = collect_targets()?;
     if targets.is_empty() {
@@ -98,32 +97,33 @@ fn load_model(config: &ScanConfig) -> Result<Model> {
     Ok(model)
 }
 
-/// Warn when an LLM gate prefix matches nothing in the installed traits.
+/// Warn when an LLM gate signal matches no rule the engine loaded.
 ///
 /// The gate names trait families and ids directly, so a taxonomy move breaks
-/// it silently: the prefixes still compile, match nothing, and quietly stop
-/// escalating the samples they were carrying. A no-op when no traits are
-/// installed — there is nothing to compare against.
+/// it silently: the selectors still compile, match nothing, and quietly stop
+/// escalating the samples they were carrying. Checked against the loaded
+/// rules, which are the rules the fixtures are scanned with, because the
+/// installed rules are usually a packed bundle with no directory tree.
 ///
-/// A warning, not a failure. A stale prefix costs the coverage of that one
-/// prefix; refusing to start costs the whole node, and this compares against
-/// whichever traits revision happens to be installed — which the traits
-/// auto-update can change under running servers, with no scan release
-/// involved. This command is the only place the installed tree is checked:
-/// the test suite deliberately asserts nothing about it, since trait
+/// A warning, not a failure. A stale selector costs the coverage of that one
+/// signal; refusing to start costs the whole node, and the traits auto-update
+/// can change the installed rules under running servers with no scan release
+/// involved. This command is the only place the installed rules are checked:
+/// the test suite deliberately asserts nothing about them, since trait
 /// definitions are validated in the traits repo, not here.
-fn check_gate_prefixes() {
-    let Ok(traits_dir) = cleave::traits_repo::try_resolve() else {
+fn check_gate_prefixes(rules: &cleave::CapabilityMapper) {
+    let loaded = rules.rule_ids().count();
+    if loaded == 0 {
         return;
-    };
-    let problems = crate::interpret::validate_gate_prefixes(&traits_dir);
+    }
+    let problems = crate::interpret::validate_gate_prefixes(rules.rule_ids());
     if !problems.is_empty() {
         tracing::warn!(
             count = problems.len(),
-            traits = %traits_dir.display(),
-            prefixes = %problems.join("; "),
-            "LLM gate signals match nothing in the installed traits; their coverage is \
-             lost until the taxonomy and gate agree (criticality, probability and level \
+            loaded,
+            signals = %problems.join("; "),
+            "LLM gate signals match no loaded trait; their coverage is lost until \
+             the taxonomy and gate agree (criticality, probability and level \
              admissions still work)",
         );
     }
@@ -159,6 +159,7 @@ fn scan_fixtures(
     // evaluated with. A process-global mapper would not do: validation never
     // loads one, and member features production keeps would go missing here.
     let engine = cleave::Engine::for_options(&options)?.with_compact_members(true);
+    check_gate_prefixes(engine.rules());
 
     let total_targets = targets.len();
     eprintln!("validate fixtures: scanning {total_targets} benign targets...");

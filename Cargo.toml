@@ -80,7 +80,6 @@ clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # cleave's YAML parser; checks LLM gate selectors against rule declarations.
-serde-saphyr = "1.3"
 # Compresses result bodies sent to hopper (already in the graph).
 zstd = "0.13"
 toml = "1"
