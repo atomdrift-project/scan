@@ -83,6 +83,27 @@ fn multi_seed_onnx_bundle_loads_and_predicts() {
 }
 
 #[test]
+fn median_bundle_requires_the_new_spec_format() {
+    let src = onnx_bundle();
+    let general = src.path().join("general");
+    let spec_path = general.join("feature_spec.json");
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+    spec["ensemble_aggregation"] = "median".into();
+    spec["version"] = 23.into();
+    std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let err =
+        Model::load(src.path(), None, None).expect_err("legacy formats cannot request a median");
+    assert!(format!("{err:#}").contains("median aggregation requires"));
+
+    spec["version"] = 24.into();
+    std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let model = Model::load(src.path(), None, None).expect("load median bundle");
+    assert_eq!(model.spec().version(), 24);
+    assert!(predict(&model).is_finite());
+}
+
+#[test]
 fn ambiguous_onnx_legacy_plus_multi_seed_layout_is_rejected() {
     // A bundle with BOTH top-level `model.onnx` and `models/seed_*.onnx` is
     // ambiguous — the deploy should choose one layout. We refuse to guess.

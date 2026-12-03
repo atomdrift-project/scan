@@ -129,11 +129,21 @@ impl KeywordSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EnsembleAggregation {
+    #[default]
+    Mean,
+    Median,
+}
+
 /// Feature specification loaded from `feature_spec.json`.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct FeatureSpec {
     pub(super) version: u32,
     pub(super) abi_version: u32,
+    #[serde(default)]
+    pub(super) ensemble_aggregation: EnsembleAggregation,
     #[serde(default)]
     pub(super) base_feature_abi: Option<u32>,
     #[serde(default)]
@@ -264,6 +274,10 @@ impl FeatureSpec {
         self.abi_version
     }
 
+    pub(crate) const fn ensemble_aggregation(&self) -> EnsembleAggregation {
+        self.ensemble_aggregation
+    }
+
     /// Names of all features in model input order.
     #[must_use]
     pub fn feature_names(&self) -> &[String] {
@@ -310,6 +324,10 @@ impl FeatureSpec {
     /// Check the spec is one this extractor can fill: a supported ABI, its
     /// keyword families and metric contract, and a consistent layout.
     pub(super) fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.ensemble_aggregation != EnsembleAggregation::Median || self.version >= 24,
+            "median aggregation requires feature spec version 24 or later"
+        );
         if !(MIN_MODEL_ABI_VERSION..=EXPECTED_MODEL_ABI_VERSION).contains(&self.abi_version) {
             anyhow::bail!(
                 "feature spec ABI mismatch: spec has ABI v{} but Atomdrift Scan requires ABI v{MIN_MODEL_ABI_VERSION}..=v{EXPECTED_MODEL_ABI_VERSION}",

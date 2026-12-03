@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use super::fast_tree::FastTreeBackend;
+use crate::features::EnsembleAggregation;
 
 /// One trained route member: a serialized ONNX graph scored single-sample,
 /// returning the positive-class probability. ONNX is the only model format
@@ -177,13 +178,14 @@ impl TractOnnxBackend {
 ///
 /// Holds one or more trained models for a route: a single `model.onnx` is
 /// `first` with no `rest`; a multi-seed route (`models/seed_NN.onnx`) loads
-/// every seed, and `predict` returns the arithmetic mean of their scores.
+/// every seed, and `predict` combines scores as specified by the bundle.
 ///
 /// Every member has the same `num_features`; a mismatch is rejected at load.
 #[derive(Debug)]
 pub(super) struct Backend {
     pub(super) first: OnnxModel,
     pub(super) rest: Vec<OnnxModel>,
+    pub(super) aggregation: EnsembleAggregation,
 }
 
 impl Backend {
@@ -191,7 +193,7 @@ impl Backend {
         self.first.n_features()
     }
 
-    /// The members' mean score. The one length check on the scoring path:
+    /// The members' combined score. The one length check on the scoring path:
     /// a caller's vector of the wrong length is an error here, not a panic
     /// in a member.
     pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
@@ -201,6 +203,13 @@ impl Backend {
                 features.len(),
                 self.num_features()
             );
+        }
+        if self.aggregation == EnsembleAggregation::Median && !self.rest.is_empty() {
+            let mut scores = std::iter::once(&self.first)
+                .chain(&self.rest)
+                .map(|member| member.predict(features))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(median(&mut scores));
         }
         // Average member predictions in f64 to keep the rounding noise-floor
         // below f32 precision even for K up to a few dozen seeds. The K=1
@@ -227,5 +236,30 @@ impl Backend {
     /// load-time log.
     pub(super) fn n_members(&self) -> usize {
         1 + self.rest.len()
+    }
+}
+
+fn median(scores: &mut [f32]) -> f32 {
+    scores.sort_unstable_by(f32::total_cmp);
+    let middle = scores.len() / 2;
+    if scores.len() % 2 == 1 {
+        return scores[middle];
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "combine two f32 probabilities in f64"
+    )]
+    let value = f64::midpoint(f64::from(scores[middle - 1]), f64::from(scores[middle])) as f32;
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::median;
+
+    #[test]
+    fn median_keeps_the_middle_score_and_handles_even_membership() {
+        assert!((median(&mut [0.95, 0.15, 0.25]) - 0.25).abs() < f32::EPSILON);
+        assert!((median(&mut [0.95, 0.15, 0.25, 0.75]) - 0.5).abs() < f32::EPSILON);
     }
 }

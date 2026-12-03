@@ -16,7 +16,7 @@ use super::policy::{
     normalize_archive_filetype,
 };
 use super::verdict::Thresholds;
-use crate::features::{ExtractContext, FeatureSpec};
+use crate::features::{EnsembleAggregation, ExtractContext, FeatureSpec};
 
 /// Parse `path` as JSON. `Ok(None)` when the file does not exist; a read or
 /// parse failure is an error.
@@ -168,7 +168,11 @@ fn load_backend(bundle_dir: &Path) -> Result<Backend> {
         rest.push(member);
     }
 
-    Ok(Backend { first, rest })
+    Ok(Backend {
+        first,
+        rest,
+        aggregation: EnsembleAggregation::Mean,
+    })
 }
 
 /// Every `seed_*.onnx` under a `models/` directory, sorted (seed_42 before
@@ -206,11 +210,12 @@ pub(super) fn load_bundle(bundle_dir: &Path) -> Result<LoadedBundle> {
         "model bundle is incomplete: missing {}",
         spec_path.display(),
     );
-    let backend = load_backend(bundle_dir)?;
+    let mut backend = load_backend(bundle_dir)?;
     tracing::debug!(path = %spec_path.display(), "loading feature spec");
     let tables = shared_spec_tables(&spec_path)
         .with_context(|| format!("loading feature spec from {}", spec_path.display()))?;
     let spec = &tables.spec;
+    backend.aggregation = spec.ensemble_aggregation();
     anyhow::ensure!(
         spec.total_features() == backend.num_features(),
         "feature count mismatch: feature_spec.json has {} features but the model expects {} — \

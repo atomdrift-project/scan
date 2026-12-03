@@ -622,6 +622,7 @@ fn file_symbols_picks_up_targets_and_members() {
 #[test]
 fn test_standardize() {
     let spec = FeatureSpec {
+        ensemble_aggregation: Default::default(),
         version: 20,
         abi_version: 20,
         base_feature_abi: None,
@@ -691,6 +692,7 @@ fn anchor_spec(
     feature_names: Vec<String>,
 ) -> FeatureSpec {
     FeatureSpec {
+        ensemble_aggregation: Default::default(),
         version: 20,
         abi_version: 20,
         base_feature_abi: None,

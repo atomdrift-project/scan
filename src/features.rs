@@ -65,13 +65,14 @@ impl FeatureWriter<'_> {
 /// Each version adds to its predecessor: v21 requires `metric_transforms` and
 /// measures archive structure relative to the sample; v22 adds the rule and
 /// description keyword families over an explicit `base_feature_abi`; v23 adds
-/// full-ID, pooled ID/description and decoded context keywords.
-pub const EXPECTED_SPEC_VERSION: u32 = 23;
+/// full-ID, pooled ID/description and decoded context keywords; v24 carries
+/// the ensemble aggregation without changing the feature ABI.
+pub const EXPECTED_SPEC_VERSION: u32 = 24;
 
 /// Earliest spec format this build parses: the deployed model's.
 const MIN_LOADABLE_SPEC_VERSION: u32 = 20;
-/// Stable model ABI version, one number with [`EXPECTED_SPEC_VERSION`].
-pub const EXPECTED_MODEL_ABI_VERSION: u32 = EXPECTED_SPEC_VERSION;
+/// Newest feature extraction ABI, independent of the spec format version.
+pub const EXPECTED_MODEL_ABI_VERSION: u32 = EXTENDED_KEYWORD_ABI;
 /// Oldest model ABI this build loads.
 const MIN_MODEL_ABI_VERSION: u32 = 20;
 /// First ABI with explicit metric transforms and relative archive depths.
@@ -111,6 +112,7 @@ mod write;
 
 pub use self::context::ExtractContext;
 pub(crate) use self::report::{ParsedReport, RawNeeds};
+pub(crate) use self::spec::EnsembleAggregation;
 pub use self::spec::FeatureSpec;
 
 #[cfg(test)]
