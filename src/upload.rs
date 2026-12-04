@@ -558,9 +558,16 @@ impl Uploader {
     /// [`crate::engine::collect_leaf_artifacts`]). A result classified
     /// without an upload body, or a failed handoff, is logged and counted.
     pub fn submit(&self, sha256: String, purl: Option<String>, result: &ScanResult) {
+        // No body, no container to file a leaf under: offer none.
+        let listed = result
+            .upload
+            .as_ref()
+            .map(crate::engine::UploadDoc::listed_members)
+            .unwrap_or_default();
         let leaves = crate::engine::collect_leaf_artifacts(
             &result.path,
             &result.embedded_files,
+            &listed,
             crate::engine::upload_collector(),
         );
         if !leaves.is_empty() {

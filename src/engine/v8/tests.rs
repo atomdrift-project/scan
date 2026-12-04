@@ -282,6 +282,25 @@ fn contents_lists_immediate_members_by_path() {
     );
 }
 
+/// The files an upload names as members are the ones hopper files under a
+/// container: a dependency's files and an unkept member are not among them.
+#[test]
+fn listed_members_are_the_files_filed_under_a_container() {
+    let (report, members) = (package(), package_members());
+    let (b, c, d) = (sha('b'), sha('c'), sha('d'));
+    let doc = build(&report, &members, &[]);
+    assert_eq!(
+        doc.listed_members(),
+        HashSet::from([b.as_str(), c.as_str(), d.as_str()]),
+    );
+    let doc = build_kept(&report, &members, &HashSet::from([2, 3]), &[]);
+    assert_eq!(
+        doc.listed_members(),
+        HashSet::from([c.as_str(), d.as_str()]),
+        "an unkept member has no line, so nothing lists it"
+    );
+}
+
 #[test]
 fn every_container_folds_in_what_it_holds() {
     let lines = encode(&package(), &package_members());

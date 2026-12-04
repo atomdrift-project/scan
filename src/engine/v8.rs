@@ -917,16 +917,7 @@ impl UploadDoc {
         members: Members,
         with_reports: bool,
     ) -> Option<Vec<u8>> {
-        // Each written file's line number in this body; extras are left out
-        // unless every member was asked for.
-        let mut at = vec![None; self.files.len()];
-        let mut written = 0usize;
-        for (i, file) in self.files.iter().enumerate() {
-            if members == Members::All || !file.extra {
-                at[i] = Some(written);
-                written += 1;
-            }
-        }
+        let (at, written) = self.lines(members);
         let mut out = Vec::new();
         let committed = self.committed.map(crate::civil::rfc3339);
         let header = Header {
@@ -974,23 +965,70 @@ impl UploadDoc {
         Some(out)
     }
 
+    /// Each file's line number in a body naming `members`, and how many
+    /// lines that is: extras are left out unless every member was asked for.
+    fn lines(&self, members: Members) -> (Vec<Option<usize>>, usize) {
+        let mut at = vec![None; self.files.len()];
+        let mut written = 0usize;
+        for (i, file) in self.files.iter().enumerate() {
+            if members == Members::All || !file.extra {
+                at[i] = Some(written);
+                written += 1;
+            }
+        }
+        (at, written)
+    }
+
+    /// The members of file `i` that a body whose line numbers are `at` lists,
+    /// as (path, file index): those written there, cut to what one result may
+    /// carry.
+    fn listed<'a>(
+        &'a self,
+        i: usize,
+        at: &[Option<usize>],
+    ) -> impl Iterator<Item = (&'a str, usize)> {
+        self.files[i]
+            .members
+            .iter()
+            .filter(|(path, child)| at[*child].is_some() && path.len() <= MAX_PATH)
+            .take(MAX_MEMBERS)
+            .map(|(path, child)| (path.as_str(), *child))
+    }
+
+    /// The sha256 of every file an upload lists as another file's member:
+    /// each one hopper will file under its container. A file uploaded on its
+    /// own that is not among them has no parent in hopper.
+    #[must_use]
+    pub(crate) fn listed_members(&self) -> HashSet<&str> {
+        let (at, _) = self.lines(Members::Kept);
+        (0..self.files.len())
+            .filter(|&i| at[i].is_some())
+            .flat_map(|i| self.listed(i, &at))
+            .map(|(_, child)| self.files[child].sha256.as_str())
+            .collect()
+    }
+
     /// File `i`'s `contents` in a body whose line numbers are `at`: its
     /// members written there, cut to what one result may carry.
     fn contents(&self, i: usize, at: &[Option<usize>]) -> Option<Contents<'_>> {
         let file = &self.files[i];
         let mut contents = Contents::default();
-        let (mut present, mut long) = (0usize, 0usize);
-        for (path, child) in &file.members {
-            let Some(line) = at[*child] else { continue };
-            present += 1;
-            if path.len() > MAX_PATH {
-                long += 1;
-            } else if contents.children.len() < MAX_MEMBERS {
-                contents.children.push(line);
-                contents.paths.push(path);
-            }
+        for (path, child) in self.listed(i, at) {
+            let Some(line) = at[child] else { continue };
+            contents.children.push(line);
+            contents.paths.push(path);
         }
+        let present = file
+            .members
+            .iter()
+            .filter(|(_, child)| at[*child].is_some())
+            .count();
         if contents.children.len() < present {
+            let long = file
+                .members
+                .iter()
+                .filter(|(path, child)| at[*child].is_some() && path.len() > MAX_PATH)
+                .count();
             tracing::warn!(
                 sha256 = %file.sha256,
                 members = present,

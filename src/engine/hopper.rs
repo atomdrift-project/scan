@@ -309,14 +309,19 @@ pub fn collect_upload_artifacts(
 /// The anonymous leaves of a scan (payloads decoded or carved out of a file
 /// it read), offered to hopper from cleave's leaf sink. hopper extracts an
 /// archive member from its archive, but no archive reader produces a leaf, so
-/// a leaf the result lists and nobody uploads is a file hopper never has. A
-/// leaf whose bytes are not in the sink (an analysis served from a cache older
-/// than the sink) is left out, and logged. `root` is the scanned file's display
-/// path, whose name a leaf of the file itself is named after (see
-/// [`leaf_filename`]).
+/// a leaf the result lists and nobody uploads is a file hopper never has.
+///
+/// Only a leaf in `listed` (the members the result files under a container,
+/// [`UploadDoc::listed_members`](super::UploadDoc::listed_members)) is
+/// offered: one the result leaves out would land in hopper on its own, with no
+/// parent, as if someone had published it. A leaf whose bytes are not in the
+/// sink (an analysis served from a cache older than the sink) is left out, and
+/// logged. `root` is the scanned file's display path, whose name a leaf of the
+/// file itself is named after (see [`leaf_filename`]).
 pub(crate) fn collect_leaf_artifacts(
     root: &str,
     members: &MemberEvals,
+    listed: &std::collections::HashSet<&str>,
     collector: &str,
 ) -> Vec<UploadArtifact> {
     let now = now_rfc3339();
@@ -328,6 +333,13 @@ pub(crate) fn collect_leaf_artifacts(
     members
         .values()
         .filter(|m| m.path.contains(cleave::types::ENCODING_DELIMITER))
+        .filter(|m| {
+            let named = listed.contains(m.sha256.as_str());
+            if !named {
+                tracing::debug!(sha256 = %m.sha256, leaf = %m.path, "upload: leaf not listed under a container; not offering it");
+            }
+            named
+        })
         .filter(|m| seen.insert(m.sha256.as_str()))
         .filter_map(|m| {
             let path = cleave::leaves::path(&m.sha256)?;
@@ -535,12 +547,23 @@ mod tests {
         .into_iter()
         .map(|m| (m.id, m))
         .collect();
-        let arts = collect_leaf_artifacts("/home/u/drop/kworker", &members, "scan+test");
+        let listed =
+            std::collections::HashSet::from([carved.as_str(), member.as_str(), missing.as_str()]);
+        let arts = collect_leaf_artifacts("/home/u/drop/kworker", &members, &listed, "scan+test");
         assert_eq!(arts.len(), 1, "{arts:?}");
         assert_eq!(arts[0].sha256, carved);
         assert_eq!(arts[0].size, 6);
         assert!(matches!(&arts[0].bytes, ArtifactBytes::File(p) if p.ends_with(&carved)));
         assert_eq!(arts[0].filename, "kworker-embedded-elf.0xb0a0");
+        // A leaf the result files under no container would reach hopper
+        // parentless, so it is not offered at all.
+        let unlisted = collect_leaf_artifacts(
+            "/home/u/drop/kworker",
+            &members,
+            &std::collections::HashSet::new(),
+            "scan+test",
+        );
+        assert!(unlisted.is_empty(), "{unlisted:?}");
     }
 
     /// A fetched package carries its locator to the uploader; a fetched URL and
