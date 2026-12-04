@@ -7,7 +7,9 @@ use std::collections::HashSet;
 use cleave::Criticality;
 use cleave::types::CompactTrait;
 
-use super::{EmbeddedFile, MemberEvals, compact_crit};
+#[cfg(test)]
+use super::MemberEvals;
+use super::{EmbeddedFile, compact_crit};
 use crate::model::{Classification, Decision, Level, Model};
 
 /// The level at which a verdict turns hostile at scan's default deploy, and
@@ -209,8 +211,8 @@ pub(super) fn interpreted_level(
 /// The worst (highest-outranking) member evaluation, or `None` when no member
 /// was evaluated. Iteration is id order == report entry order, so ties keep
 /// the earliest member.
-pub(super) fn worst_member(evals: &MemberEvals) -> Option<Decision> {
-    evals.values().map(EmbeddedFile::decision).reduce(graver)
+pub(super) fn worst_member<'a>(evals: impl Iterator<Item = &'a EmbeddedFile>) -> Option<Decision> {
+    evals.map(EmbeddedFile::decision).reduce(graver)
 }
 
 /// The worst verdict the *model alone* reached across an archive's members.
@@ -219,17 +221,19 @@ pub(super) fn worst_member(evals: &MemberEvals) -> Option<Decision> {
 /// before the floor; every other member's stored verdict is the model's,
 /// untouched. `None` means no member was scored at all, which is not the same
 /// as every member being clean.
-pub(super) fn worst_member_model(evals: &MemberEvals) -> Option<Decision> {
+pub(super) fn worst_member_model<'a>(
+    evals: impl Iterator<Item = &'a EmbeddedFile>,
+) -> Option<Decision> {
     evals
-        .values()
         .map(|member| member.floor.map_or_else(|| member.decision(), |f| f.model))
         .reduce(graver)
 }
 
 /// The gravest trait-floor firing anywhere in an archive.
-pub(super) fn worst_member_floor(evals: &MemberEvals) -> Option<FloorDecision> {
+pub(super) fn worst_member_floor<'a>(
+    evals: impl Iterator<Item = &'a EmbeddedFile>,
+) -> Option<FloorDecision> {
     evals
-        .values()
         .filter_map(|member| member.floor)
         .reduce(FloorDecision::worse_of)
 }
@@ -1392,11 +1396,11 @@ mod tests {
             Some(floor(Classification::Hostile, 0.98)),
         )]);
         assert_eq!(
-            worst_member(&table).map(|d| d.class),
+            worst_member(table.values()).map(|d| d.class),
             Some(Classification::Hostile)
         );
         assert_eq!(
-            worst_member_model(&table).map(|d| d.class),
+            worst_member_model(table.values()).map(|d| d.class),
             Some(Classification::Benign),
             "the model graded the floored member benign"
         );
@@ -1406,7 +1410,7 @@ mod tests {
     fn an_unfloored_member_is_the_models_own_reading() {
         let table = evals(vec![member(1, Classification::Hostile, 0.98, None)]);
         assert_eq!(
-            worst_member_model(&table).map(|d| d.class),
+            worst_member_model(table.values()).map(|d| d.class),
             Some(Classification::Hostile)
         );
     }
@@ -1426,11 +1430,11 @@ mod tests {
         // The verdict comes from the floored member; the model's own worst
         // reading is the suspicious one it reached unaided.
         assert_eq!(
-            worst_member(&table).map(|d| d.class),
+            worst_member(table.values()).map(|d| d.class),
             Some(Classification::Hostile)
         );
         assert_eq!(
-            worst_member_model(&table).map(|d| d.class),
+            worst_member_model(table.values()).map(|d| d.class),
             Some(Classification::Suspicious)
         );
     }
@@ -1457,7 +1461,7 @@ mod tests {
                 Some(floor(Classification::Hostile, 0.95)),
             ),
         ]);
-        let worst = worst_member_floor(&table).expect("three members fired");
+        let worst = worst_member_floor(table.values()).expect("three members fired");
         assert_eq!(worst.class, Classification::Hostile);
         assert_eq!(worst.confidence, 0.95);
     }
@@ -1466,7 +1470,7 @@ mod tests {
     fn no_firing_anywhere_reports_nothing_rather_than_benign() {
         // The floor has no way to say benign, so its absence must stay absent.
         let table = evals(vec![member(1, Classification::Benign, 0.01, None)]);
-        assert!(worst_member_floor(&table).is_none());
+        assert!(worst_member_floor(table.values()).is_none());
     }
 
     #[test]

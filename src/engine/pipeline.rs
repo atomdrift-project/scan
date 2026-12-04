@@ -7,6 +7,7 @@
 //! ([`super::juror`]), `render`, and `store` (what the result and its upload
 //! keep). [`PhaseTimings`] times each.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ use super::render_cards::{CardHead, CardProvenance, dependency_cards, terminal_c
 use super::render_context::{
     Fetched, ReportIndex, interpret_user_message, render_dependency_context,
 };
-use super::retention::{apply_report_retention, kept_members};
+use super::retention::{apply_report_retention, fixture_subtree, kept_members, parents};
 use super::score_memo::{ScoreTable, Stored};
 use super::v8::{Inputs as UploadInputs, Listed, OwnReading, UploadDoc};
 use super::verdict::{
@@ -802,8 +803,15 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // they can't dilute the aggregate (they still classify individually via the
     // embedded pass over the full report, where a hostile one elevates).
     let fetched = !prepared.fetch.records.is_empty();
-    let parsed =
-        ParsedReport::from_compact_report(compact, needs, fetched.then_some(&prepared.own_shas));
+    let fixture_ids = fixture_ids(compact);
+    let root_for_scoring = scoring_root(compact, &fixture_ids);
+    let parsed = parent_features(
+        compact,
+        needs,
+        fetched.then_some(&prepared.own_shas),
+        &fixture_ids,
+        root_for_scoring.as_deref(),
+    );
     let mut raw_features = ctx.extract_from_parsed(&parsed);
     let nonzero = raw_features.iter().filter(|&&v| v != 0.0).count();
     let expected = model.spec().total_features();
@@ -849,7 +857,9 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     let root_model = decision;
     let root_floor = apply_trait_floor(
         &mut decision,
-        root_findings(compact),
+        root_for_scoring
+            .as_ref()
+            .map_or(&[], |file| file.findings.as_slice()),
         model.active_level(),
         model.grid_max(),
         label,
@@ -890,13 +900,18 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // contributes its pre-floor decision, as the root's does for the root. Adopted corpus verdicts count
     // as model evidence — they are another scan's verdict, not this artifact's
     // traits. Purely observational; the verdict below does not read it.
-    let model_decision = worst_member_model(&members)
+    let elevating_members = || {
+        members
+            .values()
+            .filter(|member| u32::try_from(member.id).map_or(true, |id| !fixture_ids.contains(&id)))
+    };
+    let model_decision = worst_member_model(elevating_members())
         .into_iter()
         .chain(adopted.iter().copied())
         .filter(|candidate| decision_outranks(candidate, &root_model))
         .reduce(graver)
         .unwrap_or(root_model);
-    let floor = match (root_floor, worst_member_floor(&members)) {
+    let floor = match (root_floor, worst_member_floor(elevating_members())) {
         (Some(root), Some(member)) => Some(root.worse_of(member)),
         (floor, None) | (None, floor) => floor,
     };
@@ -904,7 +919,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // Elevate the container by its worst member and by any adopted dependency
     // verdict, so a hostile dependency weighs the same whether this scan
     // computed the verdict or the corpus handed it over.
-    let elevated = worst_member(&members)
+    let elevated = worst_member(elevating_members())
         .into_iter()
         .chain(adopted)
         .filter(|worst| decision_outranks(worst, &decision))
@@ -1177,7 +1192,15 @@ fn classify_dependency(
     // The container's own verdict. No own_shas filtering: this report is the one
     // cleave produced for the dependency's bytes alone, before anything was
     // grafted onto it, so every file in it is the dependency's own.
-    let parsed = ParsedReport::from_compact_report(report, needs, None);
+    let fixture_ids = fixture_ids(report);
+    let root_for_scoring = scoring_root(report, &fixture_ids);
+    let parsed = parent_features(
+        report,
+        needs,
+        None,
+        &fixture_ids,
+        root_for_scoring.as_deref(),
+    );
     let mut features = ctx.extract_from_parsed(&parsed);
     if features.len() != model.spec().total_features() {
         tracing::warn!(
@@ -1208,7 +1231,9 @@ fn classify_dependency(
     let model_reading = decision;
     let floor = apply_trait_floor(
         &mut decision,
-        root_findings(report),
+        root_for_scoring
+            .as_ref()
+            .map_or(&[], |file| file.findings.as_slice()),
         model.active_level(),
         model.grid_max(),
         label,
@@ -1233,10 +1258,11 @@ fn classify_dependency(
     .into_iter()
     .map(|ef| (ef.id, ef))
     .collect();
-    let decision = members
-        .values()
-        .map(EmbeddedFile::decision)
-        .fold(decision, graver);
+    let decision =
+        worst_member(members.values().filter(|member| {
+            u32::try_from(member.id).map_or(true, |id| !fixture_ids.contains(&id))
+        }))
+        .map_or(decision, |member| graver(decision, member));
     Ok(Some(DependencyGrade {
         decision,
         root,
@@ -1244,6 +1270,81 @@ fn classify_dependency(
         skip,
         members,
     }))
+}
+
+fn fixture_ids(report: &CompactReport) -> HashSet<u32> {
+    fixture_subtree(&report.files, &parents(&report.files))
+}
+
+/// The parent's scoring input omits findings attributed solely to its fixture.
+/// Its full report still shows the findings and their evidence.
+fn scoring_root<'a>(
+    report: &'a CompactReport,
+    fixture_ids: &HashSet<u32>,
+) -> Option<Cow<'a, CompactFile>> {
+    let root = report.files.first()?;
+    if fixture_ids.is_empty() {
+        return Some(Cow::Borrowed(root));
+    }
+    let mut root = root.clone();
+    let mut excluded: Vec<bool> = root
+        .findings
+        .iter()
+        .map(|finding| {
+            !finding.from.is_empty()
+                && finding
+                    .from
+                    .iter()
+                    .all(|source| fixture_ids.contains(&source.file))
+        })
+        .collect();
+    // Some container composites carry their provenance on their component
+    // links. Keep composites with located evidence outside the fixture.
+    loop {
+        let mut changed = false;
+        for (index, finding) in root.findings.iter().enumerate() {
+            if excluded[index] || !finding.from.is_empty() || !finding.ev.is_empty() {
+                continue;
+            }
+            let legs = finding.uses.iter().filter_map(|&index| {
+                let index = index as usize;
+                root.findings.get(index).map(|leg| (leg, excluded[index]))
+            });
+            if legs.clone().any(|(_, excluded)| excluded)
+                && legs
+                    .filter(|(_, excluded)| !excluded)
+                    .all(|(leg, _)| leg.from.is_empty() && leg.ev.is_empty())
+            {
+                excluded[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut excluded = excluded.into_iter();
+    root.findings.retain(|_| !excluded.next().unwrap_or(false));
+    Some(Cow::Owned(root))
+}
+
+fn parent_features(
+    report: &CompactReport,
+    needs: RawNeeds,
+    keep: Option<&HashSet<String>>,
+    fixture_ids: &HashSet<u32>,
+    root: Option<&CompactFile>,
+) -> ParsedReport {
+    if fixture_ids.is_empty() {
+        return ParsedReport::from_compact_report(report, needs, keep);
+    }
+    let files: Vec<_> = root
+        .into_iter()
+        .chain(report.files.iter().skip(1).filter(|file| {
+            !fixture_ids.contains(&file.id) && keep.is_none_or(|shas| shas.contains(&file.sha))
+        }))
+        .collect();
+    ParsedReport::from_compact_files(&files, needs)
 }
 
 /// Every analyzed embedded node receives an individual model verdict.

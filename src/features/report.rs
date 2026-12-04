@@ -244,7 +244,7 @@ impl ParsedReport {
         )
     }
 
-    pub(super) fn from_compact_files(
+    pub(crate) fn from_compact_files(
         files: &[&cleave::types::CompactFile],
         needs: RawNeeds,
     ) -> Self {

@@ -302,6 +302,40 @@ fn listed_members_are_the_files_filed_under_a_container() {
 }
 
 #[test]
+fn reviewed_fixture_contents_keep_their_own_verdicts() {
+    let marker = serde_json::json!({
+        "id": "metadata/package/testing/fixture-boundary::non-runtime-fixture-member",
+        "crit": 3, "conf": 1.0
+    });
+    let boundary = serde_json::json!({
+        "id": "metadata/package/testing/fixture-boundary::non-runtime-archive-fixture",
+        "crit": 3, "conf": 1.0, "from": [{"file": 2}, {"file": 1}]
+    });
+    let mut report = package();
+    report.files[2].findings = serde_json::from_value(serde_json::json!([marker])).unwrap();
+    let mut members = package_members();
+    let unrelated = encode(&report, &members);
+    assert_eq!(unrelated[1]["verdict"]["class"], "hostile");
+
+    report.files[0].findings = serde_json::from_value(serde_json::json!([boundary])).unwrap();
+    let recognized = encode(&report, &members);
+    assert_eq!(recognized[1]["verdict"]["class"], "benign");
+    assert_eq!(recognized[3]["verdict"]["class"], "hostile");
+    assert_eq!(recognized[4]["verdict"]["class"], "hostile");
+
+    let hostile = decision(Classification::Hostile, Level::At(12));
+    members.insert(1, member(1, hostile, None));
+    let mixed = encode(&report, &members);
+    assert_eq!(mixed[1]["verdict"]["in"], sha('b'));
+
+    let mut extracted = package();
+    extracted.files[0].findings = serde_json::from_value(serde_json::json!([marker])).unwrap();
+    let extracted = encode(&extracted, &members);
+    assert_eq!(extracted[1]["verdict"]["class"], "benign");
+    assert_eq!(extracted[4]["verdict"]["class"], "hostile");
+}
+
+#[test]
 fn every_container_folds_in_what_it_holds() {
     let lines = encode(&package(), &package_members());
     let (pkg, zip, evil) = (&lines[1], &lines[3], &lines[4]);

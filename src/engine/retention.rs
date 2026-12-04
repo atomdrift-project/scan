@@ -37,6 +37,49 @@ pub(super) fn parents(nodes: &[CompactFile]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// Contents of a reviewed test archive, or the archive and its contents
+/// when a package trait cites it as a direct test fixture.
+pub(super) fn fixture_subtree(nodes: &[CompactFile], parents: &[Option<usize>]) -> HashSet<u32> {
+    const BOUNDARY: &str = "metadata/package/testing/fixture-boundary::non-runtime-archive-fixture";
+    const MEMBER: &str = "metadata/package/testing/fixture-boundary::non-runtime-fixture-member";
+    let Some(root) = nodes.first() else {
+        return HashSet::new();
+    };
+    let sources: HashSet<u32> = root
+        .findings
+        .iter()
+        .filter(|finding| finding.id == BOUNDARY)
+        .flat_map(|finding| finding.from.iter().map(|source| source.file))
+        .collect();
+    let reviewed_fixture = root
+        .findings
+        .iter()
+        .any(|finding| finding.id == MEMBER && finding.from.is_empty());
+    if sources.is_empty() && !reviewed_fixture {
+        return sources;
+    }
+    let mut fixture_ids = HashSet::new();
+    let mut order: Vec<_> = (1..nodes.len()).collect();
+    order.sort_by_key(|&i| nodes[i].depth);
+    for i in order {
+        let node = &nodes[i];
+        if node.role != Role::Content || !matches!(node.rel, Rel::Member | Rel::Unpacked) {
+            continue;
+        }
+        let Some(parent) = parents[i] else { continue };
+        if fixture_ids.contains(&nodes[parent].id)
+            || (parent == 0
+                && node.rel == Rel::Member
+                && (reviewed_fixture
+                    || (sources.contains(&node.id)
+                        && node.findings.iter().any(|finding| finding.id == MEMBER))))
+        {
+            fixture_ids.insert(node.id);
+        }
+    }
+    fixture_ids
+}
+
 /// Which nodes are the artifact's own: the root, and every node reached from
 /// it through containment or decoding. A fetched dependency, a registry
 /// record and anything beneath either are not.

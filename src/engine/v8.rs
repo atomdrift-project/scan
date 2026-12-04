@@ -1143,6 +1143,7 @@ fn fold(
     own: &[bool],
     reading: impl Fn(usize) -> Option<OwnReading>,
 ) -> Vec<Option<Readings>> {
+    let fixture_ids = super::retention::fixture_subtree(nodes, parents);
     let mut folded: Vec<Option<Readings>> = (0..nodes.len())
         .map(|i| {
             own[i]
@@ -1164,6 +1165,9 @@ fn fold(
         let (Some(parent), Some(mut seen)) = (parents[i], folded[i]) else {
             continue;
         };
+        if parent == 0 && fixture_ids.contains(&nodes[i].id) {
+            continue;
+        }
         // Seen from the container, each reading names where its evidence
         // came from: this node, unless something deeper already carried it.
         seen.verdict.from.get_or_insert(i);

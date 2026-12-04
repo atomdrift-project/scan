@@ -133,7 +133,7 @@ fn security_held_dependency_at_high_index_elevates_parent() {
         .expect("high-index security-held dependency must be graded");
     assert_eq!(tail.classification, Classification::Hostile);
     assert_eq!(
-        worst_member(&evals).expect("worst member").class,
+        worst_member(evals.values()).expect("worst member").class,
         Classification::Hostile,
         "the high-index dependency must elevate its benign parent"
     );
