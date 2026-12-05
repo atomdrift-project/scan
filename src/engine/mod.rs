@@ -47,7 +47,8 @@ pub use self::verdict::{FloorArm, FloorDecision, level_confidence, synthesized_l
 pub(crate) use self::hopper::{artifact_filename, collect_leaf_artifacts};
 #[doc(hidden)]
 pub use self::hopper::{
-    collect_upload_artifacts, registry_backfill, registry_fallback_artifact, upload_collector,
+    collect_upload_artifacts, collect_upload_artifacts_with_source_url, registry_backfill,
+    registry_fallback_artifact, upload_collector,
 };
 pub(crate) use self::pipeline::{ClassifiedReport, ClassifyRequest, OutputNeeds, classify_report};
 #[doc(hidden)]

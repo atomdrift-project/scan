@@ -97,6 +97,21 @@ pub fn valid_http_url(raw: &str) -> bool {
         })
 }
 
+/// Whether `raw` is a valid provenance source URL accompanying an uploaded
+/// artifact (`http`, `https`, `ftp`, `scp`, or `sftp`, with a host, no
+/// credentials, no control characters, and within 2048 bytes).
+#[must_use]
+pub fn valid_upload_source_url(raw: &str) -> bool {
+    raw.len() <= 2048
+        && !raw.chars().any(crate::output::tty_hostile)
+        && reqwest::Url::parse(raw).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https" | "ftp" | "scp" | "sftp")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
 /// One artifact a request names, every key normalized: what the index and
 /// the corpus are keyed by. Built only by [`Key::parse`], so no key reaches a
 /// lookup unchecked.

@@ -21,6 +21,7 @@ use super::flight::{Artifact, Attachment, FlightKey, Outcome};
 use super::input::sanitize_upload_filename;
 use super::locate::{
     Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, valid_http_url,
+    valid_upload_source_url,
 };
 use crate::upload::Origin;
 
@@ -327,10 +328,10 @@ impl V1Analyze {
             [] => None,
             [url] => {
                 let url = url.trim();
-                if !valid_http_url(url) {
+                if !valid_upload_source_url(url) {
                     return Err(reject(
                         "invalid_url",
-                        "url must be an absolute http or https URL.",
+                        "url must be an absolute http, https, ftp, scp, or sftp URL with no credentials.",
                     ));
                 }
                 Some(url.to_owned())
@@ -461,13 +462,6 @@ pub(super) async fn v1_analyze(
             )
             .response();
         }
-        if req.url.is_some() {
-            return ApiError::bad_request(
-                "url_with_body",
-                "Use either an exact url or an uploaded artifact, not both.",
-            )
-            .response();
-        }
         let filename = headers.get("x-filename").and_then(|v| v.to_str().ok());
         return analyze_bytes(&state, &req, filename, bytes, sha).await;
     }
@@ -475,6 +469,13 @@ pub(super) async fn v1_analyze(
         return refresh(&state, &req).await;
     }
     if let Some(url) = req.url.clone() {
+        if !valid_http_url(&url) {
+            return ApiError::bad_request(
+                "invalid_url",
+                "url must be an absolute http or https URL.",
+            )
+            .response();
+        }
         return analyze_url(&state, &req, url).await;
     }
     if let Some((asked, purl)) = req.purl.clone() {
@@ -624,12 +625,24 @@ async fn analyze_bytes(
         state.config.fetch.selection_bits(),
     ));
     if attachment.leads() {
-        tracing::info!(id = request_id, sha256 = %sha, size_bytes = bytes.len(), filename = %filename, origin = req.origin.as_ref().map(Origin::as_str), "--> POST /v1/analyze (bytes)");
+        tracing::info!(
+            id = request_id,
+            sha256 = %sha,
+            size_bytes = bytes.len(),
+            filename = %filename,
+            url = req.url.as_deref(),
+            origin = req.origin.as_ref().map(Origin::as_str),
+            "--> POST /v1/analyze (bytes)"
+        );
         analyze::lead(
             state,
             request_id,
             attachment.flight(),
-            Job::Bytes { filename, bytes },
+            Job::Bytes {
+                filename,
+                bytes,
+                source_url: req.url.clone(),
+            },
             req.follow,
             req.origin.clone(),
         );
@@ -677,7 +690,7 @@ fn repair(state: &AppState, req: &V1Analyze, filename: &str, sha: &str, bytes: b
     let Some(uploader) = state.uploader.clone() else {
         return;
     };
-    let (request_id, origin) = (req.request_id, req.origin.clone());
+    let (request_id, origin, source_url) = (req.request_id, req.origin.clone(), req.url.clone());
     let Ok(permit) = Arc::clone(&state.buffered).try_acquire_owned() else {
         tracing::debug!(id = request_id, sha256 = %sha, "repair skipped: enough already in flight");
         return;
@@ -686,13 +699,14 @@ fn repair(state: &AppState, req: &V1Analyze, filename: &str, sha: &str, bytes: b
     state.tasks.spawn(async move {
         let staged = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let Some(artifact) = crate::engine::collect_upload_artifacts(
+            let Some(artifact) = crate::engine::collect_upload_artifacts_with_source_url(
                 std::path::Path::new(&filename),
                 &sha,
                 bytes.len() as u64,
                 crate::engine::upload_collector(),
                 None,
                 None,
+                source_url.as_deref(),
             )
             .into_iter()
             .next() else {

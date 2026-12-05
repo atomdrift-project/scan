@@ -232,6 +232,7 @@ pub(super) fn artifact_purl(root_fetch: Option<&FetchRecord>) -> Option<String> 
 /// locally-analyzed file hopper has never seen. Just the one artifact — fetched
 /// dependencies are mirrored separately (bytes, provenance, *and* verdict) by
 /// [`crate::upload::Uploader::submit_dependencies`], so they never ride here.
+#[must_use]
 pub fn collect_upload_artifacts(
     file_path: &Path,
     sha256: &str,
@@ -240,6 +241,28 @@ pub fn collect_upload_artifacts(
     root_provenance: Option<&RegistryProvenance>,
     root_fetch: Option<&FetchRecord>,
 ) -> Vec<UploadArtifact> {
+    collect_upload_artifacts_with_source_url(
+        file_path,
+        sha256,
+        size_bytes,
+        collector,
+        root_provenance,
+        root_fetch,
+        None,
+    )
+}
+
+/// Like [`collect_upload_artifacts`], attaching an observed provenance `source_url`
+/// to `fetch.url` when the artifact was uploaded as bytes (`root_fetch` is `None`).
+pub fn collect_upload_artifacts_with_source_url(
+    file_path: &Path,
+    sha256: &str,
+    size_bytes: u64,
+    collector: &str,
+    root_provenance: Option<&RegistryProvenance>,
+    root_fetch: Option<&FetchRecord>,
+    source_url: Option<&str>,
+) -> Vec<UploadArtifact> {
     let now = now_rfc3339();
 
     // For a fetched root (`scan url|purl`), `file_path` is the display locator,
@@ -247,7 +270,8 @@ pub fn collect_upload_artifacts(
     // fletch's blob cache (where the fetch stored them), that URL for the
     // sidecar's fetch slot, and — when the locator is a PURL — the package slot
     // hopper projects into its queryable purl_base column. A local `scan path`
-    // root reads from disk and claims none of the rest.
+    // root reads from disk and claims none of the rest (unless a caller-supplied
+    // `source_url` records where uploaded bytes were observed).
     let purl = artifact_purl(root_fetch).filter(|purl| !purl.is_empty());
     let (root_name, bytes, url) = match root_fetch {
         Some(rec) => {
@@ -267,7 +291,7 @@ pub fn collect_upload_artifacts(
                 .unwrap_or("file")
                 .to_string(),
             ArtifactBytes::File(file_path.to_path_buf()),
-            "",
+            source_url.unwrap_or_default(),
         ),
     };
     let upload = Upload {
@@ -299,9 +323,12 @@ pub fn collect_upload_artifacts(
         filename: root_name,
         bytes,
         sidecar,
-        // Registry data or a PURL identity is worth backfilling onto a sample
-        // hopper already has; a plain local file's thin sidecar is not.
-        backfill: root_provenance.is_some() || purl.is_some(),
+        // Registry data, a PURL identity, or an observed source URL is worth
+        // backfilling onto a sample hopper already has; a plain local file's
+        // thin sidecar is not.
+        backfill: root_provenance.is_some()
+            || purl.is_some()
+            || source_url.is_some_and(|u| !u.is_empty()),
         origin: None,
     }]
 }
@@ -877,5 +904,23 @@ mod tests {
         let sidecar: serde_json::Value = serde_json::from_slice(&art.sidecar).unwrap();
         assert!(sidecar.get("package").is_none());
         assert_eq!(sidecar["fetch"]["url"], "");
+    }
+
+    #[test]
+    fn upload_root_with_source_url_sets_fetch_url_and_backfills() {
+        let arts = collect_upload_artifacts_with_source_url(
+            Path::new("/tmp/i"),
+            "dd44",
+            42,
+            "scan+test",
+            None,
+            None,
+            Some("http://113.94.58.151:7431/i"),
+        );
+        let art = &arts[0];
+        assert!(art.backfill, "an observed source URL is worth backfilling");
+        assert_eq!(art.filename, "i");
+        let sidecar: serde_json::Value = serde_json::from_slice(&art.sidecar).unwrap();
+        assert_eq!(sidecar["fetch"]["url"], "http://113.94.58.151:7431/i");
     }
 }

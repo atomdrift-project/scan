@@ -1859,9 +1859,18 @@ mod tests {
             saved(&known.to_ascii_uppercase(), now),
             Some(Some(_))
         ));
-        assert!(matches!(saved(&unknown, now + ANSWER_TTL_SECS), Some(None)));
+        // The edges are measured from the stamp, which may be a second
+        // behind `now` when the clock ticked between saving and reading it.
+        let stamped = store
+            .read::<Saved>(&precheck.answer_key(Key::Sha256, &unknown))
+            .expect("kept")
+            .at;
+        assert!(matches!(
+            saved(&unknown, stamped + ANSWER_TTL_SECS),
+            Some(None)
+        ));
         assert!(
-            saved(&unknown, now + ANSWER_TTL_SECS + 1).is_none(),
+            saved(&unknown, stamped + ANSWER_TTL_SECS + 1).is_none(),
             "stale"
         );
         assert!(saved(&unknown, now - 60).is_none(), "from the future");

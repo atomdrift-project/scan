@@ -60,6 +60,10 @@ pub(super) enum Job {
     Bytes {
         filename: String,
         bytes: bytes::Bytes,
+        /// Optional provenance URL where the caller observed these bytes
+        /// (e.g. an HTTP/FTP/SCP/SFTP URL from a honeypot capture). Filed into
+        /// hopper's `fetch.url` without affecting verdict identity or caching.
+        source_url: Option<String>,
     },
     /// A package, fetched with its registry record.
     Purl(String),
@@ -228,11 +232,15 @@ impl Leader {
                 .as_deref()
                 .map(|uploader| (uploader, origin.as_ref()));
             match job {
-                Job::Bytes { filename, bytes } => {
+                Job::Bytes {
+                    filename,
+                    bytes,
+                    source_url,
+                } => {
                     let upload = Upload::stage(&filename, &bytes)
                         .map_err(|e| anyhow::anyhow!("staging the upload: {e}"))?;
                     drop(bytes);
-                    classify_upload(&upload, analysis, hopper)
+                    classify_upload(&upload, source_url.as_deref(), analysis, hopper)
                 }
                 Job::Purl(purl) => classify_purl(
                     &purl,
@@ -470,6 +478,7 @@ fn renew(
 /// is a hopper to offer to.
 fn classify_upload(
     upload: &Upload,
+    source_url: Option<&str>,
     template: Analysis<'_>,
     hopper: Option<(&Uploader, Option<&Origin>)>,
 ) -> anyhow::Result<ScanResult> {
@@ -482,13 +491,14 @@ fn classify_upload(
     )?;
     if let Some((uploader, origin)) = hopper
         && let Err(error) = uploader.submit_artifacts_durable(
-            crate::engine::collect_upload_artifacts(
+            crate::engine::collect_upload_artifacts_with_source_url(
                 &upload.path,
                 &result.sha256,
                 result.size_bytes,
                 crate::engine::upload_collector(),
                 None,
                 None,
+                source_url,
             ),
             origin,
         )
