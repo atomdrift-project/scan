@@ -1087,6 +1087,26 @@ pub(super) fn dependency_cards(
         card.relation = "dependency";
         card.notes = registry_notes(registry, Vec::new(), true);
         card.evidence = evidence(&view, Criticality::Suspicious);
+        // Nothing was fetched, so no file of its own to show: name the file
+        // that cited it, or the reader cannot tell where the reference came
+        // from (a Lua `require "smb"` reads as an npm dependency of what).
+        if card.evidence.is_empty()
+            && let Some(sha) = fetched
+                .edges
+                .iter()
+                .find(|edge| edge.locator == registry.locator)
+                .and_then(|edge| edge.source_sha256.as_deref())
+            && let Some(root) = report.files.first()
+            && let Some(source) = report.files.iter().find(|file| file.sha256 == sha)
+        {
+            let path = evidence_path(root, &source.path);
+            if !path.is_empty() {
+                card.evidence.push(Evidence {
+                    path,
+                    traits: Vec::new(),
+                });
+            }
+        }
         cards.push((Standing::Registry, card));
     }
 
@@ -2319,5 +2339,51 @@ mod tests {
         let shown = card(&archive, &head, &MemberEvals::new());
         assert!(shown.contains("\u{25cb}  src/share.c\n"), "{shown}");
         assert!(!shown.contains(&format!("\u{25cb}  {digest}")), "{shown}");
+    }
+
+    /// A package nothing fetched, held by its registry, is a card with no
+    /// file of its own. It names the file that cited it, or a Lua
+    /// `require "smb"` reads as an unexplained npm hold.
+    #[test]
+    fn a_registry_only_card_names_the_file_that_cited_it() {
+        let report = terminal_report(serde_json::json!({
+            "version": "3",
+            "files": [
+                {"id": 0, "path": "pack.iso", "depth": 0,
+                 "file_type": "iso", "sha256": "root", "size": 10, "findings": []},
+                {"id": 1, "path": "pack.iso!!scripts/stuxnet-detect.nse", "depth": 1,
+                 "file_type": "javascript", "sha256": "cites", "size": 8, "findings": []}
+            ]
+        }));
+        let edge: FetchRecord = serde_json::from_value(serde_json::json!({
+            "source_sha256": "cites",
+            "kind": "command",
+            "locator": "pkg:npm/smb",
+            "fetched_at": 1,
+            "served": "network",
+            "outcome": "skipped",
+        }))
+        .unwrap();
+        let mut record = crate::test_registry("npm", "smb", "");
+        record.security_hold = Some(true);
+        let registries = vec![DependencyRegistry {
+            locator: "pkg:npm/smb".to_owned(),
+            provenance: crate::provenance::RegistryProvenance::from_record_sources(record, &[]),
+            file_id: 99,
+            artifact_skip: None,
+        }];
+        let edges = [edge];
+        let fetched = Fetched {
+            edges: &edges,
+            deps: &[],
+            registries: &registries,
+        };
+        let index = ReportIndex::new(&report);
+        let cards = dependency_cards(fetched, &report, &index, false);
+        let [card] = cards.as_slice() else {
+            panic!("one card expected, got {}", cards.len());
+        };
+        let paths: Vec<&str> = card.evidence.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["scripts/stuxnet-detect.nse"]);
     }
 }
