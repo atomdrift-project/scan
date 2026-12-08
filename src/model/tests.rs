@@ -1,5 +1,5 @@
 use super::policy::{
-    BlendPolicy, LevelPolicy, PolicySeverity, RouteKind, container_filetype,
+    BlendPolicy, LevelEntryJson, LevelPolicy, PolicySeverity, RouteKind, container_filetype,
     normalize_archive_filetype, thresholds_at_level,
 };
 use super::verdict::{SUSPICIOUS_CEILING_FLOOR, SUSPICIOUS_CEILING_MULTIPLE};
@@ -188,12 +188,68 @@ fn bundle_config_reads_the_default_severity_level() -> Result<()> {
     Ok(())
 }
 
+/// A fixture written with probability cuts, as policy JSON stores log-odds:
+/// every cut becomes `logit(p)` (a cut at or above 1, which no finite score
+/// reaches, becomes null; one at or below 0, the lowest f64) and documents with `levels` or `routes` gain
+/// `"cut_space": "logit"`.
+fn cuts(json: &str) -> String {
+    fn cut(value: &mut serde_json::Value) {
+        if let Some(p) = value.as_f64() {
+            *value = if p >= 1.0 {
+                serde_json::Value::Null
+            } else if p <= 0.0 {
+                serde_json::json!(f64::MIN) // fires on every score
+            } else {
+                serde_json::json!(super::logodds::logit(p))
+            };
+        }
+    }
+    fn walk(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    match key.as_str() {
+                        "thresholds" => child.as_object_mut().into_iter().flatten().for_each(|(_, v)| cut(v)),
+                        "conjunctions" => child
+                            .as_array_mut()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_object_mut)
+                            .flatten()
+                            .for_each(|(_, v)| cut(v)),
+                        "threshold" | "l0" | "sweep" if child.is_number() => cut(child),
+                        _ => walk(child),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json).expect("fixture json");
+    walk(&mut value);
+    if let Some(map) = value.as_object_mut()
+        && (map.contains_key("levels") || map.contains_key("routes"))
+    {
+        map.insert("cut_space".into(), "logit".into());
+        if map.contains_key("levels") && !map.contains_key("default_severity_level") {
+            map.insert("default_severity_level".into(), 25.into());
+        }
+    }
+    value.to_string()
+}
+
+/// A probability cut as the log-odds policy JSON and [`PolicySeverity`] hold.
+fn logit_cut(p: f32) -> f64 {
+    super::logodds::logit(f64::from(p))
+}
+
 /// An OR-rule severity over named routes, interned into `names`.
 fn or_rule(names: &mut RouteNames, thresholds: &[(&str, f32)]) -> PolicySeverity {
     PolicySeverity {
         thresholds: thresholds
             .iter()
-            .map(|&(route, t)| (names.intern(route), t))
+            .map(|&(route, t)| (names.intern(route), logit_cut(t)))
             .collect(),
         conjunctions: Vec::new(),
         blend: None,
@@ -202,10 +258,7 @@ fn or_rule(names: &mut RouteNames, thresholds: &[(&str, f32)]) -> PolicySeverity
 
 /// One route score, interned into `names`.
 fn score(names: &mut RouteNames, route: &str, probability: f32) -> RouteProbability {
-    RouteProbability {
-        route: names.intern(route),
-        probability,
-    }
+    RouteProbability::from_probability(names.intern(route), probability)
 }
 
 #[test]
@@ -214,7 +267,7 @@ fn conjunction_preserves_or_and_requires_every_score() {
     let mut policy = or_rule(&mut names, &[("general", 0.99)]);
     let whl = names.intern("filetypes/whl");
     let verifier = names.intern("filegroups/whl_check");
-    policy.conjunctions = vec![vec![(whl, 0.75), (verifier, 0.2)]];
+    policy.conjunctions = vec![vec![(whl, logit_cut(0.75)), (verifier, logit_cut(0.2))]];
     let scores = [
         score(&mut names, "filetypes/whl", 0.85),
         score(&mut names, "filegroups/whl_check", 0.22),
@@ -228,7 +281,7 @@ fn conjunction_preserves_or_and_requires_every_score() {
 #[test]
 fn thresholds_at_level_extracts_per_route_pairs() {
     // Synthetic levels[] block with two routes; level 5 only.
-    let json = r#"{
+    let json = &cuts(r#"{
           "filetype_to_group": {},
           "levels": [
             {
@@ -242,7 +295,7 @@ fn thresholds_at_level_extracts_per_route_pairs() {
               "suspicious": {"thresholds": {"general": 0.30}}
             }
           ]
-        }"#;
+        }"#);
     let parsed: BundleConfig = serde_json::from_str(json).unwrap();
 
     let level5 = thresholds_at_level(&parsed.levels, 5);
@@ -260,13 +313,13 @@ fn thresholds_at_level_extracts_per_route_pairs() {
 
     // Routes that have a hostile threshold but no matching suspicious
     // threshold stay active as hostile-only routes.
-    let half = r#"{
+    let half = &cuts(r#"{
           "levels": [{
             "level": 5,
             "hostile":    {"thresholds": {"general": 0.9, "filetypes/elf": 0.95}},
             "suspicious": {"thresholds": {"general": 0.6}}
           }]
-        }"#;
+        }"#);
     let parsed: BundleConfig = serde_json::from_str(half).unwrap();
     let level5 = thresholds_at_level(&parsed.levels, 5);
     assert_eq!(level5.len(), 2);
@@ -312,10 +365,7 @@ fn route_policy_classification_keeps_general_escape() {
 }
 
 fn general_only(prob: f32) -> Vec<RouteProbability> {
-    vec![RouteProbability {
-        route: RouteId::GENERAL,
-        probability: prob,
-    }]
+    vec![RouteProbability::from_probability(RouteId::GENERAL, prob)]
 }
 
 /// Build a single-route ("general") hostile OR-rule policy grid: each level
@@ -326,7 +376,7 @@ fn general_policy_grid(rows: &[(u16, f32)]) -> Vec<LevelPolicy> {
         .map(|&(level, thr)| LevelPolicy {
             level,
             hostile: PolicySeverity {
-                thresholds: vec![(RouteId::GENERAL, thr)],
+                thresholds: vec![(RouteId::GENERAL, logit_cut(thr))],
                 conjunctions: Vec::new(),
                 blend: None,
             },
@@ -451,7 +501,11 @@ fn sweep_general_grid_uses_max_crossing_route() {
     // General-route OR fallback: any route crossing the level's general
     // threshold fires it. A weak general but strong specialist still fires.
     let mut names = RouteNames::default();
-    let grid = [(2_u16, 0.99_f32), (20, 0.85), (200, 0.40)];
+    let grid = [
+        (2_u16, logit_cut(0.99)),
+        (20, logit_cut(0.85)),
+        (200, logit_cut(0.40)),
+    ];
     let scores = [
         score(&mut names, "general", 0.10),
         score(&mut names, "filetypes/elf", 0.90),
@@ -466,35 +520,28 @@ fn blend_policy_fires_on_hand_built_inputs() {
     // Construct a blend that fires when general's prob is high enough on
     // its own (weight 1.0 on general, 0 on specialist, intercept chosen
     // so threshold=0.5 lines up with general prob ≈ 0.6).
-    // sigmoid(intercept + 1.0 * logit(0.6)) = 0.5
-    //   logit(0.6) ≈ 0.4054
-    //   intercept = -0.4054 gives sigmoid(0) = 0.5
+    // intercept + 1.0 * logit(0.6) = 0 at the log-odds cut 0 (probability 0.5)
+    //   logit(0.6) ≈ 0.4054, so intercept = -0.4054
     let mut names = RouteNames::default();
     let elf = names.intern("filetypes/elf");
     let blend = BlendPolicy {
         routes: vec![RouteId::GENERAL, elf],
         weights: vec![1.0, 0.0],
         intercept: -0.4054,
-        threshold: 0.5,
+        threshold: 0.0,
     };
     let scores = |general: f32, specialist: f32| {
         [
-            RouteProbability {
-                route: RouteId::GENERAL,
-                probability: general,
-            },
-            RouteProbability {
-                route: elf,
-                probability: specialist,
-            },
+            RouteProbability::from_probability(RouteId::GENERAL, general),
+            RouteProbability::from_probability(elf, specialist),
         ]
     };
     // general=0.6 → fires
-    assert!(blend.fire(&scores(0.6, 0.0)).is_some());
+    assert!(blend_fires(&blend, &scores(0.6, 0.0)).is_some());
     // general=0.5 → doesn't fire (logit(0.5)=0, intercept negative)
-    assert!(blend.fire(&scores(0.5, 0.99)).is_none());
+    assert!(blend_fires(&blend, &scores(0.5, 0.99)).is_none());
     // Missing route → can't blend, doesn't fire.
-    assert!(blend.fire(&general_only(1.0)).is_none());
+    assert!(blend_fires(&blend, &general_only(1.0)).is_none());
 }
 
 /// Compare frozen Python decisions with the actual serving implementation.
@@ -511,8 +558,8 @@ fn collimator_frozen_blend_decisions_match() -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Fixture {
         routes: Vec<String>,
-        weights: Vec<f32>,
-        intercept: f32,
+        weights: Vec<f64>,
+        intercept: f64,
         cases: Vec<Case>,
     }
     let path = std::env::var_os("SCAN_BLEND_PARITY_CASES")
@@ -537,11 +584,11 @@ fn collimator_frozen_blend_decisions_match() -> Result<()> {
         let scores: Vec<_> = routes
             .iter()
             .zip(&case.probabilities)
-            .map(|(&route, &probability)| RouteProbability { route, probability })
+            .map(|(&route, &probability)| RouteProbability::from_probability(route, probability))
             .collect();
-        blend.threshold = case.threshold;
+        blend.threshold = f64::from(case.threshold);
         assert_eq!(
-            blend.fire(&scores).is_some(),
+            blend_fires(&blend, &scores).is_some(),
             case.fires,
             "blend parity case {index}"
         );
@@ -556,13 +603,14 @@ fn write_policies(dir: &Path, blend: &str) -> Result<()> {
         format!(
             r#"{{
               "schema": "azoth.route_policy_search.v1",
+              "cut_space": "logit",
               "routes": {{
                 "filetypes/elf": {{
                   "filetype": "elf",
                   "levels": [{{
                     "level": 5,
                     "hostile": {{"best": {{"thresholds": {{}}, "blend": {blend}}}}},
-                    "suspicious": {{"best": {{"thresholds": {{"general": 0.7}}}}}}
+                    "suspicious": {{"best": {{"thresholds": {{"general": 0.847}}}}}}
                   }}]
                 }}
               }}
@@ -620,19 +668,19 @@ fn a_malformed_blend_stops_the_load() -> Result<()> {
             "length mismatch",
         ),
         (
-            r#"{"routes": ["general"], "weights": [1.0], "intercept": 0.0, "threshold": 1.5}"#,
-            "threshold out of range",
+            r#"{"routes": ["general"], "weights": [1.0], "intercept": 0.0, "threshold": 1e309}"#,
+            "infinite threshold",
         ),
         (
             r#"{"routes": ["general"], "weights": [1.0], "intercept": 0.0, "threshold": 0.5, "transform": "gam"}"#,
             "unknown transform",
         ),
         (
-            r#"{"routes": ["general"], "weights": [1e39], "intercept": 0.0, "threshold": 0.5}"#,
+            r#"{"routes": ["general"], "weights": [1e309], "intercept": 0.0, "threshold": 0.5}"#,
             "infinite weight",
         ),
         (
-            r#"{"routes": ["general"], "weights": [1.0], "intercept": -1e39, "threshold": 0.5}"#,
+            r#"{"routes": ["general"], "weights": [1.0], "intercept": -1e309, "threshold": 0.5}"#,
             "infinite intercept",
         ),
     ] {
@@ -641,6 +689,24 @@ fn a_malformed_blend_stops_the_load() -> Result<()> {
         let result = load_route_policies(dir.path(), 5, &mut RouteNames::default());
         assert!(result.is_err(), "{why} must fail the load");
     }
+    Ok(())
+}
+
+#[test]
+fn policy_json_without_logit_cut_space_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let policies = r#"{"routes": {"filetypes/elf": {"filetype": "elf", "levels": [
+        {"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}]}}}"#;
+    std::fs::write(dir.path().join("route_policies.json"), policies)?;
+    let err = load_route_policies(dir.path(), 5, &mut RouteNames::default())
+        .expect_err("probability cuts must not load as log-odds");
+    assert!(format!("{err:#}").contains("cut_space"), "{err:#}");
+
+    let cfg: BundleConfig = serde_json::from_str(
+        r#"{"levels": [{"level": 25, "hostile": {"thresholds": {"general": 0.99}}}]}"#,
+    )?;
+    let err = EnsembleConfig::new(cfg, 25).expect_err("config without cut_space");
+    assert!(format!("{err:#}").contains("cut_space"), "{err:#}");
     Ok(())
 }
 
@@ -660,7 +726,7 @@ fn load_route_policies_reads_level_and_route_membership() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("route_policies.json"),
-        r#"{
+        cuts(r#"{
               "schema": "azoth.route_policy_search.v1",
               "routes": {
                 "filetypes/elf": {
@@ -687,7 +753,7 @@ fn load_route_policies_reads_level_and_route_membership() -> Result<()> {
                   ]
                 }
               }
-            }"#,
+            }"#),
     )?;
 
     let mut names = RouteNames::default();
@@ -700,7 +766,7 @@ fn load_route_policies_reads_level_and_route_membership() -> Result<()> {
 
     let elf = policies.by_filetype.get("elf").expect("elf policy");
     assert!(
-        (elf.hostile.threshold(id("filetypes/elf")).unwrap() - 0.98).abs() < 1e-6,
+        (elf.hostile.threshold(id("filetypes/elf")).unwrap() - logit_cut(0.98)).abs() < 1e-6,
         "must select the requested level"
     );
     assert!(elf.suspicious.threshold(RouteId::GENERAL).is_none());
@@ -714,10 +780,10 @@ fn policy_routes_never_firing_sentinel_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("route_policies.json"),
-        r#"{"routes": {"filetypes/yaml": {"filetype": "yaml", "levels": [
+        cuts(r#"{"routes": {"filetypes/yaml": {"filetype": "yaml", "levels": [
                 {"level": 0, "hostile": {"best": {"thresholds": {"general": 1.0000001192092896}}}},
                 {"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}
-            ]}}}"#,
+            ]}}}"#),
     )?;
     let policies = load_route_policies(dir.path(), 5, &mut RouteNames::default())?;
     let grid = policies.grid_for("yaml").expect("grid");
@@ -794,8 +860,8 @@ fn raw_needs_cover_the_specialists_a_file_type_selects() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("config.json"),
-        r#"{"levels": [{"level": 25, "hostile": {"thresholds":
-            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#,
+        cuts(r#"{"levels": [{"level": 25, "hostile": {"thresholds":
+            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#),
     )?;
     let model = Model::load(root.path(), None, None)?;
 
@@ -833,18 +899,18 @@ fn additional_policy_routes_are_scored_at_every_level() -> Result<()> {
     }
     std::fs::write(
         root.path().join("config.json"),
-        r#"{
+        cuts(r#"{
         "levels": [
-            {"level": 25, "hostile": {"thresholds": {"general": 1.0}}},
-            {"level": 50, "hostile": {"thresholds": {"general": 1.0}}}
+            {"level": 25, "hostile": {"thresholds": {"general": 0.9999}}},
+            {"level": 50, "hostile": {"thresholds": {"general": 0.9999}}}
         ]
-    }"#,
+    }"#),
     )?;
     // The auxiliary is a blend input at a non-default level only. No normal
     // filegroup mapping or auxiliary threshold enables it accidentally.
     std::fs::write(
         root.path().join("route_policies.json"),
-        r#"{
+        cuts(r#"{
         "routes": {"filetypes/elf": {"filetype": "elf", "levels": [
             {"level": 25, "hostile": {"best": {"thresholds": {"general": 1.01}}}},
             {"level": 50, "hostile": {"best": {"thresholds": {}, "blend": {
@@ -852,7 +918,7 @@ fn additional_policy_routes_are_scored_at_every_level() -> Result<()> {
                 "intercept": 0.0, "threshold": 0.0, "transform": "logit"
             }}}}
         ]}}
-    }"#,
+    }"#),
     )?;
     let model = Model::load(root.path(), None, Some(25))?;
     assert_ne!(model.raw_needs(["elf"]), model.raw_needs(["python"]));
@@ -901,10 +967,10 @@ fn diagnostic_thresholds_follow_the_bundles_default_level() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("config.json"),
-        r#"{"default_severity_level": 50, "levels": [
+        cuts(r#"{"default_severity_level": 50, "levels": [
             {"level": 25, "hostile": {"thresholds": {"general": 0.99}}},
             {"level": 50, "hostile": {"thresholds": {"general": 0.95}}}
-        ]}"#,
+        ]}"#),
     )?;
     let model = Model::load(root.path(), None, Some(25))?;
     assert!((model.thresholds().hostile - 0.95).abs() < 1e-6);
@@ -939,8 +1005,8 @@ fn a_specialist_from_a_replaced_bundle_is_refused() -> Result<()> {
     }
     std::fs::write(
         root.path().join("config.json"),
-        r#"{"levels": [{"level": 25, "hostile": {"thresholds":
-            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#,
+        cuts(r#"{"levels": [{"level": 25, "hostile": {"thresholds":
+            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#),
     )?;
     let sidecar = |commit: &str| {
         std::fs::write(
@@ -990,7 +1056,7 @@ fn description_inputs_are_checked_for_general_and_specialist_models() -> Result<
         }
         std::fs::write(
             root.path().join("config.json"),
-            r#"{"levels":[{"level":25,"hostile":{"thresholds":{"general":0.99,"filetypes/elf":0.99}}}]}"#,
+            cuts(r#"{"levels":[{"level":25,"hostile":{"thresholds":{"general":0.99,"filetypes/elf":0.99}}}]}"#),
         )?;
         let model = Model::load(root.path(), None, Some(25))?;
         let mut report: cleave::types::CompactReport = serde_json::from_value(serde_json::json!({
@@ -1020,4 +1086,113 @@ fn sweep_preserves_minimum_with_nonmonotone_thresholds() {
             .min_by_key(|&(level, _, _)| level);
         assert_eq!(sweep_policy_grid(&grid, &scores), exhaustive);
     }
+}
+
+fn blend_fires(blend: &BlendPolicy, scores: &[RouteProbability]) -> Option<(f32, f32)> {
+    blend
+        .margin(scores)
+        .filter(|d| d.margin >= 0.0)
+        .map(|d| (d.probability, display(d.cut)))
+}
+
+#[test]
+fn ladder_bases_load_where_the_grid_does_and_their_routes_count() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("route_policies.json"),
+        cuts(r#"{"routes": {
+              "filetypes/elf": {"filetype": "elf",
+                "levels": [{"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}],
+                "ladder_base": {"l0": {"thresholds": {"filegroups/native": 0.999}},
+                                "sweep": {"thresholds": {"general": 0.95}}}},
+              "filetypes/yaml": {"filetype": "yaml", "levels": [
+                {"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}]}
+            }}"#),
+    )?;
+    let mut names = RouteNames::default();
+    let policies = load_route_policies(dir.path(), 5, &mut names)?;
+    let native = names.id("filegroups/native").expect("interned");
+    assert!(policies.contains_route(native), "a base-only route still loads");
+    let elf = policies.base_for("elf").expect("elf base");
+    let score = |p: f32| [RouteProbability::from_probability(native, p)];
+    let m = elf.l0.as_ref().expect("l0").margin(&score(0.9999)).expect("scored");
+    assert!((m.margin - (logodds_logit(0.9999) - logodds_logit(0.999))).abs() < 1e-3); // f32 fixture score
+    assert!(elf.sweep.as_ref().expect("sweep").margin(&score(0.5)).is_none());
+    // yaml has a grid but no base: a curve bundle must refuse it.
+    let err = policies.require_bases().expect_err("missing base");
+    assert!(format!("{err:#}").contains("yaml"));
+    Ok(())
+}
+
+fn logodds_logit(p: f64) -> f64 {
+    (p / (1.0 - p)).ln()
+}
+
+/// Replays collimator's level-curve decisions (`scripts/level_curve_parity.py`)
+/// through the serving reader: the same base decisions, coordinate and knots.
+#[test]
+#[ignore = "needs SCAN_CURVE_PARITY_BUNDLE and SCAN_CURVE_PARITY_CASES"]
+#[expect(clippy::disallowed_methods, reason = "test-only fixture paths")]
+fn curve_levels_match_collimator() -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        file_type: String,
+        /// Route log-odds, as score tables store them (float32).
+        logits: HashMap<String, f32>,
+        level: Option<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        cases: Vec<Case>,
+    }
+    let bundle = std::path::PathBuf::from(
+        std::env::var_os("SCAN_CURVE_PARITY_BUNDLE").expect("set SCAN_CURVE_PARITY_BUNDLE"),
+    );
+    let path = std::env::var_os("SCAN_CURVE_PARITY_CASES").expect("set SCAN_CURVE_PARITY_CASES");
+    let fixture: Fixture = serde_json::from_slice(&std::fs::read(path)?)?;
+    let config = load::BundleConfig::load(&bundle)?.expect("config.json");
+    let curve = EnsembleConfig::new(config, 100)?.level_curve.expect("level_curve");
+    let mut names = RouteNames::default();
+    let policies = load_route_policies(&bundle, 100, &mut names)?;
+    policies.require_bases()?;
+    let (mut worst, mut markers) = (0.0_f64, 0_usize);
+    for (index, case) in fixture.cases.iter().enumerate() {
+        let scores: Vec<_> = case
+            .logits
+            .iter()
+            .map(|(route, &z)| RouteProbability::from_logit(names.intern(route), f64::from(z)))
+            .collect();
+        let got = curve
+            .locate(policies.base_for(&case.file_type), &scores)
+            .map(|point| point.level);
+        match (got, case.level) {
+            (None, None) => {}
+            (Some(got), Some(want)) => {
+                worst = worst.max((got - want).abs() / want.max(1.0));
+                markers += usize::from(curve::marker(got) != curve::marker(want));
+            }
+            _ => panic!("case {index} ({}): Scan {got:?}, collimator {:?}", case.file_type, case.level),
+        }
+    }
+    println!(
+        "{} cases: worst relative level difference {worst:.3e}, {markers} integer markers differ",
+        fixture.cases.len()
+    );
+    assert!(worst < 1e-9, "levels differ by up to {worst:e}");
+    assert_eq!(markers, 0, "integer level markers differ");
+    Ok(())
+}
+
+#[test]
+fn a_never_firing_hostile_cut_keeps_the_route_suspicious_only() {
+    let levels: Vec<LevelEntryJson> = serde_json::from_str(
+        &cuts(r#"[{"level": 100, "hostile": {"thresholds": {"filetypes/rtf": 1.0000001192092896,
+                                                    "filetypes/crate": 1.0000001192092896}},
+             "suspicious": {"thresholds": {"filetypes/rtf": 0.3, "filetypes/crate": 1.0000001192092896}}}]"#),
+    )
+    .expect("levels");
+    let out = thresholds_at_level(&levels, 100);
+    let rtf = out.get("filetypes/rtf").expect("rtf stays");
+    assert!((rtf.suspicious - 0.3).abs() < 1e-6 && (rtf.hostile - 1.0).abs() < f32::EPSILON);
+    assert!(!out.contains_key("filetypes/crate"), "never fires in either band");
 }

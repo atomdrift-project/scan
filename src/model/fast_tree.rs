@@ -371,8 +371,37 @@ impl FastTreeBackend {
         })
     }
 
-    /// Score one vector of `n_features` (checked by `Backend::predict`).
+    /// Score one vector of `n_features` as a probability (tests compare it
+    /// with tract's; scoring uses [`Self::predict_logit`]).
+    #[cfg(test)]
     pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
+        self.with_scores(features, |scores| self.transform(scores))
+    }
+
+    /// The positive class's log-odds: the raw margin before the logistic
+    /// post-transform, so scores keep their precision where an f32
+    /// probability would round to 1. Graphs without a logistic transform
+    /// fall back to the log-odds of their output.
+    pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
+        self.with_scores(features, |scores| {
+            if matches!(self.post_transform, FastPostTransform::Logistic(_)) {
+                let index = usize::from(!self.binary_result_layout);
+                return scores
+                    .get(index)
+                    .map(|&z| f64::from(z))
+                    .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier emitted no score"));
+            }
+            self.transform(scores).map(|p| super::logodds::logit(f64::from(p)))
+        })
+    }
+
+    /// Run `finish` over the accumulated raw class scores (leaf sums plus base
+    /// values, before any post-transform).
+    fn with_scores<T>(
+        &self,
+        features: &[f32],
+        finish: impl FnOnce(&mut [f32]) -> Result<T>,
+    ) -> Result<T> {
         // Class counts are tiny (2 for the binary route models). Keeping the
         // accumulator on the stack for the common case avoids a heap
         // allocation per prediction on a path that runs once per route per
@@ -385,6 +414,11 @@ impl FastTreeBackend {
             score_heap = vec![0.0f32; self.n_classes];
             &mut score_heap[..]
         };
+        self.accumulate(features, scores)?;
+        finish(scores)
+    }
+
+    fn accumulate(&self, features: &[f32], scores: &mut [f32]) -> Result<()> {
         for &root in &self.trees {
             let mut node_idx = root;
             loop {
@@ -420,6 +454,11 @@ impl FastTreeBackend {
         for (score, base) in scores.iter_mut().zip(self.base_values.iter()) {
             *score += *base;
         }
+        Ok(())
+    }
+
+    /// Apply the post-transform and pick the positive-class probability.
+    fn transform(&self, scores: &mut [f32]) -> Result<f32> {
         match &self.post_transform {
             FastPostTransform::None => {}
             FastPostTransform::Logistic(sigmoid) => {

@@ -1446,6 +1446,8 @@ impl Classifier<'_> {
             report,
             ClassifyRequest {
                 root_bytes,
+                #[cfg(feature = "local-gui-canary")]
+                gui_canary: config.upload_hopper().is_none() && bloom_mark.is_none(),
                 shap: self.shap,
                 cancellation: self.cancel,
                 fetched: self.fetched,

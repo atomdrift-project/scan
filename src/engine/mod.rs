@@ -15,6 +15,8 @@ pub use crate::explain::Reason;
 pub use crate::lookup::Hit;
 
 mod envelope;
+#[cfg(feature = "local-gui-canary")]
+mod gui_canary;
 mod hopper;
 mod juror;
 mod llm;

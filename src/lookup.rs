@@ -289,7 +289,7 @@ pub fn bloom_claim(decision: crate::bloom_repo::Decision) -> Option<BloomClaim> 
         lvl,
         finding: Some(BloomFinding { crit, id, desc }),
     };
-    let default_level = Level::At(crate::model::DEFAULT_SEVERITY_LEVEL);
+    let default_level = Level::At(CONVICTED_LEVEL);
     Some(match decision {
         Decision::Skip => BloomClaim {
             lvl: Level::Clean,
@@ -320,6 +320,11 @@ pub fn bloom_claim(decision: crate::bloom_repo::Decision) -> Option<BloomClaim> 
         Decision::Unknown | Decision::Unavailable => return None,
     })
 }
+
+/// The level a catalogued or corroborated conviction justifies — hopper's
+/// `CriticalLevel` (and `Floor(Strong)`). A contract with hopper, not the
+/// model's default level; keep the pair in sync.
+pub(crate) const CONVICTED_LEVEL: u16 = 25;
 
 /// The level a lone, unadjudicated outside citation justifies — hopper's
 /// `Floor(Weak)`. Above the default budget deliberately, so it does not convict
@@ -720,7 +725,7 @@ mod tests {
     /// tighter than the evidence a filter can carry.
     #[test]
     fn derived_levels_are_the_loosest_of_their_band() {
-        let default_level = crate::model::DEFAULT_SEVERITY_LEVEL;
+        let default_level = CONVICTED_LEVEL;
         let level = |d: Decision| match bloom_claim(d).map(|c| c.lvl) {
             Some(Level::At(n)) => n,
             other => panic!("{d:?}: expected a level, got {other:?}"),

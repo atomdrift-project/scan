@@ -41,10 +41,16 @@ pub(super) struct BundleConfig {
     /// Routes whose absence is fatal at startup.
     #[serde(default)]
     pub(super) required_routes: Vec<String>,
+    /// The unit of every cut: must be `"logit"` (`super::policy::CUT_SPACE`).
+    pub(super) cut_space: Option<String>,
     #[serde(default)]
     pub(super) levels: Vec<LevelEntryJson>,
     /// The level the model was calibrated to operate at.
     pub(super) default_severity_level: Option<u16>,
+    /// Continuous levels (`super::curve`). When present, the verdict comes
+    /// from the curve instead of the `levels[]` grid.
+    #[serde(default)]
+    pub(super) level_curve: Option<super::curve::LevelCurveJson>,
 }
 
 impl BundleConfig {

@@ -138,18 +138,21 @@ use anyhow::{Context, Result};
 use crate::features::{ExtractContext, FeatureSpec, ParsedReport, RawNeeds};
 
 use self::backend::Backend;
+use self::curve::{CurvePoint, LevelCurve};
 use self::load::{BundleConfig, BundlePin, LoadedBundle, Route, RouteSet, load_bundle};
 use self::policy::{
-    EnsembleConfig, RouteId, RouteNames, RoutePolicy, RouteProbability, compact_route_name,
-    load_route_policies, policy_decide, policy_route_class, sweep_general_grid, sweep_policy_grid,
+    EnsembleConfig, RouteId, RouteNames, RoutePolicy, RouteProbability, compact_route_name, display,
+    load_route_policies, policy_decide, policy_route_class, sweep_general_grid,
+    sweep_policy_grid,
 };
 
-/// Default severity level (per-100M-benigns scale; 25 = 25 FP/100M).
+/// Placeholder level for runs with no level grid (manual probability
+/// thresholds, or a bundle without levels).
 ///
 /// The operating point is resolved as: an explicit level → the bundle's own
-/// `default_severity_level` (see [`model_default_level`]) → this constant.
-/// Keep it equal to the level the deployed model is calibrated for, so a
-/// bundle that omits the field still operates where it was tuned.
+/// `default_severity_level` (see [`model_default_level`]), which every bundle
+/// with levels must name (the loader refuses one that does not). This
+/// constant is therefore never the operating point of a leveled model.
 pub const DEFAULT_SEVERITY_LEVEL: u16 = 25;
 
 /// The default level prescribed by the bundle's `config.json`
@@ -191,16 +194,24 @@ pub struct Model {
     active_level: Option<u16>,
     /// General route's hostile threshold per level (ascending), for the
     /// no-policy verdict sweep.
-    general_grid: Vec<(u16, f32)>,
-    /// Largest grid level; caps `suspicious_ceiling(active, grid_max)`.
+    general_grid: Vec<(u16, f64)>,
+    /// Largest grid or curve level; caps `suspicious_ceiling(active, grid_max)`.
     grid_max: u16,
+    /// Continuous levels, when the bundle has them (`curve`).
+    level_curve: Option<LevelCurve>,
 }
 
 /// One route's score for a file, before it is split into the decision input
 /// and the wire record.
+/// How a bundle maps scores to levels: its grid, or its level curve.
+struct Levels {
+    general_grid: Vec<(u16, f64)>,
+    grid_max: u16,
+    curve: Option<LevelCurve>,
+}
+
 struct Scored {
-    route: RouteId,
-    probability: f32,
+    score: RouteProbability,
     class: Classification,
 }
 
@@ -254,7 +265,7 @@ impl Model {
         let diagnostic_level = config
             .default_severity_level
             .unwrap_or(DEFAULT_SEVERITY_LEVEL);
-        let cfg = EnsembleConfig::new(config, diagnostic_level);
+        let cfg = EnsembleConfig::new(config, diagnostic_level)?;
         // Interned in name order: a route's id orders the `models[]` array.
         let mut names = RouteNames::default();
         let mut routes: Vec<&String> = cfg.route_thresholds.keys().collect();
@@ -275,6 +286,9 @@ impl Model {
             },
         );
         let policies = policies?;
+        if cfg.level_curve.is_some() {
+            policies.require_bases()?;
+        }
         let general = general?;
         let (thresholds, threshold_source) = match explicit {
             Some(t) => {
@@ -320,8 +334,11 @@ impl Model {
             thresholds,
             routes,
             active_level,
-            cfg.general_grid,
-            cfg.grid_max,
+            Levels {
+                general_grid: cfg.general_grid,
+                grid_max: cfg.grid_max,
+                curve: cfg.level_curve,
+            },
         ))
     }
 
@@ -330,8 +347,7 @@ impl Model {
         thresholds: Thresholds,
         routes: RouteSet,
         active_level: Option<u16>,
-        general_grid: Vec<(u16, f32)>,
-        grid_max: u16,
+        levels: Levels,
     ) -> Self {
         let info = ModelInfo {
             version: general.tables.spec.version(),
@@ -344,8 +360,9 @@ impl Model {
             info,
             routes,
             active_level,
-            general_grid,
-            grid_max,
+            general_grid: levels.general_grid,
+            grid_max: levels.grid_max,
+            level_curve: levels.curve,
         }
     }
 
@@ -444,17 +461,17 @@ impl Model {
         // A route's own class comes from the filetype's policy, else its
         // thresholds at the diagnostic level; a route with neither is benign
         // on its own and still feeds the decision.
-        let classify = |route: RouteId, probability: f32, own: Option<&Thresholds>| match policy {
-            Some(policy) => policy_route_class(policy, route, probability),
-            None => own.map_or(Classification::Benign, |t| t.classify(probability)),
+        let classify = |score: &RouteProbability, own: Option<&Thresholds>| match policy {
+            Some(policy) => policy_route_class(policy, score.route, score.logit),
+            None => own.map_or(Classification::Benign, |t| t.classify(score.probability)),
         };
         let score_general = || -> Result<Scored> {
             self.tables.ctx.validate_keyword_inputs(parsed)?;
-            let probability = self.inner.predict(general_features)?;
+            let score =
+                RouteProbability::from_logit(RouteId::GENERAL, self.inner.predict_logit(general_features)?);
             Ok(Scored {
-                route: RouteId::GENERAL,
-                probability,
-                class: classify(RouteId::GENERAL, probability, Some(&self.thresholds)),
+                class: classify(&score, Some(&self.thresholds)),
+                score,
             })
         };
         let score_specialist = |entry: Option<(RouteId, &Route)>| -> Result<Option<Scored>> {
@@ -464,11 +481,10 @@ impl Model {
             route.tables.ctx.validate_keyword_inputs(parsed)?;
             let mut features = route.tables.ctx.extract_from_parsed(parsed);
             route.tables.spec.standardize(&mut features);
-            let probability = route.backend.predict(&features)?;
+            let score = RouteProbability::from_logit(id, route.backend.predict_logit(&features)?);
             Ok(Some(Scored {
-                route: id,
-                probability,
-                class: classify(id, probability, route.thresholds.as_ref()),
+                class: classify(&score, route.thresholds.as_ref()),
+                score,
             }))
         };
         // Files (including embedded members) already score in parallel. These
@@ -493,16 +509,13 @@ impl Model {
             .chain(additional_scores)
             .flatten()
         {
-            route_probs.push(RouteProbability {
-                route: scored.route,
-                probability: scored.probability,
-            });
             scores.push(RouteScore {
-                model: compact_route_name(self.routes.names.name(scored.route)),
-                probability: scored.probability,
-                raw: scored.probability,
+                model: compact_route_name(self.routes.names.name(scored.score.route)),
+                probability: scored.score.probability,
+                raw: scored.score.probability,
                 classification: scored.class,
             });
+            route_probs.push(scored.score);
         }
 
         let mut skipped = Vec::new();
@@ -626,6 +639,9 @@ impl Model {
         route_probs: &[RouteProbability],
         level: u16,
     ) -> Decision {
+        if let Some(curve) = &self.level_curve {
+            return self.decide_on_curve(curve, file_type, route_probs, level);
+        }
         let swept = if let Some(grid) = self.routes.policies.grid_for(file_type) {
             sweep_policy_grid(grid, route_probs)
         } else if self.general_grid.is_empty() {
@@ -646,6 +662,49 @@ impl Model {
             probability,
             threshold,
             level: Level::At(fired_level),
+        }
+    }
+
+    /// The verdict from the level curve: the file's path coordinate `t` from
+    /// its two base margins, and its real level off the curve (`curve`). The
+    /// envelope's integer level is that level's ceiling, so it is hostile at
+    /// `-l L` exactly when its real level is at most `L`.
+    ///
+    /// The displayed threshold is the deciding score's cut at the active
+    /// level: `probability >= threshold` exactly when the file is flagged
+    /// there.
+    fn decide_on_curve(
+        &self,
+        curve: &LevelCurve,
+        file_type: &str,
+        route_probs: &[RouteProbability],
+        level: u16,
+    ) -> Decision {
+        let base = self.routes.policies.base_for(file_type);
+        let Some(CurvePoint {
+            t,
+            level: fired,
+            deciding,
+        }) = curve.locate(base, route_probs)
+        else {
+            return self.benign_fallback(route_probs, Level::Clean);
+        };
+        let past = t - curve.t_of(f64::from(level));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "display only; the verdict compares f64 coordinates"
+        )]
+        let threshold = if past.is_finite() {
+            logodds::expit(deciding.logit - past) as f32
+        } else {
+            display(deciding.cut)
+        };
+        let marker = curve::marker(fired);
+        Decision {
+            class: verdict_for_level(marker, level, self.grid_max),
+            probability: deciding.probability,
+            threshold,
+            level: Level::At(marker),
         }
     }
 
@@ -712,7 +771,9 @@ impl Model {
 }
 
 mod backend;
+mod curve;
 mod fast_tree;
+mod logodds;
 mod load;
 mod policy;
 mod verdict;

@@ -59,19 +59,20 @@ impl Analyzer {
     /// not an error, but a corrupt or stale one is.
     pub fn load(model_dir: impl Into<PathBuf>) -> Result<Self> {
         let model_dir = model_dir.into();
-        // Library callers deploy at the default severity level so the verdict
-        // is computed and the envelope's `level` is populated. `level` itself is
-        // level-independent (the lowest-firing-level sweep), so consumers wanting
-        // a different cutoff reinterpret `level` rather than reloading the model.
-        let model =
-            crate::models_repo::load(&model_dir, None, Some(crate::model::DEFAULT_SEVERITY_LEVEL))?;
+        // Library callers deploy at the bundle's own default level (as the CLI
+        // does without `-l`) so the verdict is computed and the envelope's
+        // `level` is populated. `level` itself is level-independent (the
+        // lowest-firing-level sweep), so consumers wanting a different cutoff
+        // reinterpret `level` rather than reloading the model.
+        let level = crate::cli::operating_level(None, false, &model_dir);
+        let model = crate::models_repo::load(&model_dir, None, level)?;
         let shap = ShapImportance::load_or_warn(&model_dir);
         // Library callers always get the full result (`OutputFormat::JsonFull`):
         // the cleave report and the version 8 document hopper is sent. Humans
         // calling the CLI go through `engine::run` directly, which builds its
         // own config.
         let config = ScanConfig::new(model_dir.clone(), OutputFormat::JsonFull, None)?
-            .with_level(Some(crate::model::DEFAULT_SEVERITY_LEVEL));
+            .with_level(level);
         // Warm cleave's globals from this (non-rayon) thread so the first
         // analysis cannot race into a deadlock against rayon workers.
         cleave::prefetch_shared_resources_for_few_files(true);

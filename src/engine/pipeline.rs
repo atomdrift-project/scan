@@ -53,6 +53,8 @@ pub(crate) struct ClassifyRequest<'a> {
     pub root_path: &'a std::path::Path,
     /// Original in-memory artifact, retained through reference discovery.
     pub root_bytes: Option<bytes::Bytes>,
+    #[cfg(feature = "local-gui-canary")]
+    pub gui_canary: bool,
     pub model: &'a Model,
     pub shap: Option<&'a ShapImportance>,
     pub cancellation: Option<&'a Arc<AtomicBool>>,
@@ -88,6 +90,8 @@ impl<'a> ClassifyRequest<'a> {
             label,
             root_path,
             root_bytes: None,
+            #[cfg(feature = "local-gui-canary")]
+            gui_canary: false,
             model,
             shap: None,
             cancellation: None,
@@ -231,6 +235,11 @@ pub(crate) fn classify_report(
     }
     // Fetch discovery is finished; release the retained input before inference
     // and the potentially slow LLM round trip.
+    #[cfg(feature = "local-gui-canary")]
+    let gui_launcher = req
+        .gui_canary
+        .then(|| super::gui_canary::verified(&prepared.compact, &req))
+        .flatten();
     drop(req.root_bytes.take());
     let (mut scored, dependency_results) = score_and_grade(&mut prepared, &req)?;
     let index = ReportIndex::new(&prepared.typed);
@@ -261,6 +270,28 @@ pub(crate) fn classify_report(
     );
     if let Some(Interpretation::Graded(graded)) = &llm.interpretation {
         blend_interpretation(req.label, req.model, graded, &mut decision);
+    }
+
+    #[cfg(feature = "local-gui-canary")]
+    let gui_cap = (gui_launcher.is_some_and(|id| {
+        scored.members.iter().all(|(member_id, m)| {
+            *member_id == u64::from(id) || m.classification != Classification::Hostile
+        })
+    }) && decision.class == Classification::Hostile
+        && !any_unscored(&scored.members)
+        && scored.floor.is_none()
+        && prepared.fetch.records.is_empty()
+        && cleave::yara_engine::yara_degradation().is_none()
+        && llm.pending.is_none())
+    .then(|| super::verdict::synthesized_level(req.model, Classification::Suspicious, true));
+    #[cfg(feature = "local-gui-canary")]
+    if let Some(level) = gui_cap {
+        decision.class = Classification::Suspicious;
+        decision.level = level;
+        tracing::info!(
+            sha256,
+            "package verdict capped for an explicit GUI launcher"
+        );
     }
 
     // The rules this analysis ran under, read once so the juror, the upload
@@ -351,6 +382,19 @@ pub(crate) fn classify_report(
         installed.as_ref(),
         &req,
     );
+
+    #[cfg(feature = "local-gui-canary")]
+    let stored = {
+        let mut stored = stored;
+        if let (Some(doc), Some(level)) = (&mut stored.upload, gui_cap) {
+            doc.decide(
+                Classification::Suspicious,
+                level,
+                super::Juror::PackageContext,
+            );
+        }
+        stored
+    };
 
     let ended = Instant::now();
     let phase = PhaseTimings {

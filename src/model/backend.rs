@@ -70,10 +70,15 @@ impl OnnxModel {
         Ok(Self::Tract(TractOnnxBackend::load(path)?))
     }
 
-    pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
+    /// Positive-class log-odds. The fast evaluator returns the raw margin;
+    /// tract only exposes an f32 probability, whose log-odds saturate near 1
+    /// (no shipped route takes that path; see LEVEL_PLAN.md).
+    pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
         match self {
-            Self::Fast(fast) => fast.predict(features),
-            Self::Tract(tract) => tract.predict(features),
+            Self::Fast(fast) => fast.predict_logit(features),
+            Self::Tract(tract) => tract
+                .predict(features)
+                .map(|p| super::logodds::logit(f64::from(p))),
         }
     }
 
@@ -193,10 +198,13 @@ impl Backend {
         self.first.n_features()
     }
 
-    /// The members' combined score. The one length check on the scoring path:
-    /// a caller's vector of the wrong length is an error here, not a panic
-    /// in a member.
-    pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
+    /// The members' combined log-odds: the mean of their probabilities, or
+    /// the median, as the bundle specifies, computed without leaving log
+    /// space (`super::logodds`). The one length check on the scoring path: a
+    /// caller's vector of the wrong length is an error here, not a panic in
+    /// a member. Members run serially, in order, so the result is
+    /// deterministic.
+    pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
         if features.len() != self.num_features() {
             anyhow::bail!(
                 "feature vector length {} != ONNX expected {}",
@@ -204,66 +212,19 @@ impl Backend {
                 self.num_features()
             );
         }
-        if self.aggregation == EnsembleAggregation::Median && !self.rest.is_empty() {
-            let mut scores = std::iter::once(&self.first)
-                .chain(&self.rest)
-                .map(|member| member.predict(features))
-                .collect::<Result<Vec<_>>>()?;
-            return Ok(median(&mut scores));
-        }
-        // Average member predictions in f64 to keep the rounding noise-floor
-        // below f32 precision even for K up to a few dozen seeds. The K=1
-        // path is mathematically identical to a direct `models[0].predict`.
-        //
-        // Summed serially, in member order: each member's call is
-        // microseconds and runs once per route per embedded member, already
-        // inside the per-file parallelism, so fanning it out costs more than
-        // the calls. Serial order is also deterministic, which a parallel
-        // reduce's association order is not.
-        let mut sum = f64::from(self.first.predict(features)?);
-        for m in &self.rest {
-            sum += f64::from(m.predict(features)?);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "members emit f32; f64 only keeps the ensemble sum stable"
-        )]
-        let avg = (sum / self.n_members() as f64) as f32;
-        Ok(avg)
+        let mut margins = std::iter::once(&self.first)
+            .chain(&self.rest)
+            .map(|member| member.predict_logit(features))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(match self.aggregation {
+            EnsembleAggregation::Median => super::logodds::median_logit(&mut margins),
+            EnsembleAggregation::Mean => super::logodds::mean_probability_logit(&margins),
+        })
     }
 
     /// Number of trained members (1 for a single `model.onnx`), for the
     /// load-time log.
     pub(super) fn n_members(&self) -> usize {
         1 + self.rest.len()
-    }
-}
-
-fn median(scores: &mut [f32]) -> f32 {
-    if scores.iter().any(|score| score.is_nan()) {
-        return f32::NAN;
-    }
-    scores.sort_unstable_by(f32::total_cmp);
-    let middle = scores.len() / 2;
-    if scores.len() % 2 == 1 {
-        return scores[middle];
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "combine two f32 probabilities in f64"
-    )]
-    let value = f64::midpoint(f64::from(scores[middle - 1]), f64::from(scores[middle])) as f32;
-    value
-}
-
-#[cfg(test)]
-mod tests {
-    use super::median;
-
-    #[test]
-    fn median_keeps_the_middle_score_and_handles_even_membership() {
-        assert!((median(&mut [0.95, 0.15, 0.25]) - 0.25).abs() < f32::EPSILON);
-        assert!((median(&mut [0.95, 0.15, 0.25, 0.75]) - 0.5).abs() < f32::EPSILON);
-        assert!(median(&mut [0.15, f32::NAN, 0.25]).is_nan());
     }
 }

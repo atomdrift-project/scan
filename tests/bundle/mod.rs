@@ -33,9 +33,10 @@ pub(crate) fn write(dir: &Path) -> io::Result<()> {
     // 100 × 25 = L2500.
     std::fs::write(
         dir.join("config.json"),
-        br#"{"levels": [
-            {"level": 25, "hostile": {"thresholds": {"general": 0.99}}},
-            {"level": 2500, "hostile": {"thresholds": {"general": 0.9}}}
+        // Log-odds cuts: probability 0.99 and 0.9.
+        br#"{"cut_space": "logit", "default_severity_level": 25, "levels": [
+            {"level": 25, "hostile": {"thresholds": {"general": 4.59511985013459}}},
+            {"level": 2500, "hostile": {"thresholds": {"general": 2.1972245773362196}}}
         ]}"#,
     )
 }

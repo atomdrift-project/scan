@@ -67,8 +67,12 @@ impl FeatureWriter<'_> {
 /// description keyword families over an explicit `base_feature_abi`; v23 adds
 /// full-ID, pooled ID/description and decoded context keywords; v24 carries
 /// the ensemble aggregation without changing the feature ABI; v25 adds the
-/// fixed package-finding layout and v26 adds member distributions to it.
-pub const EXPECTED_SPEC_VERSION: u32 = package_shapes::ADDITIVE_SPEC_VERSION;
+/// fixed package-finding layout and v26 adds member distributions to it;
+/// v27 adds package shapes; v28 changes no feature but marks bundles whose
+/// decisions need log-odds scores and the level curve (`model::curve`), so
+/// older builds refuse them.
+pub const EXPECTED_SPEC_VERSION: u32 = 28;
+const _: () = assert!(EXPECTED_SPEC_VERSION >= package_shapes::ADDITIVE_SPEC_VERSION);
 
 /// Earliest spec format this build parses: the deployed model's.
 const MIN_LOADABLE_SPEC_VERSION: u32 = 20;

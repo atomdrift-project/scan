@@ -413,6 +413,8 @@ fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> St
         digest.update(part.as_bytes());
         digest.update([0]);
     }
+    #[cfg(feature = "local-gui-canary")]
+    digest.update(b"local-gui-canary-v1");
     digest.update(*SURROUNDINGS);
     let rest = crate::digest::hex(&digest.finalize()[..8]);
     format!("{sha256}-{rest}.replay")

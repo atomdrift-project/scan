@@ -127,6 +127,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 # Only to silence the `log` facade (see above); never used to emit.
 log = "0.4"
 tar = "0.4.46"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"], optional = true }
+flate2 = { version = "1", optional = true }
+gui-js = { package = "tree-sitter-javascript", version = "0.25", optional = true }
+tree-sitter = { version = "0.28", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -178,6 +182,8 @@ heap-sample = ["dep:backtrace"]
 # Exposes `bloom_repo::test_support` so embedders' tests can load a fixture
 # bloom bundle from a directory of their choosing.
 test-support = []
+# Opt-in for the single-host npm GUI attribution trial.
+local-gui-canary = ["dep:zip", "dep:flate2", "dep:gui-js", "dep:tree-sitter"]
 
 # Thin LTO keeps most of fat LTO's gain at a third of the link time.
 [profile.release]

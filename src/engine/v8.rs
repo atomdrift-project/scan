@@ -315,6 +315,9 @@ impl Readings {
 pub enum Juror {
     /// The model.
     Ml,
+    /// Explicit package entry-point attribution in the local CLI canary.
+    #[cfg(feature = "local-gui-canary")]
+    PackageContext,
     /// The trait floor.
     Floor,
     /// Scan's per-file interpreter.
@@ -336,6 +339,8 @@ impl Juror {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ml => "ml",
+            #[cfg(feature = "local-gui-canary")]
+            Self::PackageContext => "package_context",
             Self::Floor => "floor",
             Self::Llm => "llm",
             Self::DriftHeuristic => "drift_heuristic",
@@ -1116,6 +1121,8 @@ impl UploadDoc {
                 match juror {
                     Juror::DriftHeuristic => line.drift_heuristic = Some(object),
                     Juror::DriftLlm => line.drift_llm = Some(object),
+                    #[cfg(feature = "local-gui-canary")]
+                    Juror::PackageContext => {}
                     Juror::Ml | Juror::Floor | Juror::Llm | Juror::Uplink => {}
                 }
             }

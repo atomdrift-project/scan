@@ -105,19 +105,22 @@ fn routes(model: &Model, file_type: &str) -> (f32, Vec<String>) {
 }
 
 /// An ensemble config registering every staged route at the default level.
+/// Cuts are log-odds: 4.595 is probability 0.99.
 const CALIBRATED: &str = r#"{
+  "cut_space": "logit",
+  "default_severity_level": 25,
   "filetype_to_group": { "elf": "native", "pe": "native" },
   "levels": [{
     "level": 25,
     "hostile": {"thresholds": {
-      "general": 0.99, "filegroups/native": 0.99, "filetypes/elf": 0.99
+      "general": 4.595, "filegroups/native": 4.595, "filetypes/elf": 4.595
     }}
   }]
 }"#;
 
 /// An ensemble config with thresholds for the general route alone.
 const GENERAL_ONLY: &str =
-    r#"{"levels": [{"level": 25, "hostile": {"thresholds": {"general": 0.99}}}]}"#;
+    r#"{"cut_space": "logit", "default_severity_level": 25, "levels": [{"level": 25, "hostile": {"thresholds": {"general": 4.595}}}]}"#;
 
 #[test]
 fn ensemble_without_general_thresholds_is_refused() {
@@ -192,8 +195,10 @@ fn ensemble_required_route_missing_is_fatal() {
     let src = onnx_bundle();
     let src = src.path();
     let cfg = r#"{
+      "cut_space": "logit",
+      "default_severity_level": 25,
       "required_routes": ["filetype:nonexistent"],
-      "levels": [{"level": 25, "hostile": {"thresholds": {"general": 0.99}}}]
+      "levels": [{"level": 25, "hostile": {"thresholds": {"general": 4.595}}}]
     }"#;
     let dir = stage_ensemble(src, &[], &[], cfg);
     let err = Model::load(dir.path(), None, None).expect_err("missing required must fail");
