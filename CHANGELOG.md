@@ -2,7 +2,7 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.0.0 (2026-12-09)
+## 3.0.0-rc.3 (2026-12-08)
 
 ### Features
 
