@@ -331,7 +331,7 @@ impl V1Analyze {
                 if !valid_upload_source_url(url) {
                     return Err(reject(
                         "invalid_url",
-                        "url must be an absolute http, https, ftp, scp, or sftp URL with no credentials.",
+                        "url must be an absolute http, https, ftp, scp, sftp, or tcp URL with no credentials.",
                     ));
                 }
                 Some(url.to_owned())

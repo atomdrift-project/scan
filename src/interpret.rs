@@ -49,6 +49,7 @@ pub use self::client::{chat, discover_model, grade_render};
 pub use self::gate::{
     Admitted, DEFAULT_LLM_MIN_PROB, FindingSeverity, LlmAdmission, admit, validate_gate_prefixes,
 };
+pub(crate) use self::prompt::redact_blocklist_entries;
 pub use self::prompt::sanitize_context;
 
 use self::blend::{Evidence, blended};
@@ -524,11 +525,12 @@ pub fn interpret_admitted(
             "LLM context reached the prompt cap"
         );
     }
-    // Check the sanitized evidence before rewriting annotations. A final cut
-    // can hide decisive context, so a clipped message cannot soften the verdict.
+    // Check the bytes the grader receives. Renderer-owned annotations can be
+    // rewritten and defensive literals withheld, so the pre-render text is
+    // not evidence of an attempted override. A cut still forbids softening.
     let ev = Evidence {
         readable: !truncated && render_mostly_readable(context),
-        analyzer_directed: addresses_the_analyzer(context),
+        analyzer_directed: addresses_the_analyzer(&user_view),
         hostile_finding,
         suspicious_finding,
         levels,

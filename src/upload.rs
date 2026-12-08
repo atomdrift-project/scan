@@ -1313,31 +1313,40 @@ pub(crate) const STAGING_MAX_BYTES: u64 = 2 << 30;
 static STAGED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A claim on staging budget, returned unless it is handed to a job.
-struct Reservation(u64);
+struct Reservation<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
 
-impl Reservation {
-    /// Claim `bytes` of the staging budget.
+impl Reservation<'static> {
+    /// Claim `bytes` of the process-wide staging budget.
     fn take(bytes: u64) -> Result<Self, StageError> {
-        STAGED_BYTES
+        Self::take_from(&STAGED_BYTES, STAGING_MAX_BYTES, bytes)
+    }
+}
+
+impl<'a> Reservation<'a> {
+    /// Claim `bytes` against `counter` without exceeding `limit`.
+    fn take_from(counter: &'a AtomicU64, limit: u64, bytes: u64) -> Result<Self, StageError> {
+        counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                held.checked_add(bytes)
-                    .filter(|&total| total <= STAGING_MAX_BYTES)
+                held.checked_add(bytes).filter(|&total| total <= limit)
             })
-            .map(|_| Self(bytes))
+            .map(|_| Self { counter, bytes })
             .map_err(|_held| StageError::Full)
     }
 
     /// The claimed bytes, now the job's to return ([`cleanup_upload_dirs`]).
     fn keep(self) -> u64 {
-        let bytes = self.0;
+        let bytes = self.bytes;
         std::mem::forget(self);
         bytes
     }
 }
 
-impl Drop for Reservation {
+impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        STAGED_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 

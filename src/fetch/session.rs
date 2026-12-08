@@ -980,7 +980,7 @@ impl FetchSession {
     /// Fetch one class's references under this root's budget and the
     /// process-wide one: reserve from the total first, refund what went
     /// unspent. Returns the records and the notice a budget-clipped edge shows.
-    fn fetch_class(
+    pub(super) fn fetch_class(
         &mut self,
         class: FetchClass,
         refs: &[Reference],

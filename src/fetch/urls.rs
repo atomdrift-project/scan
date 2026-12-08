@@ -325,6 +325,35 @@ pub(super) fn looks_like_dropper_download_url(url: &Url) -> bool {
     !(api_host || api_path) || explicit_download_path
 }
 
+/// Whether `reference`'s URL is only a directory prefix cut back from a
+/// templated URL in `reference.evidence` (for example `http://host/` cut from
+/// `http://host/spider.$X`). Fetching the bare directory would spend a URL
+/// budget slot on an index page instead of the expanded artifact URLs.
+fn is_truncated_url_prefix(reference: &Reference) -> bool {
+    let RefLocator::Url(raw) = &reference.locator else {
+        return false;
+    };
+    if !raw.ends_with('/') {
+        return false;
+    }
+    let evidence = reference.evidence.to_ascii_lowercase();
+    let needle = raw.to_ascii_lowercase();
+    let mut saw_occurrence = false;
+    let mut rest = evidence.as_str();
+    while let Some((_, after)) = rest.split_once(&needle) {
+        saw_occurrence = true;
+        let next = after.chars().next();
+        if next.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '|' | ';' | ')' | ']' | '>' | '<' | ',')
+        }) {
+            return false;
+        }
+        rest = after;
+    }
+    saw_occurrence
+}
+
 /// A URL fetched directly into `IEX`/`Invoke-Expression` is a dropper edge even
 /// when its final path component is opaque (`/abc123`) or extensionless. The
 /// response is executable by construction, and these one-line fetch/evaluate
@@ -332,7 +361,7 @@ pub(super) fn looks_like_dropper_download_url(url: &Url) -> bool {
 /// the ordinary download-shape filter. The evidence is the recognizer's full
 /// command line, so an unrelated URL elsewhere in a file does not qualify.
 pub(super) fn is_eval_pipeline_url(reference: &Reference) -> bool {
-    if reference.kind != RefKind::UrlFetch {
+    if reference.kind != RefKind::UrlFetch || is_truncated_url_prefix(reference) {
         return false;
     }
     if !reference.evidence.contains('|') {
@@ -382,7 +411,7 @@ pub(super) fn is_eval_pipeline_url(reference: &Reference) -> bool {
 /// [`is_eval_pipeline_url`]'s case. Flags are only read between a fetch command
 /// and the end of its pipeline stage, so `unzip -o` after `&&` does not count.
 pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
-    if reference.kind != RefKind::UrlFetch {
+    if reference.kind != RefKind::UrlFetch || is_truncated_url_prefix(reference) {
         return false;
     }
     let mut words = reference

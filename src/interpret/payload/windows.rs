@@ -4,9 +4,11 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use cleave::types::{ContextLine, Criticality, FileAnalysis, Note};
 
+use super::policy::{python_literals, yaml_literals};
 use super::select::Planned;
 use super::{CONTEXT_ROWS, SOURCE_WIDTH, annotate_desc, display_description};
 
@@ -306,6 +308,24 @@ fn render_text_chunks(
         let chunk_end = chunk.loc + chunk.data.len() as u64;
         let cut_right = chunk.data.last() != Some(&b'\n') && chunk_end < file.size;
         let rows = chunk_rows(chunk);
+        let cut_left = chunk.col.unwrap_or(1) > 1;
+        let literals = match file.file_type.as_str() {
+            "python" if !cut_left => python_literals(&chunk.data),
+            "yaml" => yaml_literals(&chunk.data, cut_left, cut_right),
+            _ => Vec::new(),
+        };
+        let withheld = literals
+            .into_iter()
+            .filter(|span| {
+                let start = chunk.loc + span.start as u64;
+                let end = chunk.loc + span.end as u64;
+                !chunk_notes.iter().any(|n| {
+                    n.crit >= Criticality::Suspicious
+                        && n.off < end
+                        && n.off.saturating_add(u64::from(n.len.max(1))) > start
+                })
+            })
+            .collect::<Vec<_>>();
         let last = rows.len().saturating_sub(1);
         // Index of the last row actually rendered, so a jump over dropped rows
         // can be marked. A chunk is one contiguous byte range, but the loop
@@ -387,6 +407,8 @@ fn render_text_chunks(
                     line_no: row.line,
                     col_base: row.col,
                     cut_right: idx == last && cut_right,
+                    chunk_start: row.start,
+                    withheld: &withheld,
                     notes,
                     comment,
                 },
@@ -547,6 +569,9 @@ struct SourceRow<'a> {
     col_base: u64,
     /// The source line continues past the captured window.
     cut_right: bool,
+    /// Start of this row and literal spans, measured in captured chunk bytes.
+    chunk_start: usize,
+    withheld: &'a [Range<usize>],
     notes: &'a [&'a Note],
     /// The strongest note on the row, which leads its annotations.
     comment: Option<&'a Note>,
@@ -576,6 +601,8 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
         line_no,
         col_base,
         cut_right,
+        chunk_start,
+        withheld,
         notes,
         comment,
     } = *row;
@@ -635,12 +662,25 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
     if lead && announced_none {
         return;
     }
-    let slice = display.get(b0..b1).unwrap_or("");
     out.push_str(SOURCE_GUTTER);
     if lead {
         out.push_str("...");
     }
-    out.push_str(slice);
+    // Window against the original line so notes and columns still address
+    // the original bytes. Withhold even a clipped portion of a known literal.
+    let mut pos = b0;
+    for span in withheld {
+        let lo = span.start.saturating_sub(chunk_start).min(data.len());
+        let hi = span.end.saturating_sub(chunk_start).min(data.len());
+        let start = map[lo].max(pos);
+        let end = map[hi].min(b1);
+        if start < end {
+            out.push_str(&display[pos..start]);
+            out.push_str("[defensive literal withheld]");
+            pos = end;
+        }
+    }
+    out.push_str(&display[pos..b1]);
     if trail {
         out.push_str("...");
     }

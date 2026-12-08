@@ -287,6 +287,258 @@ fn tiny_view_keeps_identity_lines_but_no_locationless_notes() {
     assert!(!tiny.contains("t/suspicious-note"), "{tiny}");
 }
 
+/// A signed PE modified after signing carries a valid certificate bag whose
+/// image digest no longer matches. The identity must mark the signer as
+/// claimed and the signature as tampered rather than generic "unverified".
+#[test]
+fn tampered_signed_pe_renders_as_claimed_and_tampered() {
+    let mut file = src_file(
+        0,
+        "meeting.exe",
+        470,
+        vec![
+            finding_with(
+                "metadata/signature/invalid/tampered/signer::tencent-technology-shenzhen-company-limited",
+                Criticality::Notable,
+            ),
+            finding_with(
+                "metadata/signature/certificate/integrity::pe-signature-digest-mismatch",
+                Criticality::Suspicious,
+            ),
+            finding_with("t/windowed", Criticality::Notable),
+        ],
+        vec![ctx_line(
+            1,
+            "MZ",
+            Some(ctx_note("t/windowed", Criticality::Notable, 1)),
+        )],
+    );
+    file.file_type = "pe".to_string();
+    file.identity = Some(identity(serde_json::json!({
+        "name": {"value": "腾讯会议", "source": "pe.version.product_name"},
+        "version": {"value": "3.37.1.426", "source": "pe.version.file_version"},
+        "signer": {
+            "common_name": "Tencent Technology (Shenzhen) Company Limited",
+            "organization": "Tencent Technology (Shenzhen) Company Limited",
+            "subject": "CN=Tencent Technology (Shenzhen) Company Limited,O=Tencent Technology (Shenzhen) Company Limited",
+            "issuer": "CN=DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1",
+            "signed_at": "2025-08-25T17:08:50Z",
+            "source": "pe.signatures[0]",
+        },
+        "trust": "unverified",
+    })));
+    let tiny = render(&report_with_files(vec![file]));
+    let header = tiny.lines().next().unwrap_or_default();
+    assert!(
+        header.contains("claimed: Tencent Technology") && header.contains("signed+tampered"),
+        "expected claimed + signed+tampered in header: {header}"
+    );
+    assert!(
+        tiny.contains("  claimed-signer  status=\"tampered (modified after signing)\""),
+        "expected claimed-signer tampered status line:\n{tiny}"
+    );
+}
+
+/// A carved embedded PE whose digest-mismatch trait was suppressed because the
+/// carved extent does not reproduce the original file stays unverified rather
+/// than being mislabelled as tampered.
+#[test]
+fn suppressed_carved_pe_digest_mismatch_stays_unverified() {
+    let mut file = src_file(
+        0,
+        "installer.exe##pe@0x1000",
+        20,
+        vec![
+            finding_with(
+                "metadata/signature/invalid/tampered/signer::sysinternals",
+                Criticality::Notable,
+            ),
+            finding_with("metadata/binary/layout/embedded::embedded-pe-child", Criticality::Notable),
+            finding_with("t/windowed", Criticality::Notable),
+        ],
+        vec![ctx_line(
+            1,
+            "MZ",
+            Some(ctx_note("t/windowed", Criticality::Notable, 1)),
+        )],
+    );
+    file.file_type = "pe".to_string();
+    file.suppressions.push(cleave::types::Suppression {
+        id: "metadata/signature/certificate/integrity::pe-signature-digest-mismatch".into(),
+        crit: Criticality::Suspicious,
+        kind: cleave::types::SuppressionKind::Unless,
+        by: vec![],
+    });
+    file.identity = Some(identity(serde_json::json!({
+        "name": {"value": "procmon.sys", "source": "pe.version.original_filename"},
+        "signer": {"organization": "Microsoft Corporation", "source": "pe.signatures[0]"},
+        "trust": "unverified",
+    })));
+    let tiny = render(&report_with_files(vec![file]));
+    assert!(tiny.contains("signed+unverified"), "{tiny}");
+    assert!(!tiny.contains("signed+tampered"), "{tiny}");
+}
+
+/// Distinct cryptographic states — valid, invalid, compromised, outside-validity,
+/// self-signed, tampered ad-hoc, and unsigned — each render with an explicit
+/// status label so the grader never confuses them.
+#[test]
+fn signature_states_render_distinct_status_labels() {
+    let make_pe = |trust: &str, verified: bool, extra_finding: Option<&str>| {
+        let mut findings = vec![finding_with("t/w", Criticality::Notable)];
+        if let Some(id) = extra_finding {
+            findings.push(finding_with(id, Criticality::Suspicious));
+        }
+        let mut f = src_file(
+            0,
+            "app.exe",
+            10,
+            findings,
+            vec![ctx_line(1, "MZ", Some(ctx_note("t/w", Criticality::Notable, 1)))],
+        );
+        f.file_type = "pe".to_string();
+        let mut id = serde_json::json!({
+            "name": {"value": "app.exe", "source": "pe.version.original_filename", "verified": verified},
+            "trust": trust,
+        });
+        if trust != "unsigned" {
+            id["signer"] = serde_json::json!({
+                "organization": "Contoso Ltd",
+                "issuer": "DigiCert CA",
+                "source": "pe.signatures[0]",
+            });
+        }
+        f.identity = Some(identity(id));
+        render(&report_with_files(vec![f]))
+    };
+
+    let valid = make_pe("ca_signed", true, None);
+    assert!(valid.contains("signed+valid (ca-signed) ✓"), "{valid}");
+    assert!(valid.contains("  signer  status=\"valid\""), "{valid}");
+    assert!(!valid.contains("claimed: Contoso"), "{valid}");
+
+    let invalid = make_pe(
+        "unverified",
+        false,
+        Some("metadata/signature/invalid/bad-signature/signer::contoso-ltd"),
+    );
+    assert!(invalid.contains("claimed: Contoso Ltd · signed+invalid"), "{invalid}");
+    assert!(
+        invalid.contains("  claimed-signer  status=\"invalid (signature verification failed)\""),
+        "{invalid}"
+    );
+
+    let compromised = make_pe(
+        "ca_signed",
+        true,
+        Some("metadata/signature/certificate/compromised::revoked-cert"),
+    );
+    assert!(
+        compromised.contains("claimed: Contoso Ltd · signed+compromised"),
+        "{compromised}"
+    );
+    assert!(
+        compromised.contains("  claimed-signer  status=\"compromised (revoked/stolen certificate)\""),
+        "{compromised}"
+    );
+
+    let outside = make_pe(
+        "ca_signed",
+        true,
+        Some("metadata/signature/certificate/integrity::pe-signature-outside-validity-window"),
+    );
+    assert!(outside.contains("signed+outside-validity (ca-signed)"), "{outside}");
+    assert!(
+        outside.contains("  signer  status=\"signed outside certificate validity\""),
+        "{outside}"
+    );
+
+    let self_signed = make_pe("self_signed", false, None);
+    assert!(
+        self_signed.contains("claimed: Contoso Ltd · self-signed+valid"),
+        "{self_signed}"
+    );
+    assert!(
+        self_signed.contains("  claimed-signer  status=\"self-signed\""),
+        "{self_signed}"
+    );
+
+    let unsigned = make_pe("unsigned", false, None);
+    assert!(unsigned.contains("app.exe · unsigned"), "{unsigned}");
+
+    // Tampered ad-hoc Mach-O detected via filefacts code_page_mismatches with no X.509 signer.
+    let mut macho = src_file(
+        0,
+        "helper",
+        25,
+        vec![finding_with("t/w", Criticality::Notable)],
+        vec![ctx_line(1, "MH", Some(ctx_note("t/w", Criticality::Notable, 1)))],
+    );
+    macho.file_type = "macho".to_string();
+    macho.identity = Some(identity(serde_json::json!({
+        "identifier": {"value": "com.example.helper", "source": "macho.code_signature"},
+        "trust": "unverified",
+    })));
+    macho.filefacts = Some(cleave::types::FilefactsView {
+        values: serde_json::json!({
+            "macho": { "code_signature": { "code_page_mismatches": 2 } }
+        })
+        .into(),
+        ..Default::default()
+    });
+    let macho_out = render(&report_with_files(vec![macho]));
+    assert!(macho_out.contains("signed+tampered"), "{macho_out}");
+    assert!(
+        macho_out.contains("  signature  status=\"tampered (modified after signing)\""),
+        "{macho_out}"
+    );
+}
+
+/// High-signal unlocated binary structural anomalies surface on a compact
+/// `anomalies` line beneath the identity block so bloated decoy strings cannot
+/// bury container-tampering evidence.
+#[test]
+fn structural_binary_anomalies_render_beneath_identity() {
+    let mut file = src_file(
+        0,
+        "trojan.exe",
+        200,
+        vec![
+            finding_with(
+                "metadata/binary/section/layout::dominant-low-entropy-writable-data-layout",
+                Criticality::Suspicious,
+            ),
+            finding_with(
+                "metadata/binary/section/reloc::relocs-stripped-with-declared-reloc-blocks",
+                Criticality::Suspicious,
+            ),
+            finding_with(
+                "metadata/binary/layout/checksum::pe-checksum-mismatch",
+                Criticality::Notable,
+            ),
+            finding_with("t/windowed", Criticality::Notable),
+        ],
+        vec![ctx_line(
+            1,
+            "MZ",
+            Some(ctx_note("t/windowed", Criticality::Notable, 1)),
+        )],
+    );
+    file.file_type = "pe".to_string();
+    file.filefacts = Some(cleave::types::FilefactsView {
+        values: serde_json::json!({
+            "pe": { "entry_branch_outside_pdata": true }
+        })
+        .into(),
+        ..Default::default()
+    });
+    let tiny = render(&report_with_files(vec![file]));
+    assert!(
+        tiny.contains("  anomalies  dominant-low-entropy-data, relocs-stripped-with-reloc-table, pe-checksum-mismatch, entry-branch-outside-pdata\n"),
+        "expected compact structural anomalies line:\n{tiny}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Dedup and selection
 // ---------------------------------------------------------------------------

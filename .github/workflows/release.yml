@@ -166,17 +166,21 @@ jobs:
 
   # Check both Apple credential sets within minutes, beside the build matrix
   # rather than ahead of it: no build waits for it, since a macOS runner can
-  # take half an hour to arrive. A failure here (an expired Apple developer
-  # agreement, say) means the macOS jobs will fail at signing; every other platform still
-  # publishes, and the macOS targets can be recovered with `-f target=` once
-  # the credentials are fixed. This job deliberately checks out no repository
-  # code: the signing key only enters a short-lived keychain used for a tiny
-  # probe signature.
+  # take half an hour to arrive. Uses macos-15 rather than macos-26 so it does
+  # not compete with the build matrix's own macos-26 jobs or the contended
+  # macos-latest pool; skipped when recovering a non-macOS target; advisory
+  # (`continue-on-error`) because the macOS build jobs themselves fail loudly
+  # if credentials are actually broken, while a runner-acquisition timeout on
+  # the probe should not turn an otherwise green release red. This job
+  # deliberately checks out no repository code: the signing key only enters a
+  # short-lived keychain used for a tiny probe signature.
   signing-preflight:
     name: signing preflight
     needs: verify
-    runs-on: macos-26
+    if: ${{ inputs.target == '' || contains(' aarch64-apple-darwin x86_64-apple-darwin ', format(' {0} ', inputs.target)) }}
+    runs-on: macos-15
     timeout-minutes: 10
+    continue-on-error: true
     permissions: {}
     steps:
       - name: Validate Developer ID and notarization credentials

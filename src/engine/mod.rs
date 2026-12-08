@@ -59,7 +59,7 @@ pub(crate) use self::progress::{
     format_eta, print_above_bar,
 };
 pub(crate) use self::render_cards::LocalBytes;
-pub(crate) use self::render_context::interpret_user_message;
+pub(crate) use self::render_context::{interpret_user_message, split_annotation};
 pub(crate) use self::run::{
     DetectionCounts, bloom_gate, detection_counts, detection_counts_from, emit_result,
     git_object_store, scan_bytes, scan_file, wants_terminal_card,

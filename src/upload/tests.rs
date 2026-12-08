@@ -699,14 +699,24 @@ fn dep_artifact_loads_bytes_lazily_and_is_backfillable() {
 }
 
 /// Durable staging is budgeted: a claim past the cap is refused, and a claim
-/// not handed to a job is returned when dropped.
+/// not handed to a job is returned when dropped. Uses an isolated counter so
+/// concurrent upload tests cannot race with the budget assertions.
 #[test]
 fn staging_past_its_budget_is_refused() {
+    let counter = AtomicU64::new(0);
     assert!(matches!(
-        Reservation::take(STAGING_MAX_BYTES + 1),
+        Reservation::take_from(&counter, STAGING_MAX_BYTES, STAGING_MAX_BYTES + 1),
         Err(StageError::Full)
     ));
-    let before = STAGED_BYTES.load(Ordering::Relaxed);
-    drop(Reservation::take(1).expect("fits"));
-    assert!(STAGED_BYTES.load(Ordering::Relaxed) <= before);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+    let full = Reservation::take_from(&counter, STAGING_MAX_BYTES, STAGING_MAX_BYTES)
+        .expect("exact cap fits");
+    assert_eq!(counter.load(Ordering::Relaxed), STAGING_MAX_BYTES);
+    assert!(matches!(
+        Reservation::take_from(&counter, STAGING_MAX_BYTES, 1),
+        Err(StageError::Full)
+    ));
+    drop(full);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
 }

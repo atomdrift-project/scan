@@ -98,15 +98,18 @@ pub fn valid_http_url(raw: &str) -> bool {
 }
 
 /// Whether `raw` is a valid provenance source URL accompanying an uploaded
-/// artifact (`http`, `https`, `ftp`, `scp`, or `sftp`, with a host, no
-/// credentials, no control characters, and within 2048 bytes).
+/// artifact (`http`, `https`, `ftp`, `scp`, `sftp`, or `tcp` for a raw socket
+/// such as a netcat stager, with a host, no credentials, no control
+/// characters, and within 2048 bytes).
 #[must_use]
 pub fn valid_upload_source_url(raw: &str) -> bool {
     raw.len() <= 2048
         && !raw.chars().any(crate::output::tty_hostile)
         && reqwest::Url::parse(raw).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https" | "ftp" | "scp" | "sftp")
-                && url.has_host()
+            matches!(
+                url.scheme(),
+                "http" | "https" | "ftp" | "scp" | "sftp" | "tcp"
+            ) && url.has_host()
                 && url.username().is_empty()
                 && url.password().is_none()
         })
@@ -686,6 +689,27 @@ async fn answer_unheld<C: Corpus>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Provenance URLs name the server that sent the bytes, a raw socket
+    /// included, and never carry credentials.
+    #[test]
+    fn upload_source_urls() {
+        for ok in [
+            "http://113.94.58.151:7431/i",
+            "sftp://192.42.116.18/var/tmp/dota3.tar.gz",
+            "tcp://185.221.64.112:4545",
+        ] {
+            assert!(valid_upload_source_url(ok), "{ok} refused");
+        }
+        for bad in [
+            "tcp://root:pw@185.221.64.112:4545",
+            "tcp:4545",
+            "file:///etc/passwd",
+            "udp://185.221.64.112:53",
+        ] {
+            assert!(!valid_upload_source_url(bad), "{bad} accepted");
+        }
+    }
 
     /// A corpus that answers every question the same way, and counts them.
     struct Answers(Reached, std::sync::atomic::AtomicUsize);

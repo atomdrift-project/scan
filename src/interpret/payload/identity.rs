@@ -4,12 +4,238 @@
 use std::fmt::Write as _;
 
 use cleave::output::sample_text;
-use cleave::types::{Criticality, FileAnalysis};
+use cleave::types::{Criticality, FileAnalysis, SuppressionKind};
 
 use super::{format_size, tiny_field, tiny_path};
 
 /// Contact addresses shown per file; a file can list hundreds.
 const MAX_EMAILS: usize = 4;
+
+/// Maximum structural anomaly tokens surfaced beneath a file's identity block.
+const MAX_ANOMALIES: usize = 6;
+
+/// High-signal unlocated binary structural anomalies surfaced beneath identity
+/// so bloated decoy strings cannot bury tampering or container-geometry facts.
+/// Ordered from strongest tampering/evasion signals to supporting context.
+const STRUCTURAL_ANOMALIES: &[(&str, &str)] = &[
+    (
+        "metadata/binary/header/geometry::pe-entry-branch-outside-pdata",
+        "entry-branch-outside-pdata",
+    ),
+    (
+        "metadata/binary/header/geometry::pe-entry-point-outside-pdata",
+        "entry-point-outside-pdata",
+    ),
+    (
+        "metadata/binary/header/geometry::pe-init-data-header-size-mismatch",
+        "header-data-size-mismatch",
+    ),
+    (
+        "metadata/binary/header/geometry::pe-code-header-size-mismatch",
+        "header-code-size-mismatch",
+    ),
+    (
+        "metadata/binary/section/layout::dominant-low-entropy-writable-data-layout",
+        "dominant-low-entropy-data",
+    ),
+    (
+        "metadata/binary/section/reloc::relocs-stripped-with-declared-reloc-blocks",
+        "relocs-stripped-with-reloc-table",
+    ),
+    (
+        "metadata/binary/section/permission::pe-multiple-executable-writable-sections",
+        "multiple-rwx-sections",
+    ),
+    (
+        "metadata/binary/layout/overlay::large-near-zero-entropy-overlay",
+        "large-zero-filler-overlay",
+    ),
+    (
+        "metadata/binary/layout/overlay::large-high-entropy-overlay",
+        "large-high-entropy-overlay",
+    ),
+    (
+        "metadata/binary/layout/checksum::pe-checksum-mismatch",
+        "pe-checksum-mismatch",
+    ),
+    (
+        "metadata/hardening/mitigation::post-2020-timestamp-without-aslr",
+        "no-aslr-post-2020",
+    ),
+];
+
+/// Emit a single compact `  anomalies  ...` line when high-signal unlocated
+/// binary structural anomalies fired on `file`. Omitted when none fired so
+/// clean files pay zero tokens.
+pub(super) fn render_anomalies(out: &mut String, file: &FileAnalysis) {
+    let mut labels: Vec<&'static str> = Vec::new();
+    let push = |labels: &mut Vec<&'static str>, label: &'static str| {
+        if labels.len() < MAX_ANOMALIES && !labels.contains(&label) {
+            labels.push(label);
+        }
+    };
+
+    for &(rule_id, label) in STRUCTURAL_ANOMALIES {
+        if file
+            .findings
+            .iter()
+            .any(|f| f.src.is_none() && f.crit != Criticality::Filtered && f.id == rule_id)
+        {
+            push(&mut labels, label);
+        }
+    }
+
+    // Also inspect `filefacts` structural flags directly when present, in case
+    // the report predates a corresponding YAML rule.
+    if let Some(values) = file.filefacts.as_ref().map(|ff| &ff.values) {
+        if values
+            .get("pe.entry_branch_outside_pdata")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            push(&mut labels, "entry-branch-outside-pdata");
+        }
+        if values
+            .get("pe.entry_point_outside_pdata")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            push(&mut labels, "entry-point-outside-pdata");
+        }
+    }
+
+    if !labels.is_empty() {
+        let _ = writeln!(out, "  anomalies  {}", labels.join(", "));
+    }
+}
+
+/// Cryptographic integrity verdict for a signed file's signature, refined
+/// beyond `filefacts::Trust` (which folds tampered, cryptographically broken,
+/// and unchecked signatures alike into `Trust::Unverified`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SignatureStatus {
+    /// No signature present.
+    Unsigned,
+    /// Signature verifies and covers the file's bytes (tier comes from `id.trust`).
+    Valid,
+    /// Signature is present, but verification could not be completed or its
+    /// integrity was not confirmed against the whole image.
+    Unverified,
+    /// Signature's own cryptography failed verification.
+    Invalid,
+    /// File bytes were modified after signing (Authenticode digest mismatch or
+    /// Mach-O code-page mismatch).
+    Tampered,
+    /// Signing certificate is known compromised, leaked, or revoked.
+    Compromised,
+    /// Signature cryptography verified and covers the bytes, but the attested
+    /// signing time fell outside the certificate's validity window.
+    OutsideValidity,
+}
+
+/// Default signature status derived from `filefacts::Trust` alone when no
+/// per-file findings or `filefacts` values are supplied.
+fn default_signature_status(id: &filefacts::Identity) -> SignatureStatus {
+    use filefacts::Trust;
+    match id.trust {
+        Trust::Unsigned => SignatureStatus::Unsigned,
+        Trust::System
+        | Trust::Platform
+        | Trust::DeveloperId
+        | Trust::CaSigned
+        | Trust::SelfSigned
+        | Trust::AdHoc => SignatureStatus::Valid,
+        _ => SignatureStatus::Unverified,
+    }
+}
+
+/// Refine a file's signature status from its native findings, suppressions,
+/// and parsed `filefacts` values so post-signing tampering and broken
+/// signatures are never collapsed into a generic "unverified" label.
+pub(super) fn signature_status(file: &FileAnalysis, id: &filefacts::Identity) -> SignatureStatus {
+    let has_native = |pred: &dyn Fn(&str) -> bool| {
+        file.findings
+            .iter()
+            .any(|f| f.src.is_none() && f.crit != Criticality::Filtered && pred(f.id.as_str()))
+    };
+    let is_carved_child = has_native(&|tid| {
+        tid == "metadata/binary/layout/embedded::embedded-pe-child"
+            || tid == "metadata/signature/certificate/integrity::non-whole-signed-image-context"
+    });
+    let unless_suppressed = |rule_id: &str| {
+        file.suppressions
+            .iter()
+            .any(|s| s.kind == SuppressionKind::Unless && s.id == rule_id)
+    };
+    let digest_suppressed = is_carved_child
+        || unless_suppressed("metadata/signature/certificate/integrity::pe-signature-digest-mismatch");
+    let invalid_suppressed = is_carved_child
+        || unless_suppressed("metadata/signature/certificate/integrity::pe-signature-not-verifiable");
+
+    let values = file.filefacts.as_ref().map(|ff| &ff.values);
+    let pe_integrity = values
+        .and_then(|v| v.get("pe.signature_integrity"))
+        .and_then(serde_json::Value::as_str);
+    let pe_digest_matches = values
+        .and_then(|v| v.get("pe.signatures[0].digest_matches"))
+        .and_then(serde_json::Value::as_bool);
+    let pe_signed_within_validity = values
+        .and_then(|v| v.get("pe.signatures[0].signed_within_validity"))
+        .and_then(serde_json::Value::as_bool);
+    let macho_page_mismatch = values
+        .and_then(|v| v.get("macho.code_signature.code_page_mismatches"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|pages| pages > 0);
+
+    // 1. Tampered (bytes changed after signing).
+    if has_native(&|tid| tid == "metadata/signature/certificate/integrity::pe-signature-digest-mismatch")
+        || macho_page_mismatch
+        || (!digest_suppressed
+            && (has_native(&|tid| tid.starts_with("metadata/signature/invalid/tampered"))
+                || pe_integrity == Some("tampered")))
+    {
+        return SignatureStatus::Tampered;
+    }
+
+    // 2. Cryptographically invalid signature.
+    if has_native(&|tid| tid == "metadata/signature/certificate/integrity::pe-signature-not-verifiable")
+        || (!invalid_suppressed
+            && (has_native(&|tid| tid.starts_with("metadata/signature/invalid/bad-signature"))
+                || (pe_integrity == Some("invalid") && pe_digest_matches != Some(true))))
+    {
+        return SignatureStatus::Invalid;
+    }
+
+    // 3. Compromised / leaked / revoked certificate.
+    if has_native(&|tid| tid.starts_with("metadata/signature/certificate/compromised")) {
+        return SignatureStatus::Compromised;
+    }
+
+    // 4. Signed outside the certificate's validity window.
+    if has_native(&|tid| {
+        tid == "metadata/signature/certificate/integrity::pe-signature-outside-validity-window"
+    }) || (!is_carved_child && pe_signed_within_validity == Some(false))
+    {
+        return SignatureStatus::OutsideValidity;
+    }
+
+    default_signature_status(id)
+}
+
+/// Whether the signer certificate's name is only an unauthenticated *claim*
+/// rather than a CA-vouched, intact signature covering this file.
+fn signer_is_claimed(id: &filefacts::Identity, status: SignatureStatus) -> bool {
+    !matches!(
+        status,
+        SignatureStatus::Valid | SignatureStatus::OutsideValidity
+    ) || matches!(
+        id.trust,
+        filefacts::Trust::SelfSigned
+            | filefacts::Trust::AdHoc
+            | filefacts::Trust::Unverified
+            | filefacts::Trust::Unsigned
+    )
+}
 
 /// The `path\ttype size score[\theadline]` line that opens a file's block.
 pub(super) fn header(out: &mut String, file: &FileAnalysis) {
@@ -19,7 +245,10 @@ pub(super) fn header(out: &mut String, file: &FileAnalysis) {
     out.push(' ');
     out.push_str(&format_size(file.size));
     let _ = write!(out, " {}", file.score);
-    if let Some(headline) = file.identity.as_ref().and_then(identity_headline) {
+    if let Some(headline) = file.identity.as_ref().and_then(|id| {
+        let status = signature_status(file, id);
+        identity_headline_with_status(id, status, Some(file.file_type.as_str()))
+    }) {
         out.push('\t');
         out.push_str(&headline);
     }
@@ -58,8 +287,9 @@ fn headline_claims(id: &filefacts::Identity) -> Vec<&str> {
     } else if let Some(c) = &id.team_id {
         used.push(c.value.as_str());
     }
-    // provenance — the producing tool stands in only when nothing signed it.
-    if matches!(id.trust, Trust::Unsigned | Trust::AdHoc)
+    // provenance — the producing tool stands in only when nothing signed it
+    // (and no signature failure overrode it).
+    if matches!(id.trust, Trust::Unsigned)
         && let Some(c) = &id.producer
     {
         used.push(c.value.as_str());
@@ -81,7 +311,26 @@ fn headline_claims(id: &filefacts::Identity) -> Vec<&str> {
 /// design; this shows the rest, and lets the reader notice.
 ///
 /// Emitted only when present, so most files render nothing here.
+#[cfg(test)]
 pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
+    render_identity_with_status(out, id, default_signature_status(id));
+}
+
+/// Supplementary identity lines for `file`, incorporating its refined
+/// [`SignatureStatus`] (tampered, invalid, valid, etc.).
+pub(super) fn render_identity_for_file(
+    out: &mut String,
+    file: &FileAnalysis,
+    id: &filefacts::Identity,
+) {
+    render_identity_with_status(out, id, signature_status(file, id));
+}
+
+fn render_identity_with_status(
+    out: &mut String,
+    id: &filefacts::Identity,
+    status: SignatureStatus,
+) {
     let used = headline_claims(id);
     let fresh = |v: &str| !v.is_empty() && !used.contains(&v);
 
@@ -141,9 +390,13 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
 
     // Who signed it, in the signature's own words. The headline reduces a
     // signer to one name; a chain that a reader can compare against the
-    // claims above needs the issuer and the subject too.
+    // claims above needs the issuer, subject, and cryptographic status too.
+    let status_note = signer_status_note(id, status);
     if let Some(signer) = &id.signer {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(note) = status_note {
+            parts.push(format!("status=\"{note}\""));
+        }
         for (key, value) in [
             ("CN", &signer.common_name),
             ("O", &signer.organization),
@@ -158,8 +411,22 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
             }
         }
         if !parts.is_empty() {
-            let _ = writeln!(out, "  signer  {}", parts.join(" "));
+            let label = if signer_is_claimed(id, status) {
+                "claimed-signer"
+            } else {
+                "signer"
+            };
+            let _ = writeln!(out, "  {label}  {}", parts.join(" "));
         }
+    } else if matches!(
+        status,
+        SignatureStatus::Tampered
+            | SignatureStatus::Invalid
+            | SignatureStatus::Compromised
+            | SignatureStatus::OutsideValidity
+    ) && let Some(note) = status_note
+    {
+        let _ = writeln!(out, "  signature  status=\"{note}\"");
     }
 
     // Every named party, not just the one the headline chose.
@@ -232,7 +499,16 @@ pub(super) fn render_identity(out: &mut String, id: &filefacts::Identity) {
 ///
 /// Each slot is dropped when absent or when it would merely echo another.
 /// Returns `None` when there is nothing worth showing.
+#[cfg(test)]
 pub(super) fn identity_headline(id: &filefacts::Identity) -> Option<String> {
+    identity_headline_with_status(id, default_signature_status(id), None)
+}
+
+fn identity_headline_with_status(
+    id: &filefacts::Identity,
+    status: SignatureStatus,
+    file_type: Option<&str>,
+) -> Option<String> {
     use filefacts::Trust;
 
     // what — canonical identity; fold the version in for package-style names.
@@ -246,27 +522,48 @@ pub(super) fn identity_headline(id: &filefacts::Identity) -> Option<String> {
     };
 
     // who — responsible party, most authoritative first. `ad hoc` stands
-    // in only when nothing is named.
-    let who = id
-        .signer
-        .as_ref()
-        .and_then(signer_name)
-        .or_else(|| id.authors.first().and_then(author_name))
-        .or_else(|| id.organization.as_ref().map(|c| c.value.as_str()))
-        .or_else(|| id.team_id.as_ref().map(|c| c.value.as_str()))
-        .or_else(|| matches!(id.trust, Trust::AdHoc).then_some("ad hoc"))
+    // in only when nothing is named. A signer whose signature is tampered,
+    // invalid, unverified, or self-signed is marked `claimed:` so the reader
+    // never treats an unverified certificate subject as a verified vendor.
+    let (raw_who, from_signer) = if let Some(s) = id.signer.as_ref().and_then(signer_name) {
+        (Some(s), true)
+    } else {
+        (
+            id.authors
+                .first()
+                .and_then(author_name)
+                .or_else(|| id.organization.as_ref().map(|c| c.value.as_str()))
+                .or_else(|| id.team_id.as_ref().map(|c| c.value.as_str()))
+                .or_else(|| matches!(id.trust, Trust::AdHoc).then_some("ad hoc")),
+            false,
+        )
+    };
+    let who = raw_who
         .map(|w| truncate_end(w, 28))
         // Dropped when it just echoes `what`.
-        .filter(|w| Some(w.as_str()) != what.as_deref());
+        .filter(|w| Some(w.as_str()) != what.as_deref())
+        .map(|w| {
+            if from_signer && signer_is_claimed(id, status) {
+                format!("claimed: {w}")
+            } else {
+                w
+            }
+        });
 
-    // provenance — trust tier when signed, else the producing tool.
-    let third = if !matches!(id.trust, Trust::Unsigned | Trust::AdHoc) {
-        Some(trust_text(id))
+    // provenance — signature status/trust tier when signed, else the producing
+    // tool (or explicit `unsigned` for native code-signed binary formats).
+    let third = if status != SignatureStatus::Unsigned {
+        Some(trust_text(id, status))
     } else {
         id.producer
             .as_ref()
             .map(|c| truncate_end(&c.value, 28))
             .filter(|p| Some(p.as_str()) != who.as_deref())
+            .or_else(|| {
+                file_type
+                    .is_some_and(|ft| matches!(ft, "pe" | "dll" | "macho"))
+                    .then(|| "unsigned".to_string())
+            })
     };
 
     // Assemble at most three parts. `—` introduces the party; `·` the rest.
@@ -320,7 +617,9 @@ pub(super) fn vouched_and_quiet(file: &FileAnalysis) -> bool {
     let Some(id) = &file.identity else {
         return false;
     };
-    let vouched = matches!(id.trust, Trust::Platform | Trust::System) && claim_verified(id);
+    let vouched = matches!(id.trust, Trust::Platform | Trust::System)
+        && claim_verified(id)
+        && signature_status(file, id) == SignatureStatus::Valid;
     vouched
         && !file
             .findings
@@ -328,25 +627,60 @@ pub(super) fn vouched_and_quiet(file: &FileAnalysis) -> bool {
             .any(|f| f.src.is_none() && f.crit >= Criticality::Suspicious)
 }
 
-/// The trust tier word, suffixed with `✓` when a signature
-/// cryptographically verified one of the identity claims.
-fn trust_text(id: &filefacts::Identity) -> String {
+/// Human-readable cryptographic status note for the `signer` / `claimed-signer`
+/// detail line beneath the file header.
+fn signer_status_note(id: &filefacts::Identity, status: SignatureStatus) -> Option<&'static str> {
     use filefacts::Trust;
-    let word = match id.trust {
-        Trust::System => "system",
-        Trust::Platform => "platform",
-        Trust::DeveloperId => "developer-id",
-        Trust::CaSigned => "ca-signed",
-        Trust::SelfSigned => "self-signed",
-        Trust::AdHoc => "ad-hoc",
-        Trust::Unverified => "signed-unverified",
-        Trust::Unsigned => "unsigned",
-        _ => "unknown",
-    };
-    if claim_verified(id) {
-        format!("{word} ✓")
-    } else {
-        word.to_string()
+    match status {
+        SignatureStatus::Unsigned => None,
+        SignatureStatus::Tampered => Some("tampered (modified after signing)"),
+        SignatureStatus::Invalid => Some("invalid (signature verification failed)"),
+        SignatureStatus::Compromised => Some("compromised (revoked/stolen certificate)"),
+        SignatureStatus::OutsideValidity => Some("signed outside certificate validity"),
+        SignatureStatus::Unverified => Some("unverified"),
+        SignatureStatus::Valid => match id.trust {
+            Trust::SelfSigned => Some("self-signed"),
+            Trust::AdHoc => Some("ad-hoc"),
+            _ => Some("valid"),
+        },
+    }
+}
+
+/// The signature status and trust tier label for the headline, suffixed with
+/// `✓` when a valid signature cryptographically verified one of the identity
+/// claims.
+fn trust_text(id: &filefacts::Identity, status: SignatureStatus) -> String {
+    use filefacts::Trust;
+    match status {
+        SignatureStatus::Tampered => "signed+tampered".to_string(),
+        SignatureStatus::Invalid => "signed+invalid".to_string(),
+        SignatureStatus::Compromised => "signed+compromised".to_string(),
+        SignatureStatus::Unverified => "signed+unverified".to_string(),
+        SignatureStatus::Unsigned => "unsigned".to_string(),
+        SignatureStatus::OutsideValidity => match id.trust {
+            Trust::System => "signed+outside-validity (system)".to_string(),
+            Trust::Platform => "signed+outside-validity (platform)".to_string(),
+            Trust::DeveloperId => "signed+outside-validity (developer-id)".to_string(),
+            Trust::CaSigned => "signed+outside-validity (ca-signed)".to_string(),
+            Trust::SelfSigned => "self-signed+outside-validity".to_string(),
+            _ => "signed+outside-validity".to_string(),
+        },
+        SignatureStatus::Valid => {
+            let word = match id.trust {
+                Trust::System => "signed+valid (system)",
+                Trust::Platform => "signed+valid (platform)",
+                Trust::DeveloperId => "signed+valid (developer-id)",
+                Trust::CaSigned => "signed+valid (ca-signed)",
+                Trust::SelfSigned => "self-signed+valid",
+                Trust::AdHoc => "ad-hoc+valid",
+                _ => "signed+valid",
+            };
+            if claim_verified(id) {
+                format!("{word} ✓")
+            } else {
+                word.to_string()
+            }
+        }
     }
 }
 

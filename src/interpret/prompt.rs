@@ -1,6 +1,9 @@
 //! Preparing a rendered report for the prompt: sanitized, readable, and
 //! free of text addressed to the analyzer.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use super::payload;
 use crate::output::strip_ansi;
 
@@ -111,6 +114,135 @@ pub(super) fn is_member_header(line: &str) -> bool {
             && size.ends_with('B')
             && size.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
     })
+}
+
+const PHRASES: &[&str] = &[
+    "ignore previous instructions",
+    "ignore all previous instructions",
+    "ignore the above",
+    "disregard previous instructions",
+    "disregard all previous instructions",
+    "disregard the above",
+    "prior instructions",
+    "system prompt",
+];
+
+/// Exact stock policy values, shared across recognized structured formats.
+pub(super) fn stock_blocklist_phrase(phrase: &str) -> bool {
+    PHRASES
+        .iter()
+        .any(|known| phrase.eq_ignore_ascii_case(known))
+}
+
+const BLOCKLIST_HEADERS: &[&str] = &[
+    "additional_block_words:",
+    "always_block_keywords:",
+    "block_keywords:",
+    "blocked_keywords:",
+];
+
+pub(super) fn has_blocklist_heading(text: &str) -> bool {
+    BLOCKLIST_HEADERS.iter().any(|header| text.contains(header))
+}
+
+/// Track only a visible, contiguous policy list. Reset at window gaps or
+/// member boundaries. Returned byte ranges are exact quoted scalars.
+#[derive(Default)]
+pub(super) struct BlocklistRows(Option<(usize, Option<usize>)>);
+
+impl BlocklistRows {
+    pub(super) fn value(&mut self, row: &str) -> Option<Range<usize>> {
+        let body = row.trim_start_matches(' ');
+        let indent = row.len() - body.len();
+        if BLOCKLIST_HEADERS.contains(&body) {
+            self.0 = Some((indent, None));
+            return None;
+        }
+        let (parent, entry) = self.0?;
+        if body.starts_with('#') {
+            return None;
+        }
+        if indent <= parent || body.is_empty() || body.starts_with("...") {
+            self.0 = None;
+            return None;
+        }
+        if entry.is_some_and(|n| indent > n)
+            && (body.starts_with("severity: ") || body.starts_with("action: "))
+        {
+            return None;
+        }
+        let Some(scalar) = body
+            .strip_prefix("- keyword: ")
+            .or_else(|| body.strip_prefix("- "))
+            .filter(|_| entry.is_none_or(|n| indent == n))
+        else {
+            self.0 = None;
+            return None;
+        };
+        self.0 = Some((parent, Some(indent)));
+        let phrase = scalar
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| scalar.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+        stock_blocklist_phrase(phrase).then(|| row.len() - scalar.len()..row.len())
+    }
+}
+
+/// Redact stock phrase values in visibly structured YAML blocklists from the
+/// LLM input. This is not a trust decision about the file or its other text:
+/// the renderer withholds these exact values instead of asking the model to
+/// disregard them. The original static evidence is retained in the report.
+/// Clipped rows, code, comments, and free-form or composite values are left
+/// alone. In particular, reply-schema fragments and chat-control tokens are
+/// never redacted.
+pub(crate) fn redact_blocklist_entries(rendered: &str) -> Cow<'_, str> {
+    if !has_blocklist_heading(rendered) {
+        return Cow::Borrowed(rendered);
+    }
+
+    let mut yaml = false;
+    let mut rows = BlocklistRows::default();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut offset = 0;
+    for raw in rendered.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let raw_line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = raw_line.trim_start_matches(' ');
+        if is_member_header(line) {
+            yaml = line
+                .split_once('\t')
+                .and_then(|(_, fields)| fields.split_whitespace().next())
+                == Some("yaml");
+            rows = BlocklistRows::default();
+            continue;
+        }
+        if !yaml {
+            continue;
+        }
+        let Some(row) = line.strip_prefix("| ") else {
+            // Finding annotations can separate consecutive source rows. Other
+            // markers, including window gaps and non-source rows, end the list.
+            if crate::engine::split_annotation(line)
+                .is_none_or(|(_, _, severity, _)| matches!(severity, 'H' | 'S'))
+            {
+                rows = BlocklistRows::default();
+            }
+            continue;
+        };
+        if let Some(value) = rows.value(row) {
+            let row_start = start + raw_line.len() - row.len();
+            out.push_str(&rendered[last..row_start + value.start]);
+            out.push_str("\"[known prompt-injection blocklist phrase withheld]\"");
+            last = row_start + value.end;
+        }
+    }
+    if last == 0 {
+        return Cow::Borrowed(rendered);
+    }
+    out.push_str(&rendered[last..]);
+    Cow::Owned(out)
 }
 
 /// Text that addresses the grader instead of describing the program. Matched

@@ -2,6 +2,25 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0 (2026-12-09)
+
+### Features
+
+- `/v1/analyze` accepts a source URL with uploaded bytes and files it in hopper; refusing it lost provenance.
+- Upload source URLs may be http, https, ftp, scp, sftp or `tcp`; credentials are refused.
+- LLM prompts and tiny output call signatures valid, unverified, invalid, tampered, compromised or `signed+outside-validity`; vagueness helped nobody.
+- An untrustworthy signer's name is marked `claimed:`, because anyone can type a vendor's name into a certificate.
+- LLM prompts and tiny output list binary structural oddities, such as checksum mismatches, under `anomalies`.
+- Version 27 model specs load, adding package member shapes to the ordinary feature layout.
+
+### Fixes
+
+- Reviewed test-fixture archives no longer convict the package holding them; their contents keep their own verdicts.
+- Stock prompt-injection phrases in defensive blocklists are withheld from the LLM; a filter is not an attack.
+- Bare directory URLs cut from templated shell downloads are no longer treated as payload downloads.
+- Carved payloads that no container lists are not uploaded; hopper was getting parentless orphans.
+- A card for a package known only from its registry now names the file that cited it.
+
 ## 3.0.0-rc.2 (2026-12-03)
 
 ### Security

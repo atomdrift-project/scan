@@ -295,7 +295,22 @@ jobs:
           TARGET: ${{ matrix.target }}
           PROFILE: ${{ inputs.profile }}
         run: |
-          if [ -n "${PGO_PROFDATA:-}" ]; then export RUSTFLAGS="-C profile-use=$PGO_PROFDATA"; fi
+          # PGO is best-effort: an LLVM PGO optimizer crash (e.g. SIGFPE /
+          # STATUS_INTEGER_DIVIDE_BY_ZERO under `-C profile-use` on x86_64 in
+          # v3.0.0-rc.2) must only cost the profile, never drop a release
+          # target. Clear PGO_PROFDATA in GITHUB_ENV so the CLI integration
+          # test step builds unprofiled too, and clean dead PGO artifacts
+          # first so the retry does not double target/ disk usage.
+          if [ -n "${PGO_PROFDATA:-}" ]; then
+            if RUSTFLAGS="-C profile-use=$PGO_PROFDATA" \
+              cargo build --locked --profile "$PROFILE" --target "$TARGET" --bin atomscan; then
+              exit 0
+            fi
+            echo "::warning::PGO build failed for $TARGET; retrying without profile"
+            echo "PGO build failed for $TARGET; shipped binary is unprofiled." >> "$GITHUB_STEP_SUMMARY"
+            echo "PGO_PROFDATA=" >> "$GITHUB_ENV"
+            cargo clean --locked --profile "$PROFILE" --target "$TARGET"
+          fi
           cargo build --locked --profile "$PROFILE" --target "$TARGET" --bin atomscan
 
       # Keep the full integration suite separate: most cases require models.
@@ -1300,7 +1315,22 @@ jobs:
           TARGET: ${{ matrix.target }}
           PROFILE: ${{ inputs.profile }}
         run: |
-          if [ -n "${PGO_PROFDATA:-}" ]; then export RUSTFLAGS="-C profile-use=$PGO_PROFDATA"; fi
+          # PGO is best-effort: an LLVM PGO optimizer crash (e.g. SIGFPE /
+          # STATUS_INTEGER_DIVIDE_BY_ZERO under `-C profile-use` on x86_64 in
+          # v3.0.0-rc.2) must only cost the profile, never drop a release
+          # target. Clear PGO_PROFDATA in GITHUB_ENV so the CLI integration
+          # test step builds unprofiled too, and clean dead PGO artifacts
+          # first so the retry does not double target/ disk usage.
+          if [ -n "${PGO_PROFDATA:-}" ]; then
+            if RUSTFLAGS="-C profile-use=$PGO_PROFDATA" \
+              cargo build --locked --profile "$PROFILE" --target "$TARGET" --bin atomscan; then
+              exit 0
+            fi
+            echo "::warning::PGO build failed for $TARGET; retrying without profile"
+            echo "PGO build failed for $TARGET; shipped binary is unprofiled." >> "$GITHUB_STEP_SUMMARY"
+            echo "PGO_PROFDATA=" >> "$GITHUB_ENV"
+            cargo clean --locked --profile "$PROFILE" --target "$TARGET"
+          fi
           cargo build --locked --profile "$PROFILE" --target "$TARGET" --bin atomscan
 
       - name: Inspect

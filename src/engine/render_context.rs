@@ -718,7 +718,7 @@ fn recategorize_annotations(rendered: &str) -> String {
 /// larger of the two, so it errs toward shedding.
 pub(crate) fn interpret_user_message(context: &str) -> (String, bool) {
     const TRUNCATED: &str = "\n[Context truncated to fit the prompt budget.]\n";
-    let mut user = recategorize_annotations(context);
+    let mut user = recategorize_annotations(&crate::interpret::redact_blocklist_entries(context));
     let truncated = user.len() > INTERPRET_PROMPT_BUDGET_BYTES;
     if truncated {
         let end = user.floor_char_boundary(INTERPRET_PROMPT_BUDGET_BYTES - TRUNCATED.len());

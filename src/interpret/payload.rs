@@ -23,6 +23,7 @@
 //! sends.
 
 mod identity;
+mod policy;
 mod select;
 mod windows;
 
@@ -246,7 +247,10 @@ pub(crate) fn render(report: &AnalysisReport) -> String {
         let file = entry.file;
         let mut body = String::new();
         if let Some(id) = &file.identity {
-            identity::render_identity(&mut body, id);
+            identity::render_identity_for_file(&mut body, file, id);
+        }
+        if !identity::vouched_and_quiet(file) {
+            identity::render_anomalies(&mut body, file);
         }
         windows::render_windows(&mut body, file, plan, &entry.owed);
         // A file whose body came out empty is a lone header with nothing

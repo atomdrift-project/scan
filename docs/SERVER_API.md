@@ -28,9 +28,11 @@ Global flags (`--follow`, `--llm`, `--level`, …) apply as they do to a scan;
 The listener binds before the model loads. Until it has, analyses answer
 `503` with code `starting`; retry until they stop. Models and traits are
 refreshed once at startup (`-u` forces it, `--no-update` skips it), so picking
-up new ones means a restart. If the traits cannot be resolved the server never
-becomes ready: every analysis answers `503` with code `init_failed`, and the
-log names the path.
+up new ones means a restart. If the traits cannot be refreshed the server exits;
+`--no-update` runs on the installed ones. A models refresh that fails is logged
+and the installed models are used. If the traits still cannot be resolved the
+server never becomes ready: every analysis answers `503` with code
+`init_failed`, and the log names the path.
 
 ## Authentication
 
@@ -83,7 +85,7 @@ hopper it answers from the index alone.
       "fires_at": 3,
       "reason": "Postinstall launches a reverse shell.",
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
-      "engine_version": "2.13.0",
+      "engine_version": "3.0.0",
       "traits_version": "e9489",
       "analyzed_at": "2026-08-01T00:00:00Z"
     }
@@ -130,8 +132,10 @@ artifact grades hostile: `-1` when it fires at none,
 `null` for a verdict reached with manual thresholds. It is measured.
 `false_positive_budget` is chosen: what the caller tolerates. It defaults to
 this server's `--level`. `decision` is `block` when `fires_at` is at or below
-the budget. `severity` is `benign`, `suspicious` or `hostile`, independent of
-the budget.
+the budget. `severity` is read against the same budget `N`: `hostile` when
+`fires_at <= N`, `suspicious` when `fires_at <= min(25000, max(500, 100 × N))`,
+and otherwise `benign`. A review can make it `dual-use` (below). It is `null`
+when there is no verdict.
 
 `label` is a person's ruling on these exact bytes, and `null` when no review
 settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
@@ -139,7 +143,9 @@ settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
 artifact keeps its measured `fires_at`, answers `severity: "dual-use"` and is
 never a `block`: whether to run such a tool is the caller's policy, which can
 read the label. `reason` and `findings` stay the analysis's,
-so a ruling that confirms the analysis can be told from one that overturns it.
+so a ruling that confirms the analysis can be told from one that overturns it. One exception: a
+`good` ruling on bytes that two or more distinct hostile rules still match is
+held at `severity: "suspicious"`, and still allowed.
 
 `reason` is one sentence the interpreting model wrote about the artifact, and
 `null` when none did. It is never a citation, a label or a rule's description:
@@ -197,7 +203,15 @@ Analyze an artifact and answer with the same decision.
 
 Name exactly one artifact. A body is the artifact itself, analyzed under the
 digest of its bytes; `X-Filename` names it so cleave can type it by
-extension. A `?purl=` sent with a body is provenance, not the artifact.
+extension.
+
+A body may come with one `?url=` or one `?purl=`, never both. Either is the
+caller's unverified claim about where the bytes came from: it does not name the
+artifact, and the answer is looked up by digest alone. A `?url=` sent with a
+body is filed in hopper as the source of the bytes. It must be an `http`,
+`https`, `ftp`, `scp`, `sftp` or `tcp` URL with a host, no credentials and at
+most 2048 bytes. Without a body, `?url=` is fetched and must be `http` or
+`https`.
 
 A verdict already held answers immediately and takes no slot. `force=1`
 analyzes regardless. `full=1` answers with the full result instead of the
@@ -259,7 +273,7 @@ upload of the same bytes would get.
 
 | Code | Cause |
 | ---- | ----- |
-| 400  | Malformed request: a bad locator or budget, a `follow` wider than the server's, or more than one artifact named. |
+| 400  | Malformed request: a bad locator or budget, or a `follow` wider than the server's. |
 | 401  | Missing or wrong bearer token. |
 | 409  | Two kinds of locator in one request (`multiple_locators`). |
 | 403  | Peer not allowed, or a `?path=` refused. |
