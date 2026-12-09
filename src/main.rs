@@ -514,6 +514,7 @@ enum Run {
 
     /// Install, list and inspect rules: cleave's traits, the models, and the
     /// known-file filters, kept current together
+    #[command(alias = "feeds")]
     Rules {
         #[command(subcommand)]
         action: RulesAction,

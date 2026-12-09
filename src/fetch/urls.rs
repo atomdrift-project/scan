@@ -357,6 +357,133 @@ fn is_truncated_url_prefix(reference: &Reference) -> bool {
     saw_occurrence
 }
 
+/// One token of a command line, possibly embedded inside host-language source
+/// (`new String[]{"cmd","/c","curl ..."}`, `system("wget ...")`, `((curl ...))`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandToken<'a> {
+    /// A single pipe (`|`), not logical OR (`||`).
+    Pipe,
+    /// Another pipeline or statement boundary (`||`, `&&`, `&`, `;`).
+    Break,
+    /// A command or argument word, with host-language quoting and grouping
+    /// punctuation separated.
+    Word(&'a str),
+}
+
+/// Split command-line evidence into words and control operators so commands
+/// embedded in host-language strings (JSP, ASPX, Java, C#, PHP, ...) or shell
+/// subshells (`((curl ...))`) tokenize the same as standalone shell lines.
+fn command_tokens(mut rest: &str) -> impl Iterator<Item = CommandToken<'_>> {
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '^'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | ','
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201c}'
+                    | '\u{201d}'
+            )
+    };
+    let is_escaped_quote = |s: &str| s.starts_with("\\\"") || s.starts_with("\\'");
+    std::iter::from_fn(move || {
+        loop {
+            if is_escaped_quote(rest) {
+                rest = rest.get(2..)?;
+                continue;
+            }
+            let first = rest.chars().next()?;
+            if is_delim(first) {
+                rest = rest.get(first.len_utf8()..)?;
+                continue;
+            }
+            break;
+        }
+        if let Some(after) = rest.strip_prefix("||").or_else(|| rest.strip_prefix("&&")) {
+            rest = after;
+            return Some(CommandToken::Break);
+        }
+        if let Some(after) = rest.strip_prefix('|') {
+            rest = after;
+            return Some(CommandToken::Pipe);
+        }
+        if let Some(after) = rest.strip_prefix('&').or_else(|| rest.strip_prefix(';')) {
+            rest = after;
+            return Some(CommandToken::Break);
+        }
+        let is_url = rest
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+        let mut end = rest.len();
+        for (at, c) in rest.char_indices() {
+            let tail = rest.get(at..).unwrap_or_default();
+            let stop = if is_delim(c) || matches!(c, '|' | ';') || is_escaped_quote(tail) {
+                true
+            } else if c == '&' {
+                // Keep query separators (`?a=1&b=2`) inside a URL intact while
+                // still breaking on `&&` immediately following an unquoted URL.
+                !is_url || tail.starts_with("&&")
+            } else {
+                false
+            };
+            if stop {
+                end = at;
+                break;
+            }
+        }
+        let (word, after) = rest.split_at_checked(end)?;
+        rest = after;
+        Some(CommandToken::Word(word))
+    })
+}
+
+/// The executable name `word` invokes (bare or rooted path, never a URL),
+/// lowercased with any `.exe` suffix stripped.
+fn command_name(word: &str) -> Option<String> {
+    if word.contains("://") {
+        return None;
+    }
+    let base = if word.starts_with('/') || word.starts_with("./") {
+        word.rsplit('/').next()?
+    } else if word.contains('\\') {
+        word.rsplit('\\').next()?
+    } else {
+        word
+    };
+    let lowered = base.to_ascii_lowercase();
+    Some(lowered.strip_suffix(".exe").unwrap_or(&lowered).to_owned())
+}
+
+/// A command-line HTTP client recognized in evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchClient {
+    Curl,
+    Wget,
+    PowerShell,
+}
+
+fn fetch_client(word: &str) -> Option<FetchClient> {
+    let name = command_name(word)?;
+    match name.replace('-', "").as_str() {
+        "curl" => Some(FetchClient::Curl),
+        "wget" => Some(FetchClient::Wget),
+        "iwr" | "irm" | "invokewebrequest" | "invokerestmethod" => Some(FetchClient::PowerShell),
+        _ => None,
+    }
+}
+
 /// A URL fetched directly into `IEX`/`Invoke-Expression` is a dropper edge even
 /// when its final path component is opaque (`/abc123`) or extensionless. The
 /// response is executable by construction, and these one-line fetch/evaluate
@@ -370,40 +497,46 @@ pub(super) fn is_eval_pipeline_url(reference: &Reference) -> bool {
     if !reference.evidence.contains('|') {
         return false;
     }
-
-    let command_matches = |candidates: &[&str]| {
-        reference.evidence.split_whitespace().any(|word| {
-            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-            let lowered = word.to_ascii_lowercase();
-            let normalized = lowered
-                .strip_suffix(".exe")
-                .unwrap_or(&lowered)
-                .replace('-', "");
-            candidates.iter().any(|candidate| normalized == *candidate)
-        })
-    };
-
-    let fetch = command_matches(&[
-        "irm",
-        "iwr",
-        "curl",
-        "wget",
-        "invokerestmethod",
-        "invokewebrequest",
-    ]);
-    let execution_sink = command_matches(&[
-        "iex",
-        "invokeexpression",
-        "sh",
-        "bash",
-        "zsh",
-        "ash",
-        "dash",
-        "cmd",
-        "powershell",
-        "pwsh",
-    ]);
-    fetch && execution_sink
+    let mut saw_fetch = false;
+    let mut saw_pipe = false;
+    for token in command_tokens(&reference.evidence) {
+        match token {
+            CommandToken::Break => {
+                saw_fetch = false;
+                saw_pipe = false;
+            }
+            CommandToken::Pipe => {
+                if saw_fetch {
+                    saw_pipe = true;
+                }
+            }
+            CommandToken::Word(word) => {
+                if saw_pipe
+                    && command_name(word).is_some_and(|name| {
+                        matches!(
+                            name.replace('-', "").as_str(),
+                            "iex"
+                                | "invokeexpression"
+                                | "sh"
+                                | "bash"
+                                | "zsh"
+                                | "ash"
+                                | "dash"
+                                | "cmd"
+                                | "powershell"
+                                | "pwsh"
+                        )
+                    })
+                {
+                    return true;
+                }
+                if fetch_client(word).is_some() {
+                    saw_fetch = true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A URL a fetch command saves to a named file (`curl -o f URL`, `wget -O f
@@ -417,31 +550,31 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
     if reference.kind != RefKind::UrlFetch || is_truncated_url_prefix(reference) {
         return false;
     }
-    let mut words = reference
-        .evidence
-        .split_whitespace()
-        .map(|word| word.trim_matches(['"', '\'', '^']))
-        .peekable();
-    let mut in_fetch = false;
-    while let Some(word) = words.next() {
+    let mut tokens = command_tokens(&reference.evidence).peekable();
+    let mut client: Option<FetchClient> = None;
+    while let Some(token) = tokens.next() {
+        let word = match token {
+            CommandToken::Pipe | CommandToken::Break => {
+                client = None;
+                continue;
+            }
+            CommandToken::Word(word) => word,
+        };
+        if let Some(found) = fetch_client(word) {
+            client = Some(found);
+            continue;
+        }
+        let Some(active) = client else {
+            continue;
+        };
         let lowered = word.to_ascii_lowercase();
-        let command = lowered.strip_suffix(".exe").unwrap_or(&lowered);
-        if matches!(
-            command,
-            "curl" | "wget" | "iwr" | "invoke-webrequest" | "invoke-restmethod" | "irm"
-        ) {
-            in_fetch = true;
-            continue;
-        }
-        if matches!(word, "|" | "||" | "&&" | "&") || word.ends_with(';') {
-            in_fetch = false;
-            continue;
-        }
-        if !in_fetch {
-            continue;
+        // `curl -O` / `--remote-name` writes to a file named after the URL
+        // and takes no following argument.
+        if active == FetchClient::Curl && lowered == "--remote-name" {
+            return true;
         }
         // The value an output flag names: attached (`-ofile`, `--output=f`,
-        // `-qO-`) or the following word.
+        // `-qO-`, `-OutFile:f`) or the following word.
         let value = if let Some(long) = lowered.strip_prefix("--") {
             match long.split_once('=') {
                 Some(("output" | "output-document", value)) => Some(value),
@@ -450,6 +583,8 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
             }
         } else if lowered == "-outfile" {
             None
+        } else if let Some(attached) = lowered.strip_prefix("-outfile:") {
+            Some(attached)
         } else if let Some(cluster) = word.strip_prefix('-') {
             // A short-flag cluster such as `-sLo` or `-qO-`: find the output
             // flag among leading letters; what follows it is its value.
@@ -461,11 +596,18 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
                 continue;
             };
             let attached = flag_and_value.get(1..).unwrap_or_default();
+            if active == FetchClient::Curl && flag_and_value.starts_with('O') && attached.is_empty()
+            {
+                return true;
+            }
             (!attached.is_empty()).then_some(attached)
         } else {
             continue;
         };
-        let value = value.or_else(|| words.peek().copied());
+        let value = value.or_else(|| match tokens.peek() {
+            Some(CommandToken::Word(next)) => Some(*next),
+            _ => None,
+        });
         if value.is_some_and(|value| !value.is_empty() && value != "-") {
             return true;
         }
@@ -496,18 +638,13 @@ pub(super) fn client_user_agent(reference: &Reference) -> Option<&'static str> {
     if is_redirect_destination(reference) {
         return Some(CURL_USER_AGENT);
     }
-    reference.evidence.split_whitespace().find_map(|word| {
-        let word = word
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .to_ascii_lowercase();
-        match word.strip_suffix(".exe").unwrap_or(&word) {
-            "curl" => Some(CURL_USER_AGENT),
-            "wget" => Some(WGET_USER_AGENT),
-            "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
-                Some(POWERSHELL_USER_AGENT)
-            }
-            _ => None,
-        }
+    command_tokens(&reference.evidence).find_map(|token| match token {
+        CommandToken::Word(word) => match fetch_client(word)? {
+            FetchClient::Curl => Some(CURL_USER_AGENT),
+            FetchClient::Wget => Some(WGET_USER_AGENT),
+            FetchClient::PowerShell => Some(POWERSHELL_USER_AGENT),
+        },
+        CommandToken::Pipe | CommandToken::Break => None,
     })
 }
 

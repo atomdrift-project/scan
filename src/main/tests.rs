@@ -19,21 +19,26 @@ fn run_of(command: Option<Commands>) -> Option<Run> {
     }
 }
 
-/// `rules update` is the one spelling; the old `update-rules` is gone.
+/// `rules` (and its `feeds` alias) runs rule management; the old `update-rules` is gone.
 #[test]
 fn rules_update_is_the_only_spelling() {
-    let cli = Cli::try_parse_from(["atomscan", "rules", "update"]).unwrap();
-    assert!(matches!(
-        run_of(cli.command),
-        Some(Run::Rules {
-            action: RulesAction::Update
-        })
-    ));
+    for name in ["rules", "feeds"] {
+        let cli =
+            Cli::try_parse_from(with_default_subcommand(["atomscan", name, "update"])).unwrap();
+        assert!(matches!(
+            run_of(cli.command),
+            Some(Run::Rules {
+                action: RulesAction::Update
+            })
+        ));
+    }
     for (args, want) in [
         (["atomscan", "rules", "list"], "list"),
+        (["atomscan", "feeds", "list"], "list"),
         (["atomscan", "rules", "version"], "version"),
+        (["atomscan", "feeds", "version"], "version"),
     ] {
-        let cli = Cli::try_parse_from(args).unwrap();
+        let cli = Cli::try_parse_from(with_default_subcommand(args)).unwrap();
         let got = match run_of(cli.command) {
             Some(Run::Rules {
                 action: RulesAction::List,
