@@ -185,22 +185,306 @@ impl CardHead<'_> {
     }
 }
 
+/// Formats expected to carry a code signature, where being unsigned is itself
+/// worth surfacing on a card.
+const SIGNED_FORMATS: &[&str] = &["macho", "pe", "pkg_macos", "apk_android", "xpi", "crx"];
+
+/// Human-readable names for [`filefacts::FileType`] labels, shown beside a
+/// card's path (`Mach-O`, `ELF`, `VSIX`, `Python wheel`, …). Kept as a flat
+/// table so `display_file_type` stays concise and easy to scan.
+const FILE_TYPE_NAMES: &[(&str, &str)] = &[
+    ("macho", "Mach-O"),
+    ("elf", "ELF"),
+    ("pe", "PE"),
+    ("ne", "NE"),
+    ("static_lib", "Static library"),
+    ("java_class", "Java class"),
+    ("python_bytecode", "Python bytecode"),
+    ("rpyc", "Ren'Py script"),
+    ("beam", "BEAM"),
+    ("wasm", "WebAssembly"),
+    ("dex", "DEX"),
+    ("dos_com", "DOS COM"),
+    ("shellcode", "Shellcode"),
+    ("fat_boot_sector", "Boot sector"),
+    ("whl", "Python wheel"),
+    ("python_sdist", "Python sdist"),
+    ("egg", "Python egg"),
+    ("npm", "npm package"),
+    ("crate", "Rust crate"),
+    ("go_module", "Go module"),
+    ("gem", "Ruby gem"),
+    ("jar", "JAR"),
+    ("vsix", "VSIX"),
+    ("crx", "Chrome extension"),
+    ("xpi", "Firefox add-on"),
+    ("nupkg", "NuGet"),
+    ("apk_android", "Android APK"),
+    ("apk_alpine", "Alpine package"),
+    ("ipa", "iOS app"),
+    ("deb", "Debian package"),
+    ("rpm", "RPM"),
+    ("pkg_macos", "macOS pkg"),
+    ("pkg_freebsd", "FreeBSD pkg"),
+    ("pkg_arch", "Arch package"),
+    ("xbps", "XBPS package"),
+    ("snap", "Snap"),
+    ("flatpak", "Flatpak"),
+    ("gentoo_binpkg", "Gentoo package"),
+    ("composer", "Composer"),
+    ("hex", "Hex package"),
+    ("pub", "Dart package"),
+    ("cran", "CRAN package"),
+    ("cpan", "CPAN package"),
+    ("hackage", "Hackage package"),
+    ("conda", "Conda package"),
+    ("oci_image", "OCI image"),
+    ("msi", "MSI"),
+    ("dmg", "DMG"),
+    ("asar", "ASAR"),
+    ("phar", "PHAR"),
+    ("zip", "ZIP"),
+    ("tar", "TAR"),
+    ("cpio", "CPIO"),
+    ("tar.gz", "tar.gz"),
+    ("tar.bz2", "tar.bz2"),
+    ("tar.xz", "tar.xz"),
+    ("tar.zst", "tar.zst"),
+    ("gz", "gzip"),
+    ("bz2", "bzip2"),
+    ("xz", "xz"),
+    ("lzma", "LZMA"),
+    ("zst", "zstd"),
+    ("deflate", "Deflate"),
+    ("zlib", "zlib"),
+    ("7z", "7-Zip"),
+    ("rar", "RAR"),
+    ("rpa", "Ren'Py archive"),
+    ("cab", "CAB"),
+    ("chm", "CHM"),
+    ("iso", "ISO"),
+    ("vhd", "VHD"),
+    ("squashfs", "SquashFS"),
+    ("shell", "Shell"),
+    ("batch", "Batch"),
+    ("jcl", "JCL"),
+    ("vbs", "VBScript"),
+    ("python", "Python"),
+    ("javascript", "JavaScript"),
+    ("typescript", "TypeScript"),
+    ("go", "Go"),
+    ("rust", "Rust"),
+    ("java", "Java"),
+    ("ruby", "Ruby"),
+    ("php", "PHP"),
+    ("perl", "Perl"),
+    ("lua", "Lua"),
+    ("csharp", "C#"),
+    ("powershell", "PowerShell"),
+    ("swift", "Swift"),
+    ("objective_c", "Objective-C"),
+    ("groovy", "Groovy"),
+    ("scala", "Scala"),
+    ("kotlin", "Kotlin"),
+    ("zig", "Zig"),
+    ("elixir", "Elixir"),
+    ("clojure", "Clojure"),
+    ("c", "C"),
+    ("applescript", "AppleScript"),
+    ("jsp", "JSP"),
+    ("asp", "ASP"),
+    ("cfml", "CFML"),
+    ("mirc", "mIRC"),
+    ("ircii", "ircII"),
+    ("package.json", "package.json"),
+    ("package-lock.json", "package-lock.json"),
+    ("vsix_manifest", "VSIX manifest"),
+    ("chrome_manifest", "Chrome manifest"),
+    ("cargo.toml", "Cargo.toml"),
+    ("cargo.lock", "Cargo.lock"),
+    ("requirements.txt", "requirements.txt"),
+    ("poetry.lock", "poetry.lock"),
+    ("pipfile.lock", "Pipfile.lock"),
+    ("gemfile.lock", "Gemfile.lock"),
+    ("composer.lock", "composer.lock"),
+    ("yarn.lock", "yarn.lock"),
+    ("pnpm-lock.yaml", "pnpm-lock.yaml"),
+    ("pyproject.toml", "pyproject.toml"),
+    ("composer.json", "composer.json"),
+    ("json", "JSON"),
+    ("gyp", "node-gyp"),
+    ("github_actions", "GitHub Actions"),
+    ("systemd_service", "systemd unit"),
+    ("desktop_entry", "Desktop entry"),
+    ("xml", "XML"),
+    ("yaml", "YAML"),
+    ("pkg_info", "Python metadata"),
+    ("src_info", "Arch SRCINFO"),
+    ("registry", "Registry metadata"),
+    ("reg", "Windows registry"),
+    ("go.mod", "go.mod"),
+    ("go.sum", "go.sum"),
+    ("plist", "plist"),
+    ("nib", "NIB"),
+    ("pbxproj", "Xcode project"),
+    ("cmake", "CMake"),
+    ("makefile", "Makefile"),
+    ("dockerfile", "Dockerfile"),
+    ("rtf", "RTF"),
+    ("ole_doc", "Office document"),
+    ("ooxml", "Office document"),
+    ("odf", "OpenDocument"),
+    ("lnk", "Windows shortcut"),
+    ("pdf", "PDF"),
+    ("html", "HTML"),
+    ("tex", "TeX"),
+    ("yara", "YARA"),
+    ("postscript", "PostScript"),
+    ("ics", "iCalendar"),
+    ("vcf", "vCard"),
+    ("markdown", "Markdown"),
+    ("jpeg", "JPEG"),
+    ("png", "PNG"),
+    ("tiff", "TIFF"),
+    ("avif", "AVIF"),
+    ("gif", "GIF"),
+    ("bmp", "BMP"),
+    ("webp", "WebP"),
+    ("ico", "ICO"),
+    ("ani", "ANI"),
+    ("svg", "SVG"),
+    ("wav", "WAV"),
+    ("aiff", "AIFF"),
+    ("mp3", "MP3"),
+    ("mp4", "MP4"),
+    ("font", "Font"),
+    ("pickle", "Python pickle"),
+    ("nrbf", ".NET NRBF"),
+    ("gguf", "GGUF"),
+    ("image4_trustcache", "Image4 trust cache"),
+    ("pgp_signature", "PGP signature"),
+    ("certificate_signature", "Certificate signature"),
+    ("text", "Text"),
+    ("data", "Data"),
+];
+
+/// A [`filefacts::FileType`] label as a card shows it (`Mach-O`, `ELF`,
+/// `VSIX`, `Python wheel`). Empty for `unknown` or an empty label.
+pub(crate) fn display_file_type(file_type: &str) -> Cow<'_, str> {
+    let trimmed = file_type.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return Cow::Borrowed("");
+    }
+    if let Some(&(_, name)) = FILE_TYPE_NAMES.iter().find(|&&(label, _)| label == trimmed) {
+        return Cow::Borrowed(name);
+    }
+    if trimmed.contains('_') {
+        Cow::Owned(trimmed.replace('_', " "))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// Whether `file_type` can produce an embedded [`filefacts::Identity`] claim
+/// or signature. Skipping full `filefacts` extraction on source scripts and
+/// plain data keeps remote-card rendering fast while still showing their
+/// detected file type.
+const fn may_carry_identity(file_type: filefacts::FileType) -> bool {
+    use filefacts::FileType as F;
+    matches!(
+        file_type,
+        F::MachO
+            | F::Pe
+            | F::Elf
+            | F::Vsix
+            | F::VsixManifest
+            | F::Xpi
+            | F::Nupkg
+            | F::Whl
+            | F::Jar
+            | F::Gem
+            | F::Npm
+            | F::PackageJson
+            | F::Crate
+            | F::PythonSdist
+            | F::OciImage
+            | F::Crx
+            | F::Ooxml
+            | F::OleDoc
+            | F::Msi
+            | F::Pdf
+            | F::Rtf
+            | F::Png
+            | F::Lnk
+            | F::Cab
+            | F::Rar
+            | F::ApkAlpine
+            | F::ApkAndroid
+            | F::Iso
+            | F::Dmg
+            | F::PkgMacos
+            | F::Tar
+            | F::TarGz
+            | F::TarBz2
+            | F::TarXz
+            | F::TarZst
+            | F::Zip
+            | F::Rpm
+            | F::Deb
+            | F::Php
+    )
+}
+
 /// What the card claims this artifact *is*, beside its name: an identity
 /// cleave read out of the bytes themselves, and who signed it
 /// (`AppleMediaServicesKit 2025.2.1 · signed by Apple Inc.`).
 fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String> {
-    let identity = root.identity.as_ref()?;
-    let (what, title) = if let Some(claim) = &identity.title {
-        (claim.value.clone(), true)
-    } else if let Some(claim) = &identity.name {
-        let mut name = claim.value.clone();
-        if let Some(version) = &identity.version {
-            name.push(' ');
-            name.push_str(short_version(&version.value));
+    artifact_identity_summary(root.identity.as_ref(), &root.file_type, label)
+}
+
+/// Format an artifact's claimed identity and signature status for a card's
+/// title line, shared by local analyses and Uplink verdicts alike.
+///
+/// Works even when `identity` is `None` (which cleave emits when a file has
+/// no claims and no signature) so formats expected to be signed still surface
+/// `unsigned`.
+pub(crate) fn artifact_identity_summary(
+    identity: Option<&filefacts::Identity>,
+    file_type: &str,
+    label: &str,
+) -> Option<String> {
+    let signed = terminal_signature(identity, file_type);
+    let Some(identity) = identity else {
+        return signed;
+    };
+    fn embedded(claim: Option<&filefacts::Claim>) -> Option<&filefacts::Claim> {
+        claim.filter(|c| c.source != "file.basename" && !c.value.trim().is_empty())
+    }
+    let with_version = |base: &str| {
+        let mut out = base.to_owned();
+        if let Some(version) = embedded(identity.version.as_ref()) {
+            out.push(' ');
+            out.push_str(short_version(&version.value));
         }
-        (name, false)
-    } else if let Some(claim) = &identity.identifier {
-        (claim.value.clone(), false)
+        out
+    };
+    let (what, title) = if let Some(claim) = embedded(identity.title.as_ref()) {
+        (claim.value.clone(), true)
+    } else if let Some(claim) = embedded(identity.name.as_ref()) {
+        // Mach-O derives `name` as the dot-tail of `macho.code_signature.identifier`;
+        // prefer the full bundle identifier when that was the only source.
+        let base = if claim.source == "macho.code_signature.identifier"
+            && let Some(ident) = embedded(identity.identifier.as_ref())
+        {
+            ident.value.as_str()
+        } else {
+            claim.value.as_str()
+        };
+        (with_version(base), false)
+    } else if let Some(claim) = embedded(identity.identifier.as_ref()) {
+        (with_version(&claim.value), false)
+    } else if let Some(claim) = embedded(identity.project.as_ref()) {
+        (with_version(&claim.value), false)
     } else {
         (String::new(), false)
     };
@@ -208,19 +492,26 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
 
     // Who stands behind it. A signature is said whenever the format carries
     // one, absent included: identity a signature vouches for and identity a
-    // file merely claims read differently. A claimed company the signature
-    // does not already name stays beside it, as a claim.
-    let signed = terminal_signature(identity, &root.file_type);
+    // file merely claims read differently. A claimed company, author, or
+    // publisher the signature does not already name stays beside it, as a claim.
     let signer = identity.signer.as_ref().and_then(|signer| {
         signer
             .organization
             .as_deref()
             .or(signer.common_name.as_deref())
     });
+    let author = primary_author(&identity.authors);
+    let publisher = identity
+        .team_id
+        .as_ref()
+        .filter(|claim| signed.is_none() && claim.source != "macho.code_signature.team_id")
+        .map(|claim| claim.value.as_str());
     let claimed = identity
         .organization
         .as_ref()
         .map(|c| c.value.as_str())
+        .or(author)
+        .or(publisher)
         .or_else(|| identity.producer.as_ref().map(|c| c.value.as_str()))
         .map(terminal_safe_text)
         .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(&what))
@@ -233,8 +524,8 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
     // A package name/version already spelled by its filename contributes
     // nothing. Compare semantic tokens so archive punctuation and suffixes do
     // not defeat the check (`nordpass 1.0.2` == `nordpass-1.0.2.tgz`). A
-    // document title or identity carrying producer information still earns
-    // its place because it adds a useful claim about the artifact.
+    // document title or identity carrying producer/author/signature information
+    // still earns its place because it adds a useful claim about the artifact.
     if !title && detail.is_none() && terminal_label_contains_identity(label, &what) {
         return None;
     }
@@ -252,15 +543,45 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
     }
 }
 
-/// How a binary is signed, in words: by whom when a signature verified, and
+/// The primary claimed author/maintainer/owner from `authors`, skipping
+/// `PartyRole::Builder` (POSIX tar member usernames, which are filesystem
+/// artifacts rather than claimed publisher identities).
+fn primary_author(authors: &[filefacts::Party]) -> Option<&str> {
+    use filefacts::PartyRole;
+    fn display(party: &filefacts::Party) -> Option<&str> {
+        party
+            .name
+            .as_deref()
+            .or(party.email.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+    authors
+        .iter()
+        .filter(|party| {
+            matches!(
+                party.role,
+                PartyRole::Author | PartyRole::Maintainer | PartyRole::Owner | PartyRole::Packager
+            )
+        })
+        .find_map(display)
+        .or_else(|| {
+            authors
+                .iter()
+                .filter(|party| party.role != PartyRole::Builder)
+                .find_map(display)
+        })
+}
+
+/// How an artifact is signed, in words: by whom when a signature verified, and
 /// plainly `unsigned` when the format carries signatures and this one has
 /// none. `None` for formats that are not code-signed, where silence is not a
 /// finding.
-fn terminal_signature(identity: &filefacts::Identity, file_type: &str) -> Option<String> {
+fn terminal_signature(identity: Option<&filefacts::Identity>, file_type: &str) -> Option<String> {
     use filefacts::Trust;
+    let trust = identity.map_or(Trust::Unsigned, |id| id.trust);
     let signer = identity
-        .signer
-        .as_ref()
+        .and_then(|id| id.signer.as_ref())
         .and_then(|signer| {
             signer
                 .organization
@@ -273,8 +594,8 @@ fn terminal_signature(identity: &filefacts::Identity, file_type: &str) -> Option
         Some(signer) => format!("{phrase} by {signer}"),
         None => phrase.to_owned(),
     };
-    Some(match identity.trust {
-        Trust::Unsigned if matches!(file_type, "macho" | "pe") => "unsigned".to_owned(),
+    Some(match trust {
+        Trust::Unsigned if SIGNED_FORMATS.contains(&file_type) => "unsigned".to_owned(),
         Trust::Unsigned => return None,
         Trust::AdHoc => "ad-hoc signed".to_owned(),
         Trust::SelfSigned => by("self-signed"),
@@ -758,6 +1079,9 @@ pub(crate) struct LocalBytes<'a> {
 impl<'a> LocalBytes<'a> {
     /// Largest artifact read for an excerpt; past it the place is named.
     const MAX_READ: u64 = 256 << 20;
+    /// Largest artifact parsed for claimed identity on a remote card; past it
+    /// identification still runs on the bytes while full extraction is skipped.
+    const MAX_IDENTITY: usize = 64 << 20;
 
     /// The artifact at `path`. Nothing is read yet, and a path that names
     /// no file (a package scanned by its coordinate) reads as nothing.
@@ -769,6 +1093,56 @@ impl<'a> LocalBytes<'a> {
         }
     }
 
+    fn readable(&self) -> bool {
+        std::fs::metadata(self.path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= Self::MAX_READ)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        self.whole
+            .get_or_init(|| {
+                self.readable()
+                    .then(|| std::fs::read(self.path).ok())
+                    .flatten()
+            })
+            .as_deref()
+    }
+
+    fn archive(&self) -> Option<&cleave::ArchiveMembers> {
+        self.members
+            .get_or_init(|| {
+                self.readable()
+                    .then(|| cleave::ArchiveMembers::open(self.path).ok().flatten())
+                    .flatten()
+            })
+            .as_ref()
+    }
+
+    /// Format and claimed identity for this artifact: detected from its bytes
+    /// when readable on disk (reused by [`Self::excerpt`]), falling back to
+    /// the declared extension when the path is not on disk.
+    pub(crate) fn artifact_facts(&self, label: &str) -> (String, Option<String>) {
+        if let Some(bytes) = self.bytes() {
+            return facts_from_bytes(self.path, label, bytes);
+        }
+        (declared_type_for_label(label), None)
+    }
+
+    /// Size, format, and claimed identity for one archive member of this
+    /// artifact, when the archive is readable on disk. Falls back to the
+    /// member's declared extension when the archive cannot be opened.
+    pub(crate) fn member_facts(&self, member: &str) -> (u64, String, Option<String>) {
+        if let Some(data) = self
+            .archive()
+            .and_then(|members| members.member(member).ok().flatten())
+        {
+            let size = data.len() as u64;
+            let (file_type, identity) = facts_from_bytes(Path::new(member), member, &data);
+            return (size, file_type, identity);
+        }
+        (0, declared_type_for_label(member), None)
+    }
+
     /// What is at the place `finding` names: its line, beside what that
     /// line decodes to when it is encoded, or for a binary its bytes. `None`
     /// when the answer names no place, or the place cannot be read: a member
@@ -776,30 +1150,54 @@ impl<'a> LocalBytes<'a> {
     pub(crate) fn excerpt(&self, finding: &crate::hopper::Finding) -> Option<Line> {
         let at = usize::try_from(finding.off?).ok()?;
         let first = finding.line.map(|_| 1);
-        let readable = || {
-            std::fs::metadata(self.path)
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= Self::MAX_READ)
-        };
         let mut line = match finding.file.as_deref().filter(|file| !file.is_empty()) {
-            None => {
-                let whole = self
-                    .whole
-                    .get_or_init(|| readable().then(|| std::fs::read(self.path).ok()).flatten());
-                excerpt_at(whole.as_deref()?, at, first, 0)?
-            }
+            None => excerpt_at(self.bytes()?, at, first, 0)?,
             Some(member) => {
-                let members = self.members.get_or_init(|| {
-                    readable()
-                        .then(|| cleave::ArchiveMembers::open(self.path).ok().flatten())
-                        .flatten()
-                });
-                let data = members.as_ref()?.member(member).ok().flatten()?;
+                let data = self.archive()?.member(member).ok().flatten()?;
                 excerpt_at(&data, at, first, 0)?
             }
         };
         line.decoded = decoded_literal(&line.text).filter(|_| line.number.is_some());
         Some(line)
     }
+}
+
+/// Format and claimed identity extracted directly from `bytes` via `filefacts`,
+/// matching what a local cleave analysis produces for the same file.
+fn facts_from_bytes(path: &Path, label: &str, bytes: &[u8]) -> (String, Option<String>) {
+    let parsed = filefacts::OpenOptions::new()
+        .path(path)
+        .cache(filefacts::cache::env_override().unwrap_or(false))
+        .open(bytes);
+    let file_type = parsed.fileid().file_type();
+    let ft_label = file_type.label();
+    let identity = if bytes.len() <= LocalBytes::MAX_IDENTITY && may_carry_identity(file_type) {
+        let mut id = parsed.identity().clone();
+        // Mirror cleave's PE FileDescription promotion so Uplink cards and
+        // local cards report the same title for the same PE.
+        if id.title.is_none()
+            && let Some(desc) = id
+                .description
+                .as_ref()
+                .filter(|c| c.source == "pe.version.description")
+        {
+            id.title = Some(desc.clone());
+        }
+        artifact_identity_summary((!id.is_empty()).then_some(&id), ft_label, label)
+    } else {
+        artifact_identity_summary(None, ft_label, label)
+    };
+    (display_file_type(ft_label).into_owned(), identity)
+}
+
+/// Format inferred from a label's extension alone, when no bytes are on disk;
+/// empty for package coordinates, URLs, and unrecognized names.
+fn declared_type_for_label(label: &str) -> String {
+    if label.contains("://") || fletch::purl::Purl::parse(label).is_ok() {
+        return String::new();
+    }
+    let declared = filefacts::fileid::declared_file_type(Path::new(label));
+    display_file_type(declared.label()).into_owned()
 }
 
 /// Where each newline of `data` sits.
@@ -828,6 +1226,9 @@ pub(super) fn terminal_card(
         Verdict::of(head.decision, head.review, head.settled, labelled_bad),
         head.label,
     );
+    card.file_type = root
+        .map(|root| display_file_type(&root.file_type).into_owned())
+        .unwrap_or_default();
     card.identity = root
         .and_then(|root| terminal_identity_summary(root, head.label))
         .unwrap_or_default();
@@ -904,6 +1305,14 @@ pub(super) fn terminal_card(
             !nested.sha256.is_empty() && file.sha256.eq_ignore_ascii_case(&nested.sha256)
         }) {
             nested.size = file.size;
+            if nested.file_type.is_empty() {
+                nested.file_type = display_file_type(&file.file_type).into_owned();
+            }
+            if nested.identity.is_empty()
+                && let Some(identity) = terminal_identity_summary(file, &nested.name)
+            {
+                nested.identity = identity;
+            }
         }
     }
     let cited = std::mem::replace(&mut card.nested, dependencies);
@@ -2049,7 +2458,7 @@ mod tests {
         assert_eq!(
             contested,
             "
-  \u{25cf}  tool.py
+  \u{25cf}  tool.py  Python
      Suspicious \u{2193} \u{b7} Remote administration tool
      root \u{b7} 10 B
 
@@ -2067,7 +2476,7 @@ mod tests {
         );
         assert_eq!(
             cleared,
-            "\n  \u{25cf}  tool.py\n     Benign \u{2713} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
+            "\n  \u{25cf}  tool.py  Python\n     Benign \u{2713} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
         );
 
         // Lowered to benign: the heading, with Uplink's account of the file.
@@ -2079,7 +2488,7 @@ mod tests {
         );
         assert_eq!(
             overruled,
-            "\n  \u{25cf}  tool.py\n     Benign \u{2193} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
+            "\n  \u{25cf}  tool.py  Python\n     Benign \u{2193} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
         );
         // One hostile rule does not contest a clearance, and stays under it.
         let one_rule = tool(&serde_json::json!([
@@ -2111,7 +2520,7 @@ mod tests {
         );
         assert!(
             convicted.contains(
-                "\u{25cf}  tool.py\n     Hostile \u{2191} \u{b7} Remote administration tool\n"
+                "\u{25cf}  tool.py  Python\n     Hostile \u{2191} \u{b7} Remote administration tool\n"
             ),
             "{convicted}"
         );
@@ -2138,7 +2547,7 @@ mod tests {
         let alone = card(&quiet, &head(&decision), &MemberEvals::new());
         assert_eq!(
             alone,
-            "\n  \u{25cb}  tool.py\n     Hostile 99% \u{b7} Resembles malware; no behaviour identified\n     root \u{b7} 10 B\n"
+            "\n  \u{25cb}  tool.py  Python\n     Hostile 99% \u{b7} Resembles malware; no behaviour identified\n     root \u{b7} 10 B\n"
         );
 
         // The known-malware list is built from reviews: a label, and a ✓.
@@ -2148,7 +2557,7 @@ mod tests {
         };
         assert_eq!(
             card(&quiet, &labelled, &MemberEvals::new()),
-            "\n  \u{25cf}  tool.py\n     Hostile \u{2713}\n     root \u{b7} 10 B\n"
+            "\n  \u{25cf}  tool.py  Python\n     Hostile \u{2713}\n     root \u{b7} 10 B\n"
         );
 
         // Threat feeds cite it: flagged with their count, in their words.
@@ -2168,7 +2577,7 @@ mod tests {
         let cited = card(&quiet, &cited, &MemberEvals::new());
         assert!(
             cited.contains(
-                "\u{25cf}  tool.py\n     Hostile \u{2691}3 \u{b7} Cited as malicious by 3 "
+                "\u{25cf}  tool.py  Python\n     Hostile \u{2691}3 \u{b7} Cited as malicious by 3 "
             ),
             "{cited}"
         );
@@ -2179,7 +2588,9 @@ mod tests {
         ]));
         let ruled = card(&ruled, &head(&decision), &MemberEvals::new());
         assert!(
-            ruled.contains("\u{25cf}  tool.py\n     Hostile 99% \u{b7} Builds a reverse shell\n"),
+            ruled.contains(
+                "\u{25cf}  tool.py  Python\n     Hostile 99% \u{b7} Builds a reverse shell\n"
+            ),
             "{ruled}"
         );
     }
@@ -2294,7 +2705,7 @@ mod tests {
             card(&quiet, &head, &MemberEvals::new()),
             format!(
                 "
-  \u{25cf}  tool.py
+  \u{25cf}  tool.py  Python
      Hostile \u{2191} \u{b7} Hostile dependency
      root \u{b7} 10 B
 
@@ -2337,8 +2748,145 @@ mod tests {
             ..head(&decision)
         };
         let shown = card(&archive, &head, &MemberEvals::new());
-        assert!(shown.contains("\u{25cb}  src/share.c\n"), "{shown}");
+        assert!(shown.contains("\u{25cb}  src/share.c  C\n"), "{shown}");
         assert!(!shown.contains(&format!("\u{25cb}  {digest}")), "{shown}");
+    }
+
+    /// Every `filefacts::FileType` except `Unknown` has a human-readable
+    /// display label with no raw snake_case underscores.
+    #[test]
+    fn display_file_type_covers_every_filefacts_type() {
+        assert_eq!(display_file_type(""), "");
+        assert_eq!(display_file_type("unknown"), "");
+        for &ft in filefacts::FileType::ALL {
+            let shown = display_file_type(ft.label());
+            if ft == filefacts::FileType::Unknown {
+                assert_eq!(shown, "");
+            } else {
+                assert!(!shown.is_empty(), "empty label for {ft:?}");
+                assert!(
+                    !shown.contains('_'),
+                    "raw underscore in label for {ft:?}: {shown}"
+                );
+            }
+        }
+        assert_eq!(display_file_type("macho"), "Mach-O");
+        assert_eq!(display_file_type("elf"), "ELF");
+        assert_eq!(display_file_type("pe"), "PE");
+        assert_eq!(display_file_type("vsix"), "VSIX");
+        assert_eq!(display_file_type("whl"), "Python wheel");
+    }
+
+    /// Formats expected to carry a code signature still surface `unsigned`
+    /// when `identity` is absent (`None`, as cleave emits for empty identity),
+    /// while formats normally unsigned stay quiet.
+    #[test]
+    fn terminal_identity_surfaces_unsigned_even_when_identity_is_absent() {
+        for ft in ["macho", "pe", "pkg_macos", "apk_android", "xpi", "crx"] {
+            assert_eq!(
+                artifact_identity_summary(None, ft, "artifact").as_deref(),
+                Some("unsigned"),
+                "{ft}"
+            );
+        }
+        for ft in ["elf", "python", "whl", "vsix", "zip"] {
+            assert_eq!(
+                artifact_identity_summary(None, ft, "artifact"),
+                None,
+                "{ft}"
+            );
+        }
+    }
+
+    /// Claimed identity draws from authors (wheels/packages), publishers
+    /// (VSIX `team_id`), projects (Go binaries), and full Mach-O bundle ids,
+    /// while skipping `file.basename` fallbacks and tar builder usernames.
+    #[test]
+    fn terminal_identity_reads_authors_publishers_projects_and_bundle_ids() {
+        let from_json = |ft: &str, label: &str, json: serde_json::Value| {
+            let id: filefacts::Identity = serde_json::from_value(json).expect("valid identity");
+            artifact_identity_summary(Some(&id), ft, label)
+        };
+        let claim = |value: &str, source: &str| serde_json::json!({"value": value, "source": source, "verified": false});
+
+        // VSIX: display name, version, and publisher (`team_id`).
+        assert_eq!(
+            from_json(
+                "vsix",
+                "yuaotian.antigravity-proxy-2.6.11.vsix",
+                serde_json::json!({
+                    "identifier": claim("antigravity-proxy", "vsix.identity.id"),
+                    "name": claim("Antigravity Proxy", "vsix.display_name"),
+                    "version": claim("2.6.11", "vsix.identity.version"),
+                    "team_id": claim("yuaotian", "vsix.identity.publisher"),
+                    "trust": "unsigned"
+                })
+            )
+            .as_deref(),
+            Some("Antigravity Proxy 2.6.11 \u{b7} yuaotian")
+        );
+
+        // Python wheel: distribution name, version, and author.
+        assert_eq!(
+            from_json(
+                "whl",
+                "koi_handler-0.12.6-py3-none-any.whl",
+                serde_json::json!({
+                    "name": claim("koi-handler", "whl.distribution"),
+                    "version": claim("0.12.6", "whl.version"),
+                    "authors": [{"name": "Koi Dev", "role": "author", "source": "whl.authors"}],
+                    "trust": "unsigned"
+                })
+            )
+            .as_deref(),
+            Some("koi-handler 0.12.6 \u{b7} Koi Dev")
+        );
+
+        // Go ELF binary: main module path in `project` + `version`.
+        assert_eq!(
+            from_json(
+                "elf",
+                "lithium.sparc64",
+                serde_json::json!({
+                    "project": claim("github.com/evil/lithium", "elf.go.module.path"),
+                    "version": claim("v1.2.0", "elf.go.module.version"),
+                    "trust": "unsigned"
+                })
+            )
+            .as_deref(),
+            Some("github.com/evil/lithium v1.2.0")
+        );
+
+        // Mach-O whose `name` was synthesized from the tail of its bundle id:
+        // prefer the full bundle id alongside ad-hoc signature status.
+        assert_eq!(
+            from_json(
+                "macho",
+                "Installer",
+                serde_json::json!({
+                    "identifier": claim("com.foxveil.Installer", "macho.code_signature.identifier"),
+                    "name": claim("Installer", "macho.code_signature.identifier"),
+                    "trust": "ad_hoc"
+                })
+            )
+            .as_deref(),
+            Some("com.foxveil.Installer \u{b7} ad-hoc signed")
+        );
+
+        // Filename fallback and tar builder usernames are not claimed identities.
+        assert_eq!(
+            from_json(
+                "tar.gz",
+                "release-1.0.0.tar.gz",
+                serde_json::json!({
+                    "name": claim("release", "file.basename"),
+                    "version": claim("1.0.0", "file.basename"),
+                    "authors": [{"name": "runner", "role": "builder", "source": "archive.builder.unames"}],
+                    "trust": "unsigned"
+                })
+            ),
+            None
+        );
     }
 
     /// A package nothing fetched, held by its registry, is a card with no

@@ -233,15 +233,19 @@ pub(crate) fn redact_blocklist_entries(rendered: &str) -> Cow<'_, str> {
         };
         if let Some(value) = rows.value(row) {
             let row_start = start + raw_line.len() - row.len();
-            out.push_str(&rendered[last..row_start + value.start]);
-            out.push_str("\"[known prompt-injection blocklist phrase withheld]\"");
-            last = row_start + value.end;
+            if let Some(prefix) = rendered.get(last..row_start + value.start) {
+                out.push_str(prefix);
+                out.push_str("\"[known prompt-injection blocklist phrase withheld]\"");
+                last = row_start + value.end;
+            }
         }
     }
     if last == 0 {
         return Cow::Borrowed(rendered);
     }
-    out.push_str(&rendered[last..]);
+    if let Some(tail) = rendered.get(last..) {
+        out.push_str(tail);
+    }
     Cow::Owned(out)
 }
 

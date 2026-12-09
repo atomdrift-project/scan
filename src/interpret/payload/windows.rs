@@ -675,12 +675,16 @@ fn render_source_line(out: &mut String, row: &SourceRow<'_>, layout: &SourceLayo
         let start = map[lo].max(pos);
         let end = map[hi].min(b1);
         if start < end {
-            out.push_str(&display[pos..start]);
+            if let Some(prefix) = display.get(pos..start) {
+                out.push_str(prefix);
+            }
             out.push_str("[defensive literal withheld]");
             pos = end;
         }
     }
-    out.push_str(&display[pos..b1]);
+    if let Some(tail) = display.get(pos..b1) {
+        out.push_str(tail);
+    }
     if trail {
         out.push_str("...");
     }

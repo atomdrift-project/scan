@@ -345,7 +345,10 @@ fn is_truncated_url_prefix(reference: &Reference) -> bool {
         let next = after.chars().next();
         if next.is_none_or(|c| {
             c.is_whitespace()
-                || matches!(c, '"' | '\'' | '`' | '|' | ';' | ')' | ']' | '>' | '<' | ',')
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '|' | ';' | ')' | ']' | '>' | '<' | ','
+                )
         }) {
             return false;
         }

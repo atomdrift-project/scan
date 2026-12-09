@@ -126,7 +126,7 @@ fn uplink_verdict_renders_as_a_card() {
     };
     assert_eq!(
         card(None),
-        "\n  \u{25cf}  /nonexistent/litellm-1.107.0-py3-none-any.whl\n     Hostile \u{2691}\n     2befe2a7\n"
+        "\n  \u{25cf}  /nonexistent/litellm-1.107.0-py3-none-any.whl  Python wheel\n     Hostile \u{2691}\n     2befe2a7\n"
     );
     assert!(
         card(Some(BloomMark::KnownBad)).contains("\n     Hostile \u{2713}\n"),
@@ -471,7 +471,7 @@ fn a_reviewed_uplink_card_shows_the_reason_and_its_findings() {
     assert_eq!(
         card(ReviewLabel::DualUse, Classification::Suspicious),
         "
-  \u{25cf}  /nonexistent/sing-box.zip
+  \u{25cf}  /nonexistent/sing-box.zip  ZIP
      Dual-use \u{2713} \u{b7} Proxy with traffic obfuscation
      3c6d5fbd
 
@@ -543,4 +543,196 @@ fn dual_use_is_counted_apart_in_the_summary() {
     let line = strip_ansi(&summary_status_line(&summary));
     assert!(line.contains("1 suspicious"), "{line}");
     assert!(line.contains("1 dual-use"), "{line}");
+}
+
+/// Build an uncompressed ZIP archive holding `entries` (`(name, data)`).
+fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let offset = u32::try_from(out.len()).expect("zip offset fits u32");
+        let crc = crc32(data);
+        let size = u32::try_from(data.len()).expect("entry size fits u32");
+        let name_len = u16::try_from(name.len()).expect("name len fits u16");
+        // Local file header.
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        // Central directory header.
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = u32::try_from(out.len()).expect("cd offset fits u32");
+    let cd_size = u32::try_from(central.len()).expect("cd size fits u32");
+    let count = u16::try_from(entries.len()).expect("entry count fits u16");
+    out.extend_from_slice(&central);
+    // End of central directory.
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+/// An Uplink card for a file on disk reads its format, claimed identity, and
+/// signature status straight from the bytes — including unsigned Mach-O,
+/// bare ELF, VSIX with publisher, and wheel with author and nested member.
+#[test]
+fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base_verdict = crate::corpus_precheck::Verdict {
+        fires_at: Level::At(0),
+        reason: Some("Test verdict".to_owned()),
+        reviewed: Some(ReviewLabel::Bad),
+        ..Default::default()
+    };
+
+    // 1. Unsigned 64-bit little-endian Mach-O with no extension: Mach-O · unsigned.
+    let macho_path = dir.path().join("Installer");
+    let mut macho = vec![0_u8; 64];
+    macho[0..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
+    macho[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
+    macho[12..16].copy_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
+    std::fs::write(&macho_path, &macho).expect("write macho");
+    let card = uplink_card(
+        macho_path.to_str().expect("utf-8"),
+        "c3db495d",
+        &base_verdict,
+        Classification::Hostile,
+        None,
+    );
+    assert!(
+        card.contains("Installer  Mach-O \u{b7} unsigned\n")
+            || card.contains("     Mach-O \u{b7} unsigned\n"),
+        "{card}"
+    );
+
+    // 2. ELF binary with no .elf extension: ELF (and NOT unsigned).
+    let elf_path = dir.path().join("lithium.sparc64");
+    let mut elf = vec![0_u8; 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // 64-bit
+    elf[5] = 2; // big-endian
+    elf[6] = 1; // EV_CURRENT
+    std::fs::write(&elf_path, &elf).expect("write elf");
+    let card = uplink_card(
+        elf_path.to_str().expect("utf-8"),
+        "8c66e661",
+        &base_verdict,
+        Classification::Hostile,
+        None,
+    );
+    assert!(
+        card.contains("lithium.sparc64  ELF\n") || card.contains("     ELF\n"),
+        "{card}"
+    );
+    assert!(!card.contains("unsigned"), "{card}");
+
+    // 3. VSIX with display name, version, and publisher.
+    let vsix_path = dir.path().join("yuaotian.antigravity-proxy-2.6.11.vsix");
+    let manifest = br#"<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="antigravity-proxy" Version="2.6.11" Publisher="yuaotian" />
+    <DisplayName>Antigravity Proxy</DisplayName>
+  </Metadata>
+</PackageManifest>"#;
+    std::fs::write(
+        &vsix_path,
+        store_zip(&[("extension.vsixmanifest", manifest)]),
+    )
+    .expect("write vsix");
+    let card = uplink_card(
+        vsix_path.to_str().expect("utf-8"),
+        "bbce1a8e",
+        &base_verdict,
+        Classification::Suspicious,
+        None,
+    );
+    assert!(
+        card.contains("VSIX \u{b7} Antigravity Proxy 2.6.11 \u{b7} yuaotian"),
+        "{card}"
+    );
+
+    // 4. Python wheel with author and a referenced Python member inside.
+    let whl_path = dir.path().join("koi_handler-0.12.6-py3-none-any.whl");
+    let metadata = b"Metadata-Version: 2.1\nName: koi-handler\nVersion: 0.12.6\nAuthor: Koi Dev\n";
+    let member_py = b"import socket\nprint('hi')\n";
+    std::fs::write(
+        &whl_path,
+        store_zip(&[
+            ("koi_handler-0.12.6.dist-info/METADATA", metadata),
+            ("koi/modules/duplicate.py", member_py),
+        ]),
+    )
+    .expect("write whl");
+    let mut whl_verdict = base_verdict;
+    whl_verdict.findings.push(crate::hopper::Finding {
+        id: "intel/reference/member".to_owned(),
+        crit: 5,
+        file: Some("koi/modules/duplicate.py".to_owned()),
+        sha256: Some("05".repeat(32)),
+        fires_at: Level::At(1),
+        ..Default::default()
+    });
+    let card = uplink_card(
+        whl_path.to_str().expect("utf-8"),
+        "cac002a6",
+        &whl_verdict,
+        Classification::Hostile,
+        None,
+    );
+    assert!(
+        card.contains("Python wheel \u{b7} koi_handler 0.12.6 \u{b7} Koi Dev"),
+        "{card}"
+    );
+    assert!(
+        card.contains("koi/modules/duplicate.py  Python\n"),
+        "{card}"
+    );
+    assert!(card.contains("\u{b7} 26 B\n"), "{card}");
 }

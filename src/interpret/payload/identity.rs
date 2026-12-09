@@ -168,9 +168,13 @@ pub(super) fn signature_status(file: &FileAnalysis, id: &filefacts::Identity) ->
             .any(|s| s.kind == SuppressionKind::Unless && s.id == rule_id)
     };
     let digest_suppressed = is_carved_child
-        || unless_suppressed("metadata/signature/certificate/integrity::pe-signature-digest-mismatch");
+        || unless_suppressed(
+            "metadata/signature/certificate/integrity::pe-signature-digest-mismatch",
+        );
     let invalid_suppressed = is_carved_child
-        || unless_suppressed("metadata/signature/certificate/integrity::pe-signature-not-verifiable");
+        || unless_suppressed(
+            "metadata/signature/certificate/integrity::pe-signature-not-verifiable",
+        );
 
     let values = file.filefacts.as_ref().map(|ff| &ff.values);
     let pe_integrity = values
@@ -188,8 +192,9 @@ pub(super) fn signature_status(file: &FileAnalysis, id: &filefacts::Identity) ->
         .is_some_and(|pages| pages > 0);
 
     // 1. Tampered (bytes changed after signing).
-    if has_native(&|tid| tid == "metadata/signature/certificate/integrity::pe-signature-digest-mismatch")
-        || macho_page_mismatch
+    if has_native(&|tid| {
+        tid == "metadata/signature/certificate/integrity::pe-signature-digest-mismatch"
+    }) || macho_page_mismatch
         || (!digest_suppressed
             && (has_native(&|tid| tid.starts_with("metadata/signature/invalid/tampered"))
                 || pe_integrity == Some("tampered")))
@@ -198,10 +203,11 @@ pub(super) fn signature_status(file: &FileAnalysis, id: &filefacts::Identity) ->
     }
 
     // 2. Cryptographically invalid signature.
-    if has_native(&|tid| tid == "metadata/signature/certificate/integrity::pe-signature-not-verifiable")
-        || (!invalid_suppressed
-            && (has_native(&|tid| tid.starts_with("metadata/signature/invalid/bad-signature"))
-                || (pe_integrity == Some("invalid") && pe_digest_matches != Some(true))))
+    if has_native(&|tid| {
+        tid == "metadata/signature/certificate/integrity::pe-signature-not-verifiable"
+    }) || (!invalid_suppressed
+        && (has_native(&|tid| tid.starts_with("metadata/signature/invalid/bad-signature"))
+            || (pe_integrity == Some("invalid") && pe_digest_matches != Some(true))))
     {
         return SignatureStatus::Invalid;
     }

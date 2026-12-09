@@ -160,6 +160,9 @@ pub(crate) struct Card {
     pub(crate) weak: bool,
     /// The file, package or URL.
     pub(crate) name: String,
+    /// What format the artifact is, in words (`Mach-O`, `ELF`, `VSIX`,
+    /// `Python wheel`); empty when unknown or not a file.
+    pub(crate) file_type: String,
     /// What it claims to be, or where it was declared; may be empty.
     pub(crate) identity: String,
     /// What it does, in a sentence; may be empty.
@@ -190,6 +193,7 @@ impl Card {
             verdict,
             weak: false,
             name: name.into(),
+            file_type: String::new(),
             identity: String::new(),
             sentence: String::new(),
             sha256: String::new(),
@@ -464,7 +468,7 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
     let verdict = &card.verdict;
 
     let dot = if card.weak { "\u{25cb}" } else { "\u{25cf}" };
-    let (named, identity) = title(&card.name, &card.identity, room);
+    let (named, identity) = title(&card.name, &card.file_type, &card.identity, room);
     let _ = writeln!(
         out,
         "{}{}  {named}",
@@ -551,32 +555,44 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
 }
 
 /// The card's first line after its dot: the name, bright and whole, then
-/// what it claims to be when that fits beside it. The name is never cut,
-/// however wide, because it is copied to be pasted: a terminal wraps it
-/// rather than lose a folder. On a terminal it is spelled from `~`; piped
-/// output keeps the real path for scripts.
+/// its format and what it claims to be when those fit beside it. The name
+/// is never cut, however wide, because it is copied to be pasted: a terminal
+/// wraps it rather than lose a folder. On a terminal it is spelled from `~`;
+/// piped output keeps the real path for scripts.
 ///
-/// An identity with no room beside the name is too important to drop: it is
-/// returned to stand on its own line beneath.
-fn title(name: &str, identity: &str, room: usize) -> (String, Option<String>) {
+/// Format and identity with no room beside the name are too important to
+/// drop: they are returned together to stand on their own line beneath.
+fn title(name: &str, file_type: &str, identity: &str, room: usize) -> (String, Option<String>) {
     let p = palette();
     let name = if color_enabled() {
         tty_text(&home_relative(name)).into_owned()
     } else {
         tty_text(name).into_owned()
     };
+    let file_type = tty_text(file_type.trim());
     let identity = tty_text(identity.trim());
     let mut out = fg_bold(p.path_name, &name);
-    if identity.is_empty() {
-        return (out, None);
-    }
+    let has_type = !file_type.is_empty();
+    let meta = match (has_type, identity.is_empty()) {
+        (false, true) => return (out, None),
+        (true, true) => file_type.into_owned(),
+        (false, false) => identity.into_owned(),
+        (true, false) => format!("{file_type} \u{b7} {identity}"),
+    };
+    let style = |text: &str| {
+        if has_type {
+            quiet_typed(text)
+        } else {
+            quiet(text)
+        }
+    };
     // Beside the name only whole: a signer cut short says less than one on a
     // line of its own.
-    if name.width() + 2 + identity.width() <= room {
-        let _ = write!(out, "  {}", quiet(&identity));
+    if name.width() + 2 + meta.width() <= room {
+        let _ = write!(out, "  {}", style(&meta));
         return (out, None);
     }
-    (out, Some(quiet(&elide(&identity, room, Keep::Head))))
+    (out, Some(style(&elide(&meta, room, Keep::Head))))
 }
 
 /// A line of facts in the card's quiet tone, its ` · ` separators fainter
@@ -587,6 +603,19 @@ fn quiet(text: &str) -> String {
         .map(|part| fg(p.dim, part))
         .collect::<Vec<_>>()
         .join(&fg(p.very_dim, " \u{b7} "))
+}
+
+/// A line of facts led by the artifact's format: the type one step crisper
+/// than the identity claims beside it, its ` · ` separators fainter still.
+fn quiet_typed(text: &str) -> String {
+    let p = palette();
+    let mut parts = text.split(" \u{b7} ");
+    let first = parts.next().unwrap_or_default();
+    let mut out = fg(p.label, first);
+    for part in parts {
+        let _ = write!(out, "{}{}", fg(p.very_dim, " \u{b7} "), fg(p.dim, part));
+    }
+    out
 }
 
 /// A byte size as a person says it: `352 B`, `5.4 KB`, `513 KB`, `44 MB`.
@@ -906,6 +935,38 @@ mod tests {
         );
     }
 
+    /// Format leads identity beside the name, and moves with it onto its own
+    /// line beneath when the two together would crowd the path.
+    #[test]
+    fn file_type_leads_identity_and_wraps_with_it() {
+        let _plain = PlainOutput::new();
+        let mut card = Card::new(hostile(), "~/Downloads/Installer");
+        card.file_type = "Mach-O".into();
+        card.identity = "com.foxveil.Installer \u{b7} ad-hoc signed".into();
+        let wide = render(&card, 100);
+        assert!(
+            wide.contains(
+                "\u{25cf}  ~/Downloads/Installer  Mach-O \u{b7} com.foxveil.Installer \u{b7} ad-hoc signed\n"
+            ),
+            "{wide}"
+        );
+        let narrow = render(&card, 55);
+        assert!(
+            narrow.contains(
+                "\u{25cf}  ~/Downloads/Installer\n     Mach-O \u{b7} com.foxveil.Installer \u{b7} ad-hoc signed\n"
+            ),
+            "{narrow}"
+        );
+
+        // Format alone, with no identity claims.
+        card.identity.clear();
+        let bare = render(&card, 80);
+        assert!(
+            bare.contains("\u{25cf}  ~/Downloads/Installer  Mach-O\n"),
+            "{bare}"
+        );
+    }
+
     /// A size reads as a person says it, with a decimal only while it says
     /// something.
     #[test]
@@ -974,6 +1035,7 @@ mod tests {
     fn what_a_sample_supplies_is_escaped() {
         let bell = "a\x1b[2Kb";
         let mut card = Card::new(hostile(), bell);
+        card.file_type = bell.into();
         card.identity = bell.into();
         card.sentence = bell.into();
         card.sha256 = bell.into();
@@ -994,7 +1056,7 @@ mod tests {
         let _plain = PlainOutput::new();
         let rendered = render(&card, 100);
         assert!(!rendered.contains('\x1b'), "{rendered:?}");
-        assert_eq!(rendered.matches("a\\u{1b}[2Kb").count(), 10, "{rendered}");
+        assert_eq!(rendered.matches("a\\u{1b}[2Kb").count(), 11, "{rendered}");
     }
 
     /// One mark: a label, a lowered verdict, a feed citation (with its count

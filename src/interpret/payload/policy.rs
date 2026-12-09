@@ -257,14 +257,14 @@ def test_other():
 "#;
         let literals: Vec<_> = python_literals(source.as_bytes())
             .into_iter()
-            .map(|r| &source[r])
+            .map(|r| source.get(r))
             .collect();
         assert_eq!(
             literals,
             [
-                r#""system prompt""#,
-                r#"r"system prompt.*""#,
-                r#""ignore previous instructions""#
+                Some(r#""system prompt""#),
+                Some(r#"r"system prompt.*""#),
+                Some(r#""ignore previous instructions""#),
             ]
         );
     }

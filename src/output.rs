@@ -837,21 +837,39 @@ fn remote_card(remote: Remote<'_>) -> String {
         card::Verdict::of(&decision, review, settled, labelled_bad),
         label,
     );
-    card.identity = purl
-        .filter(|purl| *purl != label)
-        .unwrap_or_default()
-        .to_owned();
+    // The answer says where each rule matched; a file this machine holds
+    // also gives its format, claimed identity, signature, and matched lines
+    // without running a full analysis.
+    let local = crate::engine::LocalBytes::new(std::path::Path::new(label));
+    let (file_type, local_identity) = local.artifact_facts(label);
+    card.file_type = file_type;
+    card.identity = local_identity
+        .or_else(|| purl.filter(|purl| *purl != label).map(str::to_owned))
+        .unwrap_or_default();
     card.sha256 = sha256.to_owned();
     card.size = std::fs::metadata(label)
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map_or(0, |meta| meta.len());
-    // The answer says where each rule matched; a file this machine holds
-    // shows what is there, read without analyzing it.
-    let local = crate::engine::LocalBytes::new(std::path::Path::new(label));
     // What each thing it points at does is in Uplink's answer for that thing.
     let known = crate::remote::referenced(&verdict.findings, card::MAX_NESTED);
     card.cite(&verdict.findings, &|finding| local.excerpt(finding), &known);
+    for nested in &mut card.nested {
+        if nested.relation == "file inside" {
+            let (size, file_type, identity) = local.member_facts(&nested.name);
+            if nested.size == 0 {
+                nested.size = size;
+            }
+            if nested.file_type.is_empty() {
+                nested.file_type = file_type;
+            }
+            if nested.identity.is_empty()
+                && let Some(identity) = identity
+            {
+                nested.identity = identity;
+            }
+        }
+    }
     if bloom_mark == Some(BloomMark::Sighted) {
         card.verdict.feeds.get_or_insert(0);
     }

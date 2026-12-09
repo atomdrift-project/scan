@@ -353,7 +353,10 @@ fn suppressed_carved_pe_digest_mismatch_stays_unverified() {
                 "metadata/signature/invalid/tampered/signer::sysinternals",
                 Criticality::Notable,
             ),
-            finding_with("metadata/binary/layout/embedded::embedded-pe-child", Criticality::Notable),
+            finding_with(
+                "metadata/binary/layout/embedded::embedded-pe-child",
+                Criticality::Notable,
+            ),
             finding_with("t/windowed", Criticality::Notable),
         ],
         vec![ctx_line(
@@ -394,7 +397,11 @@ fn signature_states_render_distinct_status_labels() {
             "app.exe",
             10,
             findings,
-            vec![ctx_line(1, "MZ", Some(ctx_note("t/w", Criticality::Notable, 1)))],
+            vec![ctx_line(
+                1,
+                "MZ",
+                Some(ctx_note("t/w", Criticality::Notable, 1)),
+            )],
         );
         f.file_type = "pe".to_string();
         let mut id = serde_json::json!({
@@ -422,7 +429,10 @@ fn signature_states_render_distinct_status_labels() {
         false,
         Some("metadata/signature/invalid/bad-signature/signer::contoso-ltd"),
     );
-    assert!(invalid.contains("claimed: Contoso Ltd · signed+invalid"), "{invalid}");
+    assert!(
+        invalid.contains("claimed: Contoso Ltd · signed+invalid"),
+        "{invalid}"
+    );
     assert!(
         invalid.contains("  claimed-signer  status=\"invalid (signature verification failed)\""),
         "{invalid}"
@@ -438,7 +448,8 @@ fn signature_states_render_distinct_status_labels() {
         "{compromised}"
     );
     assert!(
-        compromised.contains("  claimed-signer  status=\"compromised (revoked/stolen certificate)\""),
+        compromised
+            .contains("  claimed-signer  status=\"compromised (revoked/stolen certificate)\""),
         "{compromised}"
     );
 
@@ -447,7 +458,10 @@ fn signature_states_render_distinct_status_labels() {
         true,
         Some("metadata/signature/certificate/integrity::pe-signature-outside-validity-window"),
     );
-    assert!(outside.contains("signed+outside-validity (ca-signed)"), "{outside}");
+    assert!(
+        outside.contains("signed+outside-validity (ca-signed)"),
+        "{outside}"
+    );
     assert!(
         outside.contains("  signer  status=\"signed outside certificate validity\""),
         "{outside}"
@@ -472,7 +486,11 @@ fn signature_states_render_distinct_status_labels() {
         "helper",
         25,
         vec![finding_with("t/w", Criticality::Notable)],
-        vec![ctx_line(1, "MH", Some(ctx_note("t/w", Criticality::Notable, 1)))],
+        vec![ctx_line(
+            1,
+            "MH",
+            Some(ctx_note("t/w", Criticality::Notable, 1)),
+        )],
     );
     macho.file_type = "macho".to_string();
     macho.identity = Some(identity(serde_json::json!({
