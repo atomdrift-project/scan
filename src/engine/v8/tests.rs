@@ -124,10 +124,7 @@ fn build_listed(
         records,
         root_purl: None,
         level: Some(25),
-        fpr_policy: Some(FprPolicy {
-            default_fpr: 3000,
-            max_fpr: 25000,
-        }),
+        fpr_policy: Some(FprPolicy { default_fpr: 3000 }),
         traits: None,
     })
     .expect("a report with files yields a document");
@@ -249,7 +246,7 @@ fn one_line_per_own_file_and_no_dependency_or_registry_record() {
     assert_eq!(header["scan"]["ruleset"], "r1");
     assert!(header["scan"].get("level").is_none());
     assert_eq!(header["scan"]["default_fpr"], 3000);
-    assert_eq!(header["scan"]["max_fpr"], 25000);
+    assert!(header["scan"].get("max_fpr").is_none());
     assert!(header["scan"].get("worker").is_none(), "no worker name");
     let shas: Vec<&str> = lines[1..=4]
         .iter()

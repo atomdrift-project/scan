@@ -280,7 +280,7 @@ pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Cla
             level
                 .or(verdict.default_fpr)
                 .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL),
-            verdict.max_fpr.unwrap_or(u16::MAX),
+            u16::MAX,
         )),
         Level::Clean => Some(Classification::Benign),
         Level::Manual => verdict

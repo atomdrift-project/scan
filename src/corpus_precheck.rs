@@ -327,7 +327,6 @@ enum Lookup {
 pub struct Verdict {
     pub fires_at: Level,
     pub default_fpr: Option<u16>,
-    pub max_fpr: Option<u16>,
     pub fires_at_fpr: Option<Level>,
     pub assigned_class: Option<crate::model::Classification>,
     pub uncorroborated_sighting: bool,
@@ -381,7 +380,6 @@ impl From<Record> for Verdict {
             reviewed,
             fires_at,
             default_fpr: rec.default_fpr,
-            max_fpr: rec.max_fpr,
             fires_at_fpr: rec.fires_at_fpr,
             assigned_class: rec.assigned_class(fires_at),
             uncorroborated_sighting: rec.lone_sighting(),

@@ -399,15 +399,13 @@ impl ScanConfig {
     pub(crate) fn response_fpr(&self, model: &crate::model::Model) -> Option<u16> {
         self.lookup_policy
             .zip(model.fpr_policy())
-            .map(|(selection, policy)| {
-                selection.resolve(Some(policy.default_fpr), Some(policy.max_fpr))
-            })
+            .map(|(selection, policy)| selection.resolve(Some(policy.default_fpr)))
     }
 
     fn lookup_fpr(&self, verdict: &crate::corpus_precheck::Verdict) -> u16 {
         self.lookup_policy
             .unwrap_or(crate::model::FprSelection::Preset(5))
-            .resolve(verdict.default_fpr, verdict.max_fpr)
+            .resolve(verdict.default_fpr)
     }
 
     /// Attach an LLM interpretation config (`--llm`). `None` disables the
@@ -786,7 +784,7 @@ mod tests {
             .with_level(Some(70))
             .with_lookup_fpr(None, None);
         let record: crate::hopper::Record = serde_json::from_str(
-            r#"{"fires_at":2500,"fires_at_fpr":2500,"default_fpr":3000,"max_fpr":65535}"#,
+            r#"{"fires_at":2500,"fires_at_fpr":2500,"default_fpr":3000}"#,
         )
         .unwrap();
         let verdict = crate::corpus_precheck::Verdict::from(record);

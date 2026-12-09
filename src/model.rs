@@ -162,13 +162,13 @@ pub(crate) enum FprSelection {
 }
 
 impl FprSelection {
-    pub(crate) fn resolve(self, default: Option<u16>, maximum: Option<u16>) -> u16 {
+    pub(crate) fn resolve(self, default: Option<u16>) -> u16 {
         match self {
             Self::Exact(fpr) => fpr,
             Self::Preset(level) => preset_fpr(
                 level,
                 default.unwrap_or(DEFAULT_SEVERITY_LEVEL),
-                maximum.unwrap_or(25_000),
+                u16::MAX,
             ),
         }
     }
@@ -185,10 +185,8 @@ pub fn preset_fpr(preset: u8, default_fpr: u16, max_fpr: u16) -> u16 {
 }
 
 pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {
-    let cfg = BundleConfig::load(model_dir).ok()??;
-    let default = cfg.default_severity_level?;
-    let policy = EnsembleConfig::new(cfg, default).ok()?;
-    Some(preset_fpr(preset, default, policy.grid_max))
+    let default = model_default_level(model_dir)?;
+    Some(preset_fpr(preset, default, u16::MAX))
 }
 
 /// The default level prescribed by the bundle's `config.json`
@@ -801,7 +799,6 @@ impl Model {
     pub(crate) fn fpr_policy(&self) -> Option<crate::engine::FprPolicy> {
         Some(crate::engine::FprPolicy {
             default_fpr: self.default_fpr?,
-            max_fpr: self.grid_max,
         })
     }
 

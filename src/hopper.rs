@@ -389,7 +389,6 @@ pub struct Record {
     #[serde(default)]
     pub fires_at: crate::model::Level,
     pub default_fpr: Option<u16>,
-    pub max_fpr: Option<u16>,
     /// Calibrated firing marker of the model juror alone.
     pub fires_at_fpr: Option<crate::model::Level>,
     pub own_fires_at: Option<crate::model::Level>,

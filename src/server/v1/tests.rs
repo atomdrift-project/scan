@@ -1165,10 +1165,7 @@ async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()
         "files": [{"id": 0, "path": "x.tgz", "type": "npm", "sha": "a".repeat(64), "size": 1, "traits": []}]
     }))?;
     let mut result = crate::engine::fixture_result(&"a".repeat(64), &report);
-    result.fpr_policy = Some(crate::engine::FprPolicy {
-        default_fpr: 3000,
-        max_fpr: 25000,
-    });
+    result.fpr_policy = Some(crate::engine::FprPolicy { default_fpr: 3000 });
     result.classification = Classification::Hostile;
     result.model.class = Classification::Hostile;
     result.level = Level::At(100);

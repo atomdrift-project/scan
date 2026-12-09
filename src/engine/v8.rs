@@ -97,13 +97,11 @@ impl OwnReading {
     }
 }
 
-/// A calibrated bundle's FPR limits per 100 million benign files.
+/// A calibrated bundle's default FPR per 100 million benign files.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FprPolicy {
     /// The recommended operating budget.
     pub default_fpr: u16,
-    /// The maximum calibrated operating budget.
-    pub max_fpr: u16,
 }
 
 /// What [`UploadDoc::new`] reads.

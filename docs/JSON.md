@@ -26,7 +26,7 @@ One JSON object per line, per file, whatever the verdict:
 | `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
 | `fires_at` | compatibility marker, which can reflect merged or assigned evidence |
 | `fires_at_fpr` | model's first firing marker, when measured |
-| `default_fpr`, `max_fpr`, `effective_fpr` | the model recommendation, supported maximum and budget applied to this answer, when known |
+| `default_fpr`, `effective_fpr` | the model recommendation and budget applied to this answer, when known |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
 | `label` | a person's ruling on these exact bytes, when Uplink holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/reference/…` a hostile dependency, URL or file the artifact points at or holds |
@@ -66,7 +66,7 @@ verdict. On a continuous curve the marker is the ceiling of the file's
 real-valued firing point.
 
 For model-only grading, a marker at or below the effective FPR is hostile.
-A higher marker up to `min(max_fpr, max(500, 100 × effective_fpr))` is
+A higher marker up to `min(65535, max(500, 100 × effective_fpr))` is
 suspicious. Otherwise the model grade is benign. Do not apply that arithmetic
 to a fixed class, review or lone sighting. The latter can carry a
 `sighting_fpr` for display while remaining suspicious. Older records can
@@ -84,12 +84,12 @@ and display, not the full report or its archived class.
 
 The lines are:
 
-- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","default_fpr","max_fpr","at"},"files":N}`.
+- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","default_fpr","at"},"files":N}`.
   `ruleset` is the installed traits' full commit (cleave's own revision for a
   git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
   from, are present only when the install says.
-  For a calibrated bundle, `default_fpr` and `max_fpr` are its recommended
-  and maximum budgets per 100 million benign files.
+  For a calibrated bundle, `default_fpr` is its recommended budget per 100
+  million benign files (the wire maximum is fixed at 65535).
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.
 - **File lines:** the scanned artifact first, then up to 256 of its members,

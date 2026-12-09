@@ -800,7 +800,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
                 &record,
                 Some(&sha),
                 None,
-                req.budget.resolve(record.default_fpr, record.max_fpr),
+                req.budget.resolve(record.default_fpr),
             );
             let mut resp = answered(decided, Source::from(source), req.elapsed_ms());
             insert_follow(

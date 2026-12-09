@@ -635,7 +635,7 @@ async fn answer_unheld<C: Corpus>(
         && batch
         && sha.is_none()
         && !key.needs_corpus(corpus.is_some())
-        && let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None))
+        && let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None))
     {
         return (d.with_url(url), Source::Bloom);
     }
@@ -650,7 +650,7 @@ async fn answer_unheld<C: Corpus>(
     let Some(corpus) = corpus else {
         // Credit the filters only when they answered; an `unanalyzed` row
         // was answered by nothing.
-        return match V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None)) {
+        return match V1Decision::bloom(bloom, sha, purl, budget.resolve(None)) {
             Some(decided) => (decided.with_url(url), Source::Bloom),
             None => (
                 V1Decision::unanalyzed(sha, purl).with_url(url),
@@ -666,19 +666,19 @@ async fn answer_unheld<C: Corpus>(
             &record,
             sha,
             purl,
-            budget.resolve(record.default_fpr, record.max_fpr),
+            budget.resolve(record.default_fpr),
         )
         .with_url(url),
         // The corpus holds nothing either. A filter claim is the last thing we
         // know, and answering `unanalyzed` about a digest several operators
         // call malware is a worse answer than saying who says so.
-        Reached::Nothing => V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None))
+        Reached::Nothing => V1Decision::bloom(bloom, sha, purl, budget.resolve(None))
             .unwrap_or_else(|| V1Decision::unanalyzed(sha, purl))
             .with_url(url),
         // A bless was passed over only for what the corpus adds; without
         // it, the bless still stands.
         Reached::Unreachable if blessed => {
-            if let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None)) {
+            if let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None)) {
                 return (d.with_url(url), Source::Bloom);
             }
             V1Decision::unavailable(sha, purl).with_url(url)

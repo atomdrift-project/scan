@@ -140,15 +140,15 @@ therefore resolve the same preset to different budgets. For example, if
 the default is 3000 and the supported maximum permits it, `level=4` and
 `fpr=2400` agree.
 
-The response can carry `default_fpr`, `max_fpr` and `effective_fpr`. The
+The response can carry `default_fpr` and `effective_fpr`. The
 latter is the budget used for this answer, not durable model metadata.
 `fires_at_fpr` is the model's first firing marker when available, and
 `-1` means it did not fire at any calibrated budget. The legacy `fires_at`
 field can instead reflect merged or assigned evidence. Against an effective
 budget `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
-`fires_at <= min(max_fpr, max(500, 100 × N))` (with `max_fpr` defaulting to
-`25000` for legacy records), and otherwise `benign`. A review or assigned
+`fires_at <= min(65535, max(500, 100 × N))` (capped at `25000` for legacy
+records), and otherwise `benign`. A review or assigned
 verdict takes precedence over budget arithmetic — a review can make
 `severity` `dual-use` (below), and fixed verdicts can report
 `severity_is_fixed: true`. `severity` is `null` when there is no verdict.

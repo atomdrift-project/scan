@@ -235,8 +235,6 @@ pub struct V1Decision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) default_fpr: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) max_fpr: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) effective_fpr: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sighting_fpr: Option<u16>,
@@ -334,7 +332,6 @@ impl V1Decision {
             analyzed_at: None,
             fires_at_fpr: None,
             default_fpr: None,
-            max_fpr: None,
             effective_fpr: None,
             sighting_fpr: None,
             uncorroborated_sighting: false,
@@ -401,11 +398,11 @@ impl V1Decision {
         selection: FprSelection,
     ) -> Self {
         let default = v.fpr_policy.map(|p| p.default_fpr);
-        let maximum = v.fpr_policy.map(|p| p.max_fpr);
-        let budget = selection.resolve(default, maximum);
+        let budget = selection.resolve(default);
+        let maximum = if default.is_some() { u16::MAX } else { GRID_MAX };
         let (decided, severity) = match v.assigned_class {
             Some(class) => graded_as(class, None),
-            None => decide_with_max(v.lvl, budget, maximum.unwrap_or(GRID_MAX)),
+            None => decide_with_max(v.lvl, budget, maximum),
         };
         Self {
             decision: decided,
@@ -430,7 +427,6 @@ impl V1Decision {
             traits_at: v.traits_at.clone(),
             analyzed_at: Some(v.at.clone()),
             default_fpr: default,
-            max_fpr: maximum,
             effective_fpr: default.map(|_| budget),
             sighting_fpr: None,
             uncorroborated_sighting: false,
@@ -456,9 +452,10 @@ impl V1Decision {
             .is_none()
             .then(|| r.assigned_class(fires_at))
             .flatten();
+        let maximum = if r.default_fpr.is_some() { u16::MAX } else { GRID_MAX };
         let mut decision = match assigned {
             Some(class) => graded_as(class, None),
-            None => decide_with_max(fires_at, budget, r.max_fpr.unwrap_or(GRID_MAX)),
+            None => decide_with_max(fires_at, budget, maximum),
         };
         if lone_sighting && decision.0 != Decision::Block {
             decision = (Decision::Allow, Severity::Suspicious);
@@ -489,7 +486,6 @@ impl V1Decision {
             fires_at,
             fires_at_fpr: r.fires_at_fpr,
             default_fpr: r.default_fpr,
-            max_fpr: r.max_fpr,
             effective_fpr: r.default_fpr.map(|_| budget),
             sighting_fpr: r.sighting_fpr,
             uncorroborated_sighting: lone_sighting,
@@ -542,7 +538,6 @@ impl V1Decision {
             traits_at: verdict.traits_at,
             analyzed_at: Some(verdict.at),
             default_fpr: verdict.fpr_policy.map(|p| p.default_fpr),
-            max_fpr: verdict.fpr_policy.map(|p| p.max_fpr),
             effective_fpr: verdict.fpr_policy.and(result.response_fpr()),
             sighting_fpr: None,
             uncorroborated_sighting: false,
@@ -605,7 +600,6 @@ impl V1Decision {
             analyzed_at: verdict.analyzed_at.clone(),
             fires_at_fpr: verdict.fires_at_fpr,
             default_fpr: verdict.default_fpr,
-            max_fpr: verdict.max_fpr,
             effective_fpr: verdict.default_fpr.map(|_| budget),
             sighting_fpr: verdict.sighting_fpr,
             uncorroborated_sighting: verdict.uncorroborated_sighting,
@@ -941,10 +935,7 @@ mod tests {
         result.classification = crate::model::Classification::Hostile;
         result.level = Level::At(12);
         result.model.level = Level::Clean;
-        result.fpr_policy = Some(crate::engine::FprPolicy {
-            default_fpr: 3000,
-            max_fpr: 25_000,
-        });
+        result.fpr_policy = Some(crate::engine::FprPolicy { default_fpr: 3000 });
         result.effective_fpr = Some(2400);
         result.pids = Some(vec![41]);
         let value = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
@@ -983,14 +974,10 @@ mod tests {
         result.classification = crate::model::Classification::Suspicious;
         result.level = Level::At(100);
         result.model.level = Level::Clean;
-        result.fpr_policy = Some(crate::engine::FprPolicy {
-            default_fpr: 3000,
-            max_fpr: 25000,
-        });
+        result.fpr_policy = Some(crate::engine::FprPolicy { default_fpr: 3000 });
         let stored = crate::lookup::Verdict::from_scan(&result, None);
         let mut record = crate::hopper::Record {
             default_fpr: Some(3000),
-            max_fpr: Some(25000),
             fires_at: Level::At(100),
             own_fires_at: Some(Level::At(100)),
             own_assigned_class: Some("suspicious".into()),
