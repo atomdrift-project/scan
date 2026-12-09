@@ -21,7 +21,7 @@ require a bearer token on every route.
 | `--hopper-replica`    | none              | Replica address(es), chosen the same way. Lookups fall back to it only when the primary does not answer. |
 | `--analysis-timeout`  | `2040`            | Per-request analysis budget in seconds; `0` disables. |
 
-Global flags (`--follow`, `--llm`, `--level`, …) apply as they do to a scan;
+Global flags (`--follow`, `--llm`, `--fpr`, …) apply as they do to a scan;
 `atomscan --help` lists them. Environment variables are listed in
 [ENVIRONMENT.md](ENVIRONMENT.md).
 
@@ -71,7 +71,8 @@ takes a slot.
     GET /v1/lookup?sha256=<64 hex>
     GET /v1/lookup?url=<url-encoded>
     GET /v1/lookup?purl=a&purl=b                  up to 50 per request
-    GET /v1/lookup?purl=…&false_positive_budget=25
+    GET /v1/lookup?purl=…&level=4
+    GET /v1/lookup?purl=…&fpr=2400
 
 Answers from this server's own index first, then from `--hopper`, falling
 back to `--hopper-replica` only when the primary does not answer. With no
@@ -127,15 +128,36 @@ the most expensive layer any row reached, in that order.
 `unanalyzed` is a claim about the artifact and `unavailable` a claim about
 us; a caller's policy is entitled to treat them differently.
 
-`fires_at` is the tightest pool-adjusted false-positive level at which the
-artifact grades hostile: `-1` when it fires at none,
-`null` for a verdict reached with manual thresholds. It is measured.
-`false_positive_budget` is chosen: what the caller tolerates. It defaults to
-this server's `--level`. `decision` is `block` when `fires_at` is at or below
-the budget. `severity` is read against the same budget `N`: `hostile` when
-`fires_at <= N`, `suspicious` when `fires_at <= min(25000, max(500, 100 × N))`,
-and otherwise `benign`. A review can make it `dual-use` (below). It is `null`
-when there is no verdict.
+#### False-positive rate
+
+Both lookup and analyze accept `level=0..9` for a preset or `fpr=0..65535`
+for an exact budget per 100 million benign files. `false_positive_budget`
+remains an exact-budget alias in v1. Send at most one of these parameters.
+Duplicates, conflicts, empty values, nonintegers and out-of-range values
+are a 400. Omission and `level=5` use each artifact's recorded recommendation
+(or FPR 25 for a legacy record with no policy). A mixed-model batch can
+therefore resolve the same preset to different budgets. For example, if
+the default is 3000 and the supported maximum permits it, `level=4` and
+`fpr=2400` agree.
+
+The response can carry `default_fpr`, `max_fpr` and `effective_fpr`. The
+latter is the budget used for this answer, not durable model metadata.
+`fires_at_fpr` is the model's first firing marker when available, and
+`-1` means it did not fire at any calibrated budget. The legacy `fires_at`
+field can instead reflect merged or assigned evidence. Against an effective
+budget `N`, `decision` is `block` and `severity` is `hostile` when
+`fires_at <= N`, `suspicious` when
+`fires_at <= min(max_fpr, max(500, 100 × N))` (with `max_fpr` defaulting to
+`25000` for legacy records), and otherwise `benign`. A review or assigned
+verdict takes precedence over budget arithmetic — a review can make
+`severity` `dual-use` (below), and fixed verdicts can report
+`severity_is_fixed: true`. `severity` is `null` when there is no verdict.
+An uncorroborated sighting stays suspicious, and can give a `sighting_fpr`
+for display rather than a measured marker.
+
+A requested FPR changes how Scan grades the answer, not what it analyzes.
+Different FPRs can share an analysis. `full=1` returns canonical evidence
+and classes, without the caller's effective FPR.
 
 `label` is a person's ruling on these exact bytes, and `null` when no review
 settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
@@ -195,7 +217,7 @@ Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-lev
 
 Analyze an artifact and answer with the same decision.
 
-    POST /v1/analyze?purl=pkg:npm/left-pad@1.3.0
+    POST /v1/analyze?purl=pkg:npm/left-pad@1.3.0&level=4
     POST /v1/analyze?url=https://example.com/app.tgz
     POST /v1/analyze                         <the artifact as the body>
     POST /v1/analyze?path=/srv/incoming/app.tgz

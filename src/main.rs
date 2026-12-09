@@ -314,7 +314,22 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let mut escaped = false;
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(Into::into)
+        .enumerate()
+        .map(|(i, arg): (usize, OsString)| {
+            if i > 0 && !escaped {
+                if arg == "--" {
+                    escaped = true;
+                } else if let Some([b'-', digit @ b'0'..=b'9']) = arg.to_str().map(str::as_bytes) {
+                    return OsString::from(format!("--preset={}", char::from(*digit)));
+                }
+            }
+            arg
+        })
+        .collect();
     let Some((program, rest)) = args.split_first() else {
         return args;
     };
@@ -827,7 +842,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Run::Validate => {
             let model_dir = scan::cli::resolve_model_dir(None)?;
-            let level = scan::cli::operating_level(global.level, false, &model_dir);
+            let level = scan::cli::operating_level(
+                scan::cli::selected_fpr(global.fpr, global.preset, &model_dir),
+                false,
+                &model_dir,
+            );
             let config = scan::ScanConfig::new(model_dir, scan::OutputFormat::Terminal, None)?
                 .with_extra(global.extra)
                 .with_level(level)
@@ -1085,7 +1104,8 @@ fn scan_config(
     // Resolved only here: `rules` and `version` don't need it, and
     // resolving triggers the auto-clone.
     let model_dir = scan::cli::resolve_model_dir(None)?;
-    let level = scan::cli::operating_level(global.level, false, &model_dir);
+    // The user selector grades the result, not the work used to get it.
+    let level = scan::cli::operating_level(None, false, &model_dir);
     // No hopper under `--offline` or `--local`, which send files nowhere,
     // whatever `--hopper` or `SCAN_HOPPER` says.
     let mut hopper = resolve_hopper(hopper).filter(|_| !global.offline);
@@ -1096,6 +1116,7 @@ fn scan_config(
         .with_filter(global.display_filter())
         .with_extra(global.extra)
         .with_level(level)
+        .with_lookup_fpr(global.fpr, global.preset)
         .with_interpret(interpret)
         .with_fetch(fetch)
         .with_zip_passwords(global.zip_passwords.clone())
@@ -1209,7 +1230,8 @@ fn serve(
         analysis_timeout_secs: args.analysis_timeout,
         rules: scan::rules::RulesStartup {
             model_dir: None,
-            level: global.level,
+            level: global.fpr,
+            preset: global.preset,
             thresholds: None,
             refresh: global.refresh(),
             slow_rule_ms: scan::cli::DEFAULT_SLOW_RULE_MS,

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderValue, StatusCode};
 
-use super::decision::V1Decision;
+use super::decision::{FprSelection, V1Decision};
 use crate::hopper::Record;
 use crate::lookup::{Index, Verdict, pick_verdict};
 
@@ -441,10 +441,10 @@ impl Ask {
     /// What is known about everything asked, each answer spelled the way the
     /// caller asked, and the deepest layer any of them reached: that is what
     /// the request cost. Never analyzes.
-    pub async fn answer<C: Corpus>(
+    pub(super) async fn answer<C: Corpus>(
         self,
         corpus: Option<&Arc<C>>,
-        budget: u16,
+        budget: FprSelection,
         fresh: bool,
     ) -> (Answer, Source) {
         match self {
@@ -486,9 +486,9 @@ fn unavailable(key: &Key) -> (V1Decision, Source) {
 }
 
 /// The decision for a verdict this host holds.
-fn stored(key: &Key, verdict: &Verdict, budget: u16) -> (V1Decision, Source) {
+fn stored(key: &Key, verdict: &Verdict, budget: FprSelection) -> (V1Decision, Source) {
     (
-        V1Decision::stored(verdict, key.purl(), budget).with_url(key.url()),
+        V1Decision::stored_with_policy(verdict, key.purl(), budget).with_url(key.url()),
         // Held, not produced. Reporting `scan:analysis` — the value a fresh
         // run reports — would make an instant index hit and a ninety-second
         // analysis indistinguishable to anything counting cache layers.
@@ -502,10 +502,10 @@ fn stored(key: &Key, verdict: &Verdict, budget: u16) -> (V1Decision, Source) {
 /// the caller nobody has analyzed this package, when what is true is that we
 /// cannot say — and those two carry different policies at the other end. That
 /// is the whole reason `unavailable` is a separate value.
-pub async fn decide<C: Corpus>(
+pub(super) async fn decide<C: Corpus>(
     corpus: Option<&C>,
     key: &Key,
-    budget: u16,
+    budget: FprSelection,
     fresh: bool,
 ) -> (V1Decision, Source) {
     if key.needs_corpus(corpus.is_some()) {
@@ -524,7 +524,7 @@ pub async fn decide<C: Corpus>(
 async fn decide_many<C: Corpus>(
     corpus: Option<&Arc<C>>,
     keys: Vec<Key>,
-    budget: u16,
+    budget: FprSelection,
     fresh: bool,
 ) -> Vec<(V1Decision, Source)> {
     // A row whose task fails stays `unavailable`: we could not find out.
@@ -582,7 +582,7 @@ async fn decide_many<C: Corpus>(
 async fn decide_unheld<C: Corpus>(
     corpus: Option<&C>,
     key: &Key,
-    budget: u16,
+    budget: FprSelection,
     fresh: bool,
     batch: bool,
 ) -> (V1Decision, Source) {
@@ -610,7 +610,7 @@ async fn decide_unheld<C: Corpus>(
 async fn answer_unheld<C: Corpus>(
     corpus: Option<&C>,
     key: &Key,
-    budget: u16,
+    budget: FprSelection,
     fresh: bool,
     batch: bool,
     bloom: crate::bloom_repo::Decision,
@@ -635,7 +635,7 @@ async fn answer_unheld<C: Corpus>(
         && batch
         && sha.is_none()
         && !key.needs_corpus(corpus.is_some())
-        && let Some(d) = V1Decision::bloom(bloom, sha, purl, budget)
+        && let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None))
     {
         return (d.with_url(url), Source::Bloom);
     }
@@ -650,7 +650,7 @@ async fn answer_unheld<C: Corpus>(
     let Some(corpus) = corpus else {
         // Credit the filters only when they answered; an `unanalyzed` row
         // was answered by nothing.
-        return match V1Decision::bloom(bloom, sha, purl, budget) {
+        return match V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None)) {
             Some(decided) => (decided.with_url(url), Source::Bloom),
             None => (
                 V1Decision::unanalyzed(sha, purl).with_url(url),
@@ -662,17 +662,23 @@ async fn answer_unheld<C: Corpus>(
     // caller asked for neither.
     let (reached, source) = corpus.known(sha, purl, fresh).await;
     let decided = match reached {
-        Reached::Record(record) => V1Decision::corpus(&record, sha, purl, budget).with_url(url),
+        Reached::Record(record) => V1Decision::corpus(
+            &record,
+            sha,
+            purl,
+            budget.resolve(record.default_fpr, record.max_fpr),
+        )
+        .with_url(url),
         // The corpus holds nothing either. A filter claim is the last thing we
         // know, and answering `unanalyzed` about a digest several operators
         // call malware is a worse answer than saying who says so.
-        Reached::Nothing => V1Decision::bloom(bloom, sha, purl, budget)
+        Reached::Nothing => V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None))
             .unwrap_or_else(|| V1Decision::unanalyzed(sha, purl))
             .with_url(url),
         // A bless was passed over only for what the corpus adds; without
         // it, the bless still stands.
         Reached::Unreachable if blessed => {
-            if let Some(d) = V1Decision::bloom(bloom, sha, purl, budget) {
+            if let Some(d) = V1Decision::bloom(bloom, sha, purl, budget.resolve(None, None)) {
                 return (d.with_url(url), Source::Bloom);
             }
             V1Decision::unavailable(sha, purl).with_url(url)
@@ -748,8 +754,15 @@ mod tests {
         let Ok(Ask::One(digest)) = ask(&[SHA], &[], &[]) else {
             panic!("one digest is one key");
         };
-        let (answer, source) =
-            answer_unheld(Some(&corpus), &digest, 25, false, true, blessed).await;
+        let (answer, source) = answer_unheld(
+            Some(&corpus),
+            &digest,
+            FprSelection::Exact(25),
+            false,
+            true,
+            blessed,
+        )
+        .await;
         assert_eq!(
             answer.reason.as_deref(),
             Some("Legitimate admin and diagnostic tooling")
@@ -758,7 +771,15 @@ mod tests {
         assert_ne!(source, Source::Bloom);
 
         let down = Answers(Reached::Unreachable, std::sync::atomic::AtomicUsize::new(0));
-        let (answer, source) = answer_unheld(Some(&down), &digest, 25, false, true, blessed).await;
+        let (answer, source) = answer_unheld(
+            Some(&down),
+            &digest,
+            FprSelection::Exact(25),
+            false,
+            true,
+            blessed,
+        )
+        .await;
         assert_eq!(
             (answer.fires_at, source),
             (crate::model::Level::Clean, Source::Bloom)
@@ -767,7 +788,15 @@ mod tests {
         let Ok(Ask::One(package)) = ask(&[], &["pkg:npm/left-pad"], &[]) else {
             panic!("one purl is one key");
         };
-        let (_, source) = answer_unheld(Some(&corpus), &package, 25, false, true, blessed).await;
+        let (_, source) = answer_unheld(
+            Some(&corpus),
+            &package,
+            FprSelection::Exact(25),
+            false,
+            true,
+            blessed,
+        )
+        .await;
         assert_eq!(source, Source::Bloom);
         assert_eq!(
             corpus.1.load(std::sync::atomic::Ordering::Relaxed),
@@ -775,7 +804,15 @@ mod tests {
             "a blessed package in a batch costs no round trip"
         );
         // The same package asked about alone is a question somebody reads.
-        let (answer, _) = answer_unheld(Some(&corpus), &package, 25, false, false, blessed).await;
+        let (answer, _) = answer_unheld(
+            Some(&corpus),
+            &package,
+            FprSelection::Exact(25),
+            false,
+            false,
+            blessed,
+        )
+        .await;
         assert_eq!(
             answer.reason.as_deref(),
             Some("Legitimate admin and diagnostic tooling")

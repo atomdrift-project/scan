@@ -274,7 +274,22 @@ pub(crate) fn reviewed_class(
 /// graded at `level`, then settled by its review, when it has one, against
 /// the hostile rules the answer names. `None` for an answer with no level.
 pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Classification> {
-    let class = classification(verdict.fires_at, level)?;
+    let mut class = verdict.assigned_class.or_else(|| match verdict.fires_at {
+        Level::At(n) => Some(crate::model::verdict_for_level(
+            n,
+            level
+                .or(verdict.default_fpr)
+                .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL),
+            verdict.max_fpr.unwrap_or(u16::MAX),
+        )),
+        Level::Clean => Some(Classification::Benign),
+        Level::Manual => verdict
+            .uncorroborated_sighting
+            .then_some(Classification::Suspicious),
+    })?;
+    if verdict.uncorroborated_sighting {
+        class = class.max(Classification::Suspicious);
+    }
     let Some(label) = verdict.reviewed.filter(|l| *l != ReviewLabel::Unknown) else {
         return Some(class);
     };
@@ -559,6 +574,7 @@ pub(crate) fn classification(fires_at: Level, level: Option<u16>) -> Option<Clas
 /// show, rather than shown alone.
 fn explained(verdict: &Verdict) -> bool {
     verdict.fires_at == Level::Clean
+        || verdict.assigned_class.is_some()
         || verdict.reviewed.is_some()
         || verdict
             .reason

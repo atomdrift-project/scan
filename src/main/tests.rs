@@ -521,25 +521,22 @@ fn max_rss_policy_classifies_cli_inputs() {
 }
 
 #[test]
-fn level_flag_parses_and_shortcuts_removed() -> Result<()> {
-    let cli = Cli::try_parse_from(with_default_subcommand(["scan", "-l", "100", "/tmp/a"]))
-        .context("-l 100 should parse")?;
-    assert_eq!(cli.global.level, Some(100));
-
-    let cli = Cli::try_parse_from(with_default_subcommand(["scan", "--level", "12", "/tmp/a"]))
-        .context("--level 12 should parse")?;
-    assert_eq!(cli.global.level, Some(12));
-
-    // Out-of-range rejected (0..=25000, per-100M since the per-million migration).
-    assert!(
-        Cli::try_parse_from(with_default_subcommand(["scan", "-l", "25001", "/tmp/a"])).is_err()
-    );
-    // The numeric shortcuts and their aliases were removed.
-    assert!(Cli::try_parse_from(with_default_subcommand(["scan", "-5", "/tmp/a"])).is_err());
-    assert!(Cli::try_parse_from(with_default_subcommand(["scan", "--loose", "/tmp/a"])).is_err());
-    assert!(
-        Cli::try_parse_from(with_default_subcommand(["scan", "--paranoid", "/tmp/a"])).is_err()
-    );
+fn exact_fpr_and_presets_are_distinct() -> Result<()> {
+    let cli = Cli::try_parse_from(with_default_subcommand([
+        "scan", "--fpr", "65535", "/tmp/a",
+    ]))?;
+    assert_eq!(cli.global.fpr, Some(65535));
+    let cli = Cli::try_parse_from(with_default_subcommand(["scan", "-4", "/tmp/a"]))?;
+    assert_eq!(cli.global.preset, Some(4));
+    assert_eq!(scan::model::preset_fpr(4, 3000, 25000), 2400);
+    for args in [
+        vec!["scan", "--level", "4", "/tmp/a"],
+        vec!["scan", "-l", "4", "/tmp/a"],
+        vec!["scan", "-4", "--fpr", "0", "/tmp/a"],
+        vec!["scan", "-4", "-5", "/tmp/a"],
+    ] {
+        assert!(Cli::try_parse_from(with_default_subcommand(args)).is_err());
+    }
     Ok(())
 }
 
@@ -895,7 +892,7 @@ fn the_shorthand_skips_flag_values() -> Result<()> {
     };
     assert!(!rewrites(&["scan", "--format", "json"]), "no path to scan");
     assert!(
-        !rewrites(&["scan", "-l", "25"]),
+        !rewrites(&["scan", "--fpr", "25"]),
         "a short flag's value is no path"
     );
     assert!(!rewrites(&["scan", "--format", "json", "serve"]));

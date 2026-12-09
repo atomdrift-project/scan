@@ -81,31 +81,29 @@ review a scan that did not fully happen.
 
 ## Set the false-positive level
 
-A level is a false-positive allowance, measured on the benign files the
-model was calibrated against:
-
-- **L0** flags only what fired on none of them.
-- **L*n*** (n ≥ 1) allows one false positive plus an estimated *n* − 1 more
-  per 100 million benign files. L25 is one plus 24 per 100 million.
-
-Higher levels are more sensitive: they catch more and cry wolf more. The
-levels are calibration targets, not guarantees: L0 means no false positive
-was observed, not that none can happen.
+An FPR is a model calibration target, in false positives per 100 million
+benign files. Lower values are stricter. This is a model-only target for
+one file, not a guarantee for live traffic or the chance of flagging a
+package because of a member, rule, review or external sighting.
 
 ```bash
-atomscan -l 0 ./pkg/       # zero observed calibration FPs; strictest
-atomscan ./pkg/            # bundle default, normally L25: one FP + 24/100M extra
-atomscan -l 5000 ./pkg/    # any calibrated point on the 0–25000 grid
-atomscan -l 25000 ./pkg/   # most sensitive — catches more, cries wolf more
+atomscan ./pkg/                # use the bundle's recommendation, same as -5
+atomscan -4 ./pkg/             # one step stricter (80% of the recommendation)
+atomscan -9 ./pkg/             # the loosest preset, capped at the model maximum
+atomscan --fpr 5000 ./pkg/     # exact target, independent of the model default
+atomscan -0 ./pkg/             # same as --fpr 0
 ```
 
-Choose by where a mistake hurts. A hard upload gate wants a strict level
-(`-l 0`, `-l 1`) to reduce false alerts. A triage
-queue feeding human reviewers can run a high level like `-l 25000` and let
-people sort it out.
+Presets `-1` through `-9` add or subtract 20% of the default per step,
+rounded to a whole number. On a continuous-curve bundle, FPR 0 targets
+0.5 per 100 million, half the FPR 1 target. Exact FPR accepts integers
+from 0 to 65535 and is not rescaled. Use one preset or one exact budget.
+Replace an old `-l N` or `--level N` invocation with `--fpr N` to keep
+the same numeric budget. Legacy records without policy metadata use 25.
 
-Whichever you pick is fixed when the process starts; changing it means a
-restart.
+The chosen FPR grades the compact answer and display, without changing the
+evidence the scan collects or its archived full JSON. API callers can set
+the policy per request. See [Server API](SERVER_API.md#false-positive-rate).
 
 ## Output formats
 

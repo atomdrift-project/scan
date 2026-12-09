@@ -326,6 +326,12 @@ enum Lookup {
 #[derive(Debug, Clone, Default)]
 pub struct Verdict {
     pub fires_at: Level,
+    pub default_fpr: Option<u16>,
+    pub max_fpr: Option<u16>,
+    pub fires_at_fpr: Option<Level>,
+    pub assigned_class: Option<crate::model::Classification>,
+    pub uncorroborated_sighting: bool,
+    pub sighting_fpr: Option<u16>,
     pub reason: Option<String>,
     pub findings: Vec<Finding>,
     /// When it was analyzed (RFC 3339), when the answer said.
@@ -352,7 +358,11 @@ impl Verdict {
     /// Uplink answers so for bytes its filters hold and nothing has analyzed,
     /// which is what this machine's own filters say of them after an update.
     pub(crate) fn vouches(&self) -> bool {
-        self.fires_at == Level::Clean && self.engine_version.is_none() && self.reviewed.is_none()
+        self.fires_at == Level::Clean
+            && self.assigned_class.is_none()
+            && !self.uncorroborated_sighting
+            && self.engine_version.is_none()
+            && self.reviewed.is_none()
     }
 }
 
@@ -366,9 +376,16 @@ impl From<Record> for Verdict {
             .and_then(ReviewLabel::from_legacy_reason);
         let reviewed = rec.review_label().or(legacy);
         let findings = rec.findings_and_raisers();
+        let fires_at = rec.decision_marker();
         Self {
             reviewed,
-            fires_at: rec.fires_at,
+            fires_at,
+            default_fpr: rec.default_fpr,
+            max_fpr: rec.max_fpr,
+            fires_at_fpr: rec.fires_at_fpr,
+            assigned_class: rec.assigned_class(fires_at),
+            uncorroborated_sighting: rec.lone_sighting(),
+            sighting_fpr: rec.sighting_fpr,
             reason: rec.reason.filter(|_| legacy.is_none()),
             findings,
             analyzed_at: rec.analyzed_at,
@@ -1053,17 +1070,27 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
 /// with no level, is analyzed here.
 pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
     const MAX_FLAG_AGE_S: u64 = MAX_FLAG_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs();
-    if rec.status != Some(Status::Analyzed) || rec.fires_at == Level::Manual {
+    if rec.status != Some(Status::Analyzed) {
         return Standing::Analyze;
     }
     let verdict = Verdict::from(rec);
+    if verdict.fires_at == Level::Manual
+        && verdict.assigned_class.is_none()
+        && !verdict.uncorroborated_sighting
+    {
+        return Standing::Analyze;
+    }
     // A review rules on the bytes, and a vouch is membership the filters
     // revoke by rebuilding: neither ages. An analysis does.
     if verdict.reviewed.is_some() || verdict.vouches() {
         return Standing::Adopt(verdict);
     }
     let analyzed_at = verdict.analyzed_at.as_deref().and_then(parse_rfc3339_epoch);
-    let stale = if verdict.fires_at == Level::Clean {
+    let clean = match verdict.assigned_class {
+        Some(class) => class == crate::model::Classification::Benign,
+        None => verdict.fires_at == Level::Clean,
+    } && !verdict.uncorroborated_sighting;
+    let stale = if clean {
         // A clean answer must show it is fresh.
         analyzed_at.is_none_or(|at| !crate::civil::fresh_at(at, max_age_s, now))
     } else {
@@ -1102,7 +1129,7 @@ pub fn same_analyzer(rec: &Record, mine: Option<&str>) -> bool {
     let Some(theirs) = rec.traits_version.as_deref() else {
         return false;
     };
-    rec.fires_at != Level::Manual
+    (rec.fires_at != Level::Manual || rec.assigned_class(rec.decision_marker()).is_some())
         && mine.is_some_and(|mine| {
             !mine.is_empty()
                 && (theirs == mine
@@ -1136,7 +1163,12 @@ fn standing_of(
     // Rule 2: benign, and fresh enough that staleness is bounded. Deliberately
     // NOT adopted: a different analyzer's judgment is not this scan's finding.
     // It can hide nothing — the rule requires a clean record.
-    if rec.fires_at != Level::Clean {
+    if rec.decision_marker() != Level::Clean
+        || rec.lone_sighting()
+        || rec
+            .assigned_class(Level::Clean)
+            .is_some_and(|c| c != crate::model::Classification::Benign)
+    {
         return Standing::Analyze;
     }
     let Some(at) = rec.analyzed_at.as_deref().and_then(parse_rfc3339_epoch) else {

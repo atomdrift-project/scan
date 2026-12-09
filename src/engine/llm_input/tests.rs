@@ -151,6 +151,7 @@ fn pending_result(report: &cleave::types::CompactReport) -> ScanResult {
         records: &[],
         root_purl: None,
         level: Some(25),
+        fpr_policy: None,
         traits: None,
     })
     .expect("a report with files yields a document");

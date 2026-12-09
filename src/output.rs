@@ -725,6 +725,7 @@ pub(crate) struct Remote<'a> {
     pub(crate) verdict: &'a crate::corpus_precheck::Verdict,
     /// The verdict graded at this run's level.
     pub(crate) class: Classification,
+    pub(crate) budget: u16,
     /// The file's bloom mark, which a known-bad file keeps.
     pub(crate) bloom_mark: Option<BloomMark>,
 }
@@ -751,13 +752,15 @@ pub(crate) fn write_remote_verdict(
         purl,
         verdict,
         class,
+        budget,
         bloom_mark,
     } = remote;
     // Both JSON formats: a file with no analysis has no full result, only
     // its decision.
     if format.is_json() {
-        let decision =
-            crate::server::decision::V1Decision::adopted(label, sha256, purl, verdict, class);
+        let decision = crate::server::decision::V1Decision::adopted(
+            label, sha256, purl, verdict, class, budget,
+        );
         serde_json::to_writer(&mut *out, &decision)?;
         return out.write_all(b"\n");
     }
@@ -814,6 +817,7 @@ fn remote_card(remote: Remote<'_>) -> String {
         verdict,
         class,
         bloom_mark,
+        ..
     } = remote;
     let review = verdict.reviewed;
     // Nothing was analyzed here for a review to confirm or overrule, so it is

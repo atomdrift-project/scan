@@ -31,6 +31,7 @@ mod run;
 mod score_memo;
 mod turns;
 mod v8;
+pub use v8::FprPolicy;
 mod verdict;
 
 pub use self::envelope::{
@@ -132,6 +133,7 @@ pub struct ScanConfig {
     slow_rule_ms: u64,
     extra: bool,
     level: Option<u16>,
+    lookup_policy: Option<crate::model::FprSelection>,
     interpret: Option<crate::interpret::InterpretConfig>,
     fetch: crate::fetch::FetchPolicy,
     hopper: Option<String>,
@@ -181,6 +183,7 @@ impl ScanConfig {
             slow_rule_ms,
             extra,
             level,
+            lookup_policy,
             interpret,
             fetch,
             hopper,
@@ -192,7 +195,7 @@ impl ScanConfig {
             members,
         } = self;
         format!(
-            "{model_dir:?}|{format:?}|{thresholds:?}|{filter:?}|{slow_rule_ms}|{extra}|{level:?}|\
+            "{model_dir:?}|{format:?}|{thresholds:?}|{filter:?}|{slow_rule_ms}|{extra}|{level:?}|{lookup_policy:?}|\
              {interpret:?}|{fetch:?}|{hopper:?}|{no_upload}|{:?}|{mode:?}|{}|{sidecars}|{members:?}",
             zip_passwords.as_slice(),
             bloom.is_some(),
@@ -233,6 +236,7 @@ impl ScanConfig {
             slow_rule_ms: crate::cli::DEFAULT_SLOW_RULE_MS,
             extra: false,
             level: None,
+            lookup_policy: None,
             interpret: None,
             fetch: crate::fetch::FetchPolicy::default(),
             hopper: None,
@@ -375,7 +379,35 @@ impl ScanConfig {
     #[must_use]
     pub const fn with_level(mut self, level: Option<u16>) -> Self {
         self.level = level;
+        self.lookup_policy = match level {
+            Some(fpr) => Some(crate::model::FprSelection::Exact(fpr)),
+            None => None,
+        };
         self
+    }
+
+    /// Preserve the user's unresolved selector for reusing a stored verdict.
+    /// Its bundle can differ from the one used for local analysis.
+    #[must_use]
+    pub fn with_lookup_fpr(mut self, exact: Option<u16>, preset: Option<u8>) -> Self {
+        self.lookup_policy = exact
+            .map(crate::model::FprSelection::Exact)
+            .or_else(|| preset.map(crate::model::FprSelection::Preset));
+        self
+    }
+
+    pub(crate) fn response_fpr(&self, model: &crate::model::Model) -> Option<u16> {
+        self.lookup_policy
+            .zip(model.fpr_policy())
+            .map(|(selection, policy)| {
+                selection.resolve(Some(policy.default_fpr), Some(policy.max_fpr))
+            })
+    }
+
+    fn lookup_fpr(&self, verdict: &crate::corpus_precheck::Verdict) -> u16 {
+        self.lookup_policy
+            .unwrap_or(crate::model::FprSelection::Preset(5))
+            .resolve(verdict.default_fpr, verdict.max_fpr)
     }
 
     /// Attach an LLM interpretation config (`--llm`). `None` disables the
@@ -745,6 +777,42 @@ mod tests {
         let config =
             ScanConfig::new("/tmp/models", OutputFormat::Terminal, None).expect("valid config");
         assert!(config.level().is_none());
+    }
+
+    #[test]
+    fn adopted_verdict_resolves_selection_against_its_own_policy() {
+        let config = ScanConfig::new("/tmp/models", OutputFormat::Terminal, None)
+            .unwrap()
+            .with_level(Some(70))
+            .with_lookup_fpr(None, None);
+        let record: crate::hopper::Record = serde_json::from_str(
+            r#"{"fires_at":2500,"fires_at_fpr":2500,"default_fpr":3000,"max_fpr":65535}"#,
+        )
+        .unwrap();
+        let verdict = crate::corpus_precheck::Verdict::from(record);
+        assert_ne!(
+            config.fingerprint(),
+            ScanConfig::new("/tmp/models", OutputFormat::Terminal, None)
+                .unwrap()
+                .with_level(Some(70))
+                .fingerprint(),
+            "an unresolved selection cannot share a rendered replay with an exact pin"
+        );
+        assert_eq!(config.lookup_fpr(&verdict), 3000);
+        assert_eq!(
+            crate::remote::adopted_class(&verdict, Some(3000)),
+            Some(crate::model::Classification::Hostile)
+        );
+        let config = config.with_lookup_fpr(None, Some(4));
+        assert_eq!(config.lookup_fpr(&verdict), 2400);
+        assert_eq!(
+            crate::remote::adopted_class(&verdict, Some(2400)),
+            Some(crate::model::Classification::Suspicious)
+        );
+        assert_eq!(
+            config.with_lookup_fpr(Some(0), None).lookup_fpr(&verdict),
+            0
+        );
     }
 
     #[test]

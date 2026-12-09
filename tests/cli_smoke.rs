@@ -829,3 +829,88 @@ traits:
         f.run(&mut cmd, i32::from(*blocked), Duration::from_secs(60));
     }
 }
+
+#[test]
+fn fpr_override_changes_compact_grade_but_not_the_full_analysis() {
+    let _turn = platform_data_turn();
+    let f = Fixture::new();
+    // The stock smoke fixture always returns probability zero. Give this
+    // disposable copy finite log-odds by changing its single leaf's weights.
+    let model = f.models.join("general/model.onnx");
+    let mut bytes = fs::read(&model).unwrap();
+    let attribute = b"class_weights\xa0\x01\x06\x3a\x08";
+    let at = bytes.windows(attribute.len()).position(|v| v == attribute).unwrap() + attribute.len();
+    bytes[at..at + 4].copy_from_slice(&0.5f32.to_le_bytes());
+    bytes[at + 4..at + 8].copy_from_slice(&0.5f32.to_le_bytes());
+    fs::write(model, bytes).unwrap();
+    // The finite fixture score cannot reach the strict cut but will reach
+    // the looser one. Neither cut depends on the caller's FPR.
+    fs::write(
+        f.models.join("config.json"),
+        br#"{
+        "cut_space":"logit", "default_severity_level":25, "levels":[
+            {"level":25,"hostile":{"thresholds":{"general":100.0}}},
+            {"level":1000,"hostile":{"thresholds":{"general":-100.0}}}
+        ]
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        f.traits.join("metadata/fpr-smoke.yaml"),
+        r#"
+defaults:
+  platforms: [unix, windows]
+  for: [javascript]
+traits:
+  - id: fpr-smoke-never
+    desc: An intentionally absent test fixture marker
+    crit: notable
+    conf: 1.0
+    if: {type: string_literal, exact: absent-fpr-smoke-marker}
+"#,
+    )
+    .unwrap();
+    let path = f.root.path().join("answer.js");
+    fs::write(&path, "export const answer = 42;\n").unwrap();
+    let path = path.to_str().unwrap();
+    let compact = |budget, exit| {
+        let output = f.smoke(
+            &["--offline", "--fpr", budget, "-f", "json", "path", path],
+            exit,
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let strict = compact("0", 0);
+    let loose = compact("1000", 1);
+    assert_eq!(strict["severity"], "benign", "{strict}");
+    assert_eq!(loose["severity"], "hostile", "{loose}");
+    assert_eq!(strict["fires_at_fpr"], 1000);
+    assert_eq!(strict["fires_at_fpr"], loose["fires_at_fpr"]);
+    assert_eq!(strict["effective_fpr"], 0);
+    assert_eq!(loose["effective_fpr"], 1000);
+    let full = |budget, exit| {
+        let output = f.smoke(
+            &[
+                "--offline",
+                "--fpr",
+                budget,
+                "-f",
+                "json-full",
+                "path",
+                path,
+            ],
+            exit,
+        );
+        let mut lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let stamp = lines[0]["scan"].as_object_mut().unwrap();
+        assert_eq!(stamp["default_fpr"], 25);
+        assert!(!stamp.contains_key("effective_fpr"));
+        stamp.remove("at");
+        lines
+    };
+    assert_eq!(full("0", 0), full("1000", 1));
+}

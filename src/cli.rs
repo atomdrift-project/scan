@@ -132,6 +132,18 @@ pub fn operating_level(
     )
 }
 
+/// Resolve a supplied policy against the same bundle that supplies the default.
+#[must_use]
+pub fn selected_fpr(fpr: Option<u16>, preset: Option<u8>, model_dir: &Path) -> Option<u16> {
+    fpr.or_else(|| {
+        preset.map(|n| {
+            crate::model::model_preset_fpr(model_dir, n).unwrap_or_else(|| {
+                crate::model::preset_fpr(n, crate::model::DEFAULT_SEVERITY_LEVEL, u16::MAX)
+            })
+        })
+    })
+}
+
 /// One link of an `--llm` chain, with its key and model, or why it cannot be
 /// used.
 ///
@@ -305,17 +317,14 @@ pub struct GlobalArgs {
     #[arg(long, global = true, default_value = "balanced")]
     pub mode: crate::Mode,
 
-    /// Choose FP level N (0-25000): L0 allows zero observed calibration FPs;
-    /// positive L allows one FP plus an estimated (L-1) per 100M benigns.
-    /// Higher = more sensitive. The bundle supplies calibrated thresholds.
-    #[arg(
-        short = 'l',
-        long,
-        value_name = "N",
-        value_parser = clap::value_parser!(u16).range(0..=25000),
-        global = true,
-    )]
-    pub level: Option<u16>,
+    /// Exact false-positive budget per 100 million benign files (0–65535).
+    /// Use -1 through -9 for model-relative presets (-5 uses the default).
+    /// Zero selects the model's strictest cut, targeting 0.5 per 100 million.
+    #[arg(long, value_name = "N", global = true, conflicts_with = "preset")]
+    pub fpr: Option<u16>,
+
+    #[arg(long, hide = true, global = true, value_parser = clap::value_parser!(u8).range(0..=9))]
+    pub preset: Option<u8>,
 
     /// Verdicts or severe static findings to display in the terminal view:
     /// hostile, suspicious, sus, benign, all (comma-separated). A file with a

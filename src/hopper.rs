@@ -388,6 +388,20 @@ pub struct Record {
     /// The tightest false-positive budget at which it grades hostile.
     #[serde(default)]
     pub fires_at: crate::model::Level,
+    pub default_fpr: Option<u16>,
+    pub max_fpr: Option<u16>,
+    /// Calibrated firing marker of the model juror alone.
+    pub fires_at_fpr: Option<crate::model::Level>,
+    pub own_fires_at: Option<crate::model::Level>,
+    /// Assigned or unmeasured original class, before outside evidence.
+    pub own_assigned_class: Option<String>,
+    /// A Scan or Beamline answer may already carry a fixed class instead.
+    #[serde(default)]
+    pub severity_is_fixed: bool,
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub uncorroborated_sighting: bool,
+    pub sighting_fpr: Option<u16>,
     /// The scanner build that analyzed it.
     #[serde(default)]
     pub engine_version: Option<String>,
@@ -621,6 +635,41 @@ impl Record {
             .map(Raiser::finding)
             .chain(self.findings.iter().cloned())
             .collect()
+    }
+
+    /// The numeric marker after discarding the legacy placeholder for a lone sighting.
+    pub(crate) fn decision_marker(&self) -> crate::model::Level {
+        if self.lone_sighting() && self.default_fpr.is_none() {
+            self.own_fires_at.unwrap_or(crate::model::Level::Manual)
+        } else {
+            self.fires_at
+        }
+    }
+
+    pub(crate) fn lone_sighting(&self) -> bool {
+        self.uncorroborated_sighting && self.raised_by.is_empty() && self.review_label().is_none()
+    }
+
+    /// A grade for which the numeric marker is not model evidence.
+    pub(crate) fn assigned_class(
+        &self,
+        marker: crate::model::Level,
+    ) -> Option<crate::model::Classification> {
+        use crate::model::{Classification, Level};
+        let name = if self.severity_is_fixed {
+            self.severity.as_deref()
+        } else if self.raised_by.is_empty() && self.own_fires_at.unwrap_or(Level::Manual) == marker
+        {
+            self.own_assigned_class.as_deref()
+        } else {
+            None
+        };
+        match name {
+            Some("benign") => Some(Classification::Benign),
+            Some("suspicious") => Some(Classification::Suspicious),
+            Some("hostile") => Some(Classification::Hostile),
+            _ => None,
+        }
     }
 
     /// The review that settled these bytes, however the answer spells it. A

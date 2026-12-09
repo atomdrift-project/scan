@@ -56,6 +56,7 @@ pub(crate) struct ClassifyRequest<'a> {
     #[cfg(feature = "local-gui-canary")]
     pub gui_canary: bool,
     pub model: &'a Model,
+    pub response_fpr: Option<u16>,
     pub shap: Option<&'a ShapImportance>,
     pub cancellation: Option<&'a Arc<AtomicBool>>,
     /// Render the terminal card rather than the plain payload view.
@@ -93,6 +94,7 @@ impl<'a> ClassifyRequest<'a> {
             #[cfg(feature = "local-gui-canary")]
             gui_canary: false,
             model,
+            response_fpr: None,
             shap: None,
             cancellation: None,
             terminal_card: false,
@@ -337,6 +339,25 @@ pub(crate) fn classify_report(
         .bloom_mark
         .filter(|_| review != Some(crate::hopper::ReviewLabel::Good));
 
+    // Gates, report retention and the upload all use the original analysis.
+    // Only a measured model marker can be re-thresholded for the caller.
+    let assigned = review.is_some()
+        || uplink.as_ref().is_some_and(|o| o.moved_to.is_some())
+        || decision != scored.decision
+        || scored.decision != scored.model
+        || scored
+            .floor
+            .is_some_and(|f| f.class == shown.class && f.level == shown.level);
+    let response_grade = req.response_fpr.map(|budget| {
+        (
+            response_class(shown, assigned, budget, req.model.grid_max()),
+            budget,
+        )
+    });
+    let shown_response = Decision {
+        class: response_grade.map_or(shown.class, |(class, _)| class),
+        ..shown
+    };
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
         // What each cited thing does is in Uplink's answer for that thing.
@@ -346,8 +367,15 @@ pub(crate) fn classify_report(
             crate::remote::referenced(&citations, crate::output::card::MAX_NESTED)
         };
         let card = CardHead {
-            decision: &shown,
-            own: scored.root.verdict.class,
+            decision: &shown_response,
+            own: response_grade.map_or(scored.root.verdict.class, |(_, budget)| {
+                response_class(
+                    scored.root.verdict,
+                    scored.root.floor.is_some(),
+                    budget,
+                    req.model.grid_max(),
+                )
+            }),
             settled,
             review,
             interpretation: llm.interpretation.as_ref(),
@@ -418,6 +446,9 @@ pub(crate) fn classify_report(
             probability: decision.probability,
             threshold: decision.threshold,
             level: shown.level,
+            fpr_policy: req.model.fpr_policy(),
+            effective_fpr: req.model.active_level(),
+            response_grade,
             version: String::new(),
             analyzed_at: String::new(),
             cleave: Some(stored.report),
@@ -506,6 +537,7 @@ fn store(
             records,
             root_purl: root_purl.as_ref(),
             level: req.model.active_level(),
+            fpr_policy: req.model.fpr_policy(),
             traits: installed,
         })
     } else {
@@ -539,6 +571,14 @@ fn store(
         upload,
         settled,
         report,
+    }
+}
+
+fn response_class(decision: Decision, assigned: bool, fpr: u16, max_fpr: u16) -> Classification {
+    if !assigned && let Level::At(marker) = decision.level {
+        crate::model::verdict_for_level(marker, fpr, max_fpr)
+    } else {
+        decision.class
     }
 }
 
@@ -1162,6 +1202,7 @@ fn grade_dependencies(
                                 records: &[],
                                 root_purl: root_purl.as_ref(),
                                 level: model.active_level(),
+                                fpr_policy: model.fpr_policy(),
                                 traits: installed.as_ref(),
                             })
                         });

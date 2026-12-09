@@ -18,6 +18,8 @@ pub struct RulesStartup {
     /// own default, then [`crate::model::DEFAULT_SEVERITY_LEVEL`]. Ignored
     /// when `thresholds` is set, which bypasses the level grid entirely.
     pub level: Option<u16>,
+    /// A numeric preset resolved against the loaded bundle.
+    pub preset: Option<u8>,
     /// Manual probability cutoffs, bypassing the level grid.
     pub thresholds: Option<Thresholds>,
     /// The startup refresh (`-u` / `--no-update`). [`Refresh::Skip`] also
@@ -44,7 +46,8 @@ impl RulesStartup {
     pub fn resolve(self) -> Result<Rules> {
         refresh_rules_at_startup(self.refresh)?;
         let model_dir = crate::cli::resolve_model_dir(self.model_dir)?;
-        let level = crate::cli::operating_level(self.level, self.thresholds.is_some(), &model_dir);
+        let selected = crate::cli::selected_fpr(self.level, self.preset, &model_dir);
+        let level = crate::cli::operating_level(selected, self.thresholds.is_some(), &model_dir);
         Ok(Rules {
             model_dir,
             level,

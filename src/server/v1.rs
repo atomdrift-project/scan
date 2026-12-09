@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use super::AppState;
 use super::access::{RequestId, Subject, with_subject};
 use super::analyze::{self, Job, RequestFollow};
-use super::decision::{self, V1Decision};
+use super::decision::{FprSelection, V1Decision};
 use super::error::ApiError;
 use super::flight::{Artifact, Attachment, FlightKey, Outcome};
 use super::input::sanitize_upload_filename;
@@ -41,7 +41,7 @@ pub(super) struct V1Query {
     /// The caller's pool-adjusted FP level: L0 allows zero observed calibration
     /// FPs; positive L allows one FP plus an estimated (L-1)/100M benigns.
     /// Chosen by them, unlike `fires_at`, which is measured.
-    false_positive_budget: Option<u16>,
+    policy: Option<FprSelection>,
     /// A budget that was sent but is not a number. Held rather than silently
     /// defaulted: a caller who meant to loosen their budget and got the strict
     /// default back would see verdicts they never asked for and never learn why.
@@ -119,10 +119,22 @@ impl V1Query {
                 "purl" => q.purl.push(value.into_owned()),
                 "url" => q.url.push(value.into_owned()),
                 "sha256" => q.sha256.push(value.into_owned()),
-                "false_positive_budget" => match value.parse::<u16>() {
-                    Ok(n) => q.false_positive_budget = Some(n),
-                    Err(_) => q.bad_budget = Some(value.into_owned()),
-                },
+                "false_positive_budget" | "fpr" | "level" => {
+                    let parsed = if key == "level" {
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&n| n <= 9)
+                            .map(FprSelection::Preset)
+                    } else {
+                        value.parse::<u16>().ok().map(FprSelection::Exact)
+                    };
+                    if q.policy.is_some() || parsed.is_none() {
+                        q.bad_budget = Some(value.into_owned());
+                    } else {
+                        q.policy = parsed;
+                    }
+                }
                 // Only an affirmative spelling forces a run, because the
                 // expensive reading of an ambiguous value is the one that
                 // burns an analysis slot. `fresh` follows the same rule, for
@@ -146,18 +158,16 @@ impl V1Query {
     }
 
     /// The caller's budget, or a 400 naming what they sent instead.
-    fn budget(&self, server_level: Option<u16>) -> Result<u16, ApiError> {
+    fn budget(&self) -> Result<FprSelection, ApiError> {
         if let Some(bad) = self.bad_budget.as_deref() {
             return Err(ApiError::bad_request(
                 "invalid_false_positive_budget",
                 format!(
-                    "false_positive_budget must be a whole number from 0 to 65535, not {bad:?}."
+                    "Supply one level (0–9), fpr or false_positive_budget (0–65535); rejected {bad:?}."
                 ),
             ));
         }
-        Ok(self
-            .false_positive_budget
-            .unwrap_or_else(|| decision::default_budget(server_level)))
+        Ok(self.policy.unwrap_or(FprSelection::Preset(5)))
     }
 }
 
@@ -217,7 +227,7 @@ struct V1Analyze {
     request_id: u64,
     started: Instant,
     q: V1Query,
-    budget: u16,
+    budget: FprSelection,
     follow: RequestFollow,
     /// The package as the caller spelled it, and its normalized key.
     purl: Option<(String, String)>,
@@ -311,9 +321,7 @@ impl V1Analyze {
         // they named the artifact, and answering it only after the body has
         // been read would make the same request a 400 or a 503 depending on
         // whether the model happened to be loaded.
-        let budget = q
-            .budget(state.config.level)
-            .map_err(|e| Box::new(e.response()))?;
+        let budget = q.budget().map_err(|e| Box::new(e.response()))?;
         // Everything this server analyzes is filed, whatever policy produced
         // it, and a narrower request may be answered from what a wider one
         // filed: a shallower verdict kept is worth more than none. The cost is
@@ -756,7 +764,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
     let key = sha.clone();
     if let Some(verdict) = index_query(move |index| index.sha(&key)).await.flatten() {
         let mut resp = answered(
-            V1Decision::stored(&verdict, None, req.budget),
+            V1Decision::stored_with_policy(&verdict, None, req.budget),
             Source::Index,
             req.elapsed_ms(),
         );
@@ -788,7 +796,12 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
             }
         };
         if crate::corpus_precheck::same_analyzer(&record, local.as_deref()) {
-            let decided = V1Decision::corpus(&record, Some(&sha), None, req.budget);
+            let decided = V1Decision::corpus(
+                &record,
+                Some(&sha),
+                None,
+                req.budget.resolve(record.default_fpr, record.max_fpr),
+            );
             let mut resp = answered(decided, Source::from(source), req.elapsed_ms());
             insert_follow(
                 resp.headers_mut(),
@@ -1066,19 +1079,19 @@ impl Named {
     /// would put a sha256 in the `purl` field, where `/v1/lookup` reports null
     /// for the same artifact. The verdict is stored under the normalized key;
     /// only the answer going back out is spelled the caller's way.
-    fn decision(&self, result: &crate::engine::ScanResult, budget: u16) -> V1Decision {
+    fn decision(&self, result: &crate::engine::ScanResult, budget: FprSelection) -> V1Decision {
         match self {
             Self::Purl { key, asked } => {
                 let verdict = crate::lookup::Verdict::from_scan(result, Some(key));
-                V1Decision::stored(&verdict, Some(key), budget).asked_about(Some(asked))
+                V1Decision::stored_with_policy(&verdict, Some(key), budget).asked_about(Some(asked))
             }
             Self::Url(url) => {
                 let verdict = crate::lookup::Verdict::from_scan(result, None);
-                V1Decision::stored(&verdict, None, budget).with_url(Some(url))
+                V1Decision::stored_with_policy(&verdict, None, budget).with_url(Some(url))
             }
             Self::Upload { .. } => {
                 let verdict = crate::lookup::Verdict::from_scan(result, None);
-                V1Decision::stored(&verdict, None, budget).asked_about(None)
+                V1Decision::stored_with_policy(&verdict, None, budget).asked_about(None)
             }
         }
     }
@@ -1100,7 +1113,7 @@ impl Named {
 /// named on its headers.
 struct V1Framing {
     request_id: u64,
-    budget: u16,
+    budget: FprSelection,
     started: Instant,
     follow: Option<String>,
     /// Whether the answer is the full result rather than the decision.
@@ -1130,8 +1143,10 @@ async fn answer(req: &V1Analyze, attachment: Attachment, named: Named) -> Respon
     }
 }
 
-/// The full result: the version 8 body hopper is sent, without the worker
-/// name. A body that cannot be written is logged and answered as a failure.
+/// The full result is the canonical version 8 analysis hopper receives,
+/// without the worker name. Its evidence and classes use the server's
+/// analysis configuration, not the caller's FPR. Only compact decisions
+/// are rendered at the caller's budget.
 fn full_result(
     result: &crate::engine::ScanResult,
     named: &Named,
@@ -1447,7 +1462,7 @@ pub(super) async fn v1_lookup(
 ) -> Response {
     let q = V1Query::parse(raw.0.as_deref()).with_fresh_header(&headers);
     let asked = q
-        .budget(state.config.level)
+        .budget()
         .and_then(|budget| Ok((Ask::parse(&q.sha256, &q.purl, &q.url)?, budget)));
     match asked {
         Ok((ask, budget)) => {

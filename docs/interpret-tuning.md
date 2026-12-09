@@ -603,6 +603,13 @@ for all suspicious or hostile findings and checks for independent hostile
 member decisions. It uses the existing Qwen grade when interpretation runs.
 The public build uses its default feature set.
 
+On December 7, 2026, the canary was installed in `/home/t/bin/atomscan`.
+In paired CLI scans, five triaged-clean releases of one GUI package moved
+from hostile to suspicious. All member verdicts and all eight control
+reports matched the previous CLI. After installation, a repeat scan of one
+GUI release returned suspicious and a hostile control remained hostile.
+The previous executable is available at `/home/t/bin/atomscan.pre-gui-canary`.
+
 Of the 41 historical clean reviews for which a benign Qwen grade could clear
 the artifact, 29 had a benign ML verdict and only notable or lower findings.
 The other 12 had at least one suspicious finding. The first group gives a

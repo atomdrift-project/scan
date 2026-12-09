@@ -97,6 +97,15 @@ impl OwnReading {
     }
 }
 
+/// A calibrated bundle's FPR limits per 100 million benign files.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FprPolicy {
+    /// The recommended operating budget.
+    pub default_fpr: u16,
+    /// The maximum calibrated operating budget.
+    pub max_fpr: u16,
+}
+
 /// What [`UploadDoc::new`] reads.
 pub(super) struct Inputs<'a> {
     /// The complete report, before retention drops the quiet nodes.
@@ -125,6 +134,7 @@ pub(super) struct Inputs<'a> {
     /// The deploy level every class is graded at; `None` under manual
     /// thresholds.
     pub level: Option<u16>,
+    pub fpr_policy: Option<FprPolicy>,
     /// The installed traits the analysis ran under, which name its ruleset;
     /// `None` for a git checkout, named by the report's own revision.
     pub traits: Option<&'a crate::corpus_precheck::InstalledTraits>,
@@ -150,6 +160,8 @@ pub(super) struct Listed {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadDoc {
     level: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fpr_policy: Option<FprPolicy>,
     ruleset: String,
     /// When the ruleset's traits were committed (Unix seconds) and the feed
     /// they came from, when the install says: how new the rules are. Rules
@@ -473,6 +485,18 @@ pub struct Stamp<'a> {
 }
 
 impl UploadDoc {
+    pub(crate) const fn fpr_policy(&self) -> Option<FprPolicy> {
+        self.fpr_policy
+    }
+
+    pub(crate) fn model_decision(&self) -> Option<Decision> {
+        Some(self.files.first()?.judged.as_ref()?.ml)
+    }
+
+    pub(crate) const fn effective_fpr(&self) -> Option<u16> {
+        self.level
+    }
+
     /// Read the complete report: fold every own node into its containers,
     /// and give the artifact and each kept member a line. `None` when the
     /// report lists no file at all.
@@ -522,6 +546,7 @@ impl UploadDoc {
 
         let mut doc = Self {
             level: inputs.level,
+            fpr_policy: inputs.fpr_policy,
             // A checkout's rules are its author's working tree, edits nobody
             // committed included, so they are as new as the scan that ran
             // them. Left undated, a verdict from them could never count as
@@ -777,6 +802,15 @@ impl UploadDoc {
         self.files.first()?.judged.as_ref().map(|j| j.verdict)
     }
 
+    /// Whether the merged grade was assigned by a juror rather than
+    /// measured by the model.
+    pub(crate) fn has_assigned_class(&self) -> bool {
+        self.files
+            .first()
+            .and_then(|f| f.judged.as_ref())
+            .is_some_and(|j| !matches!(j.by, Juror::Ml))
+    }
+
     /// Record `object` as the artifact's opinion from the drift juror
     /// `juror`, replacing any earlier one. It is written as given, with NULs
     /// removed: the juror's own fields beside `class` on the shared scale, or
@@ -932,7 +966,7 @@ impl UploadDoc {
                 ruleset: &self.ruleset,
                 ruleset_at: committed.as_deref(),
                 feed: self.feed.as_deref(),
-                level: self.level,
+                fpr_policy: self.fpr_policy,
                 worker: stamp.worker,
                 at: stamp.at,
                 ms: stamp.ms,
@@ -1854,8 +1888,8 @@ struct ScanStamp<'a> {
     /// The feed those traits came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     feed: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    level: Option<u16>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    fpr_policy: Option<FprPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker: Option<&'a str>,
     at: &'a str,
@@ -1929,6 +1963,7 @@ pub(crate) fn fixture_result(sha256: &str, report: &CompactReport) -> super::Sca
         records: &[],
         root_purl: None,
         level: Some(25),
+        fpr_policy: None,
         traits: None,
     });
     if let Some(doc) = &mut doc {

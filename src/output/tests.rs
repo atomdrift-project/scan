@@ -86,6 +86,7 @@ fn uplink_card(
             purl: None,
             verdict,
             class,
+            budget: 25,
             bloom_mark,
         },
         OutputFormat::Terminal,
@@ -113,6 +114,7 @@ fn uplink_verdict_renders_as_a_card() {
         traits_at: None,
         reviewed: None,
         schema: 2,
+        ..Default::default()
     };
     let label = "/nonexistent/litellm-1.107.0-py3-none-any.whl";
     let card = |bloom_mark| {

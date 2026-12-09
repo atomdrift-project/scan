@@ -292,6 +292,7 @@ fn dependency_upload_grades_every_member() {
         records: &[],
         root_purl: None,
         level: model.active_level(),
+        fpr_policy: model.fpr_policy(),
         traits: None,
     })
     .expect("a dependency with files yields a document");
@@ -707,4 +708,31 @@ fn top_findings_are_ranked_and_one_per_rule() {
             "anti-static/b::x"
         ]
     );
+}
+
+#[test]
+fn cli_response_fpr_regrades_only_measured_evidence() {
+    let measured = Decision {
+        class: Classification::Hostile,
+        probability: 0.9,
+        threshold: 0.8,
+        level: Level::At(1000),
+    };
+    assert_eq!(
+        response_class(measured, false, 0, 25000),
+        Classification::Benign
+    );
+    assert_eq!(
+        response_class(measured, false, 100, 25000),
+        Classification::Suspicious
+    );
+    assert_eq!(
+        response_class(measured, false, 3000, 25000),
+        Classification::Hostile
+    );
+    assert_eq!(
+        response_class(measured, true, 0, 25000),
+        Classification::Hostile
+    );
+    assert_eq!(measured.class, Classification::Hostile);
 }

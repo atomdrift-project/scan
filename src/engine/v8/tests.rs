@@ -124,6 +124,10 @@ fn build_listed(
         records,
         root_purl: None,
         level: Some(25),
+        fpr_policy: Some(FprPolicy {
+            default_fpr: 3000,
+            max_fpr: 25000,
+        }),
         traits: None,
     })
     .expect("a report with files yields a document");
@@ -203,6 +207,7 @@ fn the_header_names_installed_traits_in_full() {
             records: &[],
             root_purl: None,
             level: Some(25),
+            fpr_policy: None,
             traits,
         })
         .expect("a report with files yields a document");
@@ -242,7 +247,9 @@ fn one_line_per_own_file_and_no_dependency_or_registry_record() {
     assert_eq!(header["v"], 8);
     assert_eq!(header["files"], 4);
     assert_eq!(header["scan"]["ruleset"], "r1");
-    assert_eq!(header["scan"]["level"], 25);
+    assert!(header["scan"].get("level").is_none());
+    assert_eq!(header["scan"]["default_fpr"], 3000);
+    assert_eq!(header["scan"]["max_fpr"], 25000);
     assert!(header["scan"].get("worker").is_none(), "no worker name");
     let shas: Vec<&str> = lines[1..=4]
         .iter()
@@ -1106,6 +1113,7 @@ fn uplink_is_a_juror_in_shown_output_only() {
             traits_at: None,
             reviewed: None,
             schema: 2,
+            ..Default::default()
         },
         local: Classification::Benign,
         moved_to: None,
@@ -1167,6 +1175,7 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
             traits_at: None,
             reviewed: None,
             schema: 2,
+            ..Default::default()
         },
         local: Classification::Benign,
         moved_to: Some((Classification::Hostile, Level::At(7))),

@@ -56,11 +56,12 @@ the card, and if you still think atomscan is wrong, we want to know: see
 Not yet. Until you can, see
 [Accepting a known finding](results.md#accepting-a-known-finding).
 
-### What does L25 mean?
+### What does FPR 25 mean?
 
-It is the default false-positive level: one false positive in the benign
-calibration pool, plus an estimated additional 24 per 100 million benign
-files. It is a calibration target, not a guaranteed future rate. See
+On a continuous-curve model, it targets 25 false positives per 100
+million benign files. It is not the default for every model. Without a
+selector, Scan uses the model's recommendation, or 25 for an older saved
+record without policy metadata. See
 [CI and automation](INTEGRATION.md#set-the-false-positive-level).
 
 ### What does the percentage mean?

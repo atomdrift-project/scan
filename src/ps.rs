@@ -105,7 +105,7 @@ impl Tally {
 
     /// Account for one classified binary.
     fn count(&self, result: &ScanResult) {
-        let class = match result.classification {
+        let class = match result.response_class() {
             Classification::Hostile => &self.hostile,
             Classification::Suspicious => &self.suspicious,
             Classification::Benign => &self.benign,
@@ -230,7 +230,8 @@ pub fn run(config: &ScanConfig) -> Result<ScanSummary> {
             }
         };
         tally.count(&result);
-        if !(config.format().emits_every_result() || config.filter().shows(result.classification)) {
+        if !(config.format().emits_every_result() || config.filter().shows(result.response_class()))
+        {
             return;
         }
         let print = || match crate::engine::emit_result(&result, config) {
@@ -343,6 +344,7 @@ fn build_result(
     let cr = crate::engine::classify_report(
         report,
         crate::engine::ClassifyRequest {
+            response_fpr: config.response_fpr(model),
             shap,
             cancellation,
             terminal_card: crate::engine::wants_terminal_card(config),

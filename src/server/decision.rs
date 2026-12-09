@@ -33,6 +33,8 @@ pub fn default_budget(server_level: Option<u16>) -> u16 {
     server_level.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
 }
 
+pub(super) use crate::model::FprSelection;
+
 /// The grid a stored verdict is read against.
 ///
 /// A stored verdict does not carry the grid it came from, and production grids
@@ -157,10 +159,14 @@ fn graded_as(
 /// it, and saying so is honest where allowing it would not.
 #[must_use]
 pub fn decide(fires_at: Level, budget: u16) -> (Decision, Severity) {
+    decide_with_max(fires_at, budget, GRID_MAX)
+}
+
+fn decide_with_max(fires_at: Level, budget: u16, max_fpr: u16) -> (Decision, Severity) {
     match fires_at {
         Level::Manual => (Decision::Unanalyzed, Severity::Benign),
         Level::At(lvl) if lvl <= budget => (Decision::Block, Severity::Hostile),
-        Level::At(lvl) if lvl <= crate::model::suspicious_ceiling(budget, GRID_MAX) => {
+        Level::At(lvl) if lvl <= crate::model::suspicious_ceiling(budget, max_fpr) => {
             (Decision::Allow, Severity::Suspicious)
         }
         Level::Clean | Level::At(_) => (Decision::Allow, Severity::Benign),
@@ -214,6 +220,9 @@ pub struct V1Decision {
     pub(super) source: Option<&'static str>,
     pub(super) sha256: Option<String>,
     pub(super) severity: Option<Severity>,
+    /// Assigned evidence or review, not a comparison to the caller's FPR.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) severity_is_fixed: bool,
     /// The tightest pool-adjusted false-positive level at which
     /// this artifact grades hostile — lower being worse, and `-1` meaning it
     /// fires at none. A property of the file and the model: measured, never
@@ -221,6 +230,18 @@ pub struct V1Decision {
     /// `false_positive_budget` that it is compared against. Present so a caller
     /// can tune that budget against real numbers; `null` when there is none.
     pub(super) fires_at: Level,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fires_at_fpr: Option<Level>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) default_fpr: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) max_fpr: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) effective_fpr: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) sighting_fpr: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) uncorroborated_sighting: bool,
     pub(super) reason: Option<String>,
     /// A person's ruling on these bytes: `good`, `bad` or `dual-use`. It
     /// outranks what was measured, and `reason` and `findings` still say what
@@ -302,6 +323,7 @@ impl V1Decision {
             source: None,
             sha256: sha.map(str::to_owned),
             severity: None,
+            severity_is_fixed: false,
             fires_at: Level::Manual,
             reason: None,
             label: None,
@@ -310,6 +332,12 @@ impl V1Decision {
             traits_version: None,
             traits_at: None,
             analyzed_at: None,
+            fires_at_fpr: None,
+            default_fpr: None,
+            max_fpr: None,
+            effective_fpr: None,
+            sighting_fpr: None,
+            uncorroborated_sighting: false,
             schema: SCHEMA,
         }
     }
@@ -364,7 +392,21 @@ impl V1Decision {
     /// artifact's identity rather than whatever the caller happened to type.
     #[must_use]
     pub fn stored(v: &crate::lookup::Verdict, purl: Option<&str>, budget: u16) -> Self {
-        let (decided, severity) = decide(v.lvl, budget);
+        Self::stored_with_policy(v, purl, FprSelection::Exact(budget))
+    }
+
+    pub(super) fn stored_with_policy(
+        v: &crate::lookup::Verdict,
+        purl: Option<&str>,
+        selection: FprSelection,
+    ) -> Self {
+        let default = v.fpr_policy.map(|p| p.default_fpr);
+        let maximum = v.fpr_policy.map(|p| p.max_fpr);
+        let budget = selection.resolve(default, maximum);
+        let (decided, severity) = match v.assigned_class {
+            Some(class) => graded_as(class, None),
+            None => decide_with_max(v.lvl, budget, maximum.unwrap_or(GRID_MAX)),
+        };
         Self {
             decision: decided,
             // The verdict names the artifact it is about; the caller's spelling
@@ -377,7 +419,9 @@ impl V1Decision {
             source: None,
             sha256: Some(v.sha256.clone()),
             severity: Some(severity),
+            severity_is_fixed: v.assigned_class.is_some(),
             fires_at: v.lvl,
+            fires_at_fpr: v.fires_at_fpr,
             reason: v.why.clone(),
             label: None,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
@@ -385,6 +429,11 @@ impl V1Decision {
             traits_version: v.traits.clone(),
             traits_at: v.traits_at.clone(),
             analyzed_at: Some(v.at.clone()),
+            default_fpr: default,
+            max_fpr: maximum,
+            effective_fpr: default.map(|_| budget),
+            sighting_fpr: None,
+            uncorroborated_sighting: false,
             schema: SCHEMA,
         }
     }
@@ -401,11 +450,20 @@ impl V1Decision {
         budget: u16,
     ) -> Self {
         let review = r.review_label();
-        let decided = contested(
-            decide(r.fires_at, budget),
-            review,
-            crate::remote::hostile_rules(&r.findings),
-        );
+        let lone_sighting = r.lone_sighting();
+        let fires_at = r.decision_marker();
+        let assigned = review
+            .is_none()
+            .then(|| r.assigned_class(fires_at))
+            .flatten();
+        let mut decision = match assigned {
+            Some(class) => graded_as(class, None),
+            None => decide_with_max(fires_at, budget, r.max_fpr.unwrap_or(GRID_MAX)),
+        };
+        if lone_sighting && decision.0 != Decision::Block {
+            decision = (Decision::Allow, Severity::Suspicious);
+        }
+        let decided = contested(decision, review, crate::remote::hostile_rules(&r.findings));
         let (decided, severity) = reviewed_as(decided, review);
         Self {
             decision: decided,
@@ -427,7 +485,14 @@ impl V1Decision {
                 .filter(|s| !s.is_empty())
                 .or_else(|| sha.map(str::to_owned)),
             severity: Some(severity),
-            fires_at: r.fires_at,
+            severity_is_fixed: assigned.is_some() || review.is_some(),
+            fires_at,
+            fires_at_fpr: r.fires_at_fpr,
+            default_fpr: r.default_fpr,
+            max_fpr: r.max_fpr,
+            effective_fpr: r.default_fpr.map(|_| budget),
+            sighting_fpr: r.sighting_fpr,
+            uncorroborated_sighting: lone_sighting,
             reason: r.reason.clone(),
             label: review,
             // What raised the level comes first: when anything did, it is
@@ -455,7 +520,7 @@ impl V1Decision {
             .uplink
             .as_ref()
             .and_then(|opinion| opinion.verdict.reviewed);
-        let (decision, severity) = graded_as(result.classification, review);
+        let (decision, severity) = graded_as(result.response_class(), review);
         Self {
             decision,
             purl: verdict.purl,
@@ -466,7 +531,9 @@ impl V1Decision {
             source: None,
             sha256: Some(verdict.sha256),
             severity: Some(severity),
+            severity_is_fixed: verdict.assigned_class.is_some() || review.is_some(),
             fires_at: verdict.lvl,
+            fires_at_fpr: verdict.fires_at_fpr,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
             label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
@@ -474,6 +541,11 @@ impl V1Decision {
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
             analyzed_at: Some(verdict.at),
+            default_fpr: verdict.fpr_policy.map(|p| p.default_fpr),
+            max_fpr: verdict.fpr_policy.map(|p| p.max_fpr),
+            effective_fpr: verdict.fpr_policy.and(result.response_fpr()),
+            sighting_fpr: None,
+            uncorroborated_sighting: false,
             schema: SCHEMA,
         }
     }
@@ -507,6 +579,7 @@ impl V1Decision {
         purl: Option<&str>,
         verdict: &crate::corpus_precheck::Verdict,
         class: crate::model::Classification,
+        budget: u16,
     ) -> Self {
         let (decision, severity) = graded_as(class, verdict.reviewed);
         Self {
@@ -519,6 +592,7 @@ impl V1Decision {
             source: Some("uplink"),
             sha256: Some(sha256.to_owned()),
             severity: Some(severity),
+            severity_is_fixed: verdict.assigned_class.is_some() || verdict.reviewed.is_some(),
             fires_at: verdict.fires_at,
             reason: verdict.reason.clone(),
             label: verdict.reviewed,
@@ -529,6 +603,12 @@ impl V1Decision {
             traits_version: verdict.traits_version.clone(),
             traits_at: verdict.traits_at.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
+            fires_at_fpr: verdict.fires_at_fpr,
+            default_fpr: verdict.default_fpr,
+            max_fpr: verdict.max_fpr,
+            effective_fpr: verdict.default_fpr.map(|_| budget),
+            sighting_fpr: verdict.sighting_fpr,
+            uncorroborated_sighting: verdict.uncorroborated_sighting,
             schema: SCHEMA,
         }
     }
@@ -860,22 +940,76 @@ mod tests {
         let mut result = crate::engine::fixture_result(&"a".repeat(64), &Default::default());
         result.classification = crate::model::Classification::Hostile;
         result.level = Level::At(12);
+        result.model.level = Level::Clean;
+        result.fpr_policy = Some(crate::engine::FprPolicy {
+            default_fpr: 3000,
+            max_fpr: 25_000,
+        });
+        result.effective_fpr = Some(2400);
         result.pids = Some(vec![41]);
         let value = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
         assert_eq!(value["decision"], "block");
         assert_eq!(value["severity"], "hostile");
         assert_eq!(value["fires_at"], 12);
+        assert_eq!(value["fires_at_fpr"], -1);
+        assert_eq!(value["default_fpr"], 3000);
+        assert_eq!(value["effective_fpr"], 2400);
         assert_eq!(value["path"], "/tmp/x");
         assert_eq!(value["pids"], serde_json::json!([41]));
         assert_eq!(value["sha256"], "a".repeat(64));
 
+        // No grade override rewrites the analysis that will be uploaded.
+        result.response_grade = Some((crate::model::Classification::Suspicious, 1));
+        let value = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
+        assert_eq!(value["severity"], "suspicious");
+        assert_eq!(value["effective_fpr"], 1);
+        assert_eq!(result.classification, crate::model::Classification::Hostile);
+        result.response_grade = None;
+
         // Under manual thresholds there is no level, and the class still stands.
         result.classification = crate::model::Classification::Suspicious;
         result.level = Level::Manual;
+        result.model.level = Level::Manual;
+        result.effective_fpr = None;
         let value = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
         assert_eq!(value["decision"], "allow");
         assert_eq!(value["severity"], "suspicious");
         assert!(value["fires_at"].is_null());
+    }
+
+    #[test]
+    fn assigned_class_survives_lookup_and_budget_changes() {
+        let mut result = crate::engine::fixture_result(&"a".repeat(64), &Default::default());
+        result.classification = crate::model::Classification::Suspicious;
+        result.level = Level::At(100);
+        result.model.level = Level::Clean;
+        result.fpr_policy = Some(crate::engine::FprPolicy {
+            default_fpr: 3000,
+            max_fpr: 25000,
+        });
+        let stored = crate::lookup::Verdict::from_scan(&result, None);
+        let mut record = crate::hopper::Record {
+            default_fpr: Some(3000),
+            max_fpr: Some(25000),
+            fires_at: Level::At(100),
+            own_fires_at: Some(Level::At(100)),
+            own_assigned_class: Some("suspicious".into()),
+            ..Default::default()
+        };
+        for budget in [0, 100, 3000] {
+            for decision in [
+                V1Decision::stored(&stored, None, budget),
+                V1Decision::corpus(&record, None, None, budget),
+            ] {
+                assert_eq!(decision.severity, Some(Severity::Suspicious));
+                assert_eq!(decision.decision, Decision::Allow);
+                assert!(decision.severity_is_fixed);
+            }
+        }
+        record.fires_at = Level::At(0);
+        let tightened = V1Decision::corpus(&record, None, None, 0);
+        assert_eq!(tightened.severity, Some(Severity::Hostile));
+        assert!(!tightened.severity_is_fixed);
     }
 
     /// A file the CLI could not analyze says so and nothing more; the server's
@@ -910,6 +1044,7 @@ mod tests {
             None,
             &verdict,
             crate::model::Classification::Hostile,
+            25,
         ))
         .unwrap();
         assert_eq!(uplink["source"], "uplink");

@@ -141,8 +141,8 @@ use self::backend::Backend;
 use self::curve::{CurvePoint, LevelCurve};
 use self::load::{BundleConfig, BundlePin, LoadedBundle, Route, RouteSet, load_bundle};
 use self::policy::{
-    EnsembleConfig, RouteId, RouteNames, RoutePolicy, RouteProbability, compact_route_name, display,
-    load_route_policies, policy_decide, policy_route_class, sweep_general_grid,
+    EnsembleConfig, RouteId, RouteNames, RoutePolicy, RouteProbability, compact_route_name,
+    display, load_route_policies, policy_decide, policy_route_class, sweep_general_grid,
     sweep_policy_grid,
 };
 
@@ -154,6 +154,42 @@ use self::policy::{
 /// with levels must name (the loader refuses one that does not). This
 /// constant is therefore never the operating point of a leveled model.
 pub const DEFAULT_SEVERITY_LEVEL: u16 = 25;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FprSelection {
+    Exact(u16),
+    Preset(u8),
+}
+
+impl FprSelection {
+    pub(crate) fn resolve(self, default: Option<u16>, maximum: Option<u16>) -> u16 {
+        match self {
+            Self::Exact(fpr) => fpr,
+            Self::Preset(level) => preset_fpr(
+                level,
+                default.unwrap_or(DEFAULT_SEVERITY_LEVEL),
+                maximum.unwrap_or(25_000),
+            ),
+        }
+    }
+}
+
+/// Resolve an integer preset against one bundle policy.
+#[must_use]
+pub fn preset_fpr(preset: u8, default_fpr: u16, max_fpr: u16) -> u16 {
+    if preset == 0 || default_fpr == 0 {
+        return 0;
+    }
+    let budget = (u32::from(default_fpr) * u32::from(preset) + 2) / 5;
+    u16::try_from(budget.max(1).min(u32::from(max_fpr))).expect("bounded by u16 maximum")
+}
+
+pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {
+    let cfg = BundleConfig::load(model_dir).ok()??;
+    let default = cfg.default_severity_level?;
+    let policy = EnsembleConfig::new(cfg, default).ok()?;
+    Some(preset_fpr(preset, default, policy.grid_max))
+}
 
 /// The default level prescribed by the bundle's `config.json`
 /// (`default_severity_level`), or `None` when the bundle names none.
@@ -192,6 +228,7 @@ pub struct Model {
     /// (`--threshold-*`): the sweep is then bypassed and the level serializes
     /// as `null`.
     active_level: Option<u16>,
+    default_fpr: Option<u16>,
     /// General route's hostile threshold per level (ascending), for the
     /// no-policy verdict sweep.
     general_grid: Vec<(u16, f64)>,
@@ -205,6 +242,7 @@ pub struct Model {
 /// and the wire record.
 /// How a bundle maps scores to levels: its grid, or its level curve.
 struct Levels {
+    default_fpr: Option<u16>,
     general_grid: Vec<(u16, f64)>,
     grid_max: u16,
     curve: Option<LevelCurve>,
@@ -262,9 +300,8 @@ impl Model {
         // across levels and the JSON envelope stays cacheable. The active
         // level enters only the final verdict, via the level-independent
         // sweep over the policy grid or `general_grid`.
-        let diagnostic_level = config
-            .default_severity_level
-            .unwrap_or(DEFAULT_SEVERITY_LEVEL);
+        let default_fpr = config.default_severity_level;
+        let diagnostic_level = default_fpr.unwrap_or(DEFAULT_SEVERITY_LEVEL);
         let cfg = EnsembleConfig::new(config, diagnostic_level)?;
         // Interned in name order: a route's id orders the `models[]` array.
         let mut names = RouteNames::default();
@@ -335,6 +372,7 @@ impl Model {
             routes,
             active_level,
             Levels {
+                default_fpr,
                 general_grid: cfg.general_grid,
                 grid_max: cfg.grid_max,
                 curve: cfg.level_curve,
@@ -360,6 +398,7 @@ impl Model {
             info,
             routes,
             active_level,
+            default_fpr: levels.default_fpr,
             general_grid: levels.general_grid,
             grid_max: levels.grid_max,
             level_curve: levels.curve,
@@ -467,8 +506,10 @@ impl Model {
         };
         let score_general = || -> Result<Scored> {
             self.tables.ctx.validate_keyword_inputs(parsed)?;
-            let score =
-                RouteProbability::from_logit(RouteId::GENERAL, self.inner.predict_logit(general_features)?);
+            let score = RouteProbability::from_logit(
+                RouteId::GENERAL,
+                self.inner.predict_logit(general_features)?,
+            );
             Ok(Scored {
                 class: classify(&score, Some(&self.thresholds)),
                 score,
@@ -757,6 +798,13 @@ impl Model {
         self.active_level
     }
 
+    pub(crate) fn fpr_policy(&self) -> Option<crate::engine::FprPolicy> {
+        Some(crate::engine::FprPolicy {
+            default_fpr: self.default_fpr?,
+            max_fpr: self.grid_max,
+        })
+    }
+
     /// Classification thresholds carried by this loaded model.
     #[must_use]
     pub const fn thresholds(&self) -> Thresholds {
@@ -773,8 +821,8 @@ impl Model {
 mod backend;
 mod curve;
 mod fast_tree;
-mod logodds;
 mod load;
+mod logodds;
 mod policy;
 mod verdict;
 

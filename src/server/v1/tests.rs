@@ -16,6 +16,9 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
     index.replace(&Verdict {
         sha256: clean_sha.clone(),
         lvl: Level::Clean,
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "local".into(),
         at: "2026-01-02T00:00:00Z".into(),
         purl: Some(purl.into()),
@@ -54,11 +57,17 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         held(index, &key, false).is_some(),
         "standalone workers retain local lookups"
     );
-    let (single, _) = decide(state.corpus.as_deref(), &key, 25, false).await;
+    let (single, _) = decide(
+        state.corpus.as_deref(),
+        &key,
+        FprSelection::Exact(25),
+        false,
+    )
+    .await;
     assert_eq!(single.fires_at, Level::At(0));
     assert_eq!(single.sha256.as_deref(), Some(critical_sha.as_str()));
     let (Answer::Many(batch), _) = Ask::Many(vec![key.clone(), key])
-        .answer(state.corpus.as_ref(), 25, false)
+        .answer(state.corpus.as_ref(), FprSelection::Exact(25), false)
         .await
     else {
         panic!("two keys answer with a list");
@@ -73,7 +82,13 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         "single and batch lookups must reach the corpus"
     );
     let exact = Key::parse(Some(&clean_sha), Some(purl), None).expect("valid keys");
-    let (decision, _) = decide(state.corpus.as_deref(), &exact, 25, false).await;
+    let (decision, _) = decide(
+        state.corpus.as_deref(),
+        &exact,
+        FprSelection::Exact(25),
+        false,
+    )
+    .await;
     assert_eq!(decision.fires_at, Level::Clean);
     assert_eq!(decision.sha256.as_deref(), Some(clean_sha.as_str()));
     assert_eq!(
@@ -103,7 +118,7 @@ async fn a_pending_analysis_streams_progress_before_its_decision() -> anyhow::Re
         request_id: 1,
         started: Instant::now(),
         q: V1Query::parse(None),
-        budget: 25,
+        budget: FprSelection::Exact(25),
         follow: RequestFollow {
             policy: crate::fetch::FetchPolicy::default(),
             refresh: false,
@@ -177,7 +192,7 @@ async fn a_pending_full_result_streams_progress_then_its_body() -> anyhow::Resul
         request_id: 1,
         started: Instant::now(),
         q: V1Query::parse(Some("full=1")),
-        budget: 25,
+        budget: FprSelection::Exact(25),
         follow: RequestFollow {
             policy: crate::fetch::FetchPolicy::default(),
             refresh: false,
@@ -275,7 +290,7 @@ fn a_finding_omits_what_it_does_not_know() {
 /// rather than about the artifact.
 #[test]
 fn only_a_real_answer_may_replace_an_analysis() {
-    use super::decision::Decision;
+    use crate::server::decision::Decision;
     let purl = Some("pkg:npm/left-pad@1.3.0");
     assert!(!V1Decision::unanalyzed(None, purl).is_answerable());
     assert!(!V1Decision::unavailable(None, purl).is_answerable());
@@ -467,6 +482,9 @@ fn every_decision_has_the_same_shape() {
     let stored = Verdict {
         sha256: "a".repeat(64),
         lvl: Level::At(3),
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:npm/evil@1.0.0".into()),
@@ -599,6 +617,9 @@ fn traits_version_names_the_analyzer_or_is_null() {
     let stored = |traits: Option<&str>| Verdict {
         sha256: "a".repeat(64),
         lvl: Level::At(25),
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "3.0.0".into(),
         at: "2026-11-29T00:00:00Z".into(),
         purl: None,
@@ -700,6 +721,9 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
     let stored = Verdict {
         sha256: "a".repeat(64),
         lvl: Level::Clean,
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
         // What the index holds, which is always the normalized key.
@@ -761,6 +785,9 @@ fn only_the_strongest_few_findings_reach_the_wire() {
     let benign = Verdict {
         sha256: "a".repeat(64),
         lvl: Level::Clean,
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:cargo/tokio@1.40.0".into()),
@@ -772,7 +799,7 @@ fn only_the_strongest_few_findings_reach_the_wire() {
             .collect(),
     };
     let d = V1Decision::stored(&benign, None, 25);
-    assert_eq!(d.decision, super::decision::Decision::Allow);
+    assert_eq!(d.decision, crate::server::decision::Decision::Allow);
     assert!(
         ids(&d).is_empty(),
         "sub-threshold traits were reported as evidence: {:?}",
@@ -887,7 +914,10 @@ fn a_reason_qualifies_but_does_not_become_a_verdict() {
     let named = V1Decision::unavailable(None, Some("pkg:golang/example.com/x@v1.0.0"))
         .because(unretrievable_reason(StatusCode::UNPROCESSABLE_ENTITY));
     assert_eq!(named.reason.as_deref(), Some("unretrievable"));
-    assert_eq!(named.decision, super::decision::Decision::Unavailable);
+    assert_eq!(
+        named.decision,
+        crate::server::decision::Decision::Unavailable
+    );
     assert_eq!(named.severity, None);
     assert_eq!(named.fires_at, Level::Manual);
     assert!(named.findings.is_empty());
@@ -933,6 +963,9 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
     index.put(&Verdict {
         sha256: sha.clone(),
         lvl: Level::At(0),
+        fpr_policy: None,
+        fires_at_fpr: None,
+        assigned_class: None,
         eng: "local".into(),
         at: "2026-10-29T00:00:00Z".into(),
         purl: None,
@@ -947,14 +980,26 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
     ] {
         index.alias_url(url, &sha);
         let key = Key::parse(None, None, Some(url)).expect("valid url");
-        let (decided, source) = decide(state.corpus.as_deref(), &key, 25, false).await;
+        let (decided, source) = decide(
+            state.corpus.as_deref(),
+            &key,
+            FprSelection::Exact(25),
+            false,
+        )
+        .await;
         assert!(decided.is_answerable(), "{url}: answered from the index");
         assert_eq!(decided.sha256.as_deref(), Some(sha.as_str()), "{url}");
         assert_eq!(source, Source::Index, "{url}");
     }
     let unseen =
         Key::parse(None, None, Some("https://example.com/never-analyzed.tgz")).expect("valid url");
-    let (decided, _) = decide(state.corpus.as_deref(), &unseen, 25, false).await;
+    let (decided, _) = decide(
+        state.corpus.as_deref(),
+        &unseen,
+        FprSelection::Exact(25),
+        false,
+    )
+    .await;
     assert!(
         !decided.is_answerable(),
         "an unseen URL is analyzed, not guessed"
@@ -1110,4 +1155,56 @@ fn a_contested_clearing_is_suspicious() {
     assert_eq!(two["severity"], "suspicious");
     assert_eq!(two["decision"], "allow");
     assert_eq!(two["label"], "good");
+}
+
+#[tokio::test]
+async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()> {
+    use crate::model::{Classification, Level};
+    let report: cleave::types::CompactReport = serde_json::from_value(serde_json::json!({
+        "rev": "r1",
+        "files": [{"id": 0, "path": "x.tgz", "type": "npm", "sha": "a".repeat(64), "size": 1, "traits": []}]
+    }))?;
+    let mut result = crate::engine::fixture_result(&"a".repeat(64), &report);
+    result.fpr_policy = Some(crate::engine::FprPolicy {
+        default_fpr: 3000,
+        max_fpr: 25000,
+    });
+    result.classification = Classification::Hostile;
+    result.model.class = Classification::Hostile;
+    result.level = Level::At(100);
+    result.model.level = Level::At(100);
+    let outcome = Outcome::Report(Box::new(result));
+    let named = Named::Upload {
+        sha256: "a".repeat(64),
+    };
+    let mut full_body = None;
+    for (budget, effective, severity) in [
+        (FprSelection::Exact(1), 1, "suspicious"),
+        (FprSelection::Preset(5), 3000, "hostile"),
+    ] {
+        let mut framing = V1Framing {
+            request_id: 1,
+            budget,
+            started: Instant::now(),
+            follow: None,
+            full: false,
+        };
+        let compact = outcome_response(&outcome, &named, &framing, true);
+        let bytes = axum::body::to_bytes(compact.into_body(), 1024 * 1024).await?;
+        let decision: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(decision["effective_fpr"], effective);
+        assert_eq!(decision["severity"], severity);
+        assert_eq!(decision["fires_at_fpr"], 100);
+
+        framing.full = true;
+        let full = outcome_response(&outcome, &named, &framing, true);
+        let bytes = axum::body::to_bytes(full.into_body(), 1024 * 1024).await?;
+        assert!(bytes.starts_with(b"{\"v\":8,"));
+        if let Some(ref previous) = full_body {
+            assert_eq!(previous, &bytes);
+        } else {
+            full_body = Some(bytes);
+        }
+    }
+    Ok(())
 }

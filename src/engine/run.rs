@@ -1021,7 +1021,8 @@ impl<'a> Session<'a> {
         kept: Option<Role>,
         bloom_mark: Option<BloomMark>,
     ) {
-        let Some(class) = crate::remote::adopted_class(verdict, self.config.level()) else {
+        let budget = self.config.lookup_fpr(verdict);
+        let Some(class) = crate::remote::adopted_class(verdict, Some(budget)) else {
             // Already taken out of local analysis, so it is answered by nothing:
             // an error, never a silent gap that lets the scan exit clean.
             tracing::error!(
@@ -1047,6 +1048,7 @@ impl<'a> Session<'a> {
                     purl,
                     verdict,
                     class,
+                    budget,
                     bloom_mark,
                 };
                 crate::output::write_remote_verdict(&mut bytes, remote, self.config.format())?;
@@ -1125,8 +1127,9 @@ impl<'a> Session<'a> {
 
     fn report(&self, target: &Target<'_>, result: ScanResult, settled: Option<String>) {
         let review = result.review();
+        let class = result.response_class();
         self.tally
-            .count(result.classification, review == Some(ReviewLabel::DualUse));
+            .count(class, review == Some(ReviewLabel::DualUse));
         // Severe findings a review or the known-good filters answered for are
         // not news: the footer counts what still wants a look.
         let cleared = result.cleared();
@@ -1150,7 +1153,7 @@ impl<'a> Session<'a> {
         // weigh them. One it lowered there from hostile is shown regardless,
         // as the one line its card then is: the analysis here was overruled,
         // and that is worth seeing.
-        let benign = result.classification == Classification::Benign;
+        let benign = class == Classification::Benign;
         let uplink = result.uplink.as_ref();
         let overruled = benign && uplink.is_some_and(|o| o.local == Classification::Hostile);
         let sidecar = if target.sidecar {
@@ -1174,7 +1177,7 @@ impl<'a> Session<'a> {
                 || result
                     .bloom_mark
                     .is_some_and(BloomMark::forces_terminal_display)
-                || self.config.filter().shows(result.classification)
+                || self.config.filter().shows(class)
                 || (overruled && self.config.filter().hostile)
                 || (!cleared
                     && findings_match_filter(
@@ -1446,6 +1449,7 @@ impl Classifier<'_> {
             report,
             ClassifyRequest {
                 root_bytes,
+                response_fpr: config.response_fpr(self.model),
                 #[cfg(feature = "local-gui-canary")]
                 gui_canary: config.upload_hopper().is_none() && bloom_mark.is_none(),
                 shap: self.shap,

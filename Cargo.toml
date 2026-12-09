@@ -262,6 +262,11 @@ name = "scan-bloom-build"
 path = "src/bin/bloom_build.rs"
 test = false
 
+[[bin]]
+name = "scan-confirm-defaults"
+path = "src/bin/confirm_defaults.rs"
+test = false
+
 # Forks of upstream crates, pinned by commit. [patch] applies only in the
 # root crate, so cleave and filefacts repeat this block for their own builds.
 [patch.crates-io]

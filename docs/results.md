@@ -77,22 +77,22 @@ flags something you have checked and trust:
 
 - **report it**, so the rule gets fixed for everyone: see
   [Fixing a wrong verdict](wrong-verdicts.md)
-- **gate on a stricter level**, such as `-l0`, where fewer legitimate files
+- **gate on a stricter level**, such as `-0`, where fewer legitimate files
   fire
 - **keep the exception in your pipeline**: `-f json` gives you the SHA-256
   and the decision for every file
 
 ## Tune the sensitivity
 
-Use `-l` to choose how much noise you accept. Higher levels catch more, and
-cry wolf more:
+Use `-0` through `-9` to choose sensitivity relative to the model's
+recommendation. Higher presets are looser.
 
-- `-l0`: the strictest setting, for a gate that must not block legitimate
-  work
-- no flag: the default the models ship with, normally L25
-- `-l25000`: the most sensitive, for a queue a person reviews
+- `-0` is the strictest preset.
+- Omission and `-5` use the model's recommendation.
+- `-9` is the loosest preset, up to the model's maximum.
 
-Levels are calibration targets, not guarantees. The full definition is in
+Use `--fpr N` to pin an exact budget independent of the model's default.
+These are calibration targets, not guarantees. See
 [CI and automation](INTEGRATION.md#set-the-false-positive-level).
 
 ## Every element of the output

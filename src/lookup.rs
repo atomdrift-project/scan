@@ -92,6 +92,14 @@ pub struct Verdict {
     /// `ml.lvl`: the tightest pool-adjusted false-positive level at which
     /// this artifact grades hostile. Callers gate on this.
     pub lvl: Level,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fpr_policy: Option<crate::engine::FprPolicy>,
+    /// The calibrated model's marker before non-model evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fires_at_fpr: Option<Level>,
+    /// Explicit class when the merged level cannot be re-thresholded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_class: Option<crate::model::Classification>,
     /// Scan build that produced the verdict.
     pub eng: String,
     /// RFC 3339 timestamp of the analysis.
@@ -130,9 +138,23 @@ impl Verdict {
             }
             Some(crate::interpret::Interpretation::Failed(_)) | None => None,
         };
+        let fpr_policy = result.fpr_policy;
         Self {
             sha256: result.sha256.clone(),
             lvl: result.level,
+            fpr_policy,
+            fires_at_fpr: fpr_policy.and_then(|_| match result.model.level {
+                Level::Manual => None,
+                fired => Some(fired),
+            }),
+            assigned_class: (result.level == Level::Manual
+                || result.level != result.model.level
+                || result.classification != result.model.class
+                || result
+                    .upload
+                    .as_ref()
+                    .is_some_and(crate::engine::UploadDoc::has_assigned_class))
+            .then_some(result.classification),
             eng: crate::engine::ENGINE_VERSION.to_string(),
             at: result.analyzed_at.clone(),
             purl: purl.map(str::to_owned),
@@ -763,6 +785,9 @@ mod tests {
         Verdict {
             sha256: sha.to_string(),
             lvl: Level::Clean,
+            fpr_policy: None,
+            fires_at_fpr: None,
+            assigned_class: None,
             eng: "test".to_string(),
             at: "2026-08-20T00:00:00Z".to_string(),
             purl: None,
@@ -1200,6 +1225,9 @@ mod pick_verdict_tests {
         Verdict {
             sha256: sha.to_owned(),
             lvl: crate::model::Level::Clean,
+            fpr_policy: None,
+            fires_at_fpr: None,
+            assigned_class: None,
             eng: eng.to_owned(),
             at: "2026-01-01T00:00:00Z".to_owned(),
             purl: None,

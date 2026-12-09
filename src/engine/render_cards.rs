@@ -29,7 +29,7 @@ use crate::remote::Settled;
 /// ML-verdict line — the gate, the model probability, matched false-positive
 /// level — then the annotated code context.
 pub(crate) fn write_tiny(out: &mut dyn io::Write, r: &ScanResult) -> io::Result<()> {
-    let class = r.classification;
+    let class = r.response_class();
     // The bloom flag rides the machine line as `bloom=known-bad|conflicted` — the
     // machine-readable analog of the terminal 🚩/🏴 (the JSON envelope is untouched).
     let bloom = r

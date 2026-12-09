@@ -170,6 +170,7 @@ fn card(body: &serde_json::Value, verdict: &Verdict, class: Classification) -> S
             purl: body["purl"].as_str(),
             verdict,
             class,
+            budget: 25,
             bloom_mark: None,
         },
         OutputFormat::Terminal,
@@ -191,6 +192,7 @@ fn decision(
         body["purl"].as_str(),
         verdict,
         class,
+        25,
     ))
     .expect("serializes")
 }

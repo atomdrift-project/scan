@@ -24,7 +24,9 @@ One JSON object per line, per file, whatever the verdict:
 | --- | --- |
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
 | `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
-| `fires_at` | the tightest false-positive level at which the file grades hostile (see below) |
+| `fires_at` | compatibility marker, which can reflect merged or assigned evidence |
+| `fires_at_fpr` | model's first firing marker, when measured |
+| `default_fpr`, `max_fpr`, `effective_fpr` | the model recommendation, supported maximum and budget applied to this answer, when known |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
 | `label` | a person's ruling on these exact bytes, when Uplink holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/reference/…` a hostile dependency, URL or file the artifact points at or holds |
@@ -32,17 +34,16 @@ One JSON object per line, per file, whatever the verdict:
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
 | `traits_version` | the traits revision it was reached under, as a full commit; `null` when the answer names none, which a reader must treat as rules it cannot identify |
 | `traits_at` | when those traits were written (RFC 3339): later than a reader's own means newer rules, whichever feed carries them; `null` when not said |
-| `schema` | the version of this shape, `2`; from here it rises only by adding fields or values, so a reader of an earlier one still reads it ([SERVER_API.md](SERVER_API.md#schema)) |
+| `schema` | the version of this shape, `3`; from here it rises only by adding fields or values, so a reader of an earlier one still reads it ([SERVER_API.md](SERVER_API.md#schema)) |
 
 The fields are the server's ([SERVER_API.md](SERVER_API.md)), with those the
 CLI adds: `path`, the file it was asked about; `source`, what answered for a
 file the CLI did not analyze (`bloom` or `uplink`); and for `atomscan ps`,
 `pids` and `deleted`.
 
-The CLI decides by the class it graded the file at, which follows its own
-`-l` exactly as the terminal does, so the JSON and the terminal agree. The
-server reaches the same answer from `fires_at` and the caller's
-`false_positive_budget`.
+Compact JSON and the terminal use the selected FPR to grade the model
+evidence. The server supports the same relative presets and exact budgets.
+A review or assigned class can settle severity independently of the budget.
 
 Files the CLI did not analyze still get a line:
 
@@ -55,43 +56,40 @@ Files the CLI did not analyze still get a line:
 
 A failed file still makes the process exit 3.
 
-### `fires_at`
+### Measured and assigned markers
 
-`fires_at` is a property of the file and the model, not of anyone's
-setting: the lowest pool-adjusted false-positive level at which the model
-flags the file as hostile. Levels are defined in
-[INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
+When present, `fires_at_fpr` is the measured model marker. A value from
+0 through 65535 is the strictest integer budget where the file fires.
+A value of `-1` means the file never fired on the calibrated curve or grid.
+An absent marker means no model FPR is available, for example for a manual
+verdict. On a continuous curve the marker is the ceiling of the file's
+real-valued firing point.
 
-- `fires_at` in the calibrated grid (`0..=25000` today; consumers should
-  tolerate `50000`) → the lowest level at which the file fires. Lower
-  means it fires under a stricter calibrated allowance: `lvl=2` fires at
-  one FP plus an estimated additional 1/100M; `lvl=500` fires at one FP
-  plus an estimated additional 499/100M. These are targets, not guarantees
-  of future observed rates.
-- `lvl == 25001` or `lvl == 25002` → off-grid trait-floor override
-  markers (`grid_max + 1/2`) where Atomdrift Scan manually raised a model-clean
-  result to suspicious because cleave found confident severe traits.
-- `lvl == -1` (sentinel) → the file fires at **no** grid level. Nothing
-  short of disabling the model would flag it — it is clean.
-- `lvl == null` → a library caller supplied manual probability cutoffs, so
-  no level table applies.
-
-A file is **hostile** at level `N` when `fires_at <= N`, **suspicious** when
-`fires_at <= min(grid_max, max(500, 100 × N))`, and **benign** otherwise.
-`N` defaults to the model bundle's `default_severity_level` (`25` on current
-bundles), so the default suspicious ceiling is L2500.
+For model-only grading, a marker at or below the effective FPR is hostile.
+A higher marker up to `min(max_fpr, max(500, 100 × effective_fpr))` is
+suspicious. Otherwise the model grade is benign. Do not apply that arithmetic
+to a fixed class, review or lone sighting. The latter can carry a
+`sighting_fpr` for display while remaining suspicious. Older records can
+carry only `fires_at`, which is not always a model measurement. See
+[Server API](SERVER_API.md#false-positive-rate) for response policy.
 
 ## `--format json-full`: the full result
 
 The body scan uploads to hopper, written to stdout: JSON lines, a header,
 one line per file, then one line per report. Several files scanned in one
 run write one body each, each starting with its header. The types that
-write it are in `src/engine/v8.rs`; in short:
+write it are in `src/engine/v8.rs`. It records the evidence collected at the
+analysis operating point. CLI presets and `--fpr` affect compact decisions
+and display, not the full report or its archived class.
 
-- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","level","at"},"files":N}`.
+The lines are:
+
+- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","default_fpr","max_fpr","at"},"files":N}`.
   `ruleset` is the installed traits' full commit (cleave's own revision for a
   git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
   from, are present only when the install says.
+  For a calibrated bundle, `default_fpr` and `max_fpr` are its recommended
+  and maximum budgets per 100 million benign files.
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.
 - **File lines:** the scanned artifact first, then up to 256 of its members,

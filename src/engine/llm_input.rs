@@ -269,6 +269,9 @@ impl LlmInput {
             probability,
             threshold,
             level,
+            fpr_policy: upload.fpr_policy(),
+            effective_fpr: upload.effective_fpr(),
+            response_grade: None,
             version: version.into_owned(),
             analyzed_at: analyzed_at.into_owned(),
             cleave: None,
@@ -298,14 +301,12 @@ impl LlmInput {
             uplink: None,
             uplink_reason: None,
             hopper_route: HopperRoute::Normal,
-            // Not stored: the amendment reads the verdict, not how the model
-            // and the floor shared it.
-            model: Decision {
+            model: upload.model_decision().unwrap_or(Decision {
                 class: classification,
                 probability,
                 threshold,
-                level,
-            },
+                level: crate::model::Level::Manual,
+            }),
             floor: None,
             upload: Some(upload.into_owned()),
         }

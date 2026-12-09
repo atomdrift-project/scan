@@ -2,6 +2,15 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Model sensitivity
+
+- Breaking: use `--fpr N` in place of the old `--level N` or `-l N` to keep an exact budget. FPR is expressed per 100 million benign files. `-5` (or no option) uses the loaded model's recommendation, and `-4` and `-6` set budgets 20% below and above it. `-0` and `--fpr 0` select the fitted target of 0.5 per 100 million.
+- The v1 API accepts `level=0..9` for presets or `fpr=0..65535` for an exact budget. The old `false_positive_budget` name remains an exact-budget alias. Use one selector per request.
+- Compact results apply the requested FPR without changing what Scan collects. Full JSON stores the model's recommendation, not the caller's setting. Legacy records without model policy still use FPR 25.
+- New v28 model bundles use a continuous curve in log-odds space. Older model bundles keep their original evaluation path. The chosen default and measured accuracy are reported with each model bundle.
+
 ## 3.0.0-rc.3 (2026-12-08)
 
 ### Features

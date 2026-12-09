@@ -31,6 +31,11 @@ pub struct ScanResult {
     /// levels and cache-shareable — `-l` only moves the cutoffs that turn
     /// `level` into `classification`.
     pub level: Level,
+    /// The loaded bundle's calibrated budget policy for this result.
+    pub fpr_policy: Option<super::FprPolicy>,
+    /// The budget applied locally, when the model has calibrated levels.
+    pub effective_fpr: Option<u16>,
+    pub(crate) response_grade: Option<(Classification, u16)>,
     /// Model version identifier (spec version, ABI version, model hash prefix).
     pub version: String,
     /// UTC timestamp of when this analysis was performed (RFC 3339).
@@ -373,6 +378,17 @@ impl EmbeddedFile {
 }
 
 impl ScanResult {
+    pub(crate) fn response_class(&self) -> Classification {
+        self.response_grade
+            .map_or(self.classification, |(class, _)| class)
+    }
+
+    pub(crate) fn response_fpr(&self) -> Option<u16> {
+        self.response_grade
+            .map(|(_, fpr)| fpr)
+            .or(self.effective_fpr)
+    }
+
     /// The full result: the version 8 body as it is uploaded, but naming no
     /// worker, and with Uplink's opinion as the `uplink` juror when it was
     /// asked, naming the archive `members` asked for. `None` when the result
@@ -481,6 +497,9 @@ pub(super) mod tests {
             threshold: 0.65,
             // Benign that never fires at any grid level.
             level: Level::Clean,
+            fpr_policy: None,
+            effective_fpr: None,
+            response_grade: None,
             version: "test".to_string(),
             analyzed_at: "2026-04-16T00:00:00Z".to_string(),
             cleave: None,

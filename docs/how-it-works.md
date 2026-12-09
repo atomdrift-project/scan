@@ -18,7 +18,7 @@ the code does, instead of waiting for its hash to appear on a list.
 4. **Models.** Model ensembles (the
    [azoth](https://github.com/atomdrift-project/azoth) model bundle) score
    the sample.
-5. **Level.** Your false-positive level (`-l`) turns that score into benign,
+5. **Level.** Your preset or exact budget (`--fpr`) turns that score into benign,
    suspicious, or hostile.
 
 Three optional steps can change the answer:
