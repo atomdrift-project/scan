@@ -962,9 +962,14 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
         // Where artifacts are judged, settled once the rules are: a paid feed
         // that needed a token has been asked for it by now, and one whose
         // token was refused has fallen back, possibly to open source, which
-        // asks nothing.
+        // asks nothing. The payload formats render this machine's analysis,
+        // which a file Uplink answers never gets, so they never ask.
+        let payload = matches!(
+            global.format,
+            scan::OutputFormat::Tiny | scan::OutputFormat::Interpret
+        );
         scan::remote::resolve(
-            global.local,
+            global.local || payload,
             cleave::feed::current().needs_token(),
             cleave::traits_repo::try_resolve().ok().as_deref(),
         )?;

@@ -236,7 +236,7 @@ pub const SCHEMA: u8 = 3;
 /// so a caller writes one code path against a shape that does not move; optional
 /// context fields (`url`, CLI-only keys, `cutoff`, `likelihood`, and boolean
 /// markers) are omitted when they do not apply.
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct V1Decision {
     pub(super) decision: Decision,
     pub(super) purl: Option<String>,
@@ -409,6 +409,26 @@ impl V1Decision {
     pub fn is_answerable(&self) -> bool {
         !matches!(self.decision, Decision::Unanalyzed | Decision::Unavailable)
             && !self.fires_at.is_manual()
+    }
+
+    /// Whether this answer grades its artifact worse than `other` does: a
+    /// block over an allow, then the tighter level. Only an answer outranks:
+    /// `unanalyzed` and `unavailable` say nothing about the artifact, so they
+    /// are never worse than an answer, and an answer is never worse than them.
+    #[must_use]
+    pub fn outranks(&self, other: &Self) -> bool {
+        if !self.is_answerable() || !other.is_answerable() {
+            return false;
+        }
+        match (self.decision, other.decision) {
+            (Decision::Block, Decision::Allow) => true,
+            (Decision::Allow, Decision::Block) => false,
+            _ => match (self.fires_at, other.fires_at) {
+                (Level::At(mine), Level::At(theirs)) => mine < theirs,
+                (Level::At(_), Level::Clean) => true,
+                _ => false,
+            },
+        }
     }
 
     /// A verdict this server holds in its own index.
@@ -845,6 +865,43 @@ const REPORT_LIMIT: usize = 3;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored verdict about one artifact, at the default budget.
+    fn stored_at(lvl: Level) -> V1Decision {
+        let verdict = crate::lookup::Verdict {
+            sha256: "a".repeat(64),
+            lvl,
+            fpr_policy: None,
+            assigned_class: None,
+            traits: None,
+            traits_at: None,
+            eng: "3.0.0".into(),
+            at: "2026-12-01T00:00:00Z".into(),
+            purl: None,
+            why: None,
+            hits: Vec::new(),
+        };
+        V1Decision::stored_with_policy(&verdict, None, FprSelection::Exact(25))
+    }
+
+    /// Block over allow, then the tighter level; no answer is never worse
+    /// than an answer, nor an answer worse than none.
+    #[test]
+    fn only_a_worse_answer_outranks() {
+        let at = |n| stored_at(Level::At(n));
+        assert!(at(3).outranks(&at(30)), "a block outranks an allow");
+        assert!(at(3).outranks(&at(10)), "the tighter of two blocks");
+        assert!(!at(10).outranks(&at(3)));
+        assert!(
+            at(900).outranks(&stored_at(Level::Clean)),
+            "firing anywhere outranks clean"
+        );
+        assert!(!stored_at(Level::Clean).outranks(&at(900)));
+        assert!(!at(3).outranks(&at(3)), "a tie is not worse");
+        let none = V1Decision::unanalyzed(None, None);
+        assert!(!at(0).outranks(&none));
+        assert!(!none.outranks(&stored_at(Level::Clean)));
+    }
 
     /// The whole point of the layer, and the one line that must never invert.
     #[test]

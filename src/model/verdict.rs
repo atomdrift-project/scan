@@ -44,8 +44,8 @@ pub(crate) fn suspicious_ceiling(active: u16, max_grid_level: u16) -> u16 {
 /// Geometric, because the axis is: each preset doubles the budget, and
 /// `level_confidence` falls by a fixed step per decade. A grade with no
 /// measured level is placed here, so a client rescoring at the presets around
-/// the recommendation reads it as the suspicious grade it is. The band's width
-/// is [`SUSPICIOUS_CEILING_MULTIPLE`]'s.
+/// the recommendation reads it as the suspicious grade it is. The band reaches
+/// 32 times the cutoff (`SUSPICIOUS_CEILING_MULTIPLE`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,

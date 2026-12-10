@@ -227,7 +227,8 @@ pub enum OutputFormat {
     JsonFull,
     /// Compact, context-centric text for feeding a local LLM: a scan verdict
     /// line (gate, confidence, matched FP level) followed by the annotated
-    /// code context. See `crate::engine::write_tiny`.
+    /// code context. See `crate::engine::write_tiny`. Every file is analyzed
+    /// here: Atomdrift Uplink is not asked, as under `--local`.
     Tiny,
     /// The LLM payload: byte-for-byte the user message a live `--llm`
     /// query sends — the sanitized payload render, finding annotations
@@ -235,7 +236,8 @@ pub enum OutputFormat {
     /// fallible interpretations; frame them likewise downstream). Binary
     /// windows carry xxd-style offset gutters for addressing. Emits every
     /// scanned file regardless of `--show`. Rendered locally — no LLM is
-    /// contacted, and no verdict line is added.
+    /// contacted, and no verdict line is added. Atomdrift Uplink is not
+    /// asked, as under `--local`, so every file has a payload to render.
     Interpret,
 }
 

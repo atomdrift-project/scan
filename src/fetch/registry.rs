@@ -185,6 +185,30 @@ pub fn fetch_one(
     Ok((bytes, name, rec))
 }
 
+/// Every artifact the registry publishes for `purl`'s release, the one
+/// [`fetch_one`] retrieves marked [`preferred`]. A caller that judges a whole
+/// release fetches the others by their [`artifact_purl`], which selects that
+/// exact file and carries its published checksum.
+///
+/// Asked through the same transport and blob cache as [`fetch_one`], so the
+/// listing a fetch of the PURL just read is not requested again.
+///
+/// [`preferred`]: fletch::fetch::ArtifactCandidate::preferred
+/// [`artifact_purl`]: fletch::fetch::ArtifactCandidate::artifact_purl
+///
+/// # Errors
+/// When the client or cache is unavailable, or the registry lists nothing
+/// for `purl`.
+pub fn release_artifacts(purl: &str) -> anyhow::Result<fletch::fetch::ArtifactMatrix> {
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    let matrix = fletch::fetch::resolve_artifacts(
+        &RefLocator::Purl(purl.to_owned()),
+        &*res.net,
+        &res.cache,
+    )?;
+    Ok(matrix)
+}
+
 /// Serialize a registry record to its `*.registry.json` document — its synthetic
 /// name and bytes — so the one-shot `pkg:`/`url` path can scan the registry
 /// metadata directly when the artifact itself can't be fetched (e.g. the version

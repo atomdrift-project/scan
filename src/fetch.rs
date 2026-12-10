@@ -61,7 +61,7 @@ pub use self::policy::{
 };
 pub use self::registry::{
     Unretrievable, fetch_one, graft_root_registry, registry_document, registry_summary,
-    registry_with_sources,
+    registry_with_sources, release_artifacts,
 };
 pub(crate) use self::render::{dependency_attention, settled};
 pub use self::render::{fetch_target, report_registry};
