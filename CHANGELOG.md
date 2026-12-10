@@ -2,14 +2,26 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 3.0.0-rc.4 (2026-12-10)
 
-### Model sensitivity
+### Features
 
-- Breaking: use `--fpr N` in place of the old `--level N` or `-l N` to keep an exact budget. FPR is expressed per 100 million benign files. `-5` (or no option) uses the loaded model's recommendation, and `-4` and `-6` set budgets 20% below and above it. `-0` and `--fpr 0` select the fitted target of 0.5 per 100 million.
-- The v1 API accepts `level=0..9` for presets or `fpr=0..65535` for an exact budget. The old `false_positive_budget` name remains an exact-budget alias. Use one selector per request.
-- Compact results apply the requested FPR without changing what Scan collects. Full JSON stores the model's recommendation, not the caller's setting. Legacy records without model policy still use FPR 25.
-- New v28 model bundles use a continuous curve in log-odds space. Older model bundles keep their original evaluation path. The chosen default and measured accuracy are reported with each model bundle.
+- breaking: `--fpr N` replaces --level; a budget counts false positives per 100 million benign files.
+- Presets -0 through -9 halve or double the model's recommended budget per step; omitting one means `-5`.
+- The v1 API takes a `level` preset or an exact fpr budget per request; conflicting selectors earn a 400.
+- Answers carry `cutoff`, the model's recommended budget, and likelihood, the chance of hostility at a 1-in-1,000 base rate.
+- Version 28 model bundles score on a continuous log-odds curve; older bundles keep their grid.
+- The chosen budget grades only the answer; the analysis, its `json-full` report and its upload stay untouched.
+- Rules or models that fail to load are quietly updated once, unless `--no-update` or --offline forbids it.
+- Cards answered by Uplink show the file type, claimed identity and signature, read from the bytes on disk.
+
+### Fixes
+
+- breaking: the suspicious band ends at 32 times the budget instead of 100, so fewer files cry wolf.
+- Downloads commanded from JSP, ASPX, Java or PHP string literals are followed like any `curl` on a shell line.
+- Downloads saved with curl's `--remote-name` or PowerShell's -OutFile:path are recognized as payload fetches.
+- A stored verdict is graded against its own model's recommendation, not whatever bundle this machine has installed.
+- Cleared files contested by hostile rules carry a suspicious `fires_at`, so clients rescoring answers cannot clear them.
 
 ## 3.0.0-rc.3 (2026-12-08)
 
