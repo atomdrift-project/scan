@@ -129,17 +129,21 @@ fn assigned_level(class: crate::model::Classification, level: Level, cutoff: Opt
     match class {
         crate::model::Classification::Hostile => Level::At(0),
         crate::model::Classification::Benign => Level::Clean,
-        crate::model::Classification::Suspicious => {
-            Level::At(crate::model::suspicious_midpoint(cutoff))
-        }
+        crate::model::Classification::Suspicious => Level::At(mid_band(cutoff)),
     }
+}
+
+/// The middle of the suspicious band at `cutoff`, where a suspicious grade
+/// nothing measured is placed.
+fn mid_band(cutoff: Option<u16>) -> u16 {
+    crate::model::suspicious_level(cutoff, 0.5, crate::model::MAX_FPR)
 }
 
 /// `level`, held at least as strong as mid-band: what an uncorroborated
 /// threat-feed sighting is worth, and where a clearing that two or more
 /// distinct hostile rules contest is held ([`crate::remote::reviewed_class`]).
 fn at_least_suspicious(level: Level, cutoff: Option<u16>) -> Level {
-    let mid = crate::model::suspicious_midpoint(cutoff);
+    let mid = mid_band(cutoff);
     match level {
         Level::At(lvl) if lvl <= mid => level,
         _ => Level::At(mid),
@@ -896,14 +900,14 @@ mod tests {
             decide(Level::At(500), 1000),
             (Decision::Block, Severity::Hostile)
         );
-        // The suspicious ceiling is 100× the budget (floor L500), so the
-        // default reviews through L2500 and a looser caller reviews further.
+        // The suspicious ceiling is 32× the budget (floor L500), so the
+        // default reviews through L800 and a looser caller reviews further.
         assert_eq!(
-            decide(Level::At(2501), 25),
+            decide(Level::At(801), 25),
             (Decision::Allow, Severity::Benign)
         );
         assert_eq!(
-            decide(Level::At(2500), 25),
+            decide(Level::At(800), 25),
             (Decision::Allow, Severity::Suspicious)
         );
         assert_eq!(
@@ -1020,8 +1024,9 @@ mod tests {
             own_assigned_class: Some("suspicious".into()),
             ..Default::default()
         };
-        // Mid-band at the recommendation: benign at level 0, suspicious at
-        // level 5, hostile at level 9 — the same as any measured level there.
+        // Mid-band at the recommendation (9916 under the 32767 cap): benign at
+        // level 0, suspicious at level 5, hostile from level 7 — the same as
+        // any measured level there.
         for (budget, severity) in [
             (94, Severity::Benign),
             (3000, Severity::Suspicious),
@@ -1031,7 +1036,7 @@ mod tests {
                 V1Decision::stored(&stored, None, budget),
                 V1Decision::corpus(&record, None, None, budget),
             ] {
-                assert_eq!(decision.fires_at, Level::At(30_000), "at {budget}");
+                assert_eq!(decision.fires_at, Level::At(9916), "at {budget}");
                 assert_eq!(decision.severity, Some(severity), "at {budget}");
                 assert!(decision.likelihood.is_some(), "at {budget}");
             }
@@ -1093,14 +1098,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        // Held mid-band (250 without a cutoff), so a client rescoring it
+        // Held mid-band (144 without a cutoff), so a client rescoring it
         // agrees: suspicious at the default budget, likelihood included, and
-        // hostile only to a client loose enough to block at 250.
+        // hostile only to a client loose enough to block at 144.
         let at = |budget| {
             serde_json::to_value(V1Decision::corpus(&contested, None, None, budget)).unwrap()
         };
         assert_eq!(at(25)["severity"], "suspicious");
-        assert_eq!(at(25)["fires_at"], 250);
+        assert_eq!(at(25)["fires_at"], 144);
         assert!(at(25)["likelihood"].is_number());
         assert_eq!(at(6000)["severity"], "hostile");
         let verdict = crate::corpus_precheck::Verdict {

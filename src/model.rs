@@ -828,6 +828,14 @@ impl Model {
         self.active_level
     }
 
+    /// The bundle's recommended budget (`default_severity_level`): where
+    /// level presets centre, and what placed levels are measured against so a
+    /// client rescoring at a preset reads them as their class.
+    #[must_use]
+    pub(crate) const fn cutoff(&self) -> Option<u16> {
+        self.default_fpr
+    }
+
     pub(crate) fn fpr_policy(&self) -> Option<crate::engine::FprPolicy> {
         Some(crate::engine::FprPolicy {
             default_fpr: self.default_fpr?,
@@ -859,7 +867,7 @@ pub(crate) use self::policy::verdict_for_level;
 pub(crate) use self::verdict::suspicious_ceiling;
 pub use self::verdict::{
     Classification, Decision, Level, ModelInfo, RouteScore, SkippedRoute, ThresholdValidationError,
-    Thresholds, suspicious_midpoint,
+    Thresholds, suspicious_level,
 };
 
 #[cfg(test)]

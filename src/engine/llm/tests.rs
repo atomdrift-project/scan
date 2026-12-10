@@ -41,7 +41,7 @@ fn fold(
         threshold: 0.0,
         level: fired,
     };
-    let moved = blend(Some(25), 25_000, graded, &mut decision);
+    let moved = blend(Some(25), 25_000, None, graded, &mut decision);
     (decision.class, decision.level, moved)
 }
 
@@ -52,9 +52,9 @@ fn fold(
 fn a_clean_benign_read_lands_past_the_suspicious_band_by_ml_level() {
     use Classification::{Benign, Hostile, Suspicious};
     for (ml, fired, want) in [
-        (Hostile, Level::At(0), 2501),
-        (Hostile, Level::At(12), 2513),
-        (Suspicious, Level::At(500), 3001),
+        (Hostile, Level::At(0), 801),
+        (Hostile, Level::At(12), 813),
+        (Suspicious, Level::At(500), 1301),
     ] {
         let read = benign_read(Benign, ml, fired, false, false);
         let (class, lvl, moved) = fold(&read, ml, fired);
@@ -70,7 +70,7 @@ fn a_suspicious_finding_keeps_a_benign_read_to_one_rung() {
     use Classification::{Benign, Hostile, Suspicious};
     let read = benign_read(Suspicious, Hostile, Level::At(0), true, false);
     let (class, lvl, _) = fold(&read, Hostile, Level::At(0));
-    assert_eq!((class, lvl), (Suspicious, Level::At(81)));
+    assert_eq!((class, lvl), (Suspicious, Level::At(61)));
 
     let read = benign_read(Benign, Suspicious, Level::At(500), true, false);
     let (class, lvl, _) = fold(&read, Suspicious, Level::At(500));

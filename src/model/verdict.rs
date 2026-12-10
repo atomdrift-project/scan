@@ -11,12 +11,15 @@ use std::fmt;
 /// `-l 0` deploy keeps a review band for them.
 pub(super) const SUSPICIOUS_CEILING_FLOOR: u16 = 500;
 
-/// The suspicious ceiling as a multiple of the active hostile level.
+/// The suspicious ceiling as a multiple of the active hostile level: a
+/// virtual preset five rungs past it, as `level=10` is past the recommended
+/// `level=5`.
 ///
-/// Suspicious means "up to 100× the false-positive budget you chose for
-/// blocking": the default `-l 25` reviews through L2500, and a deploy loose
-/// enough to block at L250 reviews the whole grid.
-pub(super) const SUSPICIOUS_CEILING_MULTIPLE: u16 = 100;
+/// Suspicious means "up to 32× the false-positive budget you chose for
+/// blocking": the default `-l 25` reviews through L800. The one knob for the
+/// band's width; mid-band placement ([`suspicious_level`]) follows it. Mirrored
+/// by beamline's `SUSPICIOUS_CEILING_MULTIPLE`.
+pub(super) const SUSPICIOUS_CEILING_MULTIPLE: u16 = 32;
 
 /// The suspicious ceiling for a deploy at `active`:
 /// `min(max_grid_level, max(SUSPICIOUS_CEILING_FLOOR, 100 × active))`.
@@ -34,20 +37,31 @@ pub(crate) fn suspicious_ceiling(active: u16, max_grid_level: u16) -> u16 {
         .min(max_grid_level)
 }
 
-/// The middle of the suspicious band at `cutoff`, the bundle's recommended
-/// budget (25 without one): `min(MAX_FPR, 10 × cutoff)`.
+/// The level `fraction` of the way across the suspicious band at `cutoff`, the
+/// bundle's recommended budget (25 without one), on a grid reaching `max_fpr`:
+/// `0.0` just past the hostile line, `0.5` mid-band, `1.0` its ceiling.
 ///
-/// Geometric, because each preset doubles the budget: the band runs from
-/// `cutoff` to `100 × cutoff`, so `10 × cutoff` sits 3.3 presets from either
-/// edge. A grade with no measured level lands here so that a client rescoring
-/// at its own preset reads it as suspicious from `level=2` through `8`.
+/// Geometric, because the axis is: each preset doubles the budget, and
+/// `level_confidence` falls by a fixed step per decade. A grade with no
+/// measured level is placed here, so a client rescoring at the presets around
+/// the recommendation reads it as the suspicious grade it is. The band's width
+/// is [`SUSPICIOUS_CEILING_MULTIPLE`]'s.
 #[must_use]
-pub fn suspicious_midpoint(cutoff: Option<u16>) -> u16 {
-    cutoff
-        .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
-        .max(1)
-        .saturating_mul(10)
-        .min(crate::model::MAX_FPR)
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a positive value clamped to `ceiling`, which is a u16"
+)]
+pub fn suspicious_level(cutoff: Option<u16>, fraction: f64, max_fpr: u16) -> u16 {
+    let cutoff = cutoff.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL);
+    let floor = cutoff.saturating_add(1);
+    let ceiling = suspicious_ceiling(cutoff, max_fpr);
+    if floor >= ceiling {
+        return ceiling;
+    }
+    let span = f64::from(ceiling) / f64::from(floor);
+    let placed = f64::from(floor) * span.powf(fraction.clamp(0.0, 1.0));
+    (placed.round() as u16).clamp(floor, ceiling)
 }
 
 /// Classification outcome, ordered by severity (`Benign < Suspicious < Hostile`).

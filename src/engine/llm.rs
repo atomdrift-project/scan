@@ -135,7 +135,13 @@ pub(super) fn blend_interpretation(
 ) {
     // INFO, not WARN: an LLM override of the ML verdict is normal operation,
     // not a fault.
-    match blend(model.active_level(), model.grid_max(), graded, decision) {
+    match blend(
+        model.active_level(),
+        model.grid_max(),
+        model.cutoff(),
+        graded,
+        decision,
+    ) {
         Some(Blend::Shifted { from }) => tracing::info!(
             path = %label,
             ml = ?from,
@@ -166,7 +172,16 @@ pub(super) fn blend_interpretation(
 /// out and so can differ from the one the terminal shows. Not logged again:
 /// [`blend_interpretation`] has already said what the opinion was.
 pub(super) fn blend_upload(doc: &mut UploadDoc, model: &Model, graded: &Graded) {
-    doc.blend(|d| blend(model.active_level(), model.grid_max(), graded, d).is_some());
+    doc.blend(|d| {
+        blend(
+            model.active_level(),
+            model.grid_max(),
+            model.cutoff(),
+            graded,
+            d,
+        )
+        .is_some()
+    });
 }
 
 /// How an LLM opinion moved a verdict.
@@ -187,6 +202,7 @@ pub(super) enum Blend {
 pub(super) fn blend(
     active_level: Option<u16>,
     grid_max: u16,
+    cutoff: Option<u16>,
     graded: &Graded,
     decision: &mut Decision,
 ) -> Option<Blend> {
@@ -209,14 +225,20 @@ pub(super) fn blend(
         *class = graded.outcome;
         *probability = graded.blended;
         *lvl = if graded.outcome == Classification::Benign && !graded.suspicious_finding {
-            cleared_level(ml_level, active_level, grid_max)
+            cleared_level(ml_level, active_level, grid_max, cutoff)
         } else if from == Classification::Hostile && graded.outcome == Classification::Suspicious {
             // A cleared hostile is placed by how deep ML fired, not pinned to the
             // band's edge: the level ML reached is the budget for how far one
             // contrary opinion may move it.
-            softened_level(ml_level, active_level, grid_max)
+            softened_level(ml_level, active_level, grid_max, cutoff)
         } else {
-            interpreted_level(active_level, grid_max, graded.outcome, graded.corroborated)
+            interpreted_level(
+                active_level,
+                grid_max,
+                cutoff,
+                graded.outcome,
+                graded.corroborated,
+            )
         };
         return Some(Blend::Shifted { from });
     }

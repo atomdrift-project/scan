@@ -152,12 +152,13 @@ clean/cleared, `1.0` for confirmed bad, omitted without a level).
 calibrated budget). Against the requested
 budget `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
-`fires_at <= min(32767, max(500, 100 × N))` (capped at `25000` for legacy
+`fires_at <= min(32767, max(500, 32 × N))` (capped at `25000` for legacy
 records), and otherwise `benign`. That rule is the whole of it, so a client
 can rescore any answer at its own budget. A grade nothing measured travels as
 a level: a conviction is `0`, a clearing `-1`, and a suspicious grade (an
 assigned class, an uncorroborated sighting, or a clearing hostile rules
-contest) sits mid-band at `10 × cutoff`. Only a `dual-use` review overrides
+contest) sits mid-band, at the geometric middle of the suspicious range at
+`cutoff` (`model::suspicious_level`). Only a `dual-use` review overrides
 `severity` (below). `severity` is `null` when there is no verdict.
 
 A requested FPR changes how Scan grades the answer, not what it analyzes.

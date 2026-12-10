@@ -66,11 +66,12 @@ continuous curve the marker is the ceiling of the file's real-valued firing
 point.
 
 For model-only grading, a marker at or below the requested budget is hostile.
-A higher marker up to `min(32767, max(500, 100 × budget))` is
+A higher marker up to `min(32767, max(500, 32 × budget))` is
 suspicious. Otherwise the grade is benign. Grades nothing measured carry a
-level that reads the same way (a suspicious one sits mid-band, at
-`10 × cutoff`), so the arithmetic holds for every answer except a `dual-use`
-review. See [Server API](SERVER_API.md#false-positive-rate) for response policy.
+level that reads the same way (a suspicious one sits at the geometric middle
+of the range at `cutoff`), so the arithmetic holds for every answer except a
+`dual-use` review. See [Server API](SERVER_API.md#false-positive-rate) for
+response policy.
 
 ## `--format json-full`: the full result
 

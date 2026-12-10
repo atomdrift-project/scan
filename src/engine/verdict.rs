@@ -59,12 +59,17 @@ pub fn level_confidence(level: Level) -> Option<u8> {
 /// strictest rung is moved barely past it.
 ///
 /// Geometric, for the same reason as [`interpreted_level`] — the axis is. At the
-/// shipped `-l 25` an ML `L1` lands at `L31`, an `L12` at `L233`.
+/// shipped `-l 25` an ML `L1` lands at `L30`, an `L12` at `L135`.
 ///
 /// `L0` has no depth to scale by. Only a trusted benign read moves it, and only
 /// with a suspicious but not hostile finding (with none, [`cleared_level`]
-/// applies), so it lands a quarter of the way in: `L81` at `-l 25`.
-pub(super) fn softened_level(ml_level: Level, active_level: Option<u16>, grid_max: u16) -> Level {
+/// applies), so it lands a quarter of the way in: `L61` at `-l 25`.
+pub(super) fn softened_level(
+    ml_level: Level,
+    active_level: Option<u16>,
+    grid_max: u16,
+    cutoff: Option<u16>,
+) -> Level {
     let Some(active) = active_level else {
         return Level::Manual;
     };
@@ -76,27 +81,34 @@ pub(super) fn softened_level(ml_level: Level, active_level: Option<u16>, grid_ma
         // ML never placed it: the midpoint.
         _ => 0.5,
     };
-    suspicious_band_level(active, grid_max, fraction)
+    suspicious_band_level(active, grid_max, cutoff, fraction)
 }
 
 /// Where a verdict lands when a trusted benign read clears it and cleave found
 /// nothing suspicious: just past the suspicious band, as far past its edge as
 /// ML's own level, so the order ML put files in survives the clearing. At the
-/// shipped `-l 25` an ML `L0` lands at `L2501`, an `L25` at `L2526`, a
-/// suspicious `L500` at `L3001`.
+/// shipped `-l 25` an ML `L0` lands at `L801`, an `L25` at `L826`, a
+/// suspicious `L500` at `L1301`.
 ///
 /// Measured from the wider of this deploy's band and the reference one, for the
 /// reason [`suspicious_band_level`] gives: readers decode `ml.lvl` at their own
 /// level, usually the default, and past both edges it reads benign to either.
 /// [`Level::Clean`] in manual-threshold mode, or when the grid leaves no room
 /// past the band.
-pub(super) fn cleared_level(ml_level: Level, active_level: Option<u16>, grid_max: u16) -> Level {
+pub(super) fn cleared_level(
+    ml_level: Level,
+    active_level: Option<u16>,
+    grid_max: u16,
+    cutoff: Option<u16>,
+) -> Level {
     use crate::model::{DEFAULT_SEVERITY_LEVEL, suspicious_ceiling};
     let Some(active) = active_level else {
         return Level::Clean;
     };
-    let edge = suspicious_ceiling(active, grid_max)
-        .max(suspicious_ceiling(DEFAULT_SEVERITY_LEVEL, grid_max));
+    let edge = suspicious_ceiling(active, grid_max).max(suspicious_ceiling(
+        cutoff.unwrap_or(DEFAULT_SEVERITY_LEVEL),
+        grid_max,
+    ));
     if edge >= grid_max {
         return Level::Clean;
     }
@@ -108,36 +120,25 @@ pub(super) fn cleared_level(ml_level: Level, active_level: Option<u16>, grid_max
 }
 
 /// The rung `fraction` of the way, geometrically, across the *reference*
-/// suspicious band — the one the shipped default level defines — clamped into
-/// this deploy's own band.
+/// suspicious band — the one the bundle's recommended budget (`cutoff`)
+/// defines — clamped into this deploy's own band.
 ///
 /// A placed level is not measured, yet it travels as `ml.lvl`, and readers
-/// decode `lvl` at their own level, usually the default. Placing on this
-/// deploy's band made the number a function of `-l`: once the ceiling scales
-/// with the active level, an `-l 0` deploy put an uncorroborated suspicious at
-/// L22 (hostile to a default reader) and an `-l 250` deploy put it at L2505
-/// (benign to one). On the reference band the same verdict lands on the same
-/// number at every deploy level whose band contains it, so it decodes as
-/// suspicious under the default too. The clamp is what keeps it this deploy's
-/// suspicious all the same. Where the two bands do not overlap, the explicit
-/// `ml.cls` is the record (see `MlSection::class`).
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a positive value clamped to `ceiling`, which is at most `grid_max`"
-)]
-fn suspicious_band_level(active: u16, grid_max: u16, fraction: f64) -> Level {
-    use crate::model::{DEFAULT_SEVERITY_LEVEL, suspicious_ceiling};
-    let ceiling = suspicious_ceiling(active, grid_max);
+/// decode `lvl` at their own preset, centred on the recommendation. Placing on
+/// this deploy's band made the number a function of `-l`: an `-l 0` deploy put
+/// an uncorroborated suspicious where a default reader saw hostile, and a loose
+/// deploy put it where one saw benign. On the reference band the same verdict
+/// lands on the same number at every deploy level whose band contains it, so
+/// it decodes as suspicious at the recommendation too. The clamp is what keeps
+/// it this deploy's suspicious all the same. Where the two bands do not
+/// overlap, the explicit `ml.cls` is the record (see `MlSection::class`).
+fn suspicious_band_level(active: u16, grid_max: u16, cutoff: Option<u16>, fraction: f64) -> Level {
+    let ceiling = crate::model::suspicious_ceiling(active, grid_max);
     let floor = active.saturating_add(1);
     if floor >= ceiling {
         return Level::At(ceiling);
     }
-    let ref_floor = DEFAULT_SEVERITY_LEVEL + 1;
-    let ref_ceiling = suspicious_ceiling(DEFAULT_SEVERITY_LEVEL, grid_max).max(ref_floor);
-    let placed =
-        f64::from(ref_floor) * (f64::from(ref_ceiling) / f64::from(ref_floor)).powf(fraction);
-    Level::At((placed.round() as u16).clamp(floor, ceiling))
+    Level::At(crate::model::suspicious_level(cutoff, fraction, grid_max).clamp(floor, ceiling))
 }
 
 /// Place a synthesized verdict inside its band, the way an interpreted one is
@@ -156,6 +157,7 @@ pub fn synthesized_level(model: &Model, outcome: Classification, corroborated: b
     interpreted_level(
         model.active_level(),
         model.grid_max(),
+        model.cutoff(),
         outcome,
         corroborated,
     )
@@ -175,6 +177,7 @@ pub fn synthesized_level(model: &Model, outcome: Classification, corroborated: b
 pub(super) fn interpreted_level(
     active_level: Option<u16>,
     grid_max: u16,
+    cutoff: Option<u16>,
     outcome: Classification,
     corroborated: bool,
 ) -> Level {
@@ -190,16 +193,22 @@ pub(super) fn interpreted_level(
             // exists to carry: a sample cleave independently flagged and a sample
             // resting on the LLM's word alone both read as the ceiling.
             //
-            // Geometric, because the axis is: `level_confidence` falls by a
-            // fixed step per decade across the band, so a *linear* midpoint of
-            // 26..2500 sits at 1263 and reads as barely-suspicious (36%). The
-            // geometric one lands at 255 (corroborated: 81), the middle of the
-            // band in confidence terms (45%; corroborated: 52%).
+            // Geometric, because the axis is: presets double the budget and
+            // `level_confidence` falls by a fixed step per decade, so a
+            // *linear* midpoint of 26..800 (413) sits near the band's weak
+            // end. The geometric one lands at 144 (corroborated: 61) at the
+            // shipped 25, measured from the bundle's own recommendation
+            // ([`crate::model::suspicious_level`]).
             //
             // Corroboration moves it a quarter of the way in instead of half —
             // nearer the hostile boundary, because two detectors agreeing is a
             // stronger claim than one.
-            suspicious_band_level(active, grid_max, if corroborated { 0.25 } else { 0.5 })
+            suspicious_band_level(
+                active,
+                grid_max,
+                cutoff,
+                if corroborated { 0.25 } else { 0.5 },
+            )
         }
     }
 }
@@ -506,6 +515,7 @@ fn trait_floor(
     model: Decision,
     active_level: Option<u16>,
     grid_max: u16,
+    cutoff: Option<u16>,
 ) -> Option<FloorDecision> {
     let counts = trait_floor_counts(findings);
     // Whether cleave confidently recognized this sample as a named application,
@@ -545,7 +555,13 @@ fn trait_floor(
         FloorDecision {
             class: Classification::Hostile,
             confidence,
-            level: interpreted_level(active_level, grid_max, Classification::Hostile, true),
+            level: interpreted_level(
+                active_level,
+                grid_max,
+                cutoff,
+                Classification::Hostile,
+                true,
+            ),
             arm: FloorArm::Reviewed,
             hostile: counts.hostile,
             suspicious: counts.suspicious,
@@ -559,7 +575,13 @@ fn trait_floor(
         FloorDecision {
             class: Classification::Hostile,
             confidence: counts.hostile_confidence,
-            level: interpreted_level(active_level, grid_max, Classification::Hostile, true),
+            level: interpreted_level(
+                active_level,
+                grid_max,
+                cutoff,
+                Classification::Hostile,
+                true,
+            ),
             arm: FloorArm::Crit5,
             hostile: counts.hostile,
             suspicious: counts.suspicious,
@@ -576,6 +598,7 @@ fn trait_floor(
             level: interpreted_level(
                 active_level,
                 grid_max,
+                cutoff,
                 Classification::Suspicious,
                 counts.hostile > 0,
             ),
@@ -608,9 +631,10 @@ pub(super) fn apply_trait_floor(
     findings: &[CompactTrait],
     active_level: Option<u16>,
     grid_max: u16,
+    cutoff: Option<u16>,
     label: &str,
 ) -> Option<FloorDecision> {
-    let floor = trait_floor(findings, *decision, active_level, grid_max)?;
+    let floor = trait_floor(findings, *decision, active_level, grid_max, cutoff)?;
     decision.class = floor.class;
     decision.probability = floor.confidence;
     decision.level = floor.level;
@@ -786,7 +810,7 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.8, 2);
         ts.push(finding("supply-chain", 4, 0.9));
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Hostile);
         // The probability is the strongest *crit-5*, not the strongest finding.
         assert_eq!(d.probability, 0.8);
@@ -799,7 +823,7 @@ mod tests {
         // One hostile trait cannot carry a verdict, however confident: nothing
         // corroborates it. This is the shape that graded WannaCry hostile off a
         // single finding — and static-keys benign code with it.
-        apply_trait_floor(&mut d, &spread(5, 0.98, 1), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(5, 0.98, 1), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -813,7 +837,7 @@ mod tests {
             finding("command-and-control", 5, 0.9),
             finding("binary-anomaly", 4, 0.97),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -823,7 +847,7 @@ mod tests {
         // Two anchors plus a further severe finding.
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.probability, 0.98);
         assert_eq!(d.level, Level::At(50));
@@ -838,14 +862,14 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("area0", 4, 0.94), finding("area1", 4, 0.92)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_ne!(d.class, Classification::Hostile);
 
         // A third family is what earns it.
         let mut wider = benign();
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut wider, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut wider, &ts, Some(50), 100, None, "test");
         assert_eq!(wider.class, Classification::Hostile);
     }
 
@@ -858,7 +882,7 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.98, 1);
         ts.extend([finding("evasion", 4, 0.8), finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_ne!(d.class, Classification::Hostile);
     }
 
@@ -871,7 +895,7 @@ mod tests {
         };
         // Two anchors clear the arm for a sample cleave cannot name...
         let mut unknown = benign();
-        apply_trait_floor(&mut unknown, &evidence(), Some(50), 100, "test");
+        apply_trait_floor(&mut unknown, &evidence(), Some(50), 100, None, "test");
         assert_eq!(unknown.class, Classification::Hostile);
 
         // ...and the same evidence does not, once it can: evidence this thin
@@ -884,7 +908,7 @@ mod tests {
             confidence: 0.95,
             ..cleave::types::CompactTrait::default()
         });
-        apply_trait_floor(&mut known, &with_id, Some(50), 100, "test");
+        apply_trait_floor(&mut known, &with_id, Some(50), 100, None, "test");
         assert_ne!(known.class, Classification::Hostile);
 
         // Recognizing a sample as *malware* is not recognition that holds back.
@@ -896,7 +920,14 @@ mod tests {
             confidence: 0.95,
             ..cleave::types::CompactTrait::default()
         });
-        apply_trait_floor(&mut named_malware, &with_malware_id, Some(50), 100, "test");
+        apply_trait_floor(
+            &mut named_malware,
+            &with_malware_id,
+            Some(50),
+            100,
+            None,
+            "test",
+        );
         assert_eq!(named_malware.class, Classification::Hostile);
     }
 
@@ -909,14 +940,14 @@ mod tests {
             finding("evasion", 4, 0.92),
             finding("execution", 4, 0.88),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
     #[test]
     fn two_crit5_without_further_corroboration_stays_benign() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(5, 0.9, 2), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(5, 0.9, 2), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -925,11 +956,11 @@ mod tests {
         let mut d = benign();
         // Three confident crit-5s, all from `objectives/evasion/process` —
         // counts clear, diversity does not. This is the static-keys shape.
-        apply_trait_floor(&mut d, &clustered(5, 0.98, 3), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &clustered(5, 0.98, 3), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
         // Same for the suspicious arm.
         let mut d = benign();
-        apply_trait_floor(&mut d, &clustered(4, 0.93, 4), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &clustered(4, 0.93, 4), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -937,14 +968,14 @@ mod tests {
     fn low_confidence_crit5_is_ignored() {
         let mut d = benign();
         // c < 0.76 → not counted, stays benign.
-        apply_trait_floor(&mut d, &spread(5, 0.5, 3), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(5, 0.5, 3), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
     #[test]
     fn three_confident_crit4_across_families_escalates_to_suspicious_band() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(4, 0.9, 3), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(4, 0.9, 3), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Suspicious);
         assert_eq!(d.probability, 0.9);
         // Placed inside the band (51..=100) rather than pinned to its weakest
@@ -959,7 +990,7 @@ mod tests {
     #[test]
     fn two_confident_crit4_stays_benign() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(4, 0.9, 2), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(4, 0.9, 2), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -972,7 +1003,7 @@ mod tests {
         // these three.
         let mut ts = spread(4, 0.9, 3);
         ts.extend((0..200).map(|i| finding(&format!("noise{i}"), 0, 0.9)));
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Suspicious);
     }
 
@@ -985,7 +1016,7 @@ mod tests {
             finding("b", 4, 0.5),
             finding("c", 4, 0.6),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -1005,7 +1036,7 @@ mod tests {
             ts[0].confidence, 0.0,
             "an omitted conf records no confidence"
         );
-        apply_trait_floor(&mut d, &ts, Some(50), 100, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -1014,7 +1045,7 @@ mod tests {
         let mut d = benign();
         d.class = Classification::Hostile;
         d.level = Level::At(50);
-        apply_trait_floor(&mut d, &spread(4, 0.9, 5), Some(50), 100, "test");
+        apply_trait_floor(&mut d, &spread(4, 0.9, 5), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.level, Level::At(50));
     }
@@ -1024,7 +1055,7 @@ mod tests {
         // Two anchors plus a further severe finding, across three families.
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        let floor = trait_floor(&ts, benign(), Some(50), 100)
+        let floor = trait_floor(&ts, benign(), Some(50), 100, None)
             .expect("corroborated crit-5 evidence must reach the hostile arm");
 
         assert_eq!(floor.arm, FloorArm::Crit5);
@@ -1040,7 +1071,7 @@ mod tests {
 
     #[test]
     fn the_reported_floor_counts_the_suspicious_arms_own_families() {
-        let floor = trait_floor(&spread(4, 0.9, 3), benign(), Some(50), 100)
+        let floor = trait_floor(&spread(4, 0.9, 3), benign(), Some(50), 100, None)
             .expect("three confident crit-4 families must reach the suspicious arm");
 
         assert_eq!(floor.arm, FloorArm::Crit4);
@@ -1055,8 +1086,8 @@ mod tests {
         // A caller reading the floor separately from the model must be able to
         // tell "the floor was silent" from "the floor said benign" — it never
         // says benign, and a silent floor must not be read as a clean bill.
-        assert!(trait_floor(&spread(4, 0.9, 2), benign(), Some(50), 100).is_none());
-        assert!(trait_floor(&[], benign(), Some(50), 100).is_none());
+        assert!(trait_floor(&spread(4, 0.9, 2), benign(), Some(50), 100, None).is_none());
+        assert!(trait_floor(&[], benign(), Some(50), 100, None).is_none());
     }
 
     fn model_says(class: Classification) -> Decision {
@@ -1067,7 +1098,7 @@ mod tests {
     fn the_floor_declines_a_verdict_the_model_already_reached() {
         for already in [Classification::Suspicious, Classification::Hostile] {
             assert!(
-                trait_floor(&spread(4, 0.9, 5), model_says(already), Some(50), 100).is_none(),
+                trait_floor(&spread(4, 0.9, 5), model_says(already), Some(50), 100, None).is_none(),
                 "the floor is a backstop for model misses, not a second opinion"
             );
         }
@@ -1078,7 +1109,8 @@ mod tests {
                 &hostile_evidence,
                 model_says(Classification::Hostile),
                 Some(50),
-                100
+                100,
+                None
             )
             .is_none()
         );
@@ -1092,7 +1124,7 @@ mod tests {
         let mut hostile_evidence = spread(5, 0.98, 2);
         hostile_evidence.push(finding("execution", 4, 0.94));
         for model in [Classification::Benign, Classification::Suspicious] {
-            let floor = trait_floor(&hostile_evidence, model_says(model), Some(50), 100)
+            let floor = trait_floor(&hostile_evidence, model_says(model), Some(50), 100, None)
                 .expect("corroborated crit-5 evidence fires the hostile arm");
             assert_eq!(floor.class, Classification::Hostile);
             assert_eq!(floor.model.class, model, "the model's own reading is kept");
@@ -1122,8 +1154,8 @@ mod tests {
 
         for findings in shapes {
             let mut applied = benign();
-            apply_trait_floor(&mut applied, &findings, Some(50), 100, "test");
-            let reported = trait_floor(&findings, benign(), Some(50), 100);
+            apply_trait_floor(&mut applied, &findings, Some(50), 100, None, "test");
+            let reported = trait_floor(&findings, benign(), Some(50), 100, None);
 
             match reported {
                 Some(floor) => {
@@ -1158,7 +1190,7 @@ mod tests {
                        ]}]
         }))
         .unwrap();
-        apply_trait_floor(&mut d, root_findings(&report), Some(50), 100, "test");
+        apply_trait_floor(&mut d, root_findings(&report), Some(50), 100, None, "test");
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.probability, 0.98);
         assert_eq!(d.level, Level::At(50));
@@ -1215,35 +1247,41 @@ mod tests {
     }
 
     /// A clean clearing lands just past the suspicious band, as far past it as
-    /// ML's own level, so ML's order survives: at `-l 25` the band ends at L2500.
+    /// ML's own level, so ML's order survives: at `-l 25` the band ends at L800.
     #[test]
     fn cleared_level_lands_past_the_band_by_ml_level() {
         use crate::model::verdict_for_level;
         for (ml, want) in [
-            (Level::At(0), 2501),
-            (Level::At(12), 2513),
-            (Level::At(25), 2526),
-            (Level::At(500), 3001),
-            (Level::At(2500), 5001),
-            (Level::Clean, 2501),
+            (Level::At(0), 801),
+            (Level::At(12), 813),
+            (Level::At(25), 826),
+            (Level::At(500), 1301),
+            (Level::At(2500), 3301),
+            (Level::Clean, 801),
         ] {
-            let got = cleared_level(ml, Some(25), 25_000);
+            let got = cleared_level(ml, Some(25), 25_000, None);
             assert_eq!(got, Level::At(want), "{ml}");
             assert_eq!(verdict_for_level(want, 25, 25_000), Classification::Benign);
         }
         // A tighter deploy measures from the reference band too, so a default
         // reader decodes it as benign as well.
         assert_eq!(
-            cleared_level(Level::At(5), Some(5), 25_000),
-            Level::At(2506)
+            cleared_level(Level::At(5), Some(5), 25_000, None),
+            Level::At(806)
         );
         // Clamped to the grid; no room past the band, or no grid, is Clean.
         assert_eq!(
-            cleared_level(Level::At(15_000), Some(200), 25_000),
+            cleared_level(Level::At(20_000), Some(200), 25_000, None),
             Level::At(25_000)
         );
-        assert_eq!(cleared_level(Level::At(0), Some(250), 25_000), Level::Clean);
-        assert_eq!(cleared_level(Level::At(3), None, 25_000), Level::Clean);
+        assert_eq!(
+            cleared_level(Level::At(0), Some(800), 25_000, None),
+            Level::Clean
+        );
+        assert_eq!(
+            cleared_level(Level::At(3), None, 25_000, None),
+            Level::Clean
+        );
     }
 
     /// A cleared hostile is placed by depth; an L0, which has none, a quarter
@@ -1251,22 +1289,25 @@ mod tests {
     #[test]
     fn softened_level_places_an_l0_a_quarter_in() {
         assert_eq!(
-            softened_level(Level::At(0), Some(25), 25_000),
-            Level::At(81)
+            softened_level(Level::At(0), Some(25), 25_000, None),
+            Level::At(61)
         );
         assert_eq!(
-            softened_level(Level::At(1), Some(25), 25_000),
-            Level::At(31)
+            softened_level(Level::At(1), Some(25), 25_000, None),
+            Level::At(30)
         );
         assert_eq!(
-            softened_level(Level::At(12), Some(25), 25_000),
-            Level::At(233)
+            softened_level(Level::At(12), Some(25), 25_000, None),
+            Level::At(135)
         );
         assert_eq!(
-            softened_level(Level::Clean, Some(25), 25_000),
-            Level::At(255)
+            softened_level(Level::Clean, Some(25), 25_000, None),
+            Level::At(144)
         );
-        assert_eq!(softened_level(Level::At(0), None, 25_000), Level::Manual);
+        assert_eq!(
+            softened_level(Level::At(0), None, 25_000, None),
+            Level::Manual
+        );
     }
 
     #[test]
@@ -1279,20 +1320,34 @@ mod tests {
             Level::At(n) => n,
             other => panic!("expected a placed level, got {other:?}"),
         };
-        for deploy in [0_u16, 4, 5, 25, 50, 100, 250] {
+        // Deploys whose band holds the reference placements; a deploy far
+        // looser than the recommendation is checked below.
+        for deploy in [0_u16, 4, 5, 25, 50, 100] {
             let ceiling = suspicious_ceiling(deploy, grid_max);
             // Escalation to hostile lands on the active deploy level: the loosest
             // rung still inside the hostile budget.
             assert_eq!(
-                interpreted_level(Some(deploy), grid_max, Hostile, true),
+                interpreted_level(Some(deploy), grid_max, None, Hostile, true),
                 Level::At(deploy)
             );
 
             // Suspicious lands *within* the band, not on its weakest rung, so two
             // interpreted verdicts of differing strength do not collapse onto
             // one number.
-            let alone = at(interpreted_level(Some(deploy), grid_max, Suspicious, false));
-            let corroborated = at(interpreted_level(Some(deploy), grid_max, Suspicious, true));
+            let alone = at(interpreted_level(
+                Some(deploy),
+                grid_max,
+                None,
+                Suspicious,
+                false,
+            ));
+            let corroborated = at(interpreted_level(
+                Some(deploy),
+                grid_max,
+                None,
+                Suspicious,
+                true,
+            ));
             assert!(
                 deploy < corroborated && corroborated < alone && alone < ceiling,
                 "deploy {deploy}: expected deploy < {corroborated} < {alone} < {ceiling}",
@@ -1327,34 +1382,61 @@ mod tests {
         }
         // Placement does not move with the deploy level while the band holds it.
         assert_eq!(
-            interpreted_level(Some(0), grid_max, Suspicious, false),
-            interpreted_level(Some(50), grid_max, Suspicious, false),
+            interpreted_level(Some(0), grid_max, None, Suspicious, false),
+            interpreted_level(Some(50), grid_max, None, Suspicious, false),
         );
         assert_eq!(
-            interpreted_level(Some(25), grid_max, Suspicious, false),
-            Level::At(255)
+            interpreted_level(Some(25), grid_max, None, Suspicious, false),
+            Level::At(144)
         );
         assert_eq!(
-            interpreted_level(Some(25), grid_max, Suspicious, true),
-            Level::At(81)
+            interpreted_level(Some(25), grid_max, None, Suspicious, true),
+            Level::At(61)
+        );
+        // A deploy at 10× the recommendation sits above every reference
+        // placement, so both land just past its own hostile line — still
+        // suspicious to it and to a reader at the recommendation.
+        for corroborated in [false, true] {
+            let placed = interpreted_level(Some(250), grid_max, None, Suspicious, corroborated);
+            assert_eq!(placed, Level::At(251));
+            assert_eq!(verdict_for_level(251, 250, grid_max), Suspicious);
+            assert_eq!(
+                verdict_for_level(251, DEFAULT_SEVERITY_LEVEL, grid_max),
+                Suspicious
+            );
+        }
+        // Measured from the bundle's own recommendation, not the shipped 25:
+        // at a cutoff of 3000 the middle of its band, not its bottom edge.
+        assert_eq!(
+            interpreted_level(Some(3000), 32_767, Some(3000), Suspicious, false),
+            Level::At(9916)
         );
         // A grid tighter than the ceiling keeps the placement inside it.
-        let tight = at(interpreted_level(Some(25), 2_000, Suspicious, false));
+        let tight = at(interpreted_level(Some(25), 2_000, None, Suspicious, false));
         assert!(tight <= suspicious_ceiling(25, 2_000) && tight > 25);
         // A deploy level at or above the ceiling leaves no band to place within.
         assert_eq!(
-            interpreted_level(Some(grid_max), grid_max, Suspicious, false),
+            interpreted_level(Some(grid_max), grid_max, None, Suspicious, false),
             Level::At(grid_max)
         );
         // Benign is the clean marker regardless of grid (even in manual mode).
         assert_eq!(
-            interpreted_level(Some(25), grid_max, Benign, false),
+            interpreted_level(Some(25), grid_max, None, Benign, false),
             Level::Clean
         );
-        assert_eq!(interpreted_level(None, 0, Benign, false), Level::Clean);
+        assert_eq!(
+            interpreted_level(None, 0, None, Benign, false),
+            Level::Clean
+        );
         // Manual-threshold mode (no grid): no synthetic hostile/suspicious level.
-        assert_eq!(interpreted_level(None, 0, Hostile, true), Level::Manual);
-        assert_eq!(interpreted_level(None, 0, Suspicious, false), Level::Manual);
+        assert_eq!(
+            interpreted_level(None, 0, None, Hostile, true),
+            Level::Manual
+        );
+        assert_eq!(
+            interpreted_level(None, 0, None, Suspicious, false),
+            Level::Manual
+        );
     }
 
     fn floor(class: Classification, confidence: f32) -> FloorDecision {

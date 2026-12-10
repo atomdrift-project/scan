@@ -138,25 +138,26 @@ fn load_rejects_missing_feature_spec() -> Result<()> {
 
 #[test]
 fn suspicious_ceiling_scales_with_the_hostile_level() {
-    // 100× the active level, never below the floor, never past the grid.
+    // 32× the active level, never below the floor, never past the grid.
     assert_eq!(SUSPICIOUS_CEILING_FLOOR, 500);
-    assert_eq!(SUSPICIOUS_CEILING_MULTIPLE, 100);
+    assert_eq!(SUSPICIOUS_CEILING_MULTIPLE, 32);
     for (active, want) in [
         (0, 500),
         (1, 500),
         (5, 500),
-        (10, 1_000),
-        (25, 2_500),
-        (70, 7_000),
-        (100, 10_000),
-        (250, 25_000),
+        (10, 500),
+        (16, 512),
+        (25, 800),
+        (70, 2_240),
+        (100, 3_200),
+        (250, 8_000),
         (1_000, 25_000),
         (u16::MAX, 25_000),
     ] {
         assert_eq!(suspicious_ceiling(active, 25_000), want, "-l {active}");
     }
     // A grid tighter than the scaled ceiling caps it.
-    assert_eq!(suspicious_ceiling(25, 2_000), 2_000);
+    assert_eq!(suspicious_ceiling(100, 2_000), 2_000);
     assert_eq!(suspicious_ceiling(0, 100), 100);
 }
 
@@ -461,26 +462,23 @@ fn verdict_for_level_applies_caps() {
     let grid_max = 25_000;
     assert_eq!(verdict_for_level(20, 50, grid_max), Classification::Hostile);
     assert_eq!(verdict_for_level(50, 50, grid_max), Classification::Hostile);
-    // -l 50: the suspicious band ends at 5000.
+    // -l 50: the suspicious band ends at 1600.
     assert_eq!(
-        verdict_for_level(5_000, 50, grid_max),
+        verdict_for_level(1_600, 50, grid_max),
         Classification::Suspicious,
         "at the ceiling is still suspicious"
     );
     assert_eq!(
-        verdict_for_level(5_001, 50, grid_max),
+        verdict_for_level(1_601, 50, grid_max),
         Classification::Benign,
         "just past the suspicious ceiling is benign"
     );
-    // The shipped default reviews through 2500.
+    // The shipped default reviews through 800.
     assert_eq!(
-        verdict_for_level(2_500, 25, grid_max),
+        verdict_for_level(800, 25, grid_max),
         Classification::Suspicious
     );
-    assert_eq!(
-        verdict_for_level(3_000, 25, grid_max),
-        Classification::Benign
-    );
+    assert_eq!(verdict_for_level(801, 25, grid_max), Classification::Benign);
 
     // Stricter deploys keep the floor's band.
     assert_eq!(
@@ -488,7 +486,7 @@ fn verdict_for_level_applies_caps() {
         Classification::Suspicious
     );
     assert_eq!(
-        verdict_for_level(1_000, 10, grid_max),
+        verdict_for_level(500, 10, grid_max),
         Classification::Suspicious
     );
     assert_eq!(
@@ -499,7 +497,7 @@ fn verdict_for_level_applies_caps() {
 
     // A loose deploy reviews the whole grid.
     assert_eq!(
-        verdict_for_level(25_000, 250, grid_max),
+        verdict_for_level(25_000, 800, grid_max),
         Classification::Suspicious
     );
 }
@@ -1260,6 +1258,25 @@ fn legacy_budget_scales_with_the_recommendation() {
             FprSelection::Legacy(sent).resolve(default),
             want,
             "{sent} against {default:?}"
+        );
+    }
+}
+
+#[test]
+fn suspicious_level_places_geometrically_across_the_band() {
+    for (cutoff, fraction, want) in [
+        (None, 0.0, 26),          // just past the hostile line
+        (Some(25), 0.25, 61),     // corroborated
+        (Some(25), 0.5, 144),     // mid-band
+        (Some(25), 1.0, 800),     // the ceiling: 32 × 25
+        (Some(3000), 0.1, 3811),  // highly suspicious, just over the line
+        (Some(3000), 0.5, 9916),  // mid-band under the MAX_FPR cap
+        (Some(3000), 2.0, 32767), // clamped to the band
+    ] {
+        assert_eq!(
+            suspicious_level(cutoff, fraction, MAX_FPR),
+            want,
+            "{fraction} across {cutoff:?}"
         );
     }
 }
