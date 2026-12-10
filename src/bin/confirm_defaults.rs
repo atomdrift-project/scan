@@ -42,7 +42,11 @@ fn main() -> Result<()> {
     let mut output = io::BufWriter::new(io::stdout().lock());
     for line in input.lines() {
         let row: Input = serde_json::from_str(&line?).context("read confirmation report")?;
-        ensure!(!row.report.files.is_empty(), "row {} has no files", row.row_id);
+        ensure!(
+            !row.report.files.is_empty(),
+            "row {} has no files",
+            row.row_id
+        );
         let model_fired = |model: &Model| {
             model
                 .predict_report(&row.report)

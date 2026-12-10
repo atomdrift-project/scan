@@ -662,13 +662,9 @@ async fn answer_unheld<C: Corpus>(
     // caller asked for neither.
     let (reached, source) = corpus.known(sha, purl, fresh).await;
     let decided = match reached {
-        Reached::Record(record) => V1Decision::corpus(
-            &record,
-            sha,
-            purl,
-            budget.resolve(record.default_fpr),
-        )
-        .with_url(url),
+        Reached::Record(record) => {
+            V1Decision::corpus(&record, sha, purl, budget.resolve(record.default_fpr)).with_url(url)
+        }
         // The corpus holds nothing either. A filter claim is the last thing we
         // know, and answering `unanalyzed` about a digest several operators
         // call malware is a worse answer than saying who says so.

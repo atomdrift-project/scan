@@ -839,7 +839,11 @@ fn fpr_override_changes_compact_grade_but_not_the_full_analysis() {
     let model = f.models.join("general/model.onnx");
     let mut bytes = fs::read(&model).unwrap();
     let attribute = b"class_weights\xa0\x01\x06\x3a\x08";
-    let at = bytes.windows(attribute.len()).position(|v| v == attribute).unwrap() + attribute.len();
+    let at = bytes
+        .windows(attribute.len())
+        .position(|v| v == attribute)
+        .unwrap()
+        + attribute.len();
     bytes[at..at + 4].copy_from_slice(&0.5f32.to_le_bytes());
     bytes[at + 4..at + 8].copy_from_slice(&0.5f32.to_le_bytes());
     fs::write(model, bytes).unwrap();
@@ -910,6 +914,9 @@ traits:
         assert_eq!(stamp["cutoff"], 25);
         assert!(!stamp.contains_key("effective_fpr"));
         stamp.remove("at");
+        // Without an install manifest the ruleset is as new as the scan, so
+        // its time is a wall clock too.
+        stamp.remove("ruleset_at");
         lines
     };
     assert_eq!(full("0", 0), full("1000", 1));

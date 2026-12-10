@@ -71,8 +71,8 @@ impl Analyzer {
         // the cleave report and the version 8 document hopper is sent. Humans
         // calling the CLI go through `engine::run` directly, which builds its
         // own config.
-        let config = ScanConfig::new(model_dir.clone(), OutputFormat::JsonFull, None)?
-            .with_level(level);
+        let config =
+            ScanConfig::new(model_dir.clone(), OutputFormat::JsonFull, None)?.with_level(level);
         // Warm cleave's globals from this (non-rayon) thread so the first
         // analysis cannot race into a deadlock against rayon workers.
         crate::engine::prefetch_cleave_resources_for_few_files();

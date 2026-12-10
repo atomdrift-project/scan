@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::juror::hostile_rules;
 use cleave::types::Role;
 
 /// Grade `raw` as `classify_report` grades a fetched dependency.

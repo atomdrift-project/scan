@@ -119,8 +119,7 @@ const CALIBRATED: &str = r#"{
 }"#;
 
 /// An ensemble config with thresholds for the general route alone.
-const GENERAL_ONLY: &str =
-    r#"{"cut_space": "logit", "default_severity_level": 25, "levels": [{"level": 25, "hostile": {"thresholds": {"general": 4.595}}}]}"#;
+const GENERAL_ONLY: &str = r#"{"cut_space": "logit", "default_severity_level": 25, "levels": [{"level": 25, "hostile": {"thresholds": {"general": 4.595}}}]}"#;
 
 #[test]
 fn ensemble_without_general_thresholds_is_refused() {

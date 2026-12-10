@@ -8,6 +8,7 @@ use cleave::types::CompactReport;
 
 use super::compact_crit;
 use super::pipeline::ClassifyRequest;
+use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Decision, Level};
 
 /// How many distinct hostile rules fired anywhere in `report`, members and
@@ -27,6 +28,75 @@ pub(super) fn hostile_rules(report: &CompactReport) -> usize {
         .len()
 }
 
+/// What the Uplink juror concluded for one analysis ([`jury`]).
+pub(super) struct Jury {
+    /// Uplink's answer and what it did to the verdict, when it had one.
+    pub(super) uplink: Option<crate::remote::Opinion>,
+    /// Uplink's reason, when the card should carry it.
+    pub(super) reason: Option<String>,
+    /// The verdict after the juror: where it moved `decision`, or `decision`.
+    pub(super) shown: Decision,
+    /// What a review ruled these bytes to be.
+    pub(super) review: Option<ReviewLabel>,
+    /// What Uplink's word did to the verdict.
+    pub(super) settled: Option<crate::remote::Settled>,
+    /// The intel findings Uplink raised the verdict on, which lead the card.
+    pub(super) citations: Vec<crate::hopper::Finding>,
+    /// The bloom-filter mark, dropped when a review cleared the file: a review
+    /// outranks this machine's older filter snapshot.
+    pub(super) bloom_mark: Option<crate::output::BloomMark>,
+}
+
+/// Run the Uplink juror over `compact`, whose verdict is `decision` after
+/// the LLM and `model` before it ([`uplink_opinion`]).
+pub(super) fn jury(
+    compact: &CompactReport,
+    decision: &Decision,
+    model: &Decision,
+    ours: Option<&crate::corpus_precheck::InstalledTraits>,
+    req: &ClassifyRequest<'_>,
+) -> Jury {
+    // Whether anything can say why the verdict is what it is: a suspicious or
+    // hostile rule (which prints a file's card whatever its verdict, and so
+    // is worth asking Uplink about), or an LLM that raised it. Without one
+    // the verdict is the model's number alone.
+    let named = decision.class > model.class
+        || compact
+            .files
+            .iter()
+            .flat_map(|file| &file.findings)
+            .any(|finding| compact_crit(finding) >= Criticality::Suspicious);
+    // A file too short to mean anything shares its digest with countless
+    // others: no Uplink answer, intel feeds included, speaks for it.
+    let sha256 = compact
+        .files
+        .first()
+        .filter(|f| f.size >= crate::analysis::MIN_MEANINGFUL_BYTES)
+        .map_or("", |f| f.sha.as_str());
+    let hostile = hostile_rules(compact);
+    let (uplink, reason, shown) =
+        uplink_opinion(sha256, decision, model.level, hostile, named, ours, req);
+    let review = uplink.as_ref().and_then(|opinion| opinion.verdict.reviewed);
+    let settled = uplink.as_ref().and_then(|o| o.settled(shown.class));
+    let citations = uplink
+        .iter()
+        .filter(|_| settled == Some(crate::remote::Settled::Raised))
+        .flat_map(|o| &o.verdict.findings)
+        .filter(|f| f.id.starts_with(crate::remote::INTEL_PREFIX))
+        .cloned()
+        .collect();
+    let bloom_mark = req.bloom_mark.filter(|_| review != Some(ReviewLabel::Good));
+    Jury {
+        uplink,
+        reason,
+        shown,
+        review,
+        settled,
+        citations,
+        bloom_mark,
+    }
+}
+
 /// The Uplink juror: what Atomdrift Uplink says of this file, weighed against
 /// `decision` under the installed rules `ours` ([`crate::remote::weigh`]).
 /// `ml` is where ML alone fired.
@@ -44,7 +114,7 @@ pub(super) fn hostile_rules(report: &CompactReport) -> usize {
 /// Also returns the run's verdict: where the juror moved `decision`, beside
 /// the model's numbers, which `decision` keeps as the model and the LLM left
 /// them.
-pub(super) fn uplink_opinion(
+fn uplink_opinion(
     sha256: &str,
     decision: &Decision,
     ml: Level,

@@ -29,7 +29,11 @@ pub fn level_confidence_for(level: Level, default_fpr: Option<u16>) -> Option<u8
         Level::Clean => return Some(0),
         Level::At(n) => f64::from(n),
     };
-    let ld = f64::from(default_fpr.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL).max(1));
+    let ld = f64::from(
+        default_fpr
+            .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
+            .max(1),
+    );
     let odds_inv = (n / 10_000.0) * (n / ld).sqrt();
     let percent = 100.0 / (1.0 + odds_inv);
     #[expect(

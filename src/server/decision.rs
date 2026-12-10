@@ -111,22 +111,38 @@ fn reviewed_as(
     }
 }
 
-/// `decided` for a record a review cleared while `hostile` distinct hostile
-/// rules contest it: held at suspicious, as the CLI holds it
-/// ([`crate::remote::reviewed_class`]). Two rules that agree are evidence a
-/// ruling does not erase; the corpus stores the cleared level regardless.
-fn contested(
-    decided: (Decision, Severity),
-    review: Option<crate::hopper::ReviewLabel>,
-    hostile: usize,
-) -> (Decision, Severity) {
-    match (review, decided.1) {
-        (Some(crate::hopper::ReviewLabel::Good), Severity::Benign)
-            if hostile >= crate::remote::CONTESTING_HOSTILE_RULES =>
-        {
-            (Decision::Allow, Severity::Suspicious)
+/// The level a client rescores for a grade that was assigned rather than
+/// measured, so the grade never travels as a flag a client must know about.
+///
+/// `level` stands when it already reads as `class` at the recommended budget.
+/// Otherwise the grade moves to the level that says it at every preset a
+/// client may pick: hostile fires at every budget, benign at none, and
+/// suspicious sits mid-band.
+fn assigned_level(class: crate::model::Classification, level: Level, cutoff: Option<u16>) -> Level {
+    let (budget, maximum) = match cutoff {
+        Some(cutoff) => (cutoff, crate::model::MAX_FPR),
+        None => (crate::model::DEFAULT_SEVERITY_LEVEL, GRID_MAX),
+    };
+    if decide_with_max(level, budget, maximum).1 == Severity::of(class) {
+        return level;
+    }
+    match class {
+        crate::model::Classification::Hostile => Level::At(0),
+        crate::model::Classification::Benign => Level::Clean,
+        crate::model::Classification::Suspicious => {
+            Level::At(crate::model::suspicious_midpoint(cutoff))
         }
-        _ => decided,
+    }
+}
+
+/// `level`, held at least as strong as mid-band: what an uncorroborated
+/// threat-feed sighting is worth, and where a clearing that two or more
+/// distinct hostile rules contest is held ([`crate::remote::reviewed_class`]).
+fn at_least_suspicious(level: Level, cutoff: Option<u16>) -> Level {
+    let mid = crate::model::suspicious_midpoint(cutoff);
+    match level {
+        Level::At(lvl) if lvl <= mid => level,
+        _ => Level::At(mid),
     }
 }
 
@@ -173,30 +189,21 @@ fn decide_with_max(fires_at: Level, budget: u16, max_fpr: u16) -> (Decision, Sev
     }
 }
 
+/// `level` as a probability, so `likelihood` never disagrees with the level a
+/// client rescores. A conviction is certain.
 fn likelihood_of(
     level: Level,
     default_fpr: Option<u16>,
     review: Option<crate::hopper::ReviewLabel>,
-    severity_is_fixed: bool,
-    uncorroborated_sighting: bool,
 ) -> Option<f64> {
-    if let Some(label) = review {
-        return match label {
-            crate::hopper::ReviewLabel::Bad => Some(1.0),
-            crate::hopper::ReviewLabel::Good => Some(0.0),
-            crate::hopper::ReviewLabel::DualUse => None,
-            crate::hopper::ReviewLabel::Unknown => None,
-        };
-    }
-    if severity_is_fixed {
-        return None;
+    if review == Some(crate::hopper::ReviewLabel::Bad) {
+        return Some(1.0);
     }
     match level {
-        Level::At(_) => {
-            crate::engine::level_confidence_for(level, default_fpr).map(|pct| f64::from(pct) / 100.0)
-        }
-        Level::Clean if !uncorroborated_sighting => Some(0.0),
-        Level::Clean | Level::Manual => None,
+        Level::At(_) => crate::engine::level_confidence_for(level, default_fpr)
+            .map(|pct| f64::from(pct) / 100.0),
+        Level::Clean => Some(0.0),
+        Level::Manual => None,
     }
 }
 
@@ -247,9 +254,6 @@ pub struct V1Decision {
     pub(super) source: Option<&'static str>,
     pub(super) sha256: Option<String>,
     pub(super) severity: Option<Severity>,
-    /// Assigned evidence or review, not a comparison to the caller's FPR.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) severity_is_fixed: bool,
     /// The tightest pool-adjusted false-positive level at which
     /// this artifact grades hostile — lower being worse, and `-1` meaning it
     /// fires at none. A property of the file and the model: measured, never
@@ -261,8 +265,6 @@ pub struct V1Decision {
     pub(super) cutoff: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) likelihood: Option<f64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) uncorroborated_sighting: bool,
     pub(super) reason: Option<String>,
     /// A person's ruling on these bytes: `good`, `bad` or `dual-use`. It
     /// outranks what was measured, and `reason` and `findings` still say what
@@ -347,7 +349,6 @@ impl V1Decision {
             source: None,
             sha256: sha.map(str::to_owned),
             severity: None,
-            severity_is_fixed: false,
             fires_at: Level::Manual,
             reason: None,
             label: None,
@@ -358,7 +359,6 @@ impl V1Decision {
             analyzed_at: None,
             cutoff: None,
             likelihood: None,
-            uncorroborated_sighting: false,
             schema: SCHEMA,
         }
     }
@@ -430,10 +430,10 @@ impl V1Decision {
         } else {
             GRID_MAX
         };
-        let (decided, severity) = match v.assigned_class {
-            Some(class) => graded_as(class, None),
-            None => decide_with_max(v.lvl, budget, maximum),
-        };
+        let fires_at = v
+            .assigned_class
+            .map_or(v.lvl, |class| assigned_level(class, v.lvl, default));
+        let (decided, severity) = decide_with_max(fires_at, budget, maximum);
         Self {
             decision: decided,
             // The verdict names the artifact it is about; the caller's spelling
@@ -446,8 +446,7 @@ impl V1Decision {
             source: None,
             sha256: Some(v.sha256.clone()),
             severity: Some(severity),
-            severity_is_fixed: v.assigned_class.is_some(),
-            fires_at: v.lvl,
+            fires_at,
             reason: v.why.clone(),
             label: None,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
@@ -456,14 +455,7 @@ impl V1Decision {
             traits_at: v.traits_at.clone(),
             analyzed_at: Some(v.at.clone()),
             cutoff: default,
-            likelihood: likelihood_of(
-                v.lvl,
-                default,
-                None,
-                v.assigned_class.is_some(),
-                false,
-            ),
-            uncorroborated_sighting: false,
+            likelihood: likelihood_of(fires_at, default, None),
             schema: SCHEMA,
         }
     }
@@ -480,28 +472,23 @@ impl V1Decision {
         budget: u16,
     ) -> Self {
         let review = r.review_label();
-        let lone_sighting = r.lone_sighting();
-        let fires_at = r.decision_marker();
-        let assigned = review
+        let marker = r.decision_marker();
+        let mut fires_at = review
             .is_none()
-            .then(|| r.assigned_class(fires_at))
-            .flatten();
+            .then(|| r.assigned_class(marker))
+            .flatten()
+            .map_or(marker, |class| assigned_level(class, marker, r.default_fpr));
+        let contested = review == Some(crate::hopper::ReviewLabel::Good)
+            && crate::remote::hostile_rules(&r.findings) >= crate::remote::CONTESTING_HOSTILE_RULES;
+        if r.lone_sighting() || contested {
+            fires_at = at_least_suspicious(fires_at, r.default_fpr);
+        }
         let maximum = if r.default_fpr.is_some() {
             crate::model::MAX_FPR
         } else {
             GRID_MAX
         };
-        let mut decision = match assigned {
-            Some(class) => graded_as(class, None),
-            None => decide_with_max(fires_at, budget, maximum),
-        };
-        if lone_sighting && decision.0 != Decision::Block {
-            decision = (Decision::Allow, Severity::Suspicious);
-        }
-        let decided = contested(decision, review, crate::remote::hostile_rules(&r.findings));
-        let (decided, severity) = reviewed_as(decided, review);
-        let contested_good =
-            review == Some(crate::hopper::ReviewLabel::Good) && severity == Severity::Suspicious;
+        let (decided, severity) = reviewed_as(decide_with_max(fires_at, budget, maximum), review);
         Self {
             decision: decided,
             purl: r.purl.clone().or_else(|| purl.map(str::to_owned)),
@@ -522,21 +509,9 @@ impl V1Decision {
                 .filter(|s| !s.is_empty())
                 .or_else(|| sha.map(str::to_owned)),
             severity: Some(severity),
-            severity_is_fixed: assigned.is_some() || review.is_some(),
             fires_at,
             cutoff: r.default_fpr,
-            likelihood: (!contested_good)
-                .then(|| {
-                    likelihood_of(
-                        fires_at,
-                        r.default_fpr,
-                        review,
-                        assigned.is_some(),
-                        lone_sighting,
-                    )
-                })
-                .flatten(),
-            uncorroborated_sighting: lone_sighting,
+            likelihood: likelihood_of(fires_at, r.default_fpr, review),
             reason: r.reason.clone(),
             label: review,
             // What raised the level comes first: when anything did, it is
@@ -565,6 +540,18 @@ impl V1Decision {
             .as_ref()
             .and_then(|opinion| opinion.verdict.reviewed);
         let (decision, severity) = graded_as(result.response_class(), review);
+        let cutoff = verdict.fpr_policy.map(|p| p.default_fpr);
+        let ruled = matches!(
+            review,
+            Some(crate::hopper::ReviewLabel::Good | crate::hopper::ReviewLabel::Bad)
+        );
+        // Under manual thresholds there is no level to rescore, and the class stands.
+        let fires_at =
+            if verdict.lvl != Level::Manual && (verdict.assigned_class.is_some() || ruled) {
+                assigned_level(result.response_class(), verdict.lvl, cutoff)
+            } else {
+                verdict.lvl
+            };
         Self {
             decision,
             purl: verdict.purl,
@@ -575,8 +562,7 @@ impl V1Decision {
             source: None,
             sha256: Some(verdict.sha256),
             severity: Some(severity),
-            severity_is_fixed: verdict.assigned_class.is_some() || review.is_some(),
-            fires_at: verdict.lvl,
+            fires_at,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
             label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
@@ -584,15 +570,8 @@ impl V1Decision {
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
             analyzed_at: Some(verdict.at),
-            cutoff: verdict.fpr_policy.map(|p| p.default_fpr),
-            likelihood: likelihood_of(
-                verdict.lvl,
-                verdict.fpr_policy.map(|p| p.default_fpr),
-                review,
-                verdict.assigned_class.is_some(),
-                false,
-            ),
-            uncorroborated_sighting: false,
+            cutoff,
+            likelihood: likelihood_of(fires_at, cutoff, review),
             schema: SCHEMA,
         }
     }
@@ -630,6 +609,17 @@ impl V1Decision {
         _budget: u16,
     ) -> Self {
         let (decision, severity) = graded_as(class, verdict.reviewed);
+        let ruled = matches!(
+            verdict.reviewed,
+            Some(crate::hopper::ReviewLabel::Good | crate::hopper::ReviewLabel::Bad)
+        );
+        let fires_at = if verdict.assigned_class.is_some() || ruled {
+            assigned_level(class, verdict.fires_at, verdict.default_fpr)
+        } else if verdict.uncorroborated_sighting {
+            at_least_suspicious(verdict.fires_at, verdict.default_fpr)
+        } else {
+            verdict.fires_at
+        };
         Self {
             decision,
             purl: purl.map(str::to_owned),
@@ -640,8 +630,7 @@ impl V1Decision {
             source: Some("uplink"),
             sha256: Some(sha256.to_owned()),
             severity: Some(severity),
-            severity_is_fixed: verdict.assigned_class.is_some() || verdict.reviewed.is_some(),
-            fires_at: verdict.fires_at,
+            fires_at,
             reason: verdict.reason.clone(),
             label: verdict.reviewed,
             findings: V1Finding::worth_reporting(
@@ -652,14 +641,7 @@ impl V1Decision {
             traits_at: verdict.traits_at.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
             cutoff: verdict.default_fpr,
-            likelihood: likelihood_of(
-                verdict.fires_at,
-                verdict.default_fpr,
-                verdict.reviewed,
-                verdict.assigned_class.is_some(),
-                verdict.uncorroborated_sighting,
-            ),
-            uncorroborated_sighting: verdict.uncorroborated_sighting,
+            likelihood: likelihood_of(fires_at, verdict.default_fpr, verdict.reviewed),
             schema: SCHEMA,
         }
     }
@@ -1024,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn assigned_class_survives_lookup_and_budget_changes() {
+    fn an_assigned_class_travels_as_a_level_clients_can_rescore() {
         let mut result = crate::engine::fixture_result(&"a".repeat(64), &Default::default());
         result.classification = crate::model::Classification::Suspicious;
         result.level = Level::At(100);
@@ -1038,20 +1020,26 @@ mod tests {
             own_assigned_class: Some("suspicious".into()),
             ..Default::default()
         };
-        for budget in [0, 100, 3000] {
+        // Mid-band at the recommendation: benign at level 0, suspicious at
+        // level 5, hostile at level 9 — the same as any measured level there.
+        for (budget, severity) in [
+            (94, Severity::Benign),
+            (3000, Severity::Suspicious),
+            (32767, Severity::Hostile),
+        ] {
             for decision in [
                 V1Decision::stored(&stored, None, budget),
                 V1Decision::corpus(&record, None, None, budget),
             ] {
-                assert_eq!(decision.severity, Some(Severity::Suspicious));
-                assert_eq!(decision.decision, Decision::Allow);
-                assert!(decision.severity_is_fixed);
+                assert_eq!(decision.fires_at, Level::At(30_000), "at {budget}");
+                assert_eq!(decision.severity, Some(severity), "at {budget}");
+                assert!(decision.likelihood.is_some(), "at {budget}");
             }
         }
         record.fires_at = Level::At(0);
         let tightened = V1Decision::corpus(&record, None, None, 0);
+        assert_eq!(tightened.fires_at, Level::At(0));
         assert_eq!(tightened.severity, Some(Severity::Hostile));
-        assert!(!tightened.severity_is_fixed);
     }
 
     /// A file the CLI could not analyze says so and nothing more; the server's
@@ -1088,31 +1076,33 @@ mod tests {
         )
         .unwrap();
         assert!(bloom_bad.get("likelihood").is_none());
-        let contested_good = serde_json::to_value(V1Decision::corpus(
-            &crate::hopper::Record {
-                fires_at: Level::Clean,
-                label: Some(crate::hopper::ReviewLabel::Good),
-                findings: vec![
-                    crate::hopper::Finding {
-                        id: "objectives/a::one".into(),
-                        crit: 5,
-                        ..Default::default()
-                    },
-                    crate::hopper::Finding {
-                        id: "objectives/b::two".into(),
-                        crit: 5,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
-            None,
-            None,
-            6000,
-        ))
-        .unwrap();
-        assert_eq!(contested_good["severity"], "suspicious");
-        assert!(contested_good.get("likelihood").is_none());
+        let contested = crate::hopper::Record {
+            fires_at: Level::Clean,
+            label: Some(crate::hopper::ReviewLabel::Good),
+            findings: vec![
+                crate::hopper::Finding {
+                    id: "objectives/a::one".into(),
+                    crit: 5,
+                    ..Default::default()
+                },
+                crate::hopper::Finding {
+                    id: "objectives/b::two".into(),
+                    crit: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Held mid-band (250 without a cutoff), so a client rescoring it
+        // agrees: suspicious at the default budget, likelihood included, and
+        // hostile only to a client loose enough to block at 250.
+        let at = |budget| {
+            serde_json::to_value(V1Decision::corpus(&contested, None, None, budget)).unwrap()
+        };
+        assert_eq!(at(25)["severity"], "suspicious");
+        assert_eq!(at(25)["fires_at"], 250);
+        assert!(at(25)["likelihood"].is_number());
+        assert_eq!(at(6000)["severity"], "hostile");
         let verdict = crate::corpus_precheck::Verdict {
             fires_at: Level::At(3),
             ..Default::default()

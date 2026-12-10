@@ -810,10 +810,8 @@ mod tests {
             .unwrap()
             .with_level(Some(70))
             .with_lookup_fpr(None, None);
-        let record: crate::hopper::Record = serde_json::from_str(
-            r#"{"fires_at":2500,"cutoff":3000}"#,
-        )
-        .unwrap();
+        let record: crate::hopper::Record =
+            serde_json::from_str(r#"{"fires_at":2500,"cutoff":3000}"#).unwrap();
         let verdict = crate::corpus_precheck::Verdict::from(record);
         assert_ne!(
             config.fingerprint(),

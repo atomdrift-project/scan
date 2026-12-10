@@ -119,19 +119,23 @@ impl V1Query {
                 "purl" => q.purl.push(value.into_owned()),
                 "url" => q.url.push(value.into_owned()),
                 "sha256" => q.sha256.push(value.into_owned()),
+                // `level` is the documented selector; `fpr` and the legacy
+                // `false_positive_budget` stay for existing callers.
                 "false_positive_budget" | "fpr" | "level" => {
-                    let parsed = if key == "level" {
-                        value
-                            .parse::<u8>()
-                            .ok()
-                            .filter(|&n| n <= 9)
-                            .map(FprSelection::Preset)
-                    } else {
+                    let budget = || {
                         value
                             .parse::<u16>()
                             .ok()
                             .filter(|&n| n <= crate::model::MAX_FPR)
-                            .map(FprSelection::Exact)
+                    };
+                    let parsed = match key.as_ref() {
+                        "level" => value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&n| n <= 9)
+                            .map(FprSelection::Preset),
+                        "fpr" => budget().map(FprSelection::Exact),
+                        _ => budget().map(FprSelection::Legacy),
                     };
                     if q.policy.is_some() || parsed.is_none() {
                         q.bad_budget = Some(value.into_owned());
@@ -166,9 +170,7 @@ impl V1Query {
         if let Some(bad) = self.bad_budget.as_deref() {
             return Err(ApiError::bad_request(
                 "invalid_false_positive_budget",
-                format!(
-                    "Supply one level (0–9), fpr or false_positive_budget (0–32767); rejected {bad:?}."
-                ),
+                format!("Supply one policy parameter: level, 0 to 9; rejected {bad:?}."),
             ));
         }
         Ok(self.policy.unwrap_or(FprSelection::Preset(5)))

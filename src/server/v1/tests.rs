@@ -1183,6 +1183,8 @@ async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()
     for (budget, severity) in [
         (FprSelection::Exact(1), "suspicious"),
         (FprSelection::Preset(5), "hostile"),
+        // A legacy budget of 1 is 1/25th of the recommendation: 120 here.
+        (FprSelection::Legacy(1), "hostile"),
     ] {
         let mut framing = V1Framing {
             request_id: 1,

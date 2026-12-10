@@ -39,7 +39,7 @@ use crate::features::{ExtractContext, ParsedReport, RawNeeds};
 use crate::interpret::Interpretation;
 use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRoute};
 
-use super::juror::{hostile_rules, uplink_opinion};
+use super::juror::{Jury, jury};
 pub use super::llm::{CpuLease, PendingLlm, apply_pending_interpretation};
 use super::llm::{blend_interpretation, blend_upload, interpret};
 
@@ -275,85 +275,22 @@ pub(crate) fn classify_report(
     }
 
     #[cfg(feature = "local-gui-canary")]
-    let gui_cap = (gui_launcher.is_some_and(|id| {
-        scored.members.iter().all(|(member_id, m)| {
-            *member_id == u64::from(id) || m.classification != Classification::Hostile
-        })
-    }) && decision.class == Classification::Hostile
-        && !any_unscored(&scored.members)
-        && scored.floor.is_none()
-        && prepared.fetch.records.is_empty()
-        && cleave::yara_engine::yara_degradation().is_none()
-        && llm.pending.is_none())
-    .then(|| super::verdict::synthesized_level(req.model, Classification::Suspicious, true));
-    #[cfg(feature = "local-gui-canary")]
-    if let Some(level) = gui_cap {
-        decision.class = Classification::Suspicious;
-        decision.level = level;
-        tracing::info!(
-            sha256,
-            "package verdict capped for an explicit GUI launcher"
-        );
-    }
+    let gui_cap = gui_cap(gui_launcher, &scored, &prepared, &llm, &mut decision, &req);
 
     // The rules this analysis ran under, read once so the juror, the upload
     // and the stored report name the same ones.
     let installed = crate::corpus_precheck::installed_traits();
     let uplink_started = Instant::now();
-    let (ml, hostile) = (scored.decision.level, hostile_rules(&prepared.compact));
-    // Whether anything can say why the verdict is what it is: a suspicious or
-    // hostile rule (which prints a file's card whatever its verdict, and so
-    // is worth asking Uplink about), or an LLM that raised it. Without one
-    // the verdict is the model's number alone.
-    let named = decision.class > scored.decision.class
-        || prepared
-            .compact
-            .files
-            .iter()
-            .flat_map(|file| &file.findings)
-            .any(|finding| compact_crit(finding) >= cleave::Criticality::Suspicious);
-    // A file too short to mean anything shares its digest with countless
-    // others: no Uplink answer, intel feeds included, speaks for it.
-    let meaningful = root.is_some_and(|f| f.size >= crate::analysis::MIN_MEANINGFUL_BYTES);
-    let (uplink, uplink_reason, shown) = uplink_opinion(
-        if meaningful { &sha256 } else { "" },
+    let jury = jury(
+        &prepared.compact,
         &decision,
-        ml,
-        hostile,
-        named,
+        &scored.decision,
         installed.as_ref(),
         &req,
     );
-    let review = uplink.as_ref().and_then(|opinion| opinion.verdict.reviewed);
-    let settled = uplink.as_ref().and_then(|o| o.settled(shown.class));
-    // What Uplink raised the verdict on leads the card's rows; a review that
-    // cleared the file outranks this machine's older filter snapshot.
-    let citations: Vec<crate::hopper::Finding> = uplink
-        .iter()
-        .filter(|_| settled == Some(crate::remote::Settled::Raised))
-        .flat_map(|o| &o.verdict.findings)
-        .filter(|f| f.id.starts_with(crate::remote::INTEL_PREFIX))
-        .cloned()
-        .collect();
-    let bloom_mark = req
-        .bloom_mark
-        .filter(|_| review != Some(crate::hopper::ReviewLabel::Good));
+    let (shown, review) = (jury.shown, jury.review);
 
-    // Gates, report retention and the upload all use the original analysis.
-    // Only a measured model marker can be re-thresholded for the caller.
-    let assigned = review.is_some()
-        || uplink.as_ref().is_some_and(|o| o.moved_to.is_some())
-        || decision != scored.decision
-        || scored.decision != scored.model
-        || scored
-            .floor
-            .is_some_and(|f| f.class == shown.class && f.level == shown.level);
-    let response_grade = req.response_fpr.map(|budget| {
-        (
-            response_class(shown, assigned, budget, req.model.grid_max()),
-            budget,
-        )
-    });
+    let response_grade = response_grade(&scored, &decision, &jury, &req);
     let shown_response = Decision {
         class: response_grade.map_or(shown.class, |(class, _)| class),
         ..shown
@@ -361,10 +298,10 @@ pub(crate) fn classify_report(
     let render_started = Instant::now();
     let rendered_context = if needs.render_context {
         // What each cited thing does is in Uplink's answer for that thing.
-        let known = if citations.is_empty() {
+        let known = if jury.citations.is_empty() {
             HashMap::new()
         } else {
-            crate::remote::referenced(&citations, crate::output::card::MAX_NESTED)
+            crate::remote::referenced(&jury.citations, crate::output::card::MAX_NESTED)
         };
         let card = CardHead {
             decision: &shown_response,
@@ -376,15 +313,15 @@ pub(crate) fn classify_report(
                     req.model.grid_max(),
                 )
             }),
-            settled,
+            settled: jury.settled,
             review,
             interpretation: llm.interpretation.as_ref(),
-            uplink_reason: uplink_reason.as_deref(),
+            uplink_reason: jury.reason.as_deref(),
             known: &known,
-            citations: &citations,
+            citations: &jury.citations,
             sha256: &sha256,
             label: req.label,
-            bloom_mark,
+            bloom_mark: jury.bloom_mark,
             default_fpr: req.model.fpr_policy().map(|p| p.default_fpr),
             provenance: CardProvenance::default(),
         };
@@ -472,9 +409,9 @@ pub(crate) fn classify_report(
             analysis_cached: prepared.analysis_cached,
             interpret_ms: crate::duration_ms(llm.elapsed),
             dependency_results,
-            bloom_mark,
-            uplink,
-            uplink_reason,
+            bloom_mark: jury.bloom_mark,
+            uplink: jury.uplink,
+            uplink_reason: jury.reason,
             hopper_route: HopperRoute::Normal,
             model: scored.model,
             floor: scored.floor,
@@ -1582,6 +1519,71 @@ fn any_unscored(members: &MemberEvals) -> bool {
     members
         .values()
         .any(|m| m.skipped_models.iter().any(|s| s.reason == MODEL_FAILED))
+}
+
+/// The response grade a caller's own false-positive budget asks for: the
+/// class `shown` takes under it, beside the budget. Gates, report retention
+/// and the upload all use the original analysis; only a measured model
+/// marker can be re-thresholded for the caller.
+fn response_grade(
+    scored: &Scored,
+    decision: &Decision,
+    jury: &Jury,
+    req: &ClassifyRequest<'_>,
+) -> Option<(Classification, u16)> {
+    let shown = jury.shown;
+    let assigned = jury.review.is_some()
+        || jury.uplink.as_ref().is_some_and(|o| o.moved_to.is_some())
+        || *decision != scored.decision
+        || scored.decision != scored.model
+        || scored
+            .floor
+            .is_some_and(|f| f.class == shown.class && f.level == shown.level);
+    req.response_fpr.map(|budget| {
+        (
+            response_class(shown, assigned, budget, req.model.grid_max()),
+            budget,
+        )
+    })
+}
+
+/// Cap a hostile package verdict at suspicious when an explicit GUI launcher
+/// is its only hostile member and nothing else is uncertain about it.
+/// Returns the level it was capped to.
+#[cfg(feature = "local-gui-canary")]
+fn gui_cap(
+    launcher: Option<u32>,
+    scored: &Scored,
+    prepared: &Prepared,
+    llm: &super::llm::Interpreted,
+    decision: &mut Decision,
+    req: &ClassifyRequest<'_>,
+) -> Option<Level> {
+    let cap = (launcher.is_some_and(|id| {
+        scored.members.iter().all(|(member_id, m)| {
+            *member_id == u64::from(id) || m.classification != Classification::Hostile
+        })
+    }) && decision.class == Classification::Hostile
+        && !any_unscored(&scored.members)
+        && scored.floor.is_none()
+        && prepared.fetch.records.is_empty()
+        && cleave::yara_engine::yara_degradation().is_none()
+        && llm.pending.is_none())
+    .then(|| super::verdict::synthesized_level(req.model, Classification::Suspicious, true));
+    if let Some(level) = cap {
+        decision.class = Classification::Suspicious;
+        decision.level = level;
+        tracing::info!(
+            path = req.label,
+            sha256 = prepared
+                .compact
+                .files
+                .first()
+                .map_or("", |f| f.sha.as_str()),
+            "package verdict capped for an explicit GUI launcher"
+        );
+    }
+    cap
 }
 
 /// What the card's provenance rows say about the root. A fetched root has

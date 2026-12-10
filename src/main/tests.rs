@@ -535,7 +535,10 @@ fn exact_fpr_and_presets_are_distinct() -> Result<()> {
     assert_eq!(cli.global.preset, Some(4));
     assert_eq!(scan::model::preset_fpr(4, 3000, scan::model::MAX_FPR), 1500);
     assert_eq!(scan::model::preset_fpr(0, 6000, scan::model::MAX_FPR), 188);
-    assert_eq!(scan::model::preset_fpr(9, 6000, scan::model::MAX_FPR), 32767);
+    assert_eq!(
+        scan::model::preset_fpr(9, 6000, scan::model::MAX_FPR),
+        32767
+    );
     for args in [
         vec!["scan", "--fpr", "32768", "/tmp/a"],
         vec!["scan", "--level", "4", "/tmp/a"],

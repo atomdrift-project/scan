@@ -133,9 +133,11 @@ us; a caller's policy is entitled to treat them differently.
 
 #### False-positive rate
 
-Both lookup and analyze accept `level=0..9` for a preset or `fpr=0..32767`
-for an exact budget per 100 million benign files. `false_positive_budget`
-remains an exact-budget alias in v1. Send at most one of these parameters.
+Both lookup and analyze accept `level=0..9`, a preset relative to each
+artifact's recommendation. For existing callers, `fpr=0..32767` is an exact
+budget per 100 million benign files, and the legacy `false_positive_budget`
+scales with the recommendation (25 is the recommendation; a legacy record
+gets the budget as sent). Send at most one of these parameters.
 Duplicates, conflicts, empty values, nonintegers and out-of-range values
 are a 400. Omission and `level=5` use each artifact's recorded recommendation
 (or FPR 25 for a legacy record with no policy). A mixed-model batch can
@@ -145,18 +147,18 @@ the default is 3000, `level=4` and `fpr=1500` agree.
 The response can carry `cutoff` (the bundle's recommended hostile cutoff per
 100 million benign files) and `likelihood` (estimated probability `0.0`–`1.0`
 that the artifact is hostile at a 1-in-1,000 reference base rate; `0.0` for
-clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed).
+clean/cleared, `1.0` for confirmed bad, omitted without a level).
 `fires_at` is the artifact's firing marker (`-1` means it did not fire at any
 calibrated budget). Against the requested
 budget `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
 `fires_at <= min(32767, max(500, 100 × N))` (capped at `25000` for legacy
-records), and otherwise `benign`. A review or assigned
-verdict takes precedence over budget arithmetic — a review can make
-`severity` `dual-use` (below), and fixed verdicts can report
-`severity_is_fixed: true`. `severity` is `null` when there is no verdict.
-An uncorroborated sighting stays suspicious (`uncorroborated_sighting: true`)
-without blocking.
+records), and otherwise `benign`. That rule is the whole of it, so a client
+can rescore any answer at its own budget. A grade nothing measured travels as
+a level: a conviction is `0`, a clearing `-1`, and a suspicious grade (an
+assigned class, an uncorroborated sighting, or a clearing hostile rules
+contest) sits mid-band at `10 × cutoff`. Only a `dual-use` review overrides
+`severity` (below). `severity` is `null` when there is no verdict.
 
 A requested FPR changes how Scan grades the answer, not what it analyzes.
 Different FPRs can share an analysis. `full=1` returns canonical evidence

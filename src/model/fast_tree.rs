@@ -391,7 +391,8 @@ impl FastTreeBackend {
                     .map(|&z| f64::from(z))
                     .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier emitted no score"));
             }
-            self.transform(scores).map(|p| super::logodds::logit(f64::from(p)))
+            self.transform(scores)
+                .map(|p| super::logodds::logit(f64::from(p)))
         })
     }
 

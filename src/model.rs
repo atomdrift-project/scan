@@ -167,6 +167,10 @@ pub enum FprSelection {
     Exact(u16),
     /// Model-relative preset (`0..=9`), halving/doubling around `5`.
     Preset(u8),
+    /// Legacy `false_positive_budget` (`0..=32767`), written when every bundle
+    /// recommended 25: scaled by the bundle's recommendation, so 25 is that
+    /// recommendation and a record without one gets exactly the budget sent.
+    Legacy(u16),
 }
 
 impl FprSelection {
@@ -176,11 +180,16 @@ impl FprSelection {
     pub fn resolve(self, default: Option<u16>) -> u16 {
         match self {
             Self::Exact(fpr) => fpr.min(MAX_FPR),
-            Self::Preset(level) => preset_fpr(
-                level,
-                default.unwrap_or(DEFAULT_SEVERITY_LEVEL),
-                MAX_FPR,
-            ),
+            Self::Preset(level) => {
+                preset_fpr(level, default.unwrap_or(DEFAULT_SEVERITY_LEVEL), MAX_FPR)
+            }
+            Self::Legacy(fpr) => {
+                let base = u64::from(default.unwrap_or(DEFAULT_SEVERITY_LEVEL));
+                let scale = u64::from(DEFAULT_SEVERITY_LEVEL);
+                // Rounded half up, as beamline rounds the same budget.
+                let budget = (2 * base * u64::from(fpr) + scale) / (2 * scale);
+                u16::try_from(budget).map_or(MAX_FPR, |b| b.min(MAX_FPR))
+            }
         }
     }
 }
@@ -198,7 +207,7 @@ pub fn preset_fpr(preset: u8, default_fpr: u16, max_fpr: u16) -> u16 {
         let shift = u32::from(5 - preset);
         ((base + (1_u32 << (shift - 1))) >> shift).max(1)
     };
-    u16::try_from(budget.min(u32::from(max_fpr))).expect("bounded by u16 maximum")
+    u16::try_from(budget).map_or(max_fpr, |b| b.min(max_fpr))
 }
 
 pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {
@@ -850,7 +859,7 @@ pub(crate) use self::policy::verdict_for_level;
 pub(crate) use self::verdict::suspicious_ceiling;
 pub use self::verdict::{
     Classification, Decision, Level, ModelInfo, RouteScore, SkippedRoute, ThresholdValidationError,
-    Thresholds,
+    Thresholds, suspicious_midpoint,
 };
 
 #[cfg(test)]

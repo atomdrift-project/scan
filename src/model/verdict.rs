@@ -34,6 +34,22 @@ pub(crate) fn suspicious_ceiling(active: u16, max_grid_level: u16) -> u16 {
         .min(max_grid_level)
 }
 
+/// The middle of the suspicious band at `cutoff`, the bundle's recommended
+/// budget (25 without one): `min(MAX_FPR, 10 × cutoff)`.
+///
+/// Geometric, because each preset doubles the budget: the band runs from
+/// `cutoff` to `100 × cutoff`, so `10 × cutoff` sits 3.3 presets from either
+/// edge. A grade with no measured level lands here so that a client rescoring
+/// at its own preset reads it as suspicious from `level=2` through `8`.
+#[must_use]
+pub fn suspicious_midpoint(cutoff: Option<u16>) -> u16 {
+    cutoff
+        .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
+        .max(1)
+        .saturating_mul(10)
+        .min(crate::model::MAX_FPR)
+}
+
 /// Classification outcome, ordered by severity (`Benign < Suspicious < Hostile`).
 ///
 /// Serializes as an integer: 0 = benign, 1 = suspicious, 2 = hostile.

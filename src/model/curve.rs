@@ -73,7 +73,10 @@ impl LevelCurve {
             json.a_last.is_finite() && json.a_max.is_finite() && json.l0_t.is_finite(),
             "level_curve a_last, a_max and l0_t must be finite"
         );
-        ensure!(json.knots.len() >= 2, "level_curve needs at least two knots");
+        ensure!(
+            json.knots.len() >= 2,
+            "level_curve needs at least two knots"
+        );
         ensure!(
             json.knots
                 .iter()
@@ -81,8 +84,14 @@ impl LevelCurve {
             "level_curve knots must be finite, with positive levels"
         );
         for (&(l1, t1), &(l2, t2)) in json.knots.iter().zip(&json.knots[1..]) {
-            ensure!(l2 > l1, "level_curve knot levels must be strictly ascending");
-            ensure!(t2 < t1, "level_curve knot coordinates must be strictly descending");
+            ensure!(
+                l2 > l1,
+                "level_curve knot levels must be strictly ascending"
+            );
+            ensure!(
+                t2 < t1,
+                "level_curve knot coordinates must be strictly descending"
+            );
         }
         let (last_level, _) = json.knots[json.knots.len() - 1];
         // Tolerate older bundles whose knots extended to u16::MAX (65535);
@@ -96,7 +105,10 @@ impl LevelCurve {
             json.l0_t >= json.knots[0].1,
             "level_curve l0_t must be at least as strict as the first knot"
         );
-        for cut in [json.fallback.l0, json.fallback.sweep].into_iter().flatten() {
+        for cut in [json.fallback.l0, json.fallback.sweep]
+            .into_iter()
+            .flatten()
+        {
             ensure!(
                 cut.is_finite(),
                 "level_curve fallback cut {cut} is not finite log-odds"
@@ -292,7 +304,10 @@ mod tests {
                 base[k] = v.clone();
             }
             let parsed: LevelCurveJson = serde_json::from_value(base).expect("shape");
-            assert!(LevelCurve::from_json(&parsed).is_err(), "{why} must be refused");
+            assert!(
+                LevelCurve::from_json(&parsed).is_err(),
+                "{why} must be refused"
+            );
         }
     }
 }

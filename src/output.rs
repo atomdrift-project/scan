@@ -855,7 +855,13 @@ fn remote_card(remote: Remote<'_>) -> String {
     };
     let labelled_bad = bloom_mark.is_some_and(BloomMark::is_known_bad);
     let mut card = card::Card::new(
-        card::Verdict::of_with_default(&decision, review, settled, labelled_bad, verdict.default_fpr),
+        card::Verdict::of_with_default(
+            &decision,
+            review,
+            settled,
+            labelled_bad,
+            verdict.default_fpr,
+        ),
         label,
     );
     // The answer says where each rule matched; a file this machine holds

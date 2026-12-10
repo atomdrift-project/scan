@@ -209,7 +209,11 @@ fn cuts(json: &str) -> String {
             serde_json::Value::Object(map) => {
                 for (key, child) in map.iter_mut() {
                     match key.as_str() {
-                        "thresholds" => child.as_object_mut().into_iter().flatten().for_each(|(_, v)| cut(v)),
+                        "thresholds" => child
+                            .as_object_mut()
+                            .into_iter()
+                            .flatten()
+                            .for_each(|(_, v)| cut(v)),
                         "conjunctions" => child
                             .as_array_mut()
                             .into_iter()
@@ -281,7 +285,8 @@ fn conjunction_preserves_or_and_requires_every_score() {
 #[test]
 fn thresholds_at_level_extracts_per_route_pairs() {
     // Synthetic levels[] block with two routes; level 5 only.
-    let json = &cuts(r#"{
+    let json = &cuts(
+        r#"{
           "filetype_to_group": {},
           "levels": [
             {
@@ -295,7 +300,8 @@ fn thresholds_at_level_extracts_per_route_pairs() {
               "suspicious": {"thresholds": {"general": 0.30}}
             }
           ]
-        }"#);
+        }"#,
+    );
     let parsed: BundleConfig = serde_json::from_str(json).unwrap();
 
     let level5 = thresholds_at_level(&parsed.levels, 5);
@@ -313,13 +319,15 @@ fn thresholds_at_level_extracts_per_route_pairs() {
 
     // Routes that have a hostile threshold but no matching suspicious
     // threshold stay active as hostile-only routes.
-    let half = &cuts(r#"{
+    let half = &cuts(
+        r#"{
           "levels": [{
             "level": 5,
             "hostile":    {"thresholds": {"general": 0.9, "filetypes/elf": 0.95}},
             "suspicious": {"thresholds": {"general": 0.6}}
           }]
-        }"#);
+        }"#,
+    );
     let parsed: BundleConfig = serde_json::from_str(half).unwrap();
     let level5 = thresholds_at_level(&parsed.levels, 5);
     assert_eq!(level5.len(), 2);
@@ -726,7 +734,8 @@ fn load_route_policies_reads_level_and_route_membership() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("route_policies.json"),
-        cuts(r#"{
+        cuts(
+            r#"{
               "schema": "azoth.route_policy_search.v1",
               "routes": {
                 "filetypes/elf": {
@@ -753,7 +762,8 @@ fn load_route_policies_reads_level_and_route_membership() -> Result<()> {
                   ]
                 }
               }
-            }"#),
+            }"#,
+        ),
     )?;
 
     let mut names = RouteNames::default();
@@ -780,10 +790,12 @@ fn policy_routes_never_firing_sentinel_is_dropped() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("route_policies.json"),
-        cuts(r#"{"routes": {"filetypes/yaml": {"filetype": "yaml", "levels": [
+        cuts(
+            r#"{"routes": {"filetypes/yaml": {"filetype": "yaml", "levels": [
                 {"level": 0, "hostile": {"best": {"thresholds": {"general": 1.0000001192092896}}}},
                 {"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}
-            ]}}}"#),
+            ]}}}"#,
+        ),
     )?;
     let policies = load_route_policies(dir.path(), 5, &mut RouteNames::default())?;
     let grid = policies.grid_for("yaml").expect("grid");
@@ -860,8 +872,10 @@ fn raw_needs_cover_the_specialists_a_file_type_selects() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("config.json"),
-        cuts(r#"{"levels": [{"level": 25, "hostile": {"thresholds":
-            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#),
+        cuts(
+            r#"{"levels": [{"level": 25, "hostile": {"thresholds":
+            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#,
+        ),
     )?;
     let model = Model::load(root.path(), None, None)?;
 
@@ -899,18 +913,21 @@ fn additional_policy_routes_are_scored_at_every_level() -> Result<()> {
     }
     std::fs::write(
         root.path().join("config.json"),
-        cuts(r#"{
+        cuts(
+            r#"{
         "levels": [
             {"level": 25, "hostile": {"thresholds": {"general": 0.9999}}},
             {"level": 50, "hostile": {"thresholds": {"general": 0.9999}}}
         ]
-    }"#),
+    }"#,
+        ),
     )?;
     // The auxiliary is a blend input at a non-default level only. No normal
     // filegroup mapping or auxiliary threshold enables it accidentally.
     std::fs::write(
         root.path().join("route_policies.json"),
-        cuts(r#"{
+        cuts(
+            r#"{
         "routes": {"filetypes/elf": {"filetype": "elf", "levels": [
             {"level": 25, "hostile": {"best": {"thresholds": {"general": 1.01}}}},
             {"level": 50, "hostile": {"best": {"thresholds": {}, "blend": {
@@ -918,7 +935,8 @@ fn additional_policy_routes_are_scored_at_every_level() -> Result<()> {
                 "intercept": 0.0, "threshold": 0.0, "transform": "logit"
             }}}}
         ]}}
-    }"#),
+    }"#,
+        ),
     )?;
     let model = Model::load(root.path(), None, Some(25))?;
     assert_ne!(model.raw_needs(["elf"]), model.raw_needs(["python"]));
@@ -967,10 +985,12 @@ fn diagnostic_thresholds_follow_the_bundles_default_level() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("config.json"),
-        cuts(r#"{"default_severity_level": 50, "levels": [
+        cuts(
+            r#"{"default_severity_level": 50, "levels": [
             {"level": 25, "hostile": {"thresholds": {"general": 0.99}}},
             {"level": 50, "hostile": {"thresholds": {"general": 0.95}}}
-        ]}"#),
+        ]}"#,
+        ),
     )?;
     let model = Model::load(root.path(), None, Some(25))?;
     assert!((model.thresholds().hostile - 0.95).abs() < 1e-6);
@@ -1005,8 +1025,10 @@ fn a_specialist_from_a_replaced_bundle_is_refused() -> Result<()> {
     }
     std::fs::write(
         root.path().join("config.json"),
-        cuts(r#"{"levels": [{"level": 25, "hostile": {"thresholds":
-            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#),
+        cuts(
+            r#"{"levels": [{"level": 25, "hostile": {"thresholds":
+            {"general": 0.99, "filetypes/elf": 0.99}}}]}"#,
+        ),
     )?;
     let sidecar = |commit: &str| {
         std::fs::write(
@@ -1056,7 +1078,9 @@ fn description_inputs_are_checked_for_general_and_specialist_models() -> Result<
         }
         std::fs::write(
             root.path().join("config.json"),
-            cuts(r#"{"levels":[{"level":25,"hostile":{"thresholds":{"general":0.99,"filetypes/elf":0.99}}}]}"#),
+            cuts(
+                r#"{"levels":[{"level":25,"hostile":{"thresholds":{"general":0.99,"filetypes/elf":0.99}}}]}"#,
+            ),
         )?;
         let model = Model::load(root.path(), None, Some(25))?;
         let mut report: cleave::types::CompactReport = serde_json::from_value(serde_json::json!({
@@ -1100,24 +1124,40 @@ fn ladder_bases_load_where_the_grid_does_and_their_routes_count() -> Result<()> 
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("route_policies.json"),
-        cuts(r#"{"routes": {
+        cuts(
+            r#"{"routes": {
               "filetypes/elf": {"filetype": "elf",
                 "levels": [{"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}],
                 "ladder_base": {"l0": {"thresholds": {"filegroups/native": 0.999}},
                                 "sweep": {"thresholds": {"general": 0.95}}}},
               "filetypes/yaml": {"filetype": "yaml", "levels": [
                 {"level": 5, "hostile": {"best": {"thresholds": {"general": 0.9}}}}]}
-            }}"#),
+            }}"#,
+        ),
     )?;
     let mut names = RouteNames::default();
     let policies = load_route_policies(dir.path(), 5, &mut names)?;
     let native = names.id("filegroups/native").expect("interned");
-    assert!(policies.contains_route(native), "a base-only route still loads");
+    assert!(
+        policies.contains_route(native),
+        "a base-only route still loads"
+    );
     let elf = policies.base_for("elf").expect("elf base");
     let score = |p: f32| [RouteProbability::from_probability(native, p)];
-    let m = elf.l0.as_ref().expect("l0").margin(&score(0.9999)).expect("scored");
+    let m = elf
+        .l0
+        .as_ref()
+        .expect("l0")
+        .margin(&score(0.9999))
+        .expect("scored");
     assert!((m.margin - (logodds_logit(0.9999) - logodds_logit(0.999))).abs() < 1e-3); // f32 fixture score
-    assert!(elf.sweep.as_ref().expect("sweep").margin(&score(0.5)).is_none());
+    assert!(
+        elf.sweep
+            .as_ref()
+            .expect("sweep")
+            .margin(&score(0.5))
+            .is_none()
+    );
     // yaml has a grid but no base: a curve bundle must refuse it.
     let err = policies.require_bases().expect_err("missing base");
     assert!(format!("{err:#}").contains("yaml"));
@@ -1151,7 +1191,9 @@ fn curve_levels_match_collimator() -> Result<()> {
     let path = std::env::var_os("SCAN_CURVE_PARITY_CASES").expect("set SCAN_CURVE_PARITY_CASES");
     let fixture: Fixture = serde_json::from_slice(&std::fs::read(path)?)?;
     let config = load::BundleConfig::load(&bundle)?.expect("config.json");
-    let curve = EnsembleConfig::new(config, 100)?.level_curve.expect("level_curve");
+    let curve = EnsembleConfig::new(config, 100)?
+        .level_curve
+        .expect("level_curve");
     let mut names = RouteNames::default();
     let policies = load_route_policies(&bundle, 100, &mut names)?;
     policies.require_bases()?;
@@ -1171,7 +1213,10 @@ fn curve_levels_match_collimator() -> Result<()> {
                 worst = worst.max((got - want).abs() / want.max(1.0));
                 markers += usize::from(curve::marker(got) != curve::marker(want));
             }
-            _ => panic!("case {index} ({}): Scan {got:?}, collimator {:?}", case.file_type, case.level),
+            _ => panic!(
+                "case {index} ({}): Scan {got:?}, collimator {:?}",
+                case.file_type, case.level
+            ),
         }
     }
     println!(
@@ -1194,5 +1239,27 @@ fn a_never_firing_hostile_cut_keeps_the_route_suspicious_only() {
     let out = thresholds_at_level(&levels, 100);
     let rtf = out.get("filetypes/rtf").expect("rtf stays");
     assert!((rtf.suspicious - 0.3).abs() < 1e-6 && (rtf.hostile - 1.0).abs() < f32::EPSILON);
-    assert!(!out.contains_key("filetypes/crate"), "never fires in either band");
+    assert!(
+        !out.contains_key("filetypes/crate"),
+        "never fires in either band"
+    );
+}
+
+#[test]
+fn legacy_budget_scales_with_the_recommendation() {
+    for (sent, default, want) in [
+        (25, Some(3000), 3000),
+        (12, Some(3000), 1440),
+        (0, Some(3000), 0),
+        (32767, Some(3000), MAX_FPR),
+        (30, None, 30),
+        (1000, None, 1000),
+        (1, Some(13), 1), // 0.52 rounds up
+    ] {
+        assert_eq!(
+            FprSelection::Legacy(sent).resolve(default),
+            want,
+            "{sent} against {default:?}"
+        );
+    }
 }

@@ -219,8 +219,11 @@ impl RoutePolicies {
     /// base decisions: without them its files would silently take the
     /// general fallback.
     pub(super) fn require_bases(&self) -> Result<()> {
-        let mut missing: Vec<&String> =
-            self.grid.keys().filter(|ft| !self.base.contains_key(*ft)).collect();
+        let mut missing: Vec<&String> = self
+            .grid
+            .keys()
+            .filter(|ft| !self.base.contains_key(*ft))
+            .collect();
         missing.sort_unstable();
         anyhow::ensure!(
             missing.is_empty(),
@@ -912,7 +915,12 @@ pub(super) fn thresholds_at_level(
         // same route (level-space lookup, falls back to hostile-only when
         // the route is missing from the looser row).
         let suspicious = match suspicious_block {
-            Some(block) => block.thresholds.get(route).copied().flatten().map_or(hostile, display),
+            Some(block) => block
+                .thresholds
+                .get(route)
+                .copied()
+                .flatten()
+                .map_or(hostile, display),
             None => loose_hostile
                 .and_then(|m| m.get(route).copied().flatten())
                 .map_or(hostile, |s| display(s).min(hostile)),

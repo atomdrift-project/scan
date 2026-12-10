@@ -67,10 +67,10 @@ point.
 
 For model-only grading, a marker at or below the requested budget is hostile.
 A higher marker up to `min(32767, max(500, 100 × budget))` is
-suspicious. Otherwise the model grade is benign. Do not apply that arithmetic
-to a fixed class (`severity_is_fixed: true`), review, or uncorroborated
-sighting (`uncorroborated_sighting: true`, which stays suspicious without
-blocking). See [Server API](SERVER_API.md#false-positive-rate) for response policy.
+suspicious. Otherwise the grade is benign. Grades nothing measured carry a
+level that reads the same way (a suspicious one sits mid-band, at
+`10 × cutoff`), so the arithmetic holds for every answer except a `dual-use`
+review. See [Server API](SERVER_API.md#false-positive-rate) for response policy.
 
 ## `--format json-full`: the full result
 
