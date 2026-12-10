@@ -57,55 +57,92 @@ pub fn ensure_model_dir() -> Result<PathBuf> {
 
 /// Load the model in `dir`, at `thresholds` or `level`.
 ///
-/// When `dir` is the installed bundle and it does not load — partly
-/// installed, or built for another release — it is reinstalled, once per
-/// process, and loaded again: nobody should have to repair what the updater
-/// put there. Models named by `SCAN_MODELS_DIR` are used as they are, and
-/// `--offline` downloads nothing, so for those a failure is the error.
+/// When `dir` is the installed bundle, auto-update is enabled (neither
+/// `--offline` nor `--no-update`), and it does not load — partly installed, or
+/// built for another release — it is quietly updated once per process and
+/// loaded again before reporting an error: nobody should have to repair what
+/// the updater put there. Models named by `SCAN_MODELS_DIR` are used as they
+/// are, and `--offline`/`--no-update` download nothing, so for those a failure
+/// is returned as-is.
 ///
 /// # Errors
-/// The model does not load, and either cannot be reinstalled here or still
-/// does not load once reinstalled.
+/// The model does not load, and either cannot be updated here or still does
+/// not load once updated.
 pub fn load(
     dir: &Path,
     thresholds: Option<crate::model::Thresholds>,
     level: Option<u16>,
 ) -> Result<crate::model::Model> {
     use crate::model::Model;
-    let error = match Model::load(dir, thresholds, level) {
+    if crate::env::path(crate::env::SCAN_MODELS_DIR).is_some() {
+        return Model::load(dir, thresholds, level).with_context(|| {
+            format!(
+                "SCAN_MODELS_DIR={} is not a usable model bundle",
+                dir.display()
+            )
+        });
+    }
+    load_with(
+        || Model::load(dir, thresholds, level),
+        |error| try_quiet_update(dir, error),
+    )
+}
+
+/// Whether `dir` is the default installed model bundle and automatic updates
+/// are enabled (neither `--offline` nor `--no-update`, nor `SCAN_MODELS_DIR`).
+fn can_auto_update(dir: &Path) -> bool {
+    crate::env::path(crate::env::SCAN_MODELS_DIR).is_none()
+        && crate::settings::current().auto_update_enabled()
+        && default_models_dir().is_ok_and(|default| default == dir)
+}
+
+/// Quietly try to update the installed model bundle, once per process.
+///
+/// Returns `None` when `dir` is not eligible for auto-update (explicit
+/// `SCAN_MODELS_DIR`, another directory, `--offline`, or `--no-update`),
+/// `Some(Ok(true))` when a bundle was installed, `Some(Ok(false))` when the
+/// updater left the directory alone (e.g. a git checkout), or `Some(Err(why))`
+/// when updating failed.
+pub(crate) fn try_quiet_update(
+    dir: &Path,
+    reason: &anyhow::Error,
+) -> Option<std::result::Result<bool, String>> {
+    if !can_auto_update(dir) {
+        return None;
+    }
+    // Once per process, and every caller waits for it: a server's threads
+    // that all failed to load are answered by one update.
+    static UPDATED: std::sync::OnceLock<std::result::Result<bool, String>> =
+        std::sync::OnceLock::new();
+    Some(
+        UPDATED
+            .get_or_init(|| {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = format!("{reason:#}"),
+                    "the installed models do not load; quietly updating them"
+                );
+                crate::model_update::update(dir, true, true).map_err(|e| format!("{e:#}"))
+            })
+            .clone(),
+    )
+}
+
+/// Load a model via `load_once`, quietly trying `try_update` once before
+/// surfacing an error.
+fn load_with<T>(
+    mut load_once: impl FnMut() -> Result<T>,
+    try_update: impl FnOnce(&anyhow::Error) -> Option<std::result::Result<bool, String>>,
+) -> Result<T> {
+    let error = match load_once() {
         Ok(model) => return Ok(model),
         Err(error) => error,
     };
-    if crate::env::path(crate::env::SCAN_MODELS_DIR).is_some() {
-        return Err(error.context(format!(
-            "SCAN_MODELS_DIR={} is not a usable model bundle",
-            dir.display()
-        )));
-    }
-    if crate::settings::current().offline
-        || !default_models_dir().is_ok_and(|default| default == dir)
-    {
-        return Err(error);
-    }
-    // Once per process, and every caller waits for it: a server's threads
-    // that all failed to load are answered by one reinstall.
-    static REINSTALLED: std::sync::OnceLock<std::result::Result<(), String>> =
-        std::sync::OnceLock::new();
-    let reinstalled = REINSTALLED.get_or_init(|| {
-        tracing::warn!(
-            dir = %dir.display(),
-            error = format!("{error:#}"),
-            "the installed models do not load; reinstalling them"
-        );
-        crate::model_update::update(dir, true, true)
-            .map(drop)
-            .map_err(|e| format!("{e:#}"))
-    });
-    match reinstalled {
-        Ok(()) => Model::load(dir, thresholds, level)
-            .context("the models do not load even after reinstalling them"),
-        Err(why) => Err(error.context(format!(
-            "the installed models do not load, and reinstalling them failed: {why}"
+    match try_update(&error) {
+        None | Some(Ok(false)) => Err(error),
+        Some(Ok(true)) => load_once().context("the models do not load even after updating them"),
+        Some(Err(why)) => Err(error.context(format!(
+            "the installed models do not load, and updating them failed: {why}"
         ))),
     }
 }
@@ -247,14 +284,98 @@ fn has_models(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// Only the installed bundle is ever reinstalled: models anywhere else
-    /// (`SCAN_MODELS_DIR`, a caller's own directory) fail as they are.
+    /// Only the installed bundle is ever updated on load failure: models
+    /// anywhere else (`SCAN_MODELS_DIR`, a caller's own directory) fail as they
+    /// are.
     #[test]
     fn a_bundle_outside_the_install_is_never_reinstalled() {
         let dir = tempfile::tempdir().expect("tmp");
         let error = format!("{:#}", load(dir.path(), None, None).expect_err("empty dir"));
         assert!(error.contains("model bundle is incomplete"), "{error}");
         assert!(!error.contains("reinstall"), "{error}");
+        assert!(!error.contains("updat"), "{error}");
+    }
+
+    #[test]
+    fn load_with_returns_ok_without_updating_when_first_load_succeeds() {
+        let mut updated = false;
+        let value = load_with(
+            || Ok("loaded"),
+            |_| {
+                updated = true;
+                Some(Ok(true))
+            },
+        )
+        .expect("first load succeeded");
+        assert_eq!(value, "loaded");
+        assert!(!updated);
+    }
+
+    #[test]
+    fn load_with_recovers_quietly_when_update_fixes_load() {
+        let mut attempts = 0;
+        let value = load_with(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    anyhow::bail!("stale bundle");
+                }
+                Ok("fresh")
+            },
+            |_| Some(Ok(true)),
+        )
+        .expect("second load should succeed");
+        assert_eq!(value, "fresh");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn load_with_does_not_retry_when_auto_update_is_disabled_or_skipped() {
+        for outcome in [None, Some(Ok(false))] {
+            let mut attempts = 0;
+            let err = load_with::<()>(
+                || {
+                    attempts += 1;
+                    anyhow::bail!("broken bundle");
+                },
+                |_| outcome.clone(),
+            )
+            .expect_err("should keep initial error");
+            assert_eq!(attempts, 1);
+            assert_eq!(format!("{err:#}"), "broken bundle");
+        }
+    }
+
+    #[test]
+    fn load_with_reports_update_failure() {
+        let err = load_with::<()>(
+            || anyhow::bail!("old cut_space"),
+            |_| Some(Err("staged bundle failed to load".to_owned())),
+        )
+        .expect_err("update failed");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("updating them failed: staged bundle failed to load"),
+            "{text}"
+        );
+        assert!(text.contains("old cut_space"), "{text}");
+    }
+
+    #[test]
+    fn load_with_reports_persistent_load_failure_after_update() {
+        let mut attempts = 0;
+        let err = load_with::<()>(
+            || {
+                attempts += 1;
+                anyhow::bail!("still incompatible");
+            },
+            |_| Some(Ok(true)),
+        )
+        .expect_err("second load still fails");
+        assert_eq!(attempts, 2);
+        let text = format!("{err:#}");
+        assert!(text.contains("even after updating them"), "{text}");
+        assert!(text.contains("still incompatible"), "{text}");
     }
 
     #[test]

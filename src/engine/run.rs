@@ -604,8 +604,14 @@ pub(crate) fn run_bytes(fetched: Fetched<'_>, config: &ScanConfig) -> Result<Sca
     // the operator asked about, so its config carries no filters (see
     // `with_bloom` in main.rs) and it is always analyzed.
     let bytes = bytes::Bytes::from(bytes);
-    let analyzed = cleave::analyze_bytes_shared(bytes.clone(), name, &session.opts)
-        .with_context(|| format!("cleave analysis of {label}"));
+    let analyzed = match cleave::analyze_bytes_shared(bytes.clone(), name, &session.opts) {
+        Ok(report) => Ok(report),
+        Err(_) if crate::traits_repo::try_recover_after_failure() => {
+            cleave::analyze_bytes_shared(bytes.clone(), name, &session.opts)
+        }
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("cleave analysis of {label}"));
     let origin = Origin {
         path: Path::new(label),
         registry,

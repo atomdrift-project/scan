@@ -22,6 +22,16 @@ pub struct Settings {
     pub theme: Option<crate::output::Theme>,
     /// `--offline`: nothing is downloaded, not even a missing model bundle.
     pub offline: bool,
+    /// `--no-update`: automatic updates of installed rules and models are off.
+    pub no_update: bool,
+}
+
+impl Settings {
+    /// Whether automatic updates of installed rules and models are enabled.
+    #[must_use]
+    pub const fn auto_update_enabled(&self) -> bool {
+        !self.offline && !self.no_update
+    }
 }
 
 /// A ceiling on what one execution fetches.
@@ -54,4 +64,36 @@ pub fn configure(settings: Settings) -> Result<()> {
 /// The process's settings.
 pub(crate) fn current() -> &'static Settings {
     SETTLED.get_or_init(Settings::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn auto_update_enabled_respects_offline_and_no_update() {
+        assert!(Settings::default().auto_update_enabled());
+        assert!(
+            !(Settings {
+                offline: true,
+                ..Settings::default()
+            })
+            .auto_update_enabled()
+        );
+        assert!(
+            !(Settings {
+                no_update: true,
+                ..Settings::default()
+            })
+            .auto_update_enabled()
+        );
+        assert!(
+            !(Settings {
+                offline: true,
+                no_update: true,
+                ..Settings::default()
+            })
+            .auto_update_enabled()
+        );
+    }
 }

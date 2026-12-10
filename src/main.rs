@@ -984,6 +984,7 @@ fn configure_process(global: &GlobalArgs, command: &Run) -> Result<()> {
         }),
         theme: theme(global, command),
         offline: global.offline,
+        no_update: global.no_update,
         ..Default::default()
     })?;
     // Reclaim stale/oversized caches (stng strings, scan analysis+interpret,

@@ -214,17 +214,23 @@ pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {
 /// config.json is logged and reads as `None` here; `Model::load` refuses it.
 #[must_use]
 pub fn model_default_level(model_dir: &Path) -> Option<u16> {
-    match BundleConfig::load(model_dir) {
-        Ok(config) => config?.default_severity_level,
-        Err(error) => {
-            tracing::warn!(
-                path = %model_dir.display(),
-                error = %format!("{error:#}"),
-                "cannot read the model's default severity level",
-            );
-            None
-        }
-    }
+    let error = match BundleConfig::load(model_dir) {
+        Ok(config) => return config?.default_severity_level,
+        Err(error) => error,
+    };
+    let error = match crate::models_repo::try_quiet_update(model_dir, &error) {
+        Some(Ok(true)) => match BundleConfig::load(model_dir) {
+            Ok(config) => return config?.default_severity_level,
+            Err(after) => after,
+        },
+        _ => error,
+    };
+    tracing::warn!(
+        path = %model_dir.display(),
+        error = %format!("{error:#}"),
+        "cannot read the model's default severity level",
+    );
+    None
 }
 
 /// A loaded model bundle: the general route, its feature spec and

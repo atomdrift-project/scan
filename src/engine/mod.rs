@@ -573,7 +573,16 @@ pub struct FindingCounts {
 /// one-shot scan gigabytes of peak RSS and tens of seconds of CPU, and gives a
 /// long-lived server no first-request or throughput gain, only more peak RSS.
 pub fn prefetch_cleave_resources() {
-    cleave::prefetch_shared_resources(true);
+    match crate::traits_repo::load_mapper() {
+        Ok(mapper) => {
+            cleave::prefetch_yara_engine(true);
+            mapper.warm_indexes();
+        }
+        Err(error) => {
+            tracing::warn!(error = format!("{error:#}"), "failed to load traits");
+            cleave::prefetch_yara_engine(true);
+        }
+    }
 }
 
 /// The most named files a scan may have and still warm lazily (see
@@ -587,9 +596,25 @@ const FEW_FILES: usize = 4;
 /// or two types. Anything else (a directory, a large batch) warms them all.
 pub fn prefetch_cleave_resources_for(paths: &[std::path::PathBuf]) {
     if paths.len() <= FEW_FILES && paths.iter().all(|path| path.is_file()) {
-        cleave::prefetch_shared_resources_for_few_files(true);
+        prefetch_cleave_resources_for_few_files();
     } else {
         prefetch_cleave_resources();
+    }
+}
+
+/// [`prefetch_cleave_resources`] for a small batch or library caller: loads
+/// the capability mapper (quietly auto-updating on failure when enabled) and
+/// YARA, warming only the few-file indexes.
+pub(crate) fn prefetch_cleave_resources_for_few_files() {
+    match crate::traits_repo::load_mapper() {
+        Ok(mapper) => {
+            cleave::prefetch_yara_engine(true);
+            mapper.warm_indexes_for_few_files();
+        }
+        Err(error) => {
+            tracing::warn!(error = format!("{error:#}"), "failed to load traits");
+            cleave::prefetch_yara_engine(true);
+        }
     }
 }
 

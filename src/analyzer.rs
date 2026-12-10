@@ -75,7 +75,7 @@ impl Analyzer {
             .with_level(level);
         // Warm cleave's globals from this (non-rayon) thread so the first
         // analysis cannot race into a deadlock against rayon workers.
-        cleave::prefetch_shared_resources_for_few_files(true);
+        crate::engine::prefetch_cleave_resources_for_few_files();
         Ok(Self {
             model_dir,
             model,

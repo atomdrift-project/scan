@@ -158,7 +158,7 @@ fn scan_fixtures(
     // scans use, so each fixture's members are folded under the rules it is
     // evaluated with. A process-global mapper would not do: validation never
     // loads one, and member features production keeps would go missing here.
-    let engine = cleave::Engine::for_options(&options)?.with_compact_members(true);
+    let engine = crate::traits_repo::load_engine(&options)?.with_compact_members(true);
     check_gate_prefixes(engine.rules());
 
     let total_targets = targets.len();
