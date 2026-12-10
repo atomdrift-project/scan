@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(marker(0.0), 0);
         assert_eq!(marker(10.0), 10);
         assert_eq!(marker(10.2), 11);
-        assert_eq!(marker(1e9), super::MAX_FPR);
+        assert_eq!(marker(1e9), crate::model::MAX_FPR);
         assert_eq!(curve().max_level(), 1000);
     }
 
