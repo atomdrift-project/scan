@@ -45,7 +45,9 @@ pub use self::v8::Stamp as UploadStamp;
 #[cfg(test)]
 pub(crate) use self::v8::fixture_result;
 pub use self::v8::{Juror, OpinionError, Scanner, UploadDoc};
-pub use self::verdict::{FloorArm, FloorDecision, level_confidence, synthesized_level};
+pub use self::verdict::{
+    FloorArm, FloorDecision, level_confidence, level_confidence_for, synthesized_level,
+};
 
 pub(crate) use self::hopper::{artifact_filename, collect_leaf_artifacts};
 #[doc(hidden)]
@@ -784,7 +786,7 @@ mod tests {
             .with_level(Some(70))
             .with_lookup_fpr(None, None);
         let record: crate::hopper::Record = serde_json::from_str(
-            r#"{"fires_at":2500,"fires_at_fpr":2500,"default_fpr":3000}"#,
+            r#"{"fires_at":2500,"cutoff":3000}"#,
         )
         .unwrap();
         let verdict = crate::corpus_precheck::Verdict::from(record);

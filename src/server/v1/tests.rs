@@ -17,7 +17,6 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         sha256: clean_sha.clone(),
         lvl: Level::Clean,
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "local".into(),
         at: "2026-01-02T00:00:00Z".into(),
@@ -483,7 +482,6 @@ fn every_decision_has_the_same_shape() {
         sha256: "a".repeat(64),
         lvl: Level::At(3),
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
@@ -538,7 +536,13 @@ fn every_decision_has_the_same_shape() {
         k
     };
     let expected = keys(&shapes[0]);
-    assert_eq!(expected.len(), 13, "the shape changed: {expected:?}");
+    assert_eq!(expected.len(), 14, "the shape changed: {expected:?}");
+    let core: Vec<String> = expected
+        .iter()
+        .filter(|k| k.as_str() != "likelihood")
+        .cloned()
+        .collect();
+    assert_eq!(core.len(), 13, "the core shape changed: {core:?}");
     for shape in &shapes {
         assert_eq!(
             serde_json::to_value(shape).expect("serializes")["schema"],
@@ -546,11 +550,16 @@ fn every_decision_has_the_same_shape() {
             "every decision names its schema"
         );
     }
-    for shape in &shapes[1..] {
+    assert_eq!(
+        keys(&shapes[1]),
+        expected,
+        "stored and corpus verdicts must share keys"
+    );
+    for shape in &shapes[2..] {
         assert_eq!(
             keys(shape),
-            expected,
-            "a decision answered with different keys"
+            core,
+            "unanalyzed/unavailable decisions omit measurement-only keys"
         );
     }
 
@@ -618,7 +627,6 @@ fn traits_version_names_the_analyzer_or_is_null() {
         sha256: "a".repeat(64),
         lvl: Level::At(25),
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "3.0.0".into(),
         at: "2026-11-29T00:00:00Z".into(),
@@ -722,7 +730,6 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
         sha256: "a".repeat(64),
         lvl: Level::Clean,
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
@@ -786,7 +793,6 @@ fn only_the_strongest_few_findings_reach_the_wire() {
         sha256: "a".repeat(64),
         lvl: Level::Clean,
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "2.8.0".into(),
         at: "2026-08-01T00:00:00Z".into(),
@@ -964,7 +970,6 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
         sha256: sha.clone(),
         lvl: Level::At(0),
         fpr_policy: None,
-        fires_at_fpr: None,
         assigned_class: None,
         eng: "local".into(),
         at: "2026-10-29T00:00:00Z".into(),
@@ -1175,9 +1180,9 @@ async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()
         sha256: "a".repeat(64),
     };
     let mut full_body = None;
-    for (budget, effective, severity) in [
-        (FprSelection::Exact(1), 1, "suspicious"),
-        (FprSelection::Preset(5), 3000, "hostile"),
+    for (budget, severity) in [
+        (FprSelection::Exact(1), "suspicious"),
+        (FprSelection::Preset(5), "hostile"),
     ] {
         let mut framing = V1Framing {
             request_id: 1,
@@ -1189,9 +1194,10 @@ async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()
         let compact = outcome_response(&outcome, &named, &framing, true);
         let bytes = axum::body::to_bytes(compact.into_body(), 1024 * 1024).await?;
         let decision: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(decision["effective_fpr"], effective);
+        assert_eq!(decision["cutoff"], 3000);
+        assert_eq!(decision["likelihood"], 0.99);
         assert_eq!(decision["severity"], severity);
-        assert_eq!(decision["fires_at_fpr"], 100);
+        assert_eq!(decision["fires_at"], 100);
 
         framing.full = true;
         let full = outcome_response(&outcome, &named, &framing, true);

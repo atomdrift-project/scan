@@ -16,17 +16,18 @@ One JSON object per line, per file, whatever the verdict:
 
 ```json
 {"decision":"block","purl":null,"path":"./pkg/evil.tgz","sha256":"ab12…","severity":"hostile",
- "fires_at":12,"reason":null,"findings":[{"id":"objectives/c2/backdoor::a","crit":5,"file":"package/install.js"}],
- "engine_version":"3.0.0","traits_version":"e9489","analyzed_at":"2026-11-12T15:00:00Z"}
+ "fires_at":12,"cutoff":6000,"likelihood":0.99,"reason":null,
+ "findings":[{"id":"objectives/c2/backdoor::a","crit":5,"file":"package/install.js"}],
+ "engine_version":"3.0.0","traits_version":"e9489","analyzed_at":"2026-11-12T15:00:00Z","schema":3}
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
 | `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
-| `fires_at` | compatibility marker, which can reflect merged or assigned evidence |
-| `fires_at_fpr` | model's first firing marker, when measured |
-| `default_fpr`, `effective_fpr` | the model recommendation and budget applied to this answer, when known |
+| `fires_at` | tightest FPR marker (0–65535) at which this artifact grades hostile, or `-1` when it never fires |
+| `cutoff` | model's recommended hostile cutoff (per 100M benign files), when known |
+| `likelihood` | estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate; `0.0` for clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
 | `label` | a person's ruling on these exact bytes, when Uplink holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/reference/…` a hostile dependency, URL or file the artifact points at or holds |
@@ -58,20 +59,18 @@ A failed file still makes the process exit 3.
 
 ### Measured and assigned markers
 
-When present, `fires_at_fpr` is the measured model marker. A value from
-0 through 65535 is the strictest integer budget where the file fires.
-A value of `-1` means the file never fired on the calibrated curve or grid.
-An absent marker means no model FPR is available, for example for a manual
-verdict. On a continuous curve the marker is the ceiling of the file's
-real-valued firing point.
+`fires_at` from 0 through 65535 is the strictest integer budget where the file
+fires; `-1` means it never fired on the calibrated curve or grid, and `null`
+means no numeric marker applies (for example, a manual threshold). On a
+continuous curve the marker is the ceiling of the file's real-valued firing
+point.
 
-For model-only grading, a marker at or below the effective FPR is hostile.
-A higher marker up to `min(65535, max(500, 100 × effective_fpr))` is
+For model-only grading, a marker at or below the requested budget is hostile.
+A higher marker up to `min(65535, max(500, 100 × budget))` is
 suspicious. Otherwise the model grade is benign. Do not apply that arithmetic
-to a fixed class, review or lone sighting. The latter can carry a
-`sighting_fpr` for display while remaining suspicious. Older records can
-carry only `fires_at`, which is not always a model measurement. See
-[Server API](SERVER_API.md#false-positive-rate) for response policy.
+to a fixed class (`severity_is_fixed: true`), review, or uncorroborated
+sighting (`uncorroborated_sighting: true`, which stays suspicious without
+blocking). See [Server API](SERVER_API.md#false-positive-rate) for response policy.
 
 ## `--format json-full`: the full result
 
@@ -84,11 +83,11 @@ and display, not the full report or its archived class.
 
 The lines are:
 
-- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","default_fpr","at"},"files":N}`.
+- **Header:** `{"v":8,"scan":{"engine","ruleset","ruleset_at","feed","cutoff","at"},"files":N}`.
   `ruleset` is the installed traits' full commit (cleave's own revision for a
   git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
   from, are present only when the install says.
-  For a calibrated bundle, `default_fpr` is its recommended budget per 100
+  For a calibrated bundle, `cutoff` is its recommended hostile cutoff per 100
   million benign files (the wire maximum is fixed at 65535).
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.

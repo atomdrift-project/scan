@@ -245,7 +245,7 @@ fn one_line_per_own_file_and_no_dependency_or_registry_record() {
     assert_eq!(header["files"], 4);
     assert_eq!(header["scan"]["ruleset"], "r1");
     assert!(header["scan"].get("level").is_none());
-    assert_eq!(header["scan"]["default_fpr"], 3000);
+    assert_eq!(header["scan"]["cutoff"], 3000);
     assert!(header["scan"].get("max_fpr").is_none());
     assert!(header["scan"].get("worker").is_none(), "no worker name");
     let shas: Vec<&str> = lines[1..=4]

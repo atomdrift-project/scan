@@ -388,9 +388,8 @@ pub struct Record {
     /// The tightest false-positive budget at which it grades hostile.
     #[serde(default)]
     pub fires_at: crate::model::Level,
+    #[serde(default, rename = "cutoff", alias = "default_fpr")]
     pub default_fpr: Option<u16>,
-    /// Calibrated firing marker of the model juror alone.
-    pub fires_at_fpr: Option<crate::model::Level>,
     pub own_fires_at: Option<crate::model::Level>,
     /// Assigned or unmeasured original class, before outside evidence.
     pub own_assigned_class: Option<String>,
@@ -400,7 +399,6 @@ pub struct Record {
     pub severity: Option<String>,
     #[serde(default)]
     pub uncorroborated_sighting: bool,
-    pub sighting_fpr: Option<u16>,
     /// The scanner build that analyzed it.
     #[serde(default)]
     pub engine_version: Option<String>,

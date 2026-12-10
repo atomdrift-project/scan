@@ -29,7 +29,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     Ink, Keep, Rgb, class_color, color_enabled, elide, fg, fg_bold, home_relative, palette,
-    rule_name, tty_text, verdict_percent,
+    rule_name, tty_text, verdict_percent_for,
 };
 use crate::hopper::{Finding, ReviewLabel};
 use crate::model::{Classification, Decision, Level};
@@ -83,6 +83,16 @@ impl Verdict {
         settled: Option<Settled>,
         labelled_bad: bool,
     ) -> Self {
+        Self::of_with_default(decision, review, settled, labelled_bad, None)
+    }
+
+    pub(crate) fn of_with_default(
+        decision: &Decision,
+        review: Option<ReviewLabel>,
+        settled: Option<Settled>,
+        labelled_bad: bool,
+        default_fpr: Option<u16>,
+    ) -> Self {
         let (word, ink) = if review == Some(ReviewLabel::DualUse) {
             ("Dual-use", palette().dual_use)
         } else {
@@ -98,7 +108,12 @@ impl Verdict {
             Some(Settled::Lowered) => LOWERED.to_owned(),
             Some(Settled::Confirmed) => CONFIRMED.to_owned(),
             None if labelled_bad && decision.class > Classification::Benign => CONFIRMED.to_owned(),
-            None => verdict_percent(decision.probability, decision.threshold, decision.level),
+            None => verdict_percent_for(
+                decision.probability,
+                decision.threshold,
+                decision.level,
+                default_fpr,
+            ),
         };
         Self {
             word,
@@ -410,7 +425,7 @@ fn reference(
         ink: p.hostile,
         mark: match level {
             Level::Manual => String::new(),
-            level => verdict_percent(0.0, 1.0, level),
+            level => verdict_percent_for(0.0, 1.0, level, held.and_then(|v| v.default_fpr)),
         },
         feeds: finding.feeds,
     };
@@ -1214,7 +1229,7 @@ mod tests {
      Hostile 99% \u{b7} Hostile file inside
 
      \u{25cf}  {member}
-        Hostile 91% \u{b7} Python interpolated devtcp shell
+        Hostile 99% \u{b7} Python interpolated devtcp shell
 "
             )
         );
@@ -1226,7 +1241,7 @@ mod tests {
         let known = HashMap::from([(member.clone(), unnamed)]);
         assert!(
             known_as(contained.clone(), &known)
-                .contains("Hostile 91% \u{b7} No behaviour identified\n")
+                .contains("Hostile 99% \u{b7} No behaviour identified\n")
         );
         // Its own analysis's sentence, when it has one, says it instead.
         let explained = crate::corpus_precheck::Verdict {
@@ -1236,7 +1251,7 @@ mod tests {
         let known = HashMap::from([(member, explained)]);
         assert!(
             known_as(contained, &known)
-                .contains("Hostile 91% \u{b7} Reverse shell to a fixed host\n")
+                .contains("Hostile 99% \u{b7} Reverse shell to a fixed host\n")
         );
     }
 

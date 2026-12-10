@@ -10,7 +10,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::OutputFormat;
 pub use crate::civil::parse_ymd;
 use crate::civil::{SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE};
-use crate::engine::{ScanResult, ScanSummary, level_confidence};
+#[cfg(test)]
+use crate::engine::level_confidence;
+use crate::engine::{ScanResult, ScanSummary, level_confidence_for};
 use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Level, RouteScore};
 use crate::remote::Settled;
@@ -462,11 +464,16 @@ fn display_probability(raw: f32, threshold: f32) -> f32 {
 ///
 /// Display-only by construction: the JSON `conf` field keeps calling
 /// [`level_confidence`], so the machine-readable shape is unchanged.
-fn display_confidence(level: Level) -> Option<u8> {
+fn display_confidence_for(level: Level, default_fpr: Option<u16>) -> Option<u8> {
     match level {
         Level::Clean => None,
-        other => level_confidence(other),
+        other => level_confidence_for(other, default_fpr),
     }
+}
+
+#[cfg(test)]
+fn display_confidence(level: Level) -> Option<u8> {
+    display_confidence_for(level, None)
 }
 
 /// Fixed per-class anchor color: red hostile, yellow suspicious, green benign.
@@ -485,8 +492,13 @@ pub(crate) fn class_color(classification: Classification) -> Rgb {
 /// calibrated confidence when it carries one, otherwise where the probability
 /// sat relative to its cutoff. One scale everywhere, so a dependency's number
 /// reads against the banner's.
-fn verdict_percent(probability: f32, threshold: f32, level: Level) -> String {
-    display_confidence(level).map_or_else(
+fn verdict_percent_for(
+    probability: f32,
+    threshold: f32,
+    level: Level,
+    default_fpr: Option<u16>,
+) -> String {
+    display_confidence_for(level, default_fpr).map_or_else(
         || {
             format!(
                 "{:.0}%",
@@ -495,6 +507,11 @@ fn verdict_percent(probability: f32, threshold: f32, level: Level) -> String {
         },
         |conf| format!("{conf}%"),
     )
+}
+
+#[cfg(test)]
+fn verdict_percent(probability: f32, threshold: f32, level: Level) -> String {
+    verdict_percent_for(probability, threshold, level, None)
 }
 
 /// Human-compact byte size for headers: `352B`, `5.4KB`, `1.2MB`. Empty for 0
@@ -838,7 +855,7 @@ fn remote_card(remote: Remote<'_>) -> String {
     };
     let labelled_bad = bloom_mark.is_some_and(BloomMark::is_known_bad);
     let mut card = card::Card::new(
-        card::Verdict::of(&decision, review, settled, labelled_bad),
+        card::Verdict::of_with_default(&decision, review, settled, labelled_bad, verdict.default_fpr),
         label,
     );
     // The answer says where each rule matched; a file this machine holds

@@ -385,6 +385,7 @@ pub(crate) fn classify_report(
             sha256: &sha256,
             label: req.label,
             bloom_mark,
+            default_fpr: req.model.fpr_policy().map(|p| p.default_fpr),
             provenance: CardProvenance::default(),
         };
         render(

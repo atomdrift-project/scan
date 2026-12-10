@@ -84,11 +84,14 @@ hopper it answers from the index alone.
       "sha256": "2cf24dba…",
       "severity": "hostile",
       "fires_at": 3,
+      "cutoff": 6000,
+      "likelihood": 0.99,
       "reason": "Postinstall launches a reverse shell.",
       "findings": [{"id": "objectives/execution/shell/bash", "crit": 5}],
       "engine_version": "3.0.0",
       "traits_version": "e9489",
-      "analyzed_at": "2026-08-01T00:00:00Z"
+      "analyzed_at": "2026-08-01T00:00:00Z",
+      "schema": 3
     }
 
 One artifact answers with one object; repeated keys answer with a list, in
@@ -139,11 +142,12 @@ are a 400. Omission and `level=5` use each artifact's recorded recommendation
 therefore resolve the same preset to different budgets. For example, if
 the default is 3000, `level=4` and `fpr=1500` agree.
 
-The response can carry `default_fpr` and `effective_fpr`. The
-latter is the budget used for this answer, not durable model metadata.
-`fires_at_fpr` is the model's first firing marker when available, and
-`-1` means it did not fire at any calibrated budget. The legacy `fires_at`
-field can instead reflect merged or assigned evidence. Against an effective
+The response can carry `cutoff` (the bundle's recommended hostile cutoff per
+100 million benign files) and `likelihood` (estimated probability `0.0`–`1.0`
+that the artifact is hostile at a 1-in-1,000 reference base rate; `0.0` for
+clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed).
+`fires_at` is the artifact's firing marker (`-1` means it did not fire at any
+calibrated budget). Against the requested
 budget `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
 `fires_at <= min(65535, max(500, 100 × N))` (capped at `25000` for legacy
@@ -151,8 +155,8 @@ records), and otherwise `benign`. A review or assigned
 verdict takes precedence over budget arithmetic — a review can make
 `severity` `dual-use` (below), and fixed verdicts can report
 `severity_is_fixed: true`. `severity` is `null` when there is no verdict.
-An uncorroborated sighting stays suspicious, and can give a `sighting_fpr`
-for display rather than a measured marker.
+An uncorroborated sighting stays suspicious (`uncorroborated_sighting: true`)
+without blocking.
 
 A requested FPR changes how Scan grades the answer, not what it analyzes.
 Different FPRs can share an analysis. `full=1` returns canonical evidence

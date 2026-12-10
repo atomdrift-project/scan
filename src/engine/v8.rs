@@ -97,10 +97,11 @@ impl OwnReading {
     }
 }
 
-/// A calibrated bundle's default FPR per 100 million benign files.
+/// A calibrated bundle's default hostile cutoff per 100 million benign files.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FprPolicy {
-    /// The recommended operating budget.
+    /// The recommended hostile cutoff (serialized as `"cutoff"`).
+    #[serde(rename = "cutoff", alias = "default_fpr")]
     pub default_fpr: u16,
 }
 

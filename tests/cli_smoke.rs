@@ -884,10 +884,10 @@ traits:
     let loose = compact("1000", 1);
     assert_eq!(strict["severity"], "benign", "{strict}");
     assert_eq!(loose["severity"], "hostile", "{loose}");
-    assert_eq!(strict["fires_at_fpr"], 1000);
-    assert_eq!(strict["fires_at_fpr"], loose["fires_at_fpr"]);
-    assert_eq!(strict["effective_fpr"], 0);
-    assert_eq!(loose["effective_fpr"], 1000);
+    assert_eq!(strict["fires_at"], 1000);
+    assert_eq!(strict["fires_at"], loose["fires_at"]);
+    assert_eq!(strict["cutoff"], 25);
+    assert_eq!(strict["likelihood"], loose["likelihood"]);
     let full = |budget, exit| {
         let output = f.smoke(
             &[
@@ -907,7 +907,7 @@ traits:
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let stamp = lines[0]["scan"].as_object_mut().unwrap();
-        assert_eq!(stamp["default_fpr"], 25);
+        assert_eq!(stamp["cutoff"], 25);
         assert!(!stamp.contains_key("effective_fpr"));
         stamp.remove("at");
         lines

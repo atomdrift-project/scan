@@ -245,7 +245,8 @@ fn display_confidence_is_absent_for_unflagged_levels() {
     // Every level that is actually on the grid keeps its confidence: 0 is
     // the tightest and most certain, higher levels are looser and less so.
     assert_eq!(display_confidence(Level::At(0)), Some(99));
-    assert_eq!(display_confidence(Level::At(5)), Some(78));
+    assert_eq!(display_confidence(Level::At(5)), Some(99));
+    assert_eq!(display_confidence_for(Level::At(6000), Some(6000)), Some(63));
     // No level marker at all → no level-derived confidence. Unchanged.
     assert_eq!(display_confidence(Level::Manual), None);
     // A clean level means the sample cleared no calibrated level. The

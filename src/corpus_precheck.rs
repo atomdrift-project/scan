@@ -327,10 +327,8 @@ enum Lookup {
 pub struct Verdict {
     pub fires_at: Level,
     pub default_fpr: Option<u16>,
-    pub fires_at_fpr: Option<Level>,
     pub assigned_class: Option<crate::model::Classification>,
     pub uncorroborated_sighting: bool,
-    pub sighting_fpr: Option<u16>,
     pub reason: Option<String>,
     pub findings: Vec<Finding>,
     /// When it was analyzed (RFC 3339), when the answer said.
@@ -380,10 +378,8 @@ impl From<Record> for Verdict {
             reviewed,
             fires_at,
             default_fpr: rec.default_fpr,
-            fires_at_fpr: rec.fires_at_fpr,
             assigned_class: rec.assigned_class(fires_at),
             uncorroborated_sighting: rec.lone_sighting(),
-            sighting_fpr: rec.sighting_fpr,
             reason: rec.reason.filter(|_| legacy.is_none()),
             findings,
             analyzed_at: rec.analyzed_at,

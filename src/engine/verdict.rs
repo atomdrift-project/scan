@@ -12,46 +12,38 @@ use super::MemberEvals;
 use super::{EmbeddedFile, compact_crit};
 use crate::model::{Classification, Decision, Level, Model};
 
-/// The level at which a verdict turns hostile at scan's default deploy, and
-/// the confidence it reads as there.
-const HOSTILE_ANCHOR: (f64, f64) = (25.0, 60.0);
-
-/// A level's confidence, as a whole percent: how sure a reader should be that
-/// a file placed at `level` is hostile.
+/// Estimated probability (1–99%) that an artifact firing at `level` is hostile
+/// under a 0.1% (1-in-1,000) reference base rate, given the bundle's `default_fpr`.
 ///
-/// This is display confidence, not the model probability (`ml.prob`) and not a
-/// posterior. It is a fixed projection of the level axis, so a file reads the
-/// same percent whatever deploy level scanned it and whichever route scored
-/// it. Two log-scale segments meet at the hostile anchor, because levels grow
-/// geometrically:
+/// Derived from Bayes' rule with the ladder's 10%-per-recall-point marginal
+/// elasticity (`LR(L) = 10^7 * sqrt(Ld) / L^1.5`):
+/// `P(hostile | L, Ld) = 1 / (1 + (L / 10_000) * sqrt(L / max(Ld, 1)))`.
 ///
-/// - L0 to L25: 99% to 60%, over `ln(1 + L)`, which is finite at L0.
-/// - Above L25: 60% falling 15 points per decade, so the suspicious ceiling,
-///   L2500, reads 30% and L25000 reads 15%.
-///
-/// At scan's default deploy, then, 60% and up is hostile, 30% to 60%
-/// suspicious, and below that benign. Nothing reads 100%: the strictest level
-/// is still a calibration over a finite sample. A level that never fires
-/// reads 0%; manual-threshold mode has no axis and no confidence.
+/// Display-only: never written to the wire. Keep in lockstep with Prism's
+/// `levelConfidenceFor`. Nothing reads 100%; a level that never fires reads 0%;
+/// manual-threshold mode has no axis and returns `None`.
 #[must_use]
-pub fn level_confidence(level: Level) -> Option<u8> {
+pub fn level_confidence_for(level: Level, default_fpr: Option<u16>) -> Option<u8> {
     let n = match level {
         Level::Manual => return None,
         Level::Clean => return Some(0),
         Level::At(n) => f64::from(n),
     };
-    let (anchor, at_anchor) = HOSTILE_ANCHOR;
-    let percent = if n <= anchor {
-        99.0 - (99.0 - at_anchor) * n.ln_1p() / anchor.ln_1p()
-    } else {
-        at_anchor - 15.0 * (n / anchor).log10()
-    };
+    let ld = f64::from(default_fpr.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL).max(1));
+    let odds_inv = (n / 10_000.0) * (n / ld).sqrt();
+    let percent = 100.0 / (1.0 + odds_inv);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "clamped to 1..=99 first"
     )]
     Some(percent.round().clamp(1.0, 99.0) as u8)
+}
+
+/// Legacy wrapper for [`level_confidence_for`] when no bundle `default_fpr` is known.
+#[must_use]
+pub fn level_confidence(level: Level) -> Option<u8> {
+    level_confidence_for(level, None)
 }
 
 /// Where a hostile verdict lands when the LLM clears it.
@@ -1170,21 +1162,38 @@ mod tests {
 
     #[test]
     fn level_confidence_meets_its_anchors() {
-        let cases = [
+        // Legacy default (25): strict cut stays near 99%, tapering through the suspicious band.
+        let legacy_cases = [
             (Level::Manual, None),
             (Level::Clean, Some(0)),
             (Level::At(0), Some(99)),
-            (Level::At(1), Some(91)),
-            (Level::At(10), Some(70)),
-            (Level::At(25), Some(60)),
-            (Level::At(26), Some(60)),
-            (Level::At(250), Some(45)),
-            (Level::At(2500), Some(30)),
-            (Level::At(25000), Some(15)),
-            (Level::At(u16::MAX), Some(9)),
+            (Level::At(25), Some(99)),
+            (Level::At(500), Some(82)),
+            (Level::At(2500), Some(29)),
+            (Level::At(25000), Some(1)),
+            (Level::At(u16::MAX), Some(1)),
         ];
-        for (level, want) in cases {
-            assert_eq!(level_confidence(level), want, "level {level:?}");
+        for (level, want) in legacy_cases {
+            assert_eq!(level_confidence(level), want, "legacy level {level:?}");
+        }
+        // Calibrated default (6000): Bayesian PPV at 0.1% reference prevalence.
+        let calibrated_cases = [
+            (Level::At(0), Some(99)),
+            (Level::At(188), Some(99)),
+            (Level::At(750), Some(97)),
+            (Level::At(1500), Some(93)),
+            (Level::At(3000), Some(82)),
+            (Level::At(6000), Some(63)),
+            (Level::At(12000), Some(37)),
+            (Level::At(24000), Some(17)),
+            (Level::At(u16::MAX), Some(4)),
+        ];
+        for (level, want) in calibrated_cases {
+            assert_eq!(
+                level_confidence_for(level, Some(6000)),
+                want,
+                "v28 level {level:?}"
+            );
         }
     }
 

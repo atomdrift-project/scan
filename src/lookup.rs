@@ -94,9 +94,6 @@ pub struct Verdict {
     pub lvl: Level,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fpr_policy: Option<crate::engine::FprPolicy>,
-    /// The calibrated model's marker before non-model evidence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fires_at_fpr: Option<Level>,
     /// Explicit class when the merged level cannot be re-thresholded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_class: Option<crate::model::Classification>,
@@ -143,10 +140,6 @@ impl Verdict {
             sha256: result.sha256.clone(),
             lvl: result.level,
             fpr_policy,
-            fires_at_fpr: fpr_policy.and_then(|_| match result.model.level {
-                Level::Manual => None,
-                fired => Some(fired),
-            }),
             assigned_class: (result.level == Level::Manual
                 || result.level != result.model.level
                 || result.classification != result.model.class
@@ -786,7 +779,6 @@ mod tests {
             sha256: sha.to_string(),
             lvl: Level::Clean,
             fpr_policy: None,
-            fires_at_fpr: None,
             assigned_class: None,
             eng: "test".to_string(),
             at: "2026-08-20T00:00:00Z".to_string(),
@@ -1226,7 +1218,6 @@ mod pick_verdict_tests {
             sha256: sha.to_owned(),
             lvl: crate::model::Level::Clean,
             fpr_policy: None,
-            fires_at_fpr: None,
             assigned_class: None,
             eng: eng.to_owned(),
             at: "2026-01-01T00:00:00Z".to_owned(),

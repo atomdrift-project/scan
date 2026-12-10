@@ -383,12 +383,6 @@ impl ScanResult {
             .map_or(self.classification, |(class, _)| class)
     }
 
-    pub(crate) fn response_fpr(&self) -> Option<u16> {
-        self.response_grade
-            .map(|(_, fpr)| fpr)
-            .or(self.effective_fpr)
-    }
-
     /// The full result: the version 8 body as it is uploaded, but naming no
     /// worker, and with Uplink's opinion as the `uplink` juror when it was
     /// asked, naming the archive `members` asked for. `None` when the result

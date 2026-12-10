@@ -148,6 +148,7 @@ pub(super) struct CardHead<'a> {
     pub(super) sha256: &'a str,
     pub(super) label: &'a str,
     pub(super) bloom_mark: Option<BloomMark>,
+    pub(super) default_fpr: Option<u16>,
     pub(super) provenance: CardProvenance,
 }
 
@@ -1223,7 +1224,13 @@ pub(super) fn terminal_card(
     // The filters are built from reviews: a file they hold bad is labelled.
     let labelled_bad = head.bloom_mark.is_some_and(BloomMark::is_known_bad);
     let mut card = Card::new(
-        Verdict::of(head.decision, head.review, head.settled, labelled_bad),
+        Verdict::of_with_default(
+            head.decision,
+            head.review,
+            head.settled,
+            labelled_bad,
+            head.default_fpr,
+        ),
         head.label,
     );
     card.file_type = root
@@ -2400,6 +2407,7 @@ mod tests {
             sha256: "root",
             label: "tool.py",
             bloom_mark: None,
+            default_fpr: None,
             provenance: CardProvenance::default(),
         }
     }

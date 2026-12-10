@@ -173,6 +173,33 @@ fn decide_with_max(fires_at: Level, budget: u16, max_fpr: u16) -> (Decision, Sev
     }
 }
 
+fn likelihood_of(
+    level: Level,
+    default_fpr: Option<u16>,
+    review: Option<crate::hopper::ReviewLabel>,
+    severity_is_fixed: bool,
+    uncorroborated_sighting: bool,
+) -> Option<f64> {
+    if let Some(label) = review {
+        return match label {
+            crate::hopper::ReviewLabel::Bad => Some(1.0),
+            crate::hopper::ReviewLabel::Good => Some(0.0),
+            crate::hopper::ReviewLabel::DualUse => None,
+            crate::hopper::ReviewLabel::Unknown => None,
+        };
+    }
+    if severity_is_fixed {
+        return None;
+    }
+    match level {
+        Level::At(_) => {
+            crate::engine::level_confidence_for(level, default_fpr).map(|pct| f64::from(pct) / 100.0)
+        }
+        Level::Clean if !uncorroborated_sighting => Some(0.0),
+        Level::Clean | Level::Manual => None,
+    }
+}
+
 /// The version of the decision's shape, sent as `schema` with every one. It
 /// rises when what a decision says changes, and from 2 on only by adding: a
 /// reader of an earlier schema still reads a later one. A cache in front of
@@ -194,10 +221,10 @@ pub const SCHEMA: u8 = 3;
 
 /// One decision, as it goes on the wire.
 ///
-/// Every field but `url` is always present. A key that is unknown is `null`
-/// and a list that is empty is `[]`, never absent — a caller writes one code path against
-/// a shape that does not move, and a generated type has no optionals to unwrap
-/// that are really just "we had nothing to say".
+/// The core fields are always present (`null` when unknown and `[]` when empty)
+/// so a caller writes one code path against a shape that does not move; optional
+/// context fields (`url`, CLI-only keys, `cutoff`, `likelihood`, and boolean
+/// markers) are omitted when they do not apply.
 #[derive(Debug, serde::Serialize)]
 pub struct V1Decision {
     pub(super) decision: Decision,
@@ -231,13 +258,9 @@ pub struct V1Decision {
     /// can tune that budget against real numbers; `null` when there is none.
     pub(super) fires_at: Level,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) fires_at_fpr: Option<Level>,
+    pub(super) cutoff: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) default_fpr: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) effective_fpr: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) sighting_fpr: Option<u16>,
+    pub(super) likelihood: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) uncorroborated_sighting: bool,
     pub(super) reason: Option<String>,
@@ -299,6 +322,9 @@ impl V1Decision {
         Some(Self {
             severity: Some(severity),
             fires_at: claim.lvl,
+            // A known-good filter hit is clean (0.0); non-skip filter hits carry
+            // membership rather than a measurement, so likelihood stays omitted.
+            likelihood: (claim.lvl == Level::Clean).then_some(0.0),
             reason: claim.finding.as_ref().map(|f| f.desc.to_owned()),
             findings: claim
                 .finding
@@ -330,10 +356,8 @@ impl V1Decision {
             traits_version: None,
             traits_at: None,
             analyzed_at: None,
-            fires_at_fpr: None,
-            default_fpr: None,
-            effective_fpr: None,
-            sighting_fpr: None,
+            cutoff: None,
+            likelihood: None,
             uncorroborated_sighting: false,
             schema: SCHEMA,
         }
@@ -418,7 +442,6 @@ impl V1Decision {
             severity: Some(severity),
             severity_is_fixed: v.assigned_class.is_some(),
             fires_at: v.lvl,
-            fires_at_fpr: v.fires_at_fpr,
             reason: v.why.clone(),
             label: None,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
@@ -426,9 +449,14 @@ impl V1Decision {
             traits_version: v.traits.clone(),
             traits_at: v.traits_at.clone(),
             analyzed_at: Some(v.at.clone()),
-            default_fpr: default,
-            effective_fpr: default.map(|_| budget),
-            sighting_fpr: None,
+            cutoff: default,
+            likelihood: likelihood_of(
+                v.lvl,
+                default,
+                None,
+                v.assigned_class.is_some(),
+                false,
+            ),
             uncorroborated_sighting: false,
             schema: SCHEMA,
         }
@@ -462,6 +490,8 @@ impl V1Decision {
         }
         let decided = contested(decision, review, crate::remote::hostile_rules(&r.findings));
         let (decided, severity) = reviewed_as(decided, review);
+        let contested_good =
+            review == Some(crate::hopper::ReviewLabel::Good) && severity == Severity::Suspicious;
         Self {
             decision: decided,
             purl: r.purl.clone().or_else(|| purl.map(str::to_owned)),
@@ -484,10 +514,18 @@ impl V1Decision {
             severity: Some(severity),
             severity_is_fixed: assigned.is_some() || review.is_some(),
             fires_at,
-            fires_at_fpr: r.fires_at_fpr,
-            default_fpr: r.default_fpr,
-            effective_fpr: r.default_fpr.map(|_| budget),
-            sighting_fpr: r.sighting_fpr,
+            cutoff: r.default_fpr,
+            likelihood: (!contested_good)
+                .then(|| {
+                    likelihood_of(
+                        fires_at,
+                        r.default_fpr,
+                        review,
+                        assigned.is_some(),
+                        lone_sighting,
+                    )
+                })
+                .flatten(),
             uncorroborated_sighting: lone_sighting,
             reason: r.reason.clone(),
             label: review,
@@ -529,7 +567,6 @@ impl V1Decision {
             severity: Some(severity),
             severity_is_fixed: verdict.assigned_class.is_some() || review.is_some(),
             fires_at: verdict.lvl,
-            fires_at_fpr: verdict.fires_at_fpr,
             reason: verdict.why.or_else(|| result.uplink_reason.clone()),
             label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
@@ -537,9 +574,14 @@ impl V1Decision {
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
             analyzed_at: Some(verdict.at),
-            default_fpr: verdict.fpr_policy.map(|p| p.default_fpr),
-            effective_fpr: verdict.fpr_policy.and(result.response_fpr()),
-            sighting_fpr: None,
+            cutoff: verdict.fpr_policy.map(|p| p.default_fpr),
+            likelihood: likelihood_of(
+                verdict.lvl,
+                verdict.fpr_policy.map(|p| p.default_fpr),
+                review,
+                verdict.assigned_class.is_some(),
+                false,
+            ),
             uncorroborated_sighting: false,
             schema: SCHEMA,
         }
@@ -552,6 +594,7 @@ impl V1Decision {
             Self {
                 severity: Some(Severity::Benign),
                 fires_at: Level::Clean,
+                likelihood: Some(0.0),
                 reason: Some("known good".to_owned()),
                 ..Self::empty(Decision::Allow, None, None)
             }
@@ -574,7 +617,7 @@ impl V1Decision {
         purl: Option<&str>,
         verdict: &crate::corpus_precheck::Verdict,
         class: crate::model::Classification,
-        budget: u16,
+        _budget: u16,
     ) -> Self {
         let (decision, severity) = graded_as(class, verdict.reviewed);
         Self {
@@ -598,10 +641,14 @@ impl V1Decision {
             traits_version: verdict.traits_version.clone(),
             traits_at: verdict.traits_at.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
-            fires_at_fpr: verdict.fires_at_fpr,
-            default_fpr: verdict.default_fpr,
-            effective_fpr: verdict.default_fpr.map(|_| budget),
-            sighting_fpr: verdict.sighting_fpr,
+            cutoff: verdict.default_fpr,
+            likelihood: likelihood_of(
+                verdict.fires_at,
+                verdict.default_fpr,
+                verdict.reviewed,
+                verdict.assigned_class.is_some(),
+                verdict.uncorroborated_sighting,
+            ),
             uncorroborated_sighting: verdict.uncorroborated_sighting,
             schema: SCHEMA,
         }
@@ -942,9 +989,8 @@ mod tests {
         assert_eq!(value["decision"], "block");
         assert_eq!(value["severity"], "hostile");
         assert_eq!(value["fires_at"], 12);
-        assert_eq!(value["fires_at_fpr"], -1);
-        assert_eq!(value["default_fpr"], 3000);
-        assert_eq!(value["effective_fpr"], 2400);
+        assert_eq!(value["cutoff"], 3000);
+        assert!(value.get("effective_fpr").is_none());
         assert_eq!(value["path"], "/tmp/x");
         assert_eq!(value["pids"], serde_json::json!([41]));
         assert_eq!(value["sha256"], "a".repeat(64));
@@ -953,7 +999,6 @@ mod tests {
         result.response_grade = Some((crate::model::Classification::Suspicious, 1));
         let value = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
         assert_eq!(value["severity"], "suspicious");
-        assert_eq!(value["effective_fpr"], 1);
         assert_eq!(result.classification, crate::model::Classification::Hostile);
         result.response_grade = None;
 
@@ -1019,8 +1064,45 @@ mod tests {
         let bloom = serde_json::to_value(V1Decision::filtered("/tmp/x", true)).unwrap();
         assert_eq!(bloom["source"], "bloom");
         assert_eq!(bloom["decision"], "allow");
+        assert_eq!(bloom["likelihood"], 0.0);
         let unscanned = serde_json::to_value(V1Decision::filtered("/tmp/x", false)).unwrap();
         assert_eq!(unscanned["decision"], "unanalyzed");
+        assert!(unscanned.get("likelihood").is_none());
+        let bloom_skip = serde_json::to_value(
+            V1Decision::bloom(crate::bloom_repo::Decision::Skip, None, None, 6000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bloom_skip["likelihood"], 0.0);
+        let bloom_bad = serde_json::to_value(
+            V1Decision::bloom(crate::bloom_repo::Decision::KnownBad, None, None, 6000).unwrap(),
+        )
+        .unwrap();
+        assert!(bloom_bad.get("likelihood").is_none());
+        let contested_good = serde_json::to_value(V1Decision::corpus(
+            &crate::hopper::Record {
+                fires_at: Level::Clean,
+                label: Some(crate::hopper::ReviewLabel::Good),
+                findings: vec![
+                    crate::hopper::Finding {
+                        id: "objectives/a::one".into(),
+                        crit: 5,
+                        ..Default::default()
+                    },
+                    crate::hopper::Finding {
+                        id: "objectives/b::two".into(),
+                        crit: 5,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+            None,
+            6000,
+        ))
+        .unwrap();
+        assert_eq!(contested_good["severity"], "suspicious");
+        assert!(contested_good.get("likelihood").is_none());
         let verdict = crate::corpus_precheck::Verdict {
             fires_at: Level::At(3),
             ..Default::default()
