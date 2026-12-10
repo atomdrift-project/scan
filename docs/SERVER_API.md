@@ -137,8 +137,7 @@ Duplicates, conflicts, empty values, nonintegers and out-of-range values
 are a 400. Omission and `level=5` use each artifact's recorded recommendation
 (or FPR 25 for a legacy record with no policy). A mixed-model batch can
 therefore resolve the same preset to different budgets. For example, if
-the default is 3000 and the supported maximum permits it, `level=4` and
-`fpr=2400` agree.
+the default is 3000, `level=4` and `fpr=1500` agree.
 
 The response can carry `default_fpr` and `effective_fpr`. The
 latter is the budget used for this answer, not durable model metadata.

@@ -528,7 +528,9 @@ fn exact_fpr_and_presets_are_distinct() -> Result<()> {
     assert_eq!(cli.global.fpr, Some(65535));
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "-4", "/tmp/a"]))?;
     assert_eq!(cli.global.preset, Some(4));
-    assert_eq!(scan::model::preset_fpr(4, 3000, 25000), 2400);
+    assert_eq!(scan::model::preset_fpr(4, 3000, u16::MAX), 1500);
+    assert_eq!(scan::model::preset_fpr(0, 6000, u16::MAX), 188);
+    assert_eq!(scan::model::preset_fpr(9, 6000, u16::MAX), 65535);
     for args in [
         vec!["scan", "--level", "4", "/tmp/a"],
         vec!["scan", "-l", "4", "/tmp/a"],

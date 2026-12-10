@@ -174,14 +174,20 @@ impl FprSelection {
     }
 }
 
-/// Resolve an integer preset against one bundle policy.
+/// Resolve an integer preset (0..=9) by halving/doubling around L5 = default_fpr.
 #[must_use]
 pub fn preset_fpr(preset: u8, default_fpr: u16, max_fpr: u16) -> u16 {
-    if preset == 0 || default_fpr == 0 {
+    if default_fpr == 0 {
         return 0;
     }
-    let budget = (u32::from(default_fpr) * u32::from(preset) + 2) / 5;
-    u16::try_from(budget.max(1).min(u32::from(max_fpr))).expect("bounded by u16 maximum")
+    let base = u32::from(default_fpr);
+    let budget = if preset >= 5 {
+        base << u32::from(preset - 5)
+    } else {
+        let shift = u32::from(5 - preset);
+        ((base + (1_u32 << (shift - 1))) >> shift).max(1)
+    };
+    u16::try_from(budget.min(u32::from(max_fpr))).expect("bounded by u16 maximum")
 }
 
 pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {

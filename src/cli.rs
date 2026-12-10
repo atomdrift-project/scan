@@ -318,8 +318,8 @@ pub struct GlobalArgs {
     pub mode: crate::Mode,
 
     /// Exact false-positive budget per 100 million benign files (0–65535).
-    /// Use -1 through -9 for model-relative presets (-5 uses the default).
-    /// Zero selects the model's strictest cut, targeting 0.5 per 100 million.
+    /// Use -0 through -9 for model-relative presets (-5 is default; each step halves/doubles).
+    /// `--fpr 0` selects the model's strictest cut, targeting 0.5 per 100 million.
     #[arg(long, value_name = "N", global = true, conflicts_with = "preset")]
     pub fpr: Option<u16>,
 

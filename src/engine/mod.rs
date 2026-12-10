@@ -802,9 +802,9 @@ mod tests {
             Some(crate::model::Classification::Hostile)
         );
         let config = config.with_lookup_fpr(None, Some(4));
-        assert_eq!(config.lookup_fpr(&verdict), 2400);
+        assert_eq!(config.lookup_fpr(&verdict), 1500);
         assert_eq!(
-            crate::remote::adopted_class(&verdict, Some(2400)),
+            crate::remote::adopted_class(&verdict, Some(1500)),
             Some(crate::model::Classification::Suspicious)
         );
         assert_eq!(
