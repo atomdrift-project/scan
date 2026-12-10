@@ -127,7 +127,11 @@ impl V1Query {
                             .filter(|&n| n <= 9)
                             .map(FprSelection::Preset)
                     } else {
-                        value.parse::<u16>().ok().map(FprSelection::Exact)
+                        value
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&n| n <= crate::model::MAX_FPR)
+                            .map(FprSelection::Exact)
                     };
                     if q.policy.is_some() || parsed.is_none() {
                         q.bad_budget = Some(value.into_owned());
@@ -163,7 +167,7 @@ impl V1Query {
             return Err(ApiError::bad_request(
                 "invalid_false_positive_budget",
                 format!(
-                    "Supply one level (0–9), fpr or false_positive_budget (0–65535); rejected {bad:?}."
+                    "Supply one level (0–9), fpr or false_positive_budget (0–32767); rejected {bad:?}."
                 ),
             ));
         }

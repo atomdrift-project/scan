@@ -25,7 +25,7 @@ One JSON object per line, per file, whatever the verdict:
 | --- | --- |
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
 | `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
-| `fires_at` | tightest FPR marker (0–65535) at which this artifact grades hostile, or `-1` when it never fires |
+| `fires_at` | tightest FPR marker (0–32767) at which this artifact grades hostile, or `-1` when it never fires |
 | `cutoff` | model's recommended hostile cutoff (per 100M benign files), when known |
 | `likelihood` | estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate; `0.0` for clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
@@ -59,14 +59,14 @@ A failed file still makes the process exit 3.
 
 ### Measured and assigned markers
 
-`fires_at` from 0 through 65535 is the strictest integer budget where the file
+`fires_at` from 0 through 32767 is the strictest integer budget where the file
 fires; `-1` means it never fired on the calibrated curve or grid, and `null`
 means no numeric marker applies (for example, a manual threshold). On a
 continuous curve the marker is the ceiling of the file's real-valued firing
 point.
 
 For model-only grading, a marker at or below the requested budget is hostile.
-A higher marker up to `min(65535, max(500, 100 × budget))` is
+A higher marker up to `min(32767, max(500, 100 × budget))` is
 suspicious. Otherwise the model grade is benign. Do not apply that arithmetic
 to a fixed class (`severity_is_fixed: true`), review, or uncorroborated
 sighting (`uncorroborated_sighting: true`, which stays suspicious without
@@ -88,7 +88,7 @@ The lines are:
   git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
   from, are present only when the install says.
   For a calibrated bundle, `cutoff` is its recommended hostile cutoff per 100
-  million benign files (the wire maximum is fixed at 65535).
+  million benign files (the wire maximum is fixed at 32767).
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.
 - **File lines:** the scanned artifact first, then up to 256 of its members,

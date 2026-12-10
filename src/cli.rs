@@ -138,7 +138,11 @@ pub fn selected_fpr(fpr: Option<u16>, preset: Option<u8>, model_dir: &Path) -> O
     fpr.or_else(|| {
         preset.map(|n| {
             crate::model::model_preset_fpr(model_dir, n).unwrap_or_else(|| {
-                crate::model::preset_fpr(n, crate::model::DEFAULT_SEVERITY_LEVEL, u16::MAX)
+                crate::model::preset_fpr(
+                    n,
+                    crate::model::DEFAULT_SEVERITY_LEVEL,
+                    crate::model::MAX_FPR,
+                )
             })
         })
     })
@@ -317,10 +321,16 @@ pub struct GlobalArgs {
     #[arg(long, global = true, default_value = "balanced")]
     pub mode: crate::Mode,
 
-    /// Exact false-positive budget per 100 million benign files (0–65535).
+    /// Exact false-positive budget per 100 million benign files (0–32767).
     /// Use -0 through -9 for model-relative presets (-5 is default; each step halves/doubles).
     /// `--fpr 0` selects the model's strictest cut, targeting 0.5 per 100 million.
-    #[arg(long, value_name = "N", global = true, conflicts_with = "preset")]
+    #[arg(
+        long,
+        value_name = "N",
+        global = true,
+        conflicts_with = "preset",
+        value_parser = clap::value_parser!(u16).range(0..=32767)
+    )]
     pub fpr: Option<u16>,
 
     #[arg(long, hide = true, global = true, value_parser = clap::value_parser!(u8).range(0..=9))]

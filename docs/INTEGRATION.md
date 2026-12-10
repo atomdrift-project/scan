@@ -89,16 +89,16 @@ package because of a member, rule, review or external sighting.
 ```bash
 atomscan ./pkg/                # use the bundle's recommendation, same as -5
 atomscan -4 ./pkg/             # one step stricter (half the recommendation)
-atomscan -9 ./pkg/             # the loosest preset, capped at 65535
+atomscan -9 ./pkg/             # the loosest preset, capped at 32767
 atomscan --fpr 5000 ./pkg/     # exact target, independent of the model default
 atomscan --fpr 0 ./pkg/        # fitted cut targeting 0.5 per 100 million
 ```
 
 Presets `-0` through `-9` halve or double the default per step around `-5`
 (`default_fpr * 2^(level - 5)`, rounded to a whole number, floored at 1 when
-positive and capped at 65535). On a continuous-curve bundle, `--fpr 0` targets
+positive and capped at 32767). On a continuous-curve bundle, `--fpr 0` targets
 0.5 per 100 million, half the FPR 1 target. Exact FPR accepts integers
-from 0 to 65535 and is not rescaled. Use one preset or one exact budget.
+from 0 to 32767 and is not rescaled. Use one preset or one exact budget.
 Replace an old `-l N` or `--level N` invocation with `--fpr N` to keep
 the same numeric budget. Legacy records without policy metadata use 25.
 

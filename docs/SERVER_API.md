@@ -133,7 +133,7 @@ us; a caller's policy is entitled to treat them differently.
 
 #### False-positive rate
 
-Both lookup and analyze accept `level=0..9` for a preset or `fpr=0..65535`
+Both lookup and analyze accept `level=0..9` for a preset or `fpr=0..32767`
 for an exact budget per 100 million benign files. `false_positive_budget`
 remains an exact-budget alias in v1. Send at most one of these parameters.
 Duplicates, conflicts, empty values, nonintegers and out-of-range values
@@ -150,7 +150,7 @@ clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed).
 calibrated budget). Against the requested
 budget `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
-`fires_at <= min(65535, max(500, 100 × N))` (capped at `25000` for legacy
+`fires_at <= min(32767, max(500, 100 × N))` (capped at `25000` for legacy
 records), and otherwise `benign`. A review or assigned
 verdict takes precedence over budget arithmetic — a review can make
 `severity` `dual-use` (below), and fixed verdicts can report

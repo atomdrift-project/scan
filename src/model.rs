@@ -155,20 +155,31 @@ use self::policy::{
 /// constant is therefore never the operating point of a leveled model.
 pub const DEFAULT_SEVERITY_LEVEL: u16 = 25;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FprSelection {
+/// Maximum expressible FPR marker/budget per 100M benign files (`32767`, matching
+/// PostgreSQL `smallint` max so `verdicts.fires_at` stays 2 bytes).
+pub const MAX_FPR: u16 = i16::MAX as u16;
+
+/// Caller's false-positive policy selector: either an exact budget per 100M
+/// benign files, or a 0–9 model-relative preset (`5` = bundle default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FprSelection {
+    /// Exact false-positive budget per 100 million benign files (`0..=32767`).
     Exact(u16),
+    /// Model-relative preset (`0..=9`), halving/doubling around `5`.
     Preset(u8),
 }
 
 impl FprSelection {
-    pub(crate) fn resolve(self, default: Option<u16>) -> u16 {
+    /// Resolve this selector against a record's bundle `default` (falling back
+    /// to [`DEFAULT_SEVERITY_LEVEL`] when absent).
+    #[must_use]
+    pub fn resolve(self, default: Option<u16>) -> u16 {
         match self {
-            Self::Exact(fpr) => fpr,
+            Self::Exact(fpr) => fpr.min(MAX_FPR),
             Self::Preset(level) => preset_fpr(
                 level,
                 default.unwrap_or(DEFAULT_SEVERITY_LEVEL),
-                u16::MAX,
+                MAX_FPR,
             ),
         }
     }
@@ -192,7 +203,7 @@ pub fn preset_fpr(preset: u8, default_fpr: u16, max_fpr: u16) -> u16 {
 
 pub(crate) fn model_preset_fpr(model_dir: &Path, preset: u8) -> Option<u16> {
     let default = model_default_level(model_dir)?;
-    Some(preset_fpr(preset, default, u16::MAX))
+    Some(preset_fpr(preset, default, MAX_FPR))
 }
 
 /// The default level prescribed by the bundle's `config.json`

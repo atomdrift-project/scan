@@ -280,7 +280,7 @@ pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Cla
             level
                 .or(verdict.default_fpr)
                 .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL),
-            u16::MAX,
+            crate::model::MAX_FPR,
         )),
         Level::Clean => Some(Classification::Benign),
         Level::Manual => verdict
@@ -563,7 +563,7 @@ pub(crate) fn classification(fires_at: Level, level: Option<u16>) -> Option<Clas
         Level::At(n) => Some(crate::model::verdict_for_level(
             n,
             level.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL),
-            u16::MAX,
+            crate::model::MAX_FPR,
         )),
     }
 }

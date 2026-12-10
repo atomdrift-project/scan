@@ -441,7 +441,7 @@ impl Ask {
     /// What is known about everything asked, each answer spelled the way the
     /// caller asked, and the deepest layer any of them reached: that is what
     /// the request cost. Never analyzes.
-    pub(super) async fn answer<C: Corpus>(
+    pub async fn answer<C: Corpus>(
         self,
         corpus: Option<&Arc<C>>,
         budget: FprSelection,
@@ -502,7 +502,7 @@ fn stored(key: &Key, verdict: &Verdict, budget: FprSelection) -> (V1Decision, So
 /// the caller nobody has analyzed this package, when what is true is that we
 /// cannot say — and those two carry different policies at the other end. That
 /// is the whole reason `unavailable` is a separate value.
-pub(super) async fn decide<C: Corpus>(
+pub async fn decide<C: Corpus>(
     corpus: Option<&C>,
     key: &Key,
     budget: FprSelection,

@@ -33,7 +33,7 @@ pub fn default_budget(server_level: Option<u16>) -> u16 {
     server_level.unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
 }
 
-pub(super) use crate::model::FprSelection;
+pub use crate::model::FprSelection;
 
 /// The grid a stored verdict is read against.
 ///
@@ -416,14 +416,20 @@ impl V1Decision {
         Self::stored_with_policy(v, purl, FprSelection::Exact(budget))
     }
 
-    pub(super) fn stored_with_policy(
+    /// A verdict this server holds in its own index, graded under `selection`.
+    #[must_use]
+    pub fn stored_with_policy(
         v: &crate::lookup::Verdict,
         purl: Option<&str>,
         selection: FprSelection,
     ) -> Self {
         let default = v.fpr_policy.map(|p| p.default_fpr);
         let budget = selection.resolve(default);
-        let maximum = if default.is_some() { u16::MAX } else { GRID_MAX };
+        let maximum = if default.is_some() {
+            crate::model::MAX_FPR
+        } else {
+            GRID_MAX
+        };
         let (decided, severity) = match v.assigned_class {
             Some(class) => graded_as(class, None),
             None => decide_with_max(v.lvl, budget, maximum),
@@ -480,7 +486,11 @@ impl V1Decision {
             .is_none()
             .then(|| r.assigned_class(fires_at))
             .flatten();
-        let maximum = if r.default_fpr.is_some() { u16::MAX } else { GRID_MAX };
+        let maximum = if r.default_fpr.is_some() {
+            crate::model::MAX_FPR
+        } else {
+            GRID_MAX
+        };
         let mut decision = match assigned {
             Some(class) => graded_as(class, None),
             None => decide_with_max(fires_at, budget, maximum),

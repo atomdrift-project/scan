@@ -523,15 +523,16 @@ fn max_rss_policy_classifies_cli_inputs() {
 #[test]
 fn exact_fpr_and_presets_are_distinct() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand([
-        "scan", "--fpr", "65535", "/tmp/a",
+        "scan", "--fpr", "32767", "/tmp/a",
     ]))?;
-    assert_eq!(cli.global.fpr, Some(65535));
+    assert_eq!(cli.global.fpr, Some(32767));
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "-4", "/tmp/a"]))?;
     assert_eq!(cli.global.preset, Some(4));
-    assert_eq!(scan::model::preset_fpr(4, 3000, u16::MAX), 1500);
-    assert_eq!(scan::model::preset_fpr(0, 6000, u16::MAX), 188);
-    assert_eq!(scan::model::preset_fpr(9, 6000, u16::MAX), 65535);
+    assert_eq!(scan::model::preset_fpr(4, 3000, scan::model::MAX_FPR), 1500);
+    assert_eq!(scan::model::preset_fpr(0, 6000, scan::model::MAX_FPR), 188);
+    assert_eq!(scan::model::preset_fpr(9, 6000, scan::model::MAX_FPR), 32767);
     for args in [
+        vec!["scan", "--fpr", "32768", "/tmp/a"],
         vec!["scan", "--level", "4", "/tmp/a"],
         vec!["scan", "-l", "4", "/tmp/a"],
         vec!["scan", "-4", "--fpr", "0", "/tmp/a"],

@@ -85,9 +85,11 @@ impl LevelCurve {
             ensure!(t2 < t1, "level_curve knot coordinates must be strictly descending");
         }
         let (last_level, _) = json.knots[json.knots.len() - 1];
+        // Tolerate older bundles whose knots extended to u16::MAX (65535);
+        // `level_of` treats anything past MAX_FPR (32767) as unflagged.
         ensure!(
             last_level <= f64::from(u16::MAX),
-            "level_curve knots end at L{last_level}, past the largest level marker L{}",
+            "level_curve knots end at L{last_level}, past L{}",
             u16::MAX
         );
         ensure!(
@@ -136,7 +138,8 @@ impl LevelCurve {
         if t < self.ts[self.ts.len() - 1] {
             return None;
         }
-        Some(10f64.powf(interp(-t, &self.neg_ts, &self.log_levels)))
+        let level = 10f64.powf(interp(-t, &self.neg_ts, &self.log_levels));
+        (level <= f64::from(super::MAX_FPR)).then_some(level)
     }
 
     /// The coordinate a level flags from (inverse of [`Self::level_of`]).
@@ -196,9 +199,9 @@ pub(super) fn marker(level: f64) -> u16 {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped to 0..=u16::MAX first"
+        reason = "clamped to 0..=MAX_FPR first"
     )]
-    let marker = level.ceil().clamp(0.0, f64::from(u16::MAX)) as u16;
+    let marker = level.ceil().clamp(0.0, f64::from(super::MAX_FPR)) as u16;
     marker
 }
 
@@ -265,7 +268,7 @@ mod tests {
         assert_eq!(marker(0.0), 0);
         assert_eq!(marker(10.0), 10);
         assert_eq!(marker(10.2), 11);
-        assert_eq!(marker(1e9), u16::MAX);
+        assert_eq!(marker(1e9), super::MAX_FPR);
         assert_eq!(curve().max_level(), 1000);
     }
 

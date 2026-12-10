@@ -326,7 +326,7 @@ impl<'de> serde::Deserialize<'de> for Level {
             Some(n) => u16::try_from(n).ok().map(Self::At).ok_or_else(|| {
                 serde::de::Error::invalid_value(
                     serde::de::Unexpected::Signed(n.into()),
-                    &"null, -1, or a level in 0..=65535",
+                    &"null, -1, or a level in 0..=32767",
                 )
             }),
         }
