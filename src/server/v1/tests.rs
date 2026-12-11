@@ -536,13 +536,13 @@ fn every_decision_has_the_same_shape() {
         k
     };
     let expected = keys(&shapes[0]);
-    assert_eq!(expected.len(), 14, "the shape changed: {expected:?}");
+    assert_eq!(expected.len(), 15, "the shape changed: {expected:?}");
     let core: Vec<String> = expected
         .iter()
         .filter(|k| k.as_str() != "likelihood")
         .cloned()
         .collect();
-    assert_eq!(core.len(), 13, "the core shape changed: {core:?}");
+    assert_eq!(core.len(), 14, "the core shape changed: {core:?}");
     for shape in &shapes {
         assert_eq!(
             serde_json::to_value(shape).expect("serializes")["schema"],
@@ -1212,4 +1212,51 @@ async fn two_budgets_render_the_same_analysis_differently() -> anyhow::Result<()
         }
     }
     Ok(())
+}
+
+/// A decision says when its bytes were first received, so a reader can keep
+/// an answer about long-known bytes longer than one about new bytes: hopper's
+/// time for a corpus answer, and for one this server holds alone, when it
+/// first filed a verdict — the index keeps the first one filed.
+#[test]
+fn a_decision_says_when_its_bytes_were_first_received() {
+    use crate::hopper::Record;
+    use crate::lookup::Verdict;
+
+    let wire = |d: &V1Decision| serde_json::to_value(d).expect("serializes")["ingested_at"].clone();
+    let from_corpus = Record {
+        sha256: Some("a".repeat(64)),
+        fires_at: Level::Clean,
+        analyzed_at: Some("2026-12-10T00:00:00Z".into()),
+        ingested_at: Some("2026-09-01T08:00:00Z".into()),
+        ..Record::default()
+    };
+    assert_eq!(
+        wire(&V1Decision::corpus(&from_corpus, None, None, 25)),
+        "2026-09-01T08:00:00Z"
+    );
+    let older_hopper = Record {
+        ingested_at: None,
+        ..from_corpus
+    };
+    assert!(wire(&V1Decision::corpus(&older_hopper, None, None, 25)).is_null());
+
+    let stored = Verdict {
+        sha256: "a".repeat(64),
+        lvl: Level::Clean,
+        fpr_policy: None,
+        assigned_class: None,
+        eng: "3.0.0".into(),
+        at: "2026-11-02T10:00:00Z".into(),
+        purl: None,
+        why: None,
+        traits: None,
+        traits_at: None,
+        hits: Vec::new(),
+    };
+    assert_eq!(
+        wire(&V1Decision::stored(&stored, None, 25)),
+        "2026-11-02T10:00:00Z"
+    );
+    assert!(wire(&V1Decision::unanalyzed(Some(&"a".repeat(64)), None)).is_null());
 }

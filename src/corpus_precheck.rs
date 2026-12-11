@@ -10,17 +10,26 @@
 //!      traits (`traits_version` equals our 5-char traits commit). Analyzing
 //!      the same bytes under the same rules reaches the same verdict, so this
 //!      adopts any verdict, hostile included.
-//!   2. BENIGN AND FRESH: `fires_at` is `-1` (clean) and the record was
-//!      analyzed within `DEFAULT_MAX_AGE_DAYS`, whatever analyzer produced
-//!      it. This applies only to package coordinates, before fetching: once
-//!      bytes are in hand, another analyzer's clean verdict cannot stand in
-//!      for analysis under the current rules. It keeps working while
-//!      scanners run different trait versions, because dependency universes
-//!      are overwhelmingly benign.
+//!   2. OK, FROM ANYONE: the stored verdict is clean — benign, and not an
+//!      uncorroborated sighting — whatever analyzer produced it, however long
+//!      ago. Hopper keeps its verdicts current itself: it re-analyzes a row a
+//!      threat feed cites, and every row after 30 days. A scanner that judged
+//!      the bytes again would only spend the analysis and upload an answer
+//!      hopper already holds, and scanners meet millions of dependencies a
+//!      day, nearly all of them benign. Before fetching, an OK package
+//!      coordinate is not downloaded at all; downloaded bytes adopt the
+//!      answer as theirs.
 //!
-//! Anything neither rule covers — not found, not fresh, hostile under a
-//! different analyzer, unreachable — falls through to a normal analysis:
-//! fail-open, never fail-closed.
+//! Anything neither rule covers — not found, flagged under a different
+//! analyzer, unreachable — falls through to a normal analysis: fail-open,
+//! never fail-closed.
+//!
+//! An answer is kept on this machine for as long as the service had known
+//! its sample when it answered (`ingested_at`), up to 30 days: a sample first
+//! seen minutes ago, when a supply-chain attack is likeliest still to be
+//! found out, is asked about again minutes later; one known for months, after
+//! a month. An answer that does not say is kept two hours from Uplink, and
+//! not at all from hopper.
 //!
 //! Armed whenever `--hopper` is: `configure` runs wherever an uploader is
 //! built, so the hopper a process files to is the hopper it asks, with no
@@ -33,11 +42,12 @@
 //! Uplink's API (`configure_uplink`): with the subscription token on a paid
 //! plan, with no credential otherwise. The wire is the same `/v1/lookup`; what
 //! changes is whose judgment it is. Hopper is a corpus of other runs, so only
-//! the same analyzer's verdict is ours. Uplink is the service the scan asked
-//! to judge for it, so an analyzed verdict stands whatever produced it — with
-//! one bound kept from rule 2: a clean verdict older than the max age is
-//! analyzed again rather than trusted. How much an Uplink answer counts for
-//! against a local analysis is [`crate::remote`]'s policy, not this module's.
+//! the same analyzer's flag is ours, while an OK answer is anyone's. Uplink
+//! is the service the scan asked to judge for it, so an analyzed verdict
+//! stands whatever produced it, except a flag older than 90 days
+//! (`MAX_FLAG_AGE_DAYS`), which is analyzed again rather than trusted. How
+//! much an Uplink answer counts for against a local analysis is
+//! [`crate::remote`]'s policy, not this module's.
 //!
 //! The two are armed side by side, so a run that files to a hopper can still
 //! ask Uplink. Fetching dependencies asks the hopper when there is one, whose
@@ -84,10 +94,14 @@ const PURL_BATCH: usize = 50;
 /// Lookups in flight at once ([`Precheck::ask`]).
 const LOOKUPS_AT_ONCE: usize = 8;
 
-/// How long an answer from Uplink is given again before Uplink is asked
-/// again: as long as a saved result that rests on Uplink, so a repeat scan
-/// asks no more than it replays.
+/// How long an Uplink answer that does not say when its bytes were first
+/// received is given again before Uplink is asked again: as long as a saved
+/// result that rests on Uplink, so a repeat scan asks no more than it replays.
 const ANSWER_TTL_SECS: u64 = 2 * 3600;
+
+/// The longest an answer is given again, however long the service has known
+/// its sample (see [`Precheck::keep_secs`]).
+const MAX_ANSWER_TTL_SECS: u64 = 30 * 24 * 3600;
 
 /// What a lookup asks by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,18 +127,6 @@ struct Saved {
     at: u64,
     item: Option<Box<serde_json::value::RawValue>>,
 }
-
-/// How fresh a benign verdict must be to stand in for a re-analysis.
-///
-/// This window is not the safety net against a benign verdict going bad:
-/// hopper re-analyzes a dependency a threat feed cites whatever this cache
-/// holds, and makes every row re-analysis-eligible after the same 30 days,
-/// resetting `analyzed_at` when it does. A verdict reaches this age only if
-/// every refresh left it alone, so the remaining exposure is a detector
-/// improvement on an uncited dependency, which the periodic re-analysis
-/// catches up with. A package whose dependency records change is not
-/// refreshed by anything here.
-const DEFAULT_MAX_AGE_DAYS: u64 = 30;
 
 /// Oldest an Uplink analysis that flags the bytes may be and still stand.
 /// Rules move fast: an analysis made months ago judged with rules no build
@@ -207,14 +209,13 @@ pub(crate) struct Precheck {
     base: String,
     /// Its `/v1/lookup`, with any query every lookup carries.
     lookup_url: String,
-    max_age: Duration,
     breaker: Breaker,
     backend: Backend,
     /// Where a spent quota's end is remembered between runs, so the next run
     /// does not ask only to be refused again. `None` remembers nothing.
     quota_file: Option<std::path::PathBuf>,
-    /// Where answers are kept between runs ([`ANSWER_TTL_SECS`]): Uplink's
-    /// only. A hopper is the operator's own and is asked every time.
+    /// Where answers are kept between runs, each for as long as
+    /// [`Self::keep_secs`] says. `None` keeps nothing.
     answers: Option<&'static crate::analysis_cache::AnalysisCache>,
 }
 
@@ -222,7 +223,8 @@ pub(crate) struct Precheck {
 /// answer is.
 #[derive(Debug)]
 enum Backend {
-    /// The hopper this process submits to. Only a same-analyzer verdict is ours.
+    /// The hopper this process submits to: a same-analyzer verdict, or an OK
+    /// one from anyone, stands.
     Hopper,
     /// Uplink's API, with a subscriber's token or with no credential. Its
     /// analyzed verdicts are the answer.
@@ -238,10 +240,6 @@ enum Backend {
 /// out a snapshot: a precheck in use is never mutated, only replaced.
 static HOPPER: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
 static UPLINK: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
-
-/// [`DEFAULT_MAX_AGE_DAYS`] as a duration.
-pub(crate) const DEFAULT_MAX_AGE: Duration =
-    Duration::from_secs(DEFAULT_MAX_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs());
 
 /// Arm the precheck against Uplink's API, for a scan that asks it:
 /// the subscribers' host with `token`, the open one without.
@@ -261,7 +259,6 @@ pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
         event = "remote.armed",
         url = %precheck.lookup_url,
         tid = %precheck.tid(),
-        max_age_days = DEFAULT_MAX_AGE_DAYS,
         "Uplink lookups enabled"
     );
     *UPLINK.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(precheck));
@@ -271,7 +268,10 @@ pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
 /// where the uploader is built — the one place every `--hopper` mode passes
 /// through — so enablement follows `--hopper` with no second setting.
 pub(crate) fn configure(hopper_base_url: &str) {
-    let precheck = Precheck::new(hopper_base_url, DEFAULT_MAX_AGE);
+    let precheck = Precheck::new(hopper_base_url).map(|precheck| Precheck {
+        answers: crate::analysis_cache::AnalysisCache::answers(),
+        ..precheck
+    });
     let mut armed = HOPPER.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(p) = &precheck
         && armed
@@ -280,8 +280,7 @@ pub(crate) fn configure(hopper_base_url: &str) {
     {
         tracing::info!(
             url = %p.lookup_url,
-            max_age_days = DEFAULT_MAX_AGE_DAYS,
-            "corpus precheck enabled: matching-analyzer verdicts may be reused; fresh benign package coordinates may skip fetching"
+            "corpus precheck enabled: matching-analyzer verdicts, and OK ones from any analyzer, stand in for analysis"
         );
     }
     *armed = precheck.map(Arc::new);
@@ -310,17 +309,18 @@ pub(crate) fn uplink() -> Option<Arc<Precheck>> {
         .clone()
 }
 
-/// Downloaded bytes require current-analyzer coverage; package coordinates
-/// may use the bounded fresh-benign shortcut before any download takes place.
+/// What a lookup is about: a package coordinate, before any download, or
+/// bytes in hand. An OK answer skips the download of the one, and is carried
+/// as the other's verdict.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lookup {
     DownloadedBytes,
     PackageCoordinate,
 }
 
-/// A verdict this build may adopt as its own: the corpus produced it under the
-/// analyzer we are running, so re-deriving it locally would reach the same
-/// answer. `fires_at` is the tightest false-positive budget at which the
+/// A verdict that stands in for an analysis: produced under the analyzer we
+/// are running, so re-deriving it locally would reach the same answer, or OK
+/// under any, which hopper keeps current itself. `fires_at` is the tightest false-positive budget at which the
 /// artifact grades hostile; grading it against a caller's budget is the
 /// caller's job, never this module's.
 #[derive(Debug, Clone, Default)]
@@ -333,6 +333,9 @@ pub struct Verdict {
     pub findings: Vec<Finding>,
     /// When it was analyzed (RFC 3339), when the answer said.
     pub analyzed_at: Option<String>,
+    /// When the service first received the bytes (RFC 3339), when the answer
+    /// said: how long it has known them.
+    pub ingested_at: Option<String>,
     /// The scanner build that produced it, when the answer said.
     pub engine_version: Option<String>,
     /// The traits revision it was reached under, when the answer said. Absent
@@ -383,6 +386,7 @@ impl From<Record> for Verdict {
             reason: rec.reason.filter(|_| legacy.is_none()),
             findings,
             analyzed_at: rec.analyzed_at,
+            ingested_at: rec.ingested_at,
             engine_version: rec.engine_version,
             traits_version: rec.traits_version.filter(|v| !v.is_empty()),
             traits_at: rec.traits_at,
@@ -393,16 +397,17 @@ impl From<Record> for Verdict {
 
 /// What the corpus lets us skip, and whether it also hands us an answer.
 ///
-/// The distinction is the whole point: a verdict is only ours to report when it
-/// was produced by the analyzer we are running. Anything else is evidence about
-/// someone else's judgment — usable for a package-coordinate fetch shortcut,
-/// not a substitute for analyzing bytes already downloaded by this scan.
+/// A flag is only ours to report when the analyzer we are running raised it;
+/// an OK answer is anyone's, since hopper keeps it current. Either spares the
+/// analysis; only an adopted verdict is carried into the report.
 #[derive(Debug, Clone)]
 pub enum Standing {
-    /// Rule 1: the same analyzer already judged these bytes. Adopt its verdict.
+    /// The corpus's verdict stands for these bytes: the same analyzer's (rule
+    /// 1), or an OK one for bytes already downloaded (rule 2).
     Adopt(Verdict),
-    /// Rule 2: benign under some other analyzer, and fresh. Skip the work; there
-    /// is nothing to report, which for a benign artifact is the whole verdict.
+    /// Rule 2 for a package coordinate: OK under some analyzer. Skip the
+    /// download and the analysis; there is nothing to report, which for a
+    /// benign artifact is the whole verdict.
     SkipBenign,
     /// Neither rule applies. Analyze.
     Analyze,
@@ -466,12 +471,11 @@ impl Precheck {
     /// A precheck against the primary `hopper_base_url` names, or `None` when
     /// it names none. Not a replica: a lagging one would report a fresh
     /// verdict absent and cost an analysis the precheck exists to save.
-    fn new(hopper_base_url: &str, max_age: Duration) -> Option<Self> {
+    fn new(hopper_base_url: &str) -> Option<Self> {
         let base = crate::hopper::primary(hopper_base_url)?;
         Some(Self {
             lookup_url: format!("{base}/v1/lookup"),
             base,
-            max_age,
             breaker: Breaker::default(),
             backend: Backend::Hopper,
             quota_file: None,
@@ -495,11 +499,10 @@ impl Precheck {
         Self {
             base: api.to_owned(),
             lookup_url: format!("{api}/v1/lookup?min_schema={schema}"),
-            max_age: DEFAULT_MAX_AGE,
             breaker: Breaker::default(),
             backend: Backend::Uplink(token),
             quota_file: crate::cache_dir().map(|dir| dir.join(quota)),
-            answers: crate::analysis_cache::AnalysisCache::shared(),
+            answers: crate::analysis_cache::AnalysisCache::answers(),
         }
     }
 
@@ -706,23 +709,14 @@ impl Precheck {
             return Standing::Analyze;
         }
         match self.backend {
-            Backend::Hopper => standing_of(
-                rec,
-                local_traits().as_deref(),
-                self.max_age.as_secs(),
-                crate::civil::now_secs(),
-                lookup,
-            ),
-            Backend::Uplink(_) => {
-                service_standing(rec, self.max_age.as_secs(), crate::civil::now_secs())
-            }
+            Backend::Hopper => standing_of(rec, local_traits().as_deref(), lookup),
+            Backend::Uplink(_) => service_standing(rec, crate::civil::now_secs()),
         }
     }
 
     /// What hopper's corpus already holds for these downloaded bytes: a verdict
-    /// this build may adopt (same analyzer), or [`Standing::Analyze`]. A clean
-    /// verdict from another analyzer does not cover the current rules. Any
-    /// failure — unreachable, non-200, unparseable, or an answer about bytes
+    /// that stands in for an analysis (the same analyzer's, or OK under any),
+    /// or [`Standing::Analyze`]. Any failure — unreachable, non-200, unparseable, or an answer about bytes
     /// other than `content_sha` — also means analyze.
     pub(crate) fn standing(&self, content_sha: &str) -> Standing {
         if content_sha.len() != 64 {
@@ -804,8 +798,8 @@ impl Precheck {
     /// be one asked; a lone package's answer is about it whatever spelling
     /// comes back (hopper canonicalizes).
     ///
-    /// An Uplink answer is kept on this machine and given again for
-    /// [`ANSWER_TTL_SECS`] instead of asking, unless it may change sooner:
+    /// An answer is kept on this machine and given again instead of asking
+    /// for as long as [`Self::keep_secs`] says, unless it may change sooner:
     /// bytes held but not yet analyzed.
     fn ask(&self, by: Key, keys: &[String], what: &str) -> Vec<(String, Option<Record>)> {
         let now = crate::civil::now_secs();
@@ -822,7 +816,7 @@ impl Precheck {
                 kind = by.param(),
                 saved = out.len(),
                 asking = rest.len(),
-                "Uplink answers reused from this machine"
+                "lookup answers reused from this machine"
             );
         }
         let Some(http) = self.http().filter(|_| !rest.is_empty()) else {
@@ -985,30 +979,53 @@ impl Precheck {
     }
 
     /// The answer kept for `key` from an earlier ask, while it is fresh at
-    /// `now`. Only an Uplink precheck keeps any.
+    /// `now` (see [`Self::keep_secs`]).
     fn saved(&self, by: Key, key: &str, now: u64) -> Option<Option<Record>> {
         let saved: Saved = self.answers?.read(&self.answer_key(by, key))?;
+        let answer = match saved.item {
+            None => None,
+            Some(item) => Some(serde_json::from_str::<Record>(item.get()).ok()?),
+        };
         // A stamp from the future is a clock that moved, and is not believed.
-        if now
-            .checked_sub(saved.at)
-            .is_none_or(|age| age > ANSWER_TTL_SECS)
-        {
-            return None;
-        }
-        match saved.item {
-            None => Some(None),
-            Some(item) => serde_json::from_str(item.get()).ok().map(Some),
-        }
+        let age = now.checked_sub(saved.at)?;
+        (age <= self.keep_secs(answer.as_ref(), saved.at)).then_some(answer)
     }
 
-    /// Keep the answer to `key`, as sent, or that there was none.
+    /// Keep the answer to `key`, as sent, or that there was none, when it is
+    /// worth keeping at all.
     fn save(&self, by: Key, key: &str, item: Option<&serde_json::value::RawValue>) {
-        if let Some(store) = self.answers {
-            let saved = Saved {
-                at: crate::civil::now_secs(),
-                item: item.map(serde_json::value::RawValue::to_owned),
-            };
-            store.write(&self.answer_key(by, key), &saved);
+        let Some(store) = self.answers else {
+            return;
+        };
+        let at = crate::civil::now_secs();
+        let answer = item.and_then(|item| serde_json::from_str::<Record>(item.get()).ok());
+        // An item that does not parse would not be read back.
+        if (item.is_some() && answer.is_none()) || self.keep_secs(answer.as_ref(), at) == 0 {
+            return;
+        }
+        let saved = Saved {
+            at,
+            item: item.map(serde_json::value::RawValue::to_owned),
+        };
+        store.write(&self.answer_key(by, key), &saved);
+    }
+
+    /// How long `answer`, given at `at`, is given again: as long as the
+    /// service had known its bytes by then, up to [`MAX_ANSWER_TTL_SECS`]. A
+    /// sample first seen minutes ago may yet be found out, so its answer is
+    /// asked for again minutes later; one known for months has had its
+    /// chances. An answer that does not say when its bytes were first
+    /// received is kept for [`ANSWER_TTL_SECS`] from Uplink and not at all
+    /// from hopper, which also asks again about anything it did not know.
+    fn keep_secs(&self, answer: Option<&Record>, at: u64) -> u64 {
+        let known = answer
+            .and_then(|rec| rec.ingested_at.as_deref())
+            .and_then(parse_rfc3339_epoch)
+            .map(|first| at.saturating_sub(first));
+        match known {
+            Some(known) => known.min(MAX_ANSWER_TTL_SECS),
+            None if self.is_uplink() => ANSWER_TTL_SECS,
+            None => 0,
         }
     }
 
@@ -1057,12 +1074,12 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
 
 /// Uplink's policy, pure for the same reason as [`standing_of`]: an
 /// analyzed verdict is adopted — the service's judgment is what a paid
-/// scan asked for — except one past its age, which is analyzed again rather
-/// than trusted: a clean analysis older than `max_age_s`, or one that flags
-/// the bytes older than [`MAX_FLAG_AGE_DAYS`]. A review and a filter's vouch
-/// ([`Verdict::vouches`]) carry no such date. Anything not `analyzed`, or
-/// with no level, is analyzed here.
-pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standing {
+/// scan asked for — however old an OK one is, since the corpus behind it
+/// keeps it current. A flag older than [`MAX_FLAG_AGE_DAYS`] is analyzed
+/// again rather than trusted. A review and a filter's vouch
+/// ([`Verdict::vouches`]) carry no date. Anything not `analyzed`, or with no
+/// level, is analyzed here.
+pub(crate) fn service_standing(rec: Record, now: u64) -> Standing {
     const MAX_FLAG_AGE_S: u64 = MAX_FLAG_AGE_DAYS * crate::civil::SECS_PER_DAY.unsigned_abs();
     if rec.status != Some(Status::Analyzed) {
         return Standing::Analyze;
@@ -1084,13 +1101,9 @@ pub(crate) fn service_standing(rec: Record, max_age_s: u64, now: u64) -> Standin
         Some(class) => class == crate::model::Classification::Benign,
         None => verdict.fires_at == Level::Clean,
     } && !verdict.uncorroborated_sighting;
-    let stale = if clean {
-        // A clean answer must show it is fresh.
-        analyzed_at.is_none_or(|at| !crate::civil::fresh_at(at, max_age_s, now))
-    } else {
-        // A flag ages only by a date it gives.
-        analyzed_at.is_some_and(|at| !crate::civil::fresh_at(at, MAX_FLAG_AGE_S, now))
-    };
+    // An OK answer stands at any age; a flag ages only by a date it gives.
+    let stale =
+        !clean && analyzed_at.is_some_and(|at| !crate::civil::fresh_at(at, MAX_FLAG_AGE_S, now));
     if stale {
         tracing::debug!(
             fires_at = ?verdict.fires_at,
@@ -1136,27 +1149,14 @@ pub fn same_analyzer(rec: &Record, mine: Option<&str>) -> bool {
 const LEGACY_TRAITS_LEN: usize = 5;
 
 /// The policy, pure so the tests can hold it still: rule 1 (same analyzer,
-/// verdict adopted) or, for package coordinates only, rule 2 (benign and fresh).
-fn standing_of(
-    rec: Record,
-    my_traits: Option<&str>,
-    max_age_s: u64,
-    now: u64,
-    lookup: Lookup,
-) -> Standing {
+/// any verdict adopted) or rule 2 (OK under any analyzer, at any age).
+fn standing_of(rec: Record, my_traits: Option<&str>, lookup: Lookup) -> Standing {
     if same_analyzer(&rec, my_traits) {
         return Standing::Adopt(rec.into());
     }
-    // Downloaded bytes need current-analyzer coverage. Returning SkipBenign
-    // here would discard the payload report, lose its next-hop references,
-    // and make the caller report "analysis unavailable" for a successful fetch.
-    if lookup == Lookup::DownloadedBytes {
-        return Standing::Analyze;
-    }
-
-    // Rule 2: benign, and fresh enough that staleness is bounded. Deliberately
-    // NOT adopted: a different analyzer's judgment is not this scan's finding.
-    // It can hide nothing — the rule requires a clean record.
+    // Rule 2: clean, benign if anyone assigned a class, and corroborated. A
+    // flag under another analyzer is not this scan's finding, and is judged
+    // here.
     if rec.decision_marker() != Level::Clean
         || rec.lone_sighting()
         || rec
@@ -1165,13 +1165,12 @@ fn standing_of(
     {
         return Standing::Analyze;
     }
-    let Some(at) = rec.analyzed_at.as_deref().and_then(parse_rfc3339_epoch) else {
-        return Standing::Analyze;
-    };
-    if crate::civil::fresh_at(at, max_age_s, now) {
-        Standing::SkipBenign
-    } else {
-        Standing::Analyze
+    match lookup {
+        // Not downloaded at all: a clean answer carries nothing to report.
+        Lookup::PackageCoordinate => Standing::SkipBenign,
+        // The bytes are in hand, so the answer is carried as theirs: a skip
+        // would read as "analysis unavailable" for a fetch that succeeded.
+        Lookup::DownloadedBytes => Standing::Adopt(rec.into()),
     }
 }
 
@@ -1233,8 +1232,6 @@ pub(crate) fn parse_rfc3339_epoch(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const DAY: u64 = crate::civil::SECS_PER_DAY.unsigned_abs();
 
     #[test]
     fn parses_fixed_points_and_what_the_engine_writes() {
@@ -1305,11 +1302,8 @@ mod tests {
     fn an_open_breaker_sends_no_purl_lookups() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
-        let precheck = Precheck::new(
-            &format!("http://{}", listener.local_addr().expect("addr")),
-            Duration::from_secs(DAY),
-        )
-        .expect("a hopper");
+        let precheck = Precheck::new(&format!("http://{}", listener.local_addr().expect("addr")))
+            .expect("a hopper");
         for _ in 0..BREAKER_LIMIT {
             precheck
                 .breaker
@@ -1325,7 +1319,7 @@ mod tests {
 
     #[test]
     fn a_batch_answer_pairs_by_purl_and_drops_unusable_items() {
-        let precheck = Precheck::new("http://unused", Duration::from_secs(DAY)).expect("a hopper");
+        let precheck = Precheck::new("http://unused").expect("a hopper");
         let fresh = crate::engine::now_rfc3339();
         let sha = "AB".repeat(32);
         let body = format!(
@@ -1350,7 +1344,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_keyed_by_the_purl_as_asked() {
-        let precheck = Precheck::new("http://unused", Duration::from_secs(DAY)).expect("a hopper");
+        let precheck = Precheck::new("http://unused").expect("a hopper");
         let fresh = crate::engine::now_rfc3339();
         let sha = "ab".repeat(32);
         let answer = |purl: &str| {
@@ -1388,13 +1382,10 @@ mod tests {
             findings: Vec::new(),
             ..Record::default()
         };
-        let now = parse_rfc3339_epoch("2026-08-24T00:00:00Z").unwrap();
-        let week = 7 * DAY;
-        let fresh = Some("2026-08-23T00:00:00Z"); // 1 day old
-        let stale = Some("2026-08-01T00:00:00Z"); // 23 days old
-        let standing = |r: Record, mine: Option<&str>| {
-            standing_of(r, mine, week, now, Lookup::PackageCoordinate)
-        };
+        let fresh = Some("2026-08-23T00:00:00Z");
+        let stale = Some("2025-08-01T00:00:00Z"); // a year old
+        let standing =
+            |r: Record, mine: Option<&str>| standing_of(r, mine, Lookup::PackageCoordinate);
 
         // Rule 1: the same analyzer's verdict is adopted, hostile included, at
         // any age — it is the verdict this build would have computed.
@@ -1420,8 +1411,8 @@ mod tests {
             Standing::Analyze
         ));
 
-        // Rule 2: benign and fresh skips the work across analyzers, and adopts
-        // nothing — there is no finding to carry.
+        // Rule 2: OK skips the work across analyzers, and adopts nothing —
+        // there is no finding to carry.
         assert!(matches!(
             standing(rec(Level::Clean, Some("f6eaa"), fresh), Some("b8c1c")),
             Standing::SkipBenign
@@ -1431,14 +1422,15 @@ mod tests {
             standing(rec(Level::Clean, None, fresh), Some("b8c1c")),
             Standing::SkipBenign
         ));
-        // ...but not stale, and not without a timestamp.
+        // ...at any age, and without a timestamp: hopper keeps its own
+        // verdicts current, so a scanner re-deriving them only adds churn.
         assert!(matches!(
             standing(rec(Level::Clean, None, stale), Some("b8c1c")),
-            Standing::Analyze
+            Standing::SkipBenign
         ));
         assert!(matches!(
             standing(rec(Level::Clean, None, None), Some("b8c1c")),
-            Standing::Analyze
+            Standing::SkipBenign
         ));
         // A benign verdict from our own analyzer is adopted, not merely skipped:
         // "clean, and we can say so" outranks "clean enough not to re-run".
@@ -1459,8 +1451,7 @@ mod tests {
                             {"id":"feed/osv","desc":"cited by OSV","crit":4}]}"#,
         )
         .expect("parse");
-        let now = parse_rfc3339_epoch("2026-08-24T00:00:00Z").unwrap();
-        let v = match standing_of(rec, Some("b8c1c"), 7 * DAY, now, Lookup::DownloadedBytes) {
+        let v = match standing_of(rec, Some("b8c1c"), Lookup::DownloadedBytes) {
             Standing::Adopt(v) => Some(v),
             _ => None,
         }
@@ -1508,12 +1499,14 @@ mod tests {
         assert_eq!(unknown.reason.as_deref(), Some("why"));
     }
 
+    /// Bytes already downloaded take an OK answer from any analyzer, at any
+    /// age, as their verdict: judging them again would only re-upload what
+    /// hopper holds. A flag under another analyzer is judged here.
     #[test]
-    fn downloaded_bytes_require_current_analyzer_even_when_corpus_is_fresh_and_clean() {
-        let now = parse_rfc3339_epoch("2026-10-16T00:00:00Z").unwrap();
-        let record = |traits: Option<&str>| Record {
-            fires_at: Level::Clean,
-            analyzed_at: Some("2026-10-15T00:00:00Z".to_string()),
+    fn downloaded_bytes_take_an_ok_answer_from_any_analyzer() {
+        let record = |fires_at: Level, traits: Option<&str>| Record {
+            fires_at,
+            analyzed_at: Some("2025-10-15T00:00:00Z".to_string()),
             traits_version: traits.map(String::from),
             reason: None,
             findings: Vec::new(),
@@ -1521,35 +1514,37 @@ mod tests {
         };
         for traits in [Some("older"), Some(""), None] {
             assert!(matches!(
-                standing_of(
-                    record(traits),
-                    Some("local"),
-                    30 * DAY,
-                    now,
-                    Lookup::DownloadedBytes
-                ),
-                Standing::Analyze
+                standing_of(record(Level::Clean, traits), Some("local"), Lookup::DownloadedBytes),
+                Standing::Adopt(v) if v.fires_at == Level::Clean
             ));
             assert!(matches!(
                 standing_of(
-                    record(traits),
+                    record(Level::Clean, traits),
                     Some("local"),
-                    30 * DAY,
-                    now,
                     Lookup::PackageCoordinate
                 ),
                 Standing::SkipBenign
             ));
+            assert!(matches!(
+                standing_of(
+                    record(Level::At(3), traits),
+                    Some("local"),
+                    Lookup::DownloadedBytes
+                ),
+                Standing::Analyze
+            ));
         }
+        let sighted = Record {
+            uncorroborated_sighting: true,
+            ..record(Level::Clean, Some("older"))
+        };
         assert!(matches!(
-            standing_of(
-                record(Some("local")),
-                Some("local"),
-                30 * DAY,
-                now,
-                Lookup::DownloadedBytes
-            ),
-            Standing::Adopt(_)
+            standing_of(sighted, Some("local"), Lookup::DownloadedBytes),
+            Standing::Analyze
+        ));
+        assert!(matches!(
+            standing_of(record(Level::At(3), Some("local")), Some("local"), Lookup::DownloadedBytes),
+            Standing::Adopt(v) if v.fires_at == Level::At(3)
         ));
     }
 
@@ -1557,7 +1552,6 @@ mod tests {
         Precheck {
             base: "https://unused.invalid".into(),
             lookup_url: "https://unused.invalid/v1/lookup".into(),
-            max_age: Duration::from_secs(30 * DAY),
             breaker: Breaker::default(),
             backend: Backend::Uplink(Some(
                 cleave::feed::Token::parse("i13_test_token").expect("a token"),
@@ -1585,7 +1579,7 @@ mod tests {
         let request = sent(&open);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.org/v1/lookup?min_schema=3"
+            "https://api.atomdrift.org/v1/lookup?min_schema=4"
         );
         assert!(
             request
@@ -1600,7 +1594,7 @@ mod tests {
         let request = sent(&paid);
         assert_eq!(
             request.url().as_str(),
-            "https://api.atomdrift.com/v1/lookup?min_schema=3"
+            "https://api.atomdrift.com/v1/lookup?min_schema=4"
         );
         assert_eq!(
             request.headers().get(reqwest::header::AUTHORIZATION),
@@ -1612,12 +1606,11 @@ mod tests {
     }
 
     /// Uplink is the judge the scan asked for: an analyzed verdict
-    /// stands whatever produced it, but a stale clean one, a flag past three
-    /// months, an unanalyzed one, or one with no level is analyzed here.
+    /// stands whatever produced it, an OK one at any age, but a flag past
+    /// three months, an unanalyzed one, or one with no level is analyzed here.
     #[test]
-    fn uplink_adopts_analyzed_verdicts_but_not_stale_clean_ones() {
+    fn uplink_adopts_analyzed_verdicts_but_not_stale_flags() {
         let now = parse_rfc3339_epoch("2026-10-22T00:00:00Z").unwrap();
-        let month = 30 * DAY;
         let rec = |status: &str, fires: Level, at: &str| Record {
             fires_at: fires,
             analyzed_at: Some(at.to_string()),
@@ -1627,14 +1620,14 @@ mod tests {
         let fresh = "2026-10-21T00:00:00Z";
         let stale = "2026-08-01T00:00:00Z";
         assert!(matches!(
-            service_standing(rec("analyzed", Level::At(3), stale), month, now),
+            service_standing(rec("analyzed", Level::At(3), stale), now),
             Standing::Adopt(v) if v.fires_at == Level::At(3)
         ));
         // A flag older than three months judged with rules no build ships:
         // the bytes are analyzed here, unless a review labelled them.
         let ancient = "2026-06-28T07:45:36Z";
         assert!(matches!(
-            service_standing(rec("analyzed", Level::At(3), ancient), month, now),
+            service_standing(rec("analyzed", Level::At(3), ancient), now),
             Standing::Analyze
         ));
         let labelled = Record {
@@ -1642,7 +1635,7 @@ mod tests {
             ..rec("analyzed", Level::At(3), ancient)
         };
         assert!(matches!(
-            service_standing(labelled, month, now),
+            service_standing(labelled, now),
             Standing::Adopt(v) if v.reviewed == Some(ReviewLabel::Bad)
         ));
         // A flag that gives no date has nothing to age by.
@@ -1651,11 +1644,11 @@ mod tests {
             ..rec("analyzed", Level::At(3), ancient)
         };
         assert!(matches!(
-            service_standing(undated, month, now),
+            service_standing(undated, now),
             Standing::Adopt(v) if v.fires_at == Level::At(3)
         ));
         assert!(matches!(
-            service_standing(rec("analyzed", Level::Clean, fresh), month, now),
+            service_standing(rec("analyzed", Level::Clean, fresh), now),
             Standing::Adopt(v) if v.fires_at == Level::Clean
         ));
         // A review and a filter's vouch do not age as a clean analysis does.
@@ -1665,7 +1658,7 @@ mod tests {
             ..rec("analyzed", Level::Clean, stale)
         };
         assert!(matches!(
-            service_standing(reviewed, month, now),
+            service_standing(reviewed, now),
             Standing::Adopt(v) if v.reviewed == Some(ReviewLabel::Good)
         ));
         let vouch = Record {
@@ -1673,15 +1666,20 @@ mod tests {
             ..rec("analyzed", Level::Clean, stale)
         };
         assert!(matches!(
-            service_standing(vouch, month, now),
+            service_standing(vouch, now),
             Standing::Adopt(v) if v.vouches()
         ));
         let measured = |fires, at| Record {
             engine_version: Some("3.0.0".into()),
             ..rec("analyzed", fires, at)
         };
+        // An OK analysis stands however old: the corpus behind Uplink keeps
+        // its verdicts current.
+        assert!(matches!(
+            service_standing(measured(Level::Clean, stale), now),
+            Standing::Adopt(v) if v.fires_at == Level::Clean
+        ));
         for analyze in [
-            measured(Level::Clean, stale),
             rec("analyzed", Level::Manual, fresh),
             rec("unanalyzed", Level::At(3), fresh),
             rec("unavailable", Level::Clean, fresh),
@@ -1690,10 +1688,7 @@ mod tests {
                 ..Record::default()
             },
         ] {
-            assert!(matches!(
-                service_standing(analyze, month, now),
-                Standing::Analyze
-            ));
+            assert!(matches!(service_standing(analyze, now), Standing::Analyze));
         }
     }
 
@@ -1789,7 +1784,7 @@ mod tests {
         assert!(uplink().answered(reqwest::StatusCode::OK, None, "test"));
 
         // Hopper's refusals keep their old meaning: analyze, keep asking.
-        let hopper = Precheck::new("http://unused", Duration::from_secs(1)).unwrap();
+        let hopper = Precheck::new("http://unused").unwrap();
         for status in [401, 429, 503] {
             let code = reqwest::StatusCode::from_u16(status).unwrap();
             assert!(!hopper.answered(code, Some(600), "test"));
@@ -1902,7 +1897,7 @@ mod tests {
         assert!(saved(&unknown, now - 60).is_none(), "from the future");
         assert!(precheck.saved(Key::Purl, &known, now).is_none(), "per kind");
         let other = Precheck {
-            lookup_url: "https://api.atomdrift.org/v1/lookup?min_schema=3".into(),
+            lookup_url: "https://api.atomdrift.org/v1/lookup?min_schema=4".into(),
             answers: Some(store),
             ..uplink()
         };
@@ -1922,6 +1917,76 @@ mod tests {
         );
     }
 
+    /// An answer is kept as long as the service had known its sample: a
+    /// sample first seen fifteen minutes ago is asked about again in fifteen
+    /// minutes, one known for a season after a month at most. Hopper's answer
+    /// that does not say when it first saw the bytes, or that it knew nothing,
+    /// is not kept: hopper is asked again.
+    #[test]
+    fn answers_are_kept_as_long_as_their_sample_was_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Box::leak(Box::new(crate::analysis_cache::AnalysisCache::at(
+            dir.path().to_owned(),
+        )));
+        let hopper = Precheck {
+            answers: Some(store),
+            ..Precheck::new("http://unused").expect("a hopper")
+        };
+        let now = crate::civil::now_secs();
+        let answer = |sha: &str, ingested: Option<u64>| {
+            let ingested = ingested.map_or(String::new(), |at| {
+                format!(r#","ingested_at":"{}""#, crate::civil::rfc3339(at))
+            });
+            serde_json::value::RawValue::from_string(format!(
+                r#"{{"sha256":"{sha}","status":"analyzed","fires_at":-1{ingested}}}"#
+            ))
+            .expect("an item")
+        };
+        let (new, old, undated, unknown, ahead) = (
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "d".repeat(64),
+            "e".repeat(64),
+        );
+        hopper.save(Key::Sha256, &new, Some(&answer(&new, Some(now - 900))));
+        hopper.save(
+            Key::Sha256,
+            &old,
+            Some(&answer(&old, Some(now - 90 * 86_400))),
+        );
+        hopper.save(Key::Sha256, &undated, Some(&answer(&undated, None)));
+        hopper.save(Key::Sha256, &unknown, None);
+        hopper.save(Key::Sha256, &ahead, Some(&answer(&ahead, Some(now + 3600))));
+
+        let at = |key: &str| {
+            store
+                .read::<Saved>(&hopper.answer_key(Key::Sha256, key))
+                .map(|saved| saved.at)
+        };
+        let saved = |key: &str, when| hopper.saved(Key::Sha256, key, when);
+        // The edges are measured from the stamp, which may be a second ahead of
+        // `now` when the clock ticked between the two.
+        let new_at = at(&new).expect("kept");
+        let known = new_at - (now - 900);
+        assert!(matches!(saved(&new, new_at + known), Some(Some(_))));
+        assert!(saved(&new, new_at + known + 1).is_none(), "past its age");
+        let old_at = at(&old).expect("kept");
+        assert!(matches!(
+            saved(&old, old_at + MAX_ANSWER_TTL_SECS),
+            Some(Some(_))
+        ));
+        assert!(
+            saved(&old, old_at + MAX_ANSWER_TTL_SECS + 1).is_none(),
+            "capped"
+        );
+        for never in [&undated, &unknown, &ahead] {
+            assert!(
+                at(never).is_none(),
+                "kept an answer hopper must be asked for again"
+            );
+        }
+    }
     /// An Uplink that cannot be reached costs one failed ask: nothing more
     /// goes out for the rest of the run, and every artifact is analyzed here.
     #[test]

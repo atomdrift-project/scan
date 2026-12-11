@@ -38,6 +38,7 @@ pub(super) fn sub_findings(sub: &AnalysisReport) -> Vec<Finding> {
 /// graft (absent if the payload couldn't be analyzed) and the next-hop
 /// references found in its own bytes. Produced off the report so the expensive
 /// analysis can run concurrently; [`merge_payload`] folds it in serially.
+#[derive(Clone)]
 pub(super) struct Analyzed {
     pub(super) content_sha: String,
     pub(super) sub: Option<AnalysisReport>,
@@ -57,6 +58,22 @@ pub(super) struct Payloads<'a> {
     pub(super) precheck: Option<&'a Precheck>,
 }
 
+/// What `landed`'s analysis is cached under: its bytes and the name they are
+/// analyzed as, which [`Payloads::analyze`] reads the cache by. Two landings
+/// with one key analyze the same way. `None` when there is nothing it would
+/// analyze.
+pub(super) fn payload_key(landed: &Landed) -> Option<String> {
+    let rec = &landed.record;
+    if !matches!(landed.standing, Standing::Analyze) || !delivered_bytes(rec) {
+        return None;
+    }
+    let name = analysis_payload_name(rec, &landed.reference);
+    Some(crate::analysis_cache::entry_key(
+        rec.content_sha256.as_deref()?,
+        &name,
+    ))
+}
+
 impl Payloads<'_> {
     /// Analyze every landed payload of a group, one slot per input in order
     /// (`None` where there was nothing to analyze).
@@ -73,13 +90,21 @@ impl Payloads<'_> {
     /// Concurrency is bounded by the pool width (work-stealing runs ~one payload
     /// per worker at a time), so at most that many payloads' bytes are resident
     /// at once — the batch size itself never dictates peak memory.
+    ///
+    /// A payload for which `twin` holds is left `None` for the caller to fill
+    /// from the copy of it that is analyzed.
     pub(super) fn analyze_all(
         &self,
         landed: &[Landed],
         fanout: bool,
         on_analyzed: &(dyn Fn(usize) + Sync),
+        twin: &(dyn Fn(usize) -> bool + Sync),
     ) -> Vec<Option<Analyzed>> {
         let one = |(i, l): (usize, &Landed)| {
+            if twin(i) {
+                on_analyzed(i);
+                return None;
+            }
             let analyzed = self.analyze(l);
             PAYLOADS_ANALYZED_TOTAL.fetch_add(1, Ordering::Relaxed);
             on_analyzed(i);
@@ -163,9 +188,10 @@ impl Payloads<'_> {
                     adopted = matches!(standing, Standing::Adopt(_)),
                     "corpus precheck: verdict stands in hopper; skipping re-analysis"
                 );
-                // Same analyzer: its verdict is the one this scan would have
-                // computed, so it is carried through as this dependency's
-                // result. A benign skip carries nothing to report.
+                // The same analyzer's verdict, or an OK one from any: it is
+                // carried through as this dependency's result, and nothing is
+                // analyzed or uploaded again. A benign skip carries nothing to
+                // report.
                 let Standing::Adopt(verdict) = standing else {
                     return None;
                 };

@@ -134,9 +134,14 @@ pub(super) fn go_pseudo_version_published(purl: &str) -> Option<u64> {
 /// be structurally dead for npm. Lockfile ecosystems (cargo, golang) pin exact
 /// versions and are unaffected.
 ///
-/// The version is appended to the declared locator rather than rebuilt from
-/// `reg.ecosystem`, so the PURL type and namespace stay exactly as the reference
-/// resolver produced them.
+/// The version goes into the declared locator, before its qualifiers, rather
+/// than rebuilding it from `reg.ecosystem`, so the PURL type and namespace stay
+/// exactly as the reference resolver produced them.
+///
+/// A version-less locator's record is its registry's latest release, which is
+/// what a fetch of a bare name downloads. A range that was not resolved
+/// (`version_requirement`) is not: its release may be an older line, so it
+/// gets `None`.
 pub(super) fn resolved_purl(r: &Reference, reg: &Registry) -> Option<String> {
     let RefLocator::Purl(purl) = &r.locator else {
         return None;
@@ -144,10 +149,15 @@ pub(super) fn resolved_purl(r: &Reference, reg: &Registry) -> Option<String> {
     if reg.version.is_empty() {
         return None;
     }
-    if Coordinate::of(purl)?.version.is_some() {
+    let coordinate = Coordinate::of(purl)?;
+    if coordinate.version.is_some() {
         return Some(purl.clone());
     }
-    Some(format!("{purl}@{}", reg.version))
+    if has_qualifier(purl, "version_requirement") {
+        return None;
+    }
+    let qualifiers = purl.get(coordinate.key.len()..)?;
+    Some(format!("{}@{}{qualifiers}", coordinate.key, reg.version))
 }
 
 /// Skip predicate for fetched-dependency analysis: skip any member cleave is

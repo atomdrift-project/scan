@@ -146,8 +146,7 @@ fn fixture(name: &str) -> serde_json::Value {
 fn adopted(body: &serde_json::Value) -> Option<Verdict> {
     let record = serde_json::from_value(body.clone()).expect("a lookup record");
     let now = crate::corpus_precheck::parse_rfc3339_epoch(NOW).expect("a time");
-    let max_age = crate::corpus_precheck::DEFAULT_MAX_AGE.as_secs();
-    match crate::corpus_precheck::service_standing(record, max_age, now) {
+    match crate::corpus_precheck::service_standing(record, now) {
         Standing::Adopt(verdict) => Some(verdict),
         Standing::SkipBenign | Standing::Analyze => None,
     }

@@ -1426,3 +1426,90 @@ fn colocated_python_locks_pin_pyproject_ranges() {
         "a lock in another directory pins nothing"
     );
 }
+
+/// Two files of one batch that reference the same dependency get one
+/// analysis of it: the later landing is a twin of the first. A different
+/// payload, the same bytes under another name, or a fetch that delivered
+/// nothing is not.
+#[test]
+fn a_payload_landed_twice_in_a_batch_is_analyzed_once() {
+    let landed = |purl: &str, file: &str, sha: char| {
+        let mut record = FetchRecord::terminal(purl.to_string(), Outcome::Ok);
+        record.final_url = Some(format!("https://files.example/{file}"));
+        record.content_sha256 = Some(sha.to_string().repeat(64));
+        Landed {
+            reference: purl_ref(purl),
+            record,
+            standing: Standing::Analyze,
+        }
+    };
+    let ray = || landed("pkg:pypi/ray@2.61.0", "ray-2.61.0-py3-none-any.whl", 'b');
+    let group = |landed: Vec<Landed>| GroupFetch {
+        source_sha: "a".repeat(64),
+        registries: Vec::new(),
+        landed,
+    };
+    let mut unfetched = ray();
+    unfetched.record.outcome = Outcome::Unresolved(Unresolved::NoRelease);
+    let batch = [
+        group(vec![
+            ray(),
+            landed("pkg:pypi/six@1.17.0", "six-1.17.0-py3-none-any.whl", 'c'),
+        ]),
+        group(vec![
+            unfetched,
+            ray(),
+            landed("pkg:pypi/ray@2.61.0", "ray-2.61.0.tar.gz", 'b'),
+        ]),
+    ];
+    assert_eq!(twins(&batch), HashMap::from([((1, 1), (0, 0))]));
+}
+
+/// An undeclared import names a package with no version. It is asked about
+/// as the release its registry record names: by name where that release can
+/// never change (npm, which lists no sha256 to ask by), by the registry's
+/// listed digest where it still can (a young PyPI release), and by digest
+/// too when no record named one. A URL, or a pinned digest, is not asked.
+#[test]
+fn an_undeclared_import_is_asked_about_as_its_release_before_fetching() {
+    let mut pinned = purl_ref("pkg:npm/pinned@1.0.0");
+    pinned.content_sha256 = Some("f".repeat(64));
+    let url = Reference::new(
+        RefLocator::Url("https://example.com/app.tgz".into()),
+        RefKind::UrlFetch,
+        "test",
+        "https://example.com/app.tgz",
+    );
+    let selected = [
+        purl_ref("pkg:npm/left-pad"),
+        purl_ref("pkg:pypi/ray"),
+        purl_ref("pkg:pypi/unlooked"),
+        purl_ref("pkg:npm/is-odd@3.0.1"),
+        purl_ref("pkg:pypi/six@1.17.0"),
+        pinned,
+        url,
+    ];
+    let now = 1_000 * 24 * 3600;
+    let left_pad = crate::test_registry("npm", "left-pad", "1.3.0");
+    let mut ray = crate::test_registry("pypi", "ray", "2.61.0");
+    ray.published_at = Some(now - 3600);
+    let records = HashMap::from([("pkg:npm/left-pad", &left_pad), ("pkg:pypi/ray", &ray)]);
+    let (by_name, by_digest) = precheck_keys(selected.iter(), &records, now);
+    assert_eq!(
+        by_name,
+        [
+            (
+                "pkg:npm/left-pad".to_owned(),
+                "pkg:npm/left-pad@1.3.0".to_owned()
+            ),
+            (
+                "pkg:npm/is-odd@3.0.1".to_owned(),
+                "pkg:npm/is-odd@3.0.1".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        by_digest,
+        ["pkg:pypi/ray", "pkg:pypi/unlooked", "pkg:pypi/six@1.17.0"]
+    );
+}

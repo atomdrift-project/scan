@@ -20,7 +20,7 @@ use crate::provenance::RegistryProvenance;
 
 use super::age_gate::{
     Gated, Priority, Settled, SkipReason, age_gate, dep_skip_predicate,
-    dependency_execution_priority, keep_registry_provenance, lenient_version_cmp,
+    dependency_execution_priority, keep_registry_provenance, lenient_version_cmp, resolved_purl,
     superseded_by_pin, versioned_purl,
 };
 use super::budget::{
@@ -37,7 +37,7 @@ use super::imports::{
 };
 use super::merge::{
     Analyzed, Captured, Graft, Payloads, apply_package_composites, corpus_hit_record,
-    merge_payload, merge_registry, payload_name, prepare_dependency_report_with,
+    merge_payload, merge_registry, payload_key, payload_name, prepare_dependency_report_with,
     registry_findings_for_reference, sub_findings,
 };
 use super::policy::{FetchPolicy, Platform, host_platform, off_host_platform};
@@ -52,8 +52,7 @@ use super::urls::{
 };
 use super::{
     BATCH_PAYLOAD_TARGET, Coordinate, DependencyRegistry, FetchOutcome, Follow, Group, Resources,
-    fetch_work_key, immutable_coordinate, locator, pin_verified, pins_exact_version,
-    registry_digest, report_file_type,
+    fetch_work_key, immutable_coordinate, locator, pin_verified, registry_digest, report_file_type,
 };
 
 fn is_explicit_url_fetch(reference: &Reference) -> bool {
@@ -780,31 +779,23 @@ impl FetchSession {
         let Some(precheck) = &self.precheck else {
             return HashMap::new();
         };
-        // A coordinate whose bytes can change is asked about by the digest its
-        // registry lists today, never by name; see `precheck_resolved`. A
-        // release's age, where the age gate looked it up, can settle that.
-        let ages: HashMap<&str, u64> = plans
+        // The age gate's records name each release and its age.
+        let records: HashMap<&str, &Registry> = plans
             .iter()
             .flat_map(|plan| &plan.registries)
-            .filter_map(|g| Some((locator(&g.reference), g.record.age_secs(self.now)?)))
+            .map(|g| (locator(&g.reference), &g.record))
             .collect();
-        let (candidates, mutable): (Vec<String>, Vec<String>) = plans
-            .iter()
-            .flat_map(|plan| &plan.selected)
-            .filter(|r| {
-                r.kind != RefKind::UrlFetch
-                    && matches!(r.locator, RefLocator::Purl(_))
-                    && r.content_sha256.is_none()
-                    && pins_exact_version(locator(r))
-            })
-            .map(|r| locator(r).to_owned())
-            .partition(|purl| immutable_coordinate(purl, ages.get(purl.as_str()).copied()));
+        let (candidates, mutable) = precheck_keys(
+            plans.iter().flat_map(|plan| &plan.selected),
+            &records,
+            self.now,
+        );
         // Hopper is ours; Uplink is told only public-registry coordinates.
         // The rest are fetched and asked about by digest.
         let candidates = if precheck.is_uplink() {
-            let (public, withheld): (Vec<String>, Vec<String>) = candidates
+            let (public, withheld): (Vec<_>, Vec<_>) = candidates
                 .into_iter()
-                .partition(|purl| crate::remote::public_purl(purl));
+                .partition(|(_, release)| crate::remote::public_purl(release));
             if !withheld.is_empty() {
                 tracing::debug!(
                     event = "remote.withheld",
@@ -817,18 +808,23 @@ impl FetchSession {
         } else {
             candidates
         };
-        let mut hits = if candidates.is_empty() {
-            HashMap::new()
-        } else {
-            precheck.purls(&candidates)
-        };
+        let asked = candidates.len() + mutable.len();
+        let mut hits = HashMap::new();
+        if !candidates.is_empty() {
+            let releases: Vec<String> = candidates.iter().map(|(_, r)| r.clone()).collect();
+            let answers = precheck.purls(&releases);
+            // Filed under the declared locator, the one a fetch looks up.
+            hits.extend(candidates.into_iter().filter_map(|(declared, release)| {
+                Some((declared, answers.get(&release)?.clone()))
+            }));
+        }
         let by_digest = self.precheck_resolved(precheck, &mutable);
         let resolved = by_digest.len();
         hits.extend(by_digest);
         if !hits.is_empty() {
             tracing::info!(
                 skipped = hits.len(),
-                asked = candidates.len() + mutable.len(),
+                asked,
                 by_digest = resolved,
                 "purl precheck: hopper verdicts stand; skipped fetch+analysis+upload"
             );
@@ -836,9 +832,11 @@ impl FetchSession {
         hits
     }
 
-    /// The standing verdicts for mutable coordinates, asked about by the sha256
-    /// their registry lists for the exact file a fetch would download — the
-    /// one identity of theirs that cannot be repointed. Resolving reads the
+    /// The standing verdicts for coordinates that can name other bytes
+    /// tomorrow — a mutable release, or a name with no exact version, as an
+    /// undeclared import is — asked about by the sha256 their registry lists
+    /// for the exact file a fetch would download today: the one identity of
+    /// theirs that cannot be repointed. Resolving reads the
     /// registry document the age gate's lookup usually just cached, so it seldom
     /// costs a request, and one it does cost a fetch would have paid anyway. A
     /// coordinate with no listed digest (a git tag, a container tag) is fetched.
@@ -1090,7 +1088,19 @@ impl FetchSession {
                 })
                 .collect()
         };
-        let payloads_of = |landed: &[Landed]| -> Vec<Option<Analyzed>> {
+        // Each distinct payload is analyzed once. Files of one batch often
+        // reference the same dependency, and analyzed side by side each copy
+        // would miss the cache the other has yet to fill: a minutes-long
+        // native disassembly, twice. A later copy (group, index) takes the
+        // result of the first, which is never itself a copy.
+        let twins = twins(batch);
+        if !twins.is_empty() {
+            tracing::debug!(
+                twins = twins.len(),
+                "payloads referenced more than once in a batch; each analyzed once"
+            );
+        }
+        let payloads_of = |(g, landed): (usize, &[Landed])| -> Vec<Option<Analyzed>> {
             // Settles each payload row from "analyzing" to its final glyph as
             // its scan finishes.
             let on_analyzed = |i: usize| {
@@ -1098,7 +1108,8 @@ impl FetchSession {
                     self.reporter.analyzed(&l.reference, &l.record);
                 }
             };
-            payloads.analyze_all(landed, fanout, &on_analyzed)
+            let twin = |i: usize| twins.contains_key(&(g, i));
+            payloads.analyze_all(landed, fanout, &on_analyzed, &twin)
         };
         // The two branches touch disjoint fields. Registry analysis can now
         // release provider buffers without waiting for the slowest payload;
@@ -1107,18 +1118,28 @@ impl FetchSession {
             .iter_mut()
             .map(|group| (group.registries.as_mut_slice(), group.landed.as_slice()))
             .unzip();
-        let (subs, payloads): (Vec<_>, Vec<_>) = if fanout {
+        let (subs, mut payloads): (Vec<_>, Vec<Vec<_>>) = if fanout {
             use rayon::prelude::*;
             rayon::join(
                 || registries.into_par_iter().map(&registries_of).collect(),
-                || landed.into_par_iter().map(&payloads_of).collect(),
+                || {
+                    landed
+                        .into_par_iter()
+                        .enumerate()
+                        .map(&payloads_of)
+                        .collect()
+                },
             )
         } else {
             (
                 registries.into_iter().map(&registries_of).collect(),
-                landed.into_iter().map(&payloads_of).collect(),
+                landed.into_iter().enumerate().map(&payloads_of).collect(),
             )
         };
+        for ((g, i), (first_g, first_i)) in twins {
+            let analyzed = payloads[first_g][first_i].clone();
+            payloads[g][i] = analyzed;
+        }
         subs.into_iter()
             .zip(payloads)
             .map(|(registries, payloads)| GroupAnalysis {
@@ -1493,6 +1514,76 @@ impl FetchSession {
         attribute_reference_outcomes(report, &self.out.records, &self.registry_outcomes);
         self.out
     }
+}
+
+/// The package coordinates among `selected` worth asking the corpus about
+/// before fetching, split by how they are asked.
+///
+/// By name, as `(declared, release)`, when the release a fetch would get
+/// can never change ([`immutable_coordinate`]). The release is the exact
+/// version the age gate's registry record (`records`, by declared locator)
+/// names, so a bare name — an undeclared import, `npx foo` — is asked about
+/// as the release it stands for today: npm lists no sha256 for a tarball to
+/// ask by, but never lets a published version change either.
+///
+/// By digest, as the declared locator, for every other: a mutable release,
+/// or a name whose release is unknown. Its registry's listed sha256 for the
+/// file a fetch would download is the one identity that cannot be repointed.
+///
+/// A URL, or a reference that already pins its digest, is not asked here.
+pub(super) fn precheck_keys<'a>(
+    selected: impl Iterator<Item = &'a Reference>,
+    records: &HashMap<&str, &Registry>,
+    now: u64,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut by_name = Vec::new();
+    let mut by_digest = Vec::new();
+    for r in selected.filter(|r| {
+        r.kind != RefKind::UrlFetch
+            && matches!(r.locator, RefLocator::Purl(_))
+            && r.content_sha256.is_none()
+    }) {
+        let declared = locator(r).to_owned();
+        let record = records.get(declared.as_str());
+        let release = record.and_then(|reg| resolved_purl(r, reg));
+        let age = record.and_then(|reg| reg.age_secs(now));
+        match release {
+            Some(release) if immutable_coordinate(&release, age) => {
+                by_name.push((declared, release));
+            }
+            _ if immutable_coordinate(&declared, age) => {
+                by_name.push((declared.clone(), declared));
+            }
+            _ => by_digest.push(declared),
+        }
+    }
+    (by_name, by_digest)
+}
+
+/// The later landings of a payload that lands more than once in `batch`,
+/// each with where its first landing is, both as (group, index). Two
+/// landings are one payload when their analysis is cached under one key
+/// ([`payload_key`]).
+pub(super) fn twins(batch: &[GroupFetch]) -> HashMap<(usize, usize), (usize, usize)> {
+    use std::collections::hash_map::Entry;
+    let mut first = HashMap::new();
+    let mut twins = HashMap::new();
+    for (g, group) in batch.iter().enumerate() {
+        for (i, landed) in group.landed.iter().enumerate() {
+            let Some(key) = payload_key(landed) else {
+                continue;
+            };
+            match first.entry(key) {
+                Entry::Occupied(at) => {
+                    twins.insert((g, i), *at.get());
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert((g, i));
+                }
+            }
+        }
+    }
+    twins
 }
 
 /// A copy of `r` whose offset is `index`. fletch drops references it will not

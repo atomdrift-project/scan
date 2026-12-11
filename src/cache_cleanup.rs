@@ -17,8 +17,9 @@ use std::time::Duration;
 use crate::cache_sweep::{self, Budget, Root};
 
 /// Re-sweep interval for daemon modes. The daily marker makes most wakes a
-/// single `stat`, so this only bounds how soon a newly-oversized cache is seen.
-const DAEMON_SWEEP_INTERVAL: Duration = Duration::from_hours(6);
+/// `stat` or two, so this only bounds how soon a newly-oversized cache, or a
+/// filesystem fletch's blob cache must give space back to, is seen.
+const DAEMON_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Start cache reclamation for this process. `daemon` = a long-running mode that
 /// never exits (sweep must recur); otherwise a one-shot CLI that sweeps once at

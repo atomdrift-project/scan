@@ -411,6 +411,10 @@ pub struct Record {
     /// When it was analyzed, RFC 3339.
     #[serde(default)]
     pub analyzed_at: Option<String>,
+    /// When the answering service first received the bytes, RFC 3339: how
+    /// long it has known them. `None` from a service that does not say.
+    #[serde(default)]
+    pub ingested_at: Option<String>,
     /// Why, in a sentence, when the verdict was not the analyzer's own.
     #[serde(default)]
     pub reason: Option<String>,

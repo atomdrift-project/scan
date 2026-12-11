@@ -228,7 +228,10 @@ fn likelihood_of(
 /// a citation counts its `feeds`. `reason` is only the interpreting model's
 /// sentence. A digest, or one artifact asked about alone, is answered with
 /// what hopper holds rather than the known-good filters' word.
-pub const SCHEMA: u8 = 3;
+///
+/// 4: `ingested_at` says when the bytes were first received, so a reader can
+/// keep an answer about long-known bytes longer than one about new ones.
+pub const SCHEMA: u8 = 4;
 
 /// One decision, as it goes on the wire.
 ///
@@ -286,6 +289,11 @@ pub struct V1Decision {
     /// not say, which a reader must not take for newer.
     pub(super) traits_at: Option<String>,
     pub(super) analyzed_at: Option<String>,
+    /// When these bytes were first received (RFC 3339): by hopper, or for an
+    /// answer this server holds alone, when it first judged them. How long a
+    /// reader may keep the answer grows with it: a sample first seen minutes
+    /// ago may yet be found out. `null` when nothing says.
+    pub(super) ingested_at: Option<String>,
     /// [`SCHEMA`].
     pub(super) schema: u8,
 }
@@ -361,6 +369,7 @@ impl V1Decision {
             traits_version: None,
             traits_at: None,
             analyzed_at: None,
+            ingested_at: None,
             cutoff: None,
             likelihood: None,
             schema: SCHEMA,
@@ -478,6 +487,10 @@ impl V1Decision {
             traits_version: v.traits.clone(),
             traits_at: v.traits_at.clone(),
             analyzed_at: Some(v.at.clone()),
+            // The index keeps the first verdict filed for these bytes, so its
+            // time is when this host first judged them (an explicit refresh
+            // restarts it, which only shortens how long the answer is kept).
+            ingested_at: Some(v.at.clone()),
             cutoff: default,
             likelihood: likelihood_of(fires_at, default, None),
             schema: SCHEMA,
@@ -547,6 +560,7 @@ impl V1Decision {
             traits_version: r.traits_version.clone().filter(|v| !v.is_empty()),
             traits_at: r.traits_at.clone(),
             analyzed_at: r.analyzed_at.clone(),
+            ingested_at: r.ingested_at.clone(),
             schema: SCHEMA,
         }
     }
@@ -593,6 +607,7 @@ impl V1Decision {
             engine_version: Some(verdict.eng),
             traits_version: verdict.traits,
             traits_at: verdict.traits_at,
+            ingested_at: Some(verdict.at.clone()),
             analyzed_at: Some(verdict.at),
             cutoff,
             likelihood: likelihood_of(fires_at, cutoff, review),
@@ -664,6 +679,7 @@ impl V1Decision {
             traits_version: verdict.traits_version.clone(),
             traits_at: verdict.traits_at.clone(),
             analyzed_at: verdict.analyzed_at.clone(),
+            ingested_at: verdict.ingested_at.clone(),
             cutoff: verdict.default_fpr,
             likelihood: likelihood_of(fires_at, verdict.default_fpr, verdict.reviewed),
             schema: SCHEMA,

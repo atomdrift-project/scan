@@ -49,6 +49,10 @@ struct StoreRef<'a> {
 /// to pass namespace verification.
 const NAMESPACE_PREFIX: &str = "dependency-v4-";
 
+/// The namespace a lookup service's answers are kept in
+/// ([`AnalysisCache::answers`]): named by no ruleset version.
+const ANSWERS_NAMESPACE: &str = "answers-v1";
+
 /// zstd level for cached entries: the default, cheap next to the analysis.
 const ZSTD_LEVEL: i32 = 3;
 
@@ -73,18 +77,37 @@ impl AnalysisCache {
         SHARED.get_or_init(Self::open).as_ref()
     }
 
+    /// The store for a lookup service's answers: under [`cache_base`], so the
+    /// cache sweep bounds it along with the analyses, but in a namespace no
+    /// ruleset version names. An answer is the service's judgment, which a
+    /// rules update here leaves as it was. `None` as for [`Self::open`].
+    pub(crate) fn answers() -> Option<&'static Self> {
+        static ANSWERS: std::sync::OnceLock<Option<AnalysisCache>> = std::sync::OnceLock::new();
+        ANSWERS
+            .get_or_init(|| Self::open_in(ANSWERS_NAMESPACE))
+            .as_ref()
+    }
+
     /// Open (creating on first use) the cache directory for the active ruleset
     /// version. `None` when disabled via `SCAN_NO_ANALYSIS_CACHE`, when the OS
     /// has no cache directory, or when the directory can't be created — every
     /// such case degrades to "always analyze", never an error.
     pub(crate) fn open() -> Option<Self> {
+        let version = format!("{NAMESPACE_PREFIX}{}", ruleset_version());
+        let opened = Self::open_in(&version)?;
+        if let Some(base) = opened.dir.parent() {
+            prune_stale_versions(base, &version);
+        }
+        Some(opened)
+    }
+
+    /// Open (creating on first use) `namespace` under [`cache_base`], as
+    /// [`Self::open`] says.
+    fn open_in(namespace: &str) -> Option<Self> {
         if crate::env::flag(crate::env::SCAN_NO_ANALYSIS_CACHE) {
             return None;
         }
-        let base = cache_base()?;
-        let version = format!("{NAMESPACE_PREFIX}{}", ruleset_version());
-        prune_stale_versions(&base, &version);
-        let dir = base.join(version);
+        let dir = cache_base()?.join(namespace);
         if let Err(error) = std::fs::create_dir_all(&dir) {
             tracing::debug!(dir = %dir.display(), %error, "analysis cache: cannot create namespace; caching disabled");
             return None;

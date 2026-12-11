@@ -91,7 +91,8 @@ hopper it answers from the index alone.
       "engine_version": "3.0.0",
       "traits_version": "e9489",
       "analyzed_at": "2026-08-01T00:00:00Z",
-      "schema": 3
+      "ingested_at": "2026-07-29T18:20:00Z",
+      "schema": 4
     }
 
 One artifact answers with one object; repeated keys answer with a list, in
@@ -204,7 +205,7 @@ from, since the decoded bytes exist in no file.
 
 #### schema
 
-Every decision carries `schema`, the version of its shape: `3` today. It rises
+Every decision carries `schema`, the version of its shape: `4` today. It rises
 when what a decision says changes, and from 2 on only by adding a field or a
 value, so a reader written against an earlier schema still reads a later one. A cache in
 front of this server serves a stored answer only to a caller whose
@@ -216,6 +217,7 @@ front of this server serves a stored answer only to a caller whose
 | `1` | The original shape. |
 | `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
 | `3` | A finding says where, never what: a rule's `file` is the path inside the artifact (no longer led by the artifact's own name), beside `off` and `line`; a reference carries `pkg` or `url`, `sha256` and `fires_at`; a citation carries `feeds`. `reason` is only the interpreting model's sentence. A digest, or one artifact asked about alone, is answered with what hopper holds, not the known-good filters' word alone. |
+| `4` | `ingested_at` says when the bytes were first received (RFC 3339): by hopper, or, for an answer this server holds alone, when it first judged them. A reader keeps an answer about long-known bytes longer than one about bytes first seen minutes ago. |
 
 Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
 

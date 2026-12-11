@@ -18,7 +18,7 @@ use super::merge::{Graft, apply_package_composites, merge_registry, payload_name
 use super::render::{
     delivered_bytes, failure_detail, fetch_rows, fetch_target, gone_status, label, live,
 };
-use super::{Resources, SECS_PER_DAY, locator, shared_resources};
+use super::{Resources, SECS_PER_DAY, artifact_client, locator, shared_resources};
 
 /// The artifact could not be retrieved: the registry refused it, the locator
 /// resolved to no URL, the transport failed, or the budget ran out. The typed
@@ -160,8 +160,10 @@ pub fn fetch_one(
         RefLocator::Path(_) => RefKind::Local,
         _ => RefKind::Undefined,
     };
+    let net =
+        artifact_client(&res.cache).map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
     let reference = Reference::new(locator, kind, "cli", "");
-    let rec = fetch_one_record(&reference, &*res.net, &res.cache);
+    let rec = fetch_one_record(&reference, net, &res.cache);
     if progress {
         eprintln!(
             "\n  {}  {}",

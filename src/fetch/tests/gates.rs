@@ -158,6 +158,21 @@ fn resolved_purl_pairs_registry_version_onto_range_declarations() {
         .as_deref(),
         Some("pkg:golang/github.com/stretchr/testify@v1.9.0")
     );
+    // The version goes before the qualifiers and subpath, where a PURL keeps
+    // it; after them it would be read as part of a qualifier's value.
+    assert_eq!(
+        resolved_purl(&dep("pkg:pypi/ray?extension=whl#sub"), &at("2.61.0")).as_deref(),
+        Some("pkg:pypi/ray@2.61.0?extension=whl#sub")
+    );
+    // A range left unresolved may name an older line than the registry's
+    // latest release, so the record's version does not stand for it.
+    assert_eq!(
+        resolved_purl(
+            &dep("pkg:npm/mobx?version_requirement=%5E6.0.0"),
+            &at("7.0.0")
+        ),
+        None
+    );
     // Nothing resolved, or not a PURL: no coordinate to probe.
     assert_eq!(resolved_purl(&dep("pkg:npm/axios"), &at("")), None);
     assert_eq!(

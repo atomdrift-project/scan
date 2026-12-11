@@ -311,14 +311,54 @@ fn shared_resources() -> Result<&'static Resources, String> {
     if let Some(res) = RESOURCES.get() {
         return Ok(res);
     }
-    let net = HttpFetch::new().map_err(|e| format!("http client unavailable: {e:#}"))?;
     let cache = open_blob_cache().map_err(|e| format!("blob cache unavailable: {e}"))?;
-    // A download host that is gone is asked once, not once a scan.
-    let net = net.remembering_unanswered(cache.clone());
+    let net = http_client(&cache, fletch::fetch::DEFAULT_MAX_FETCH_BYTES)?;
     Ok(RESOURCES.get_or_init(|| Resources {
         net: Box::new(net),
         cache,
     }))
+}
+
+/// The largest artifact [`fetch_one`] takes: the one file being judged.
+/// Dependencies keep fletch's default ceiling, since up to a pool's width of
+/// them are in memory at once; the judged artifact is one at a time, and a
+/// release can ship wheels past a gigabyte (PyTorch, TensorFlow).
+pub const MAX_ARTIFACT_BYTES: u64 = 2 << 30;
+
+/// The transport [`fetch_one`] downloads the judged artifact through: the
+/// shared one but for its ceiling, [`MAX_ARTIFACT_BYTES`], filling the same
+/// blob cache.
+fn artifact_client(cache: &BlobCache) -> Result<&'static HttpFetch, String> {
+    static NET: OnceLock<HttpFetch> = OnceLock::new();
+    if let Some(net) = NET.get() {
+        return Ok(net);
+    }
+    let net = http_client(cache, MAX_ARTIFACT_BYTES)?;
+    Ok(NET.get_or_init(|| net))
+}
+
+/// An HTTP client abandoning any response past `max_bytes`, remembering in
+/// `cache` the download hosts that are gone, so one is asked once, not once
+/// a scan.
+fn http_client(cache: &BlobCache, max_bytes: u64) -> Result<HttpFetch, String> {
+    let net = HttpFetch::new().map_err(|e| format!("http client unavailable: {e:#}"))?;
+    Ok(net
+        .with_max_bytes(max_bytes)
+        .remembering_unanswered(cache.clone()))
+}
+
+/// Whether the blob cache every fetch reads its bytes back from can hold
+/// them (see [`fletch::fetch::BlobCache::check`]). A daemon checks this
+/// before it serves: through an unhealthy cache every fetch fails, quietly
+/// enough to look like a registry that has nothing.
+///
+/// # Errors
+/// When the fetch client or cache cannot be opened, or the cache cannot
+/// hold an entry.
+pub fn check_blob_cache() -> anyhow::Result<()> {
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    res.cache.check()?;
+    Ok(())
 }
 
 /// A fetched dependency captured for upload to hopper as its own sample. Carries

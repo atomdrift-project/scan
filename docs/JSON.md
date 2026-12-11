@@ -18,7 +18,8 @@ One JSON object per line, per file, whatever the verdict:
 {"decision":"block","purl":null,"path":"./pkg/evil.tgz","sha256":"ab12…","severity":"hostile",
  "fires_at":12,"cutoff":6000,"likelihood":0.99,"reason":null,
  "findings":[{"id":"objectives/c2/backdoor::a","crit":5,"file":"package/install.js"}],
- "engine_version":"3.0.0","traits_version":"e9489","analyzed_at":"2026-11-12T15:00:00Z","schema":3}
+ "engine_version":"3.0.0","traits_version":"e9489","analyzed_at":"2026-11-12T15:00:00Z",
+ "ingested_at":"2026-11-12T15:00:00Z","schema":4}
 ```
 
 | Field | Meaning |
@@ -33,9 +34,10 @@ One JSON object per line, per file, whatever the verdict:
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/reference/…` a hostile dependency, URL or file the artifact points at or holds |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
+| `ingested_at` | when the bytes were first received: by hopper for a corpus answer, else when first judged here |
 | `traits_version` | the traits revision it was reached under, as a full commit; `null` when the answer names none, which a reader must treat as rules it cannot identify |
 | `traits_at` | when those traits were written (RFC 3339): later than a reader's own means newer rules, whichever feed carries them; `null` when not said |
-| `schema` | the version of this shape, `3`; from here it rises only by adding fields or values, so a reader of an earlier one still reads it ([SERVER_API.md](SERVER_API.md#schema)) |
+| `schema` | the version of this shape, `4`; from here it rises only by adding fields or values, so a reader of an earlier one still reads it ([SERVER_API.md](SERVER_API.md#schema)) |
 
 The fields are the server's ([SERVER_API.md](SERVER_API.md)), with those the
 CLI adds: `path`, the file it was asked about; `source`, what answered for a
