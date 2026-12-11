@@ -262,10 +262,11 @@ fn trusted_dir(dir: &Path) -> Option<PathBuf> {
 /// Resolve `path` onto `resolved` one component at a time, following
 /// symlinks, and fail on the first step someone other than this user (`ids`
 /// is the effective uid and gid) or the superuser could change. A directory
-/// passes only if no other user can write it: group-writable just for this
-/// user's own group, or world-writable only with the sticky bit (`/tmp`),
-/// where no one may rename what they do not own. `resolved` never holds a
-/// symlink, so `..` is its lexical parent.
+/// passes only if no other user can rename what is in it: group-writable
+/// just for this user's own group or the superuser's (`root`, `wheel`, whose
+/// members could change the path anyway), or world-writable only with the
+/// sticky bit (`/tmp`), where no one may rename what they do not own.
+/// `resolved` never holds a symlink, so `..` is its lexical parent.
 #[cfg(unix)]
 fn resolve_trusted(
     path: &Path,
@@ -280,7 +281,7 @@ fn resolve_trusted(
         (m.uid() == uid || m.uid() == 0)
             && (m.is_symlink()
                 || mode & 0o1000 != 0
-                || (mode & 0o002 == 0 && (mode & 0o020 == 0 || m.gid() == gid)))
+                || (mode & 0o002 == 0 && (mode & 0o020 == 0 || m.gid() == gid || m.gid() == 0)))
     };
     for component in path.components() {
         match component {
