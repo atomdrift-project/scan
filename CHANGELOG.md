@@ -2,6 +2,12 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Features
+
+- `SCAN_OCI_REGISTRIES` lets container image pulls reach registries beyond the built-in public ones.
+
 ## 3.0.0-rc.4 (2026-12-10)
 
 ### Features
