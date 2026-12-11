@@ -735,6 +735,7 @@ fn caused_by(e: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
 /// Set up the process for `command`, then run it.
 fn run(cli: Cli) -> Result<ExitCode> {
     scan::env::check()?;
+    scan::fetch::check_oci_registries()?;
     let Cli { global, command } = cli;
     // Bare paths already became `fs` in `with_default_subcommand`, so a missing
     // subcommand here means an empty command line: print the help and stop.

@@ -342,9 +342,40 @@ fn artifact_client(cache: &BlobCache) -> Result<&'static HttpFetch, String> {
 /// a scan.
 fn http_client(cache: &BlobCache, max_bytes: u64) -> Result<HttpFetch, String> {
     let net = HttpFetch::new().map_err(|e| format!("http client unavailable: {e:#}"))?;
-    Ok(net
+    Ok(with_oci_registries(net)?
         .with_max_bytes(max_bytes)
         .remembering_unanswered(cache.clone()))
+}
+
+/// `net`, letting container image pulls reach the registries
+/// `SCAN_OCI_REGISTRIES` names on top of fletch's built-in public ones.
+fn with_oci_registries(net: HttpFetch) -> Result<HttpFetch, String> {
+    let var = crate::env::SCAN_OCI_REGISTRIES;
+    let value = crate::env::text(var).unwrap_or_default();
+    net.with_oci_registries(registry_list(&value))
+        .map_err(|e| format!("{}: {e}", var.name))
+}
+
+/// The hosts in a `SCAN_OCI_REGISTRIES` value: comma- or
+/// whitespace-separated, blanks skipped.
+fn registry_list(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|host| !host.is_empty())
+}
+
+/// Refuse a `SCAN_OCI_REGISTRIES` entry that is not a registry host, at
+/// startup, rather than let every fetch of the run fail on it.
+///
+/// # Errors
+/// Names the first entry fletch refuses.
+pub fn check_oci_registries() -> anyhow::Result<()> {
+    if crate::env::text(crate::env::SCAN_OCI_REGISTRIES).is_none() {
+        return Ok(());
+    }
+    let net = HttpFetch::new().map_err(|e| anyhow::anyhow!("http client unavailable: {e:#}"))?;
+    with_oci_registries(net).map_err(anyhow::Error::msg)?;
+    Ok(())
 }
 
 /// Whether the blob cache every fetch reads its bytes back from can hold

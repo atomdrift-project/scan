@@ -54,6 +54,7 @@ vars! {
     SCAN_MODELS_DIR: Text, "Use the model bundle in this directory, and never update it.";
     SCAN_NO_ANALYSIS_CACHE: Flag, "Disable every analysis cache in the stack, for benchmarks.";
     SCAN_NO_UPDATE_CHECK: Flag, "Do not check for a newer release.";
+    SCAN_OCI_REGISTRIES: Text, "Container registries image pulls may reach beyond the built-in public ones, comma-separated.";
     CLEAVE_RAYON_THREADS: Number, "Width of the analysis thread pool.";
     CLEAVE_TRAITS_DIR: Text, "Read traits from this directory instead of the installed ones.";
     RUST_LOG: Text, "Log filter.";

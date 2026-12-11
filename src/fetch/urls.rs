@@ -676,6 +676,10 @@ impl Fetch for AsClient<'_> {
         self.net.allows_oci()
     }
 
+    fn oci_registries(&self) -> &[String] {
+        self.net.oci_registries()
+    }
+
     fn has_github_token(&self) -> bool {
         self.net.has_github_token()
     }

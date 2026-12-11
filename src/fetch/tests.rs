@@ -1513,3 +1513,19 @@ fn an_undeclared_import_is_asked_about_as_its_release_before_fetching() {
         ["pkg:pypi/ray", "pkg:pypi/unlooked", "pkg:pypi/six@1.17.0"]
     );
 }
+
+#[test]
+fn oci_registry_lists_split_on_commas_and_whitespace() {
+    let hosts: Vec<&str> =
+        registry_list(" registry.example.com, mirror.example.org:5000,,\tthird.example.net ")
+            .collect();
+    assert_eq!(
+        hosts,
+        [
+            "registry.example.com",
+            "mirror.example.org:5000",
+            "third.example.net"
+        ]
+    );
+    assert_eq!(registry_list("").count(), 0);
+}
