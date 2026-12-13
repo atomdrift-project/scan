@@ -874,7 +874,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#79157dbb5a59a04d3d2b2bfb6d6803663ddca7b1"
+source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#79157dbb5a59a04d3d2b2bfb6d6803663ddca7b1"
+source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3134,7 +3134,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#79157dbb5a59a04d3d2b2bfb6d6803663ddca7b1"
+source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
 
 [[package]]
 name = "lzxd"
@@ -4037,9 +4037,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.277"
+version = "2.1.278"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26d6adf504f4ae2da997c9015536229c6e0904201488bc100e02891dc23ad520"
+checksum = "a389ccc4db30e33615745df51ee7462554c95526b733c449030cb429db8e44df"
 dependencies = [
  "psl-types",
 ]
@@ -5307,7 +5307,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#79157dbb5a59a04d3d2b2bfb6d6803663ddca7b1"
+source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
 
 [[package]]
 name = "tap"
@@ -7155,7 +7155,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#79157dbb5a59a04d3d2b2bfb6d6803663ddca7b1"
+source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
 
 [[package]]
 name = "yara-x"
