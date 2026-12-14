@@ -874,7 +874,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
+source = "git+https://github.com/atomdrift-project/cleave.git#5ca9984c752afbbada687ac3c68d9657e899641d"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
+source = "git+https://github.com/atomdrift-project/cleave.git#5ca9984c752afbbada687ac3c68d9657e899641d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1850,7 +1850,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#c797390c3f9df3468612d4e66929c5e486e96c93"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b4e7cc18278b8c05b05ca05faf4d353019f1addc"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -1969,7 +1969,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#e19ca8d61d12a35b51186951f0a29441b1238f99"
+source = "git+https://github.com/atomdrift-project/fletch.git#273595f5ea88550aa9d8d06f0a491889e3d79643"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -3134,7 +3134,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
+source = "git+https://github.com/atomdrift-project/cleave.git#5ca9984c752afbbada687ac3c68d9657e899641d"
 
 [[package]]
 name = "lzxd"
@@ -5172,7 +5172,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "stng"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/stng.git#2b51c217920616701e6b0f4e600099b7ed36419c"
+source = "git+https://github.com/atomdrift-project/stng.git#4d7c243182e9ebe785a35701a5a7a7c51739d8b8"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5307,7 +5307,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
+source = "git+https://github.com/atomdrift-project/cleave.git#5ca9984c752afbbada687ac3c68d9657e899641d"
 
 [[package]]
 name = "tap"
@@ -5943,7 +5943,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#c797390c3f9df3468612d4e66929c5e486e96c93"
+source = "git+https://github.com/atomdrift-project/filefacts.git#b4e7cc18278b8c05b05ca05faf4d353019f1addc"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -7155,7 +7155,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#ca2318b2cba8d0f56cdf61d66e23d9dd2a231309"
+source = "git+https://github.com/atomdrift-project/cleave.git#5ca9984c752afbbada687ac3c68d9657e899641d"
 
 [[package]]
 name = "yara-x"
