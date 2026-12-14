@@ -1368,8 +1368,9 @@ fn top(findings: &[CompactTrait]) -> Vec<Finding> {
     .collect()
 }
 
-/// The artifact's references: the union of what its own files declare, one
-/// per distinct (`kind`, `name`, `version`), in that order.
+/// The artifact's references: the union of what its own files declare and
+/// what scan fetched from them unprompted, one per distinct (`kind`, `name`,
+/// `version`), in that order.
 fn refs(
     nodes: &[CompactFile],
     own: &[bool],
@@ -1379,21 +1380,29 @@ fn refs(
     let Some(root) = nodes.first() else {
         return Vec::new();
     };
-    let mut at: HashMap<(&str, RefKind, u64), &FetchRecord> = HashMap::new();
-    let mut named: HashMap<(&str, RefKind, String), &FetchRecord> = HashMap::new();
-    for record in records {
+    let own_shas: HashSet<&str> = nodes
+        .iter()
+        .zip(own)
+        .filter(|(_, own)| **own)
+        .map(|(node, _)| node.sha.as_str())
+        .collect();
+    // Records by index, so the declared pass can mark the ones it cites.
+    let mut at: HashMap<(&str, RefKind, u64), usize> = HashMap::new();
+    let mut named: HashMap<(&str, RefKind, String), usize> = HashMap::new();
+    for (i, record) in records.iter().enumerate() {
         let (Some(source), Some(kind)) =
             (record.source_sha256.as_deref(), RefKind::of(record.kind))
         else {
             continue;
         };
         if let Some(offset) = record.source_offset {
-            at.entry((source, kind, offset)).or_insert(record);
+            at.entry((source, kind, offset)).or_insert(i);
         }
         if let Some(name) = bare_name(&record.locator) {
-            named.entry((source, kind, name)).or_insert(record);
+            named.entry((source, kind, name)).or_insert(i);
         }
     }
+    let mut cited = vec![false; records.len()];
     let mut refs: Vec<Ref> = nodes
         .iter()
         .zip(own)
@@ -1402,12 +1411,18 @@ fn refs(
         .filter_map(|(node, declared)| {
             let kind = RefKind::named(&declared.kind)?;
             let name = bare_name(&declared.locator)?;
-            let cited = declared
+            let at_offset = declared
                 .offset
                 .and_then(|off| at.get(&(node.sha.as_str(), kind, off)))
                 .copied();
-            let resolved = cited.filter(|r| bare_name(&r.locator).as_ref() == Some(&name));
-            let record = cited.or_else(|| named.get(&(node.sha.as_str(), kind, name)).copied());
+            let resolved = at_offset
+                .map(|i| &records[i])
+                .filter(|r| bare_name(&r.locator).as_ref() == Some(&name));
+            let index = at_offset.or_else(|| named.get(&(node.sha.as_str(), kind, name)).copied());
+            if let Some(i) = index {
+                cited[i] = true;
+            }
+            let record = index.map(|i| &records[i]);
             let resolved = resolved.or_else(|| record.filter(|r| r.locator == declared.locator));
             if kind == RefKind::Dependency
                 && self_dependency(&declared.locator, &root.sha, root_purl, resolved)
@@ -1417,6 +1432,25 @@ fn refs(
             reference(kind, &declared.locator, record)
         })
         .collect();
+    // Fetched bytes no declaration cites: a URL a text hunt found, an
+    // undeclared import, a redirect's destination. Hopper files those bytes
+    // as a sample of their own, and this ref is its only edge back here.
+    refs.extend(
+        records
+            .iter()
+            .zip(&cited)
+            .filter(|(record, cited)| !**cited && record.content_sha256.is_some())
+            .filter_map(|(record, _)| {
+                let kind = RefKind::of(record.kind)?;
+                if !own_shas.contains(record.source_sha256.as_deref()?)
+                    || (kind == RefKind::Dependency
+                        && self_dependency(&record.locator, &root.sha, root_purl, Some(record)))
+                {
+                    return None;
+                }
+                reference(kind, &record.locator, Some(record))
+            }),
+    );
     refs.sort();
     refs.dedup_by(|a, b| (a.kind, &a.name, &a.version) == (b.kind, &b.name, &b.version));
     refs

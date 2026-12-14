@@ -108,6 +108,11 @@ The lines are:
   `required`, `optional` or `none` (not admitted), and absent when no gate ran
   (no `--llm` and no deferred pass). Hopper queues an admitted artifact no LLM
   has described to be described.
+  `refs` lists what the artifact points at, one per distinct `kind`, `name`
+  and `version`: the references its own files declare, and the bytes scan
+  fetched from those files without one (a URL a text hunt found, an
+  undeclared import). A `url_fetch` ref carries the `sha256` of what the URL
+  served, the sample hopper files those bytes under.
 - **Report lines:** each file's cleave findings and facts, with nothing that
   says where the file sat; a source in another file is cited by its sha256.
 

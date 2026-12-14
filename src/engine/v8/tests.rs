@@ -559,6 +559,49 @@ fn refs_carry_the_resolved_version_and_the_request() {
 }
 
 #[test]
+fn refs_name_what_scan_fetched_without_a_declaration() {
+    let pkg = package();
+    let own = own_nodes(&pkg.files, &parents(&pkg.files));
+    let fetched = |source: String, kind, locator, content: Option<String>| {
+        record(serde_json::json!({
+            "source_sha256": source, "source_offset": 5, "kind": kind,
+            "locator": locator, "content_sha256": content, "outcome": "ok"
+        }))
+    };
+    let records = [
+        // A text hunt's URL and an undeclared import, both fetched.
+        fetched(
+            sha('b'),
+            "url_fetch",
+            "https://example.com/stage2.tgz",
+            Some(sha('5')),
+        ),
+        fetched(
+            sha('b'),
+            "dependency",
+            "pkg:pypi/helper@1.0.0",
+            Some(sha('6')),
+        ),
+        // Nothing fetched: no sample of its own, so no edge to keep.
+        fetched(sha('b'), "url_fetch", "https://example.com/gone.sh", None),
+        // Found inside a fetched dependency, not in this artifact.
+        fetched(
+            sha('9'),
+            "url_fetch",
+            "https://example.com/nested.sh",
+            Some(sha('7')),
+        ),
+    ];
+    assert_eq!(
+        serde_json::to_value(refs(&pkg.files, &own, &records, None)).unwrap(),
+        serde_json::json!([
+            {"kind": "dependency", "name": "pkg:pypi/helper", "version": "1.0.0"},
+            {"kind": "url_fetch", "name": "https://example.com/stage2.tgz", "sha256": sha('5')}
+        ])
+    );
+}
+
+#[test]
 fn dependencies_omit_only_references_to_the_scanned_artifact() {
     let mut pkg = package();
     pkg.files[1].refs = serde_json::from_value(serde_json::json!([
