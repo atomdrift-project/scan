@@ -113,7 +113,7 @@ ecosystems it resolves.
 > **To be written**
 >
 > - How a dependency's verdict changes its parent's verdict.
-> - Nested cards, and `intel/reference/…` findings.
+> - Nested cards, and `intel/ref/…` findings.
 > - What the registry record adds: package age, publisher, deprecation.
 > - What happens when a dependency cannot be fetched.
 

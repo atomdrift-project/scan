@@ -31,7 +31,7 @@ One JSON object per line, per file, whatever the verdict:
 | `likelihood` | estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate; `0.0` for clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
 | `label` | a person's ruling on these exact bytes, when Uplink holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
-| `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/reference/…` a hostile dependency, URL or file the artifact points at or holds |
+| `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/ref/…` (`dep`, `cmd`, `url`, `member`) a hostile dependency, install command, URL or file the artifact points at or holds; earlier releases wrote `intel/reference/dependency`, `…/command`, `…/url_fetch` and `…/member` |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
 | `ingested_at` | when the bytes were first received: by hopper for a corpus answer, else when first judged here |
@@ -108,11 +108,13 @@ The lines are:
   `required`, `optional` or `none` (not admitted), and absent when no gate ran
   (no `--llm` and no deferred pass). Hopper queues an admitted artifact no LLM
   has described to be described.
-  `refs` lists what the artifact points at, one per distinct `kind`, `name`
-  and `version`: the references its own files declare, and the bytes scan
-  fetched from those files without one (a URL a text hunt found, an
-  undeclared import). A `url_fetch` ref carries the `sha256` of what the URL
-  served, the sample hopper files those bytes under.
+  `refs` lists what the artifact points at, one per distinct `kind` (`dep`,
+  `cmd` or `url`), `name` and `version`: the references its own files
+  declare, and the bytes scan fetched from those files without one (a URL a
+  text hunt found, an undeclared import). A ref scan fetched carries the
+  `sha256` of what it got, the sample hopper files those bytes under; one
+  without it was not fetched. Earlier releases wrote `dependency`, `command`
+  and `url_fetch`, and only a `url_fetch` ref carried a `sha256`.
 - **Report lines:** each file's cleave findings and facts, with nothing that
   says where the file sat; a source in another file is cited by its sha256.
 

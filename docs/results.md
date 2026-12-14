@@ -114,7 +114,7 @@ These are calibration targets, not guarantees. See
 > - Finding, rule, trait, criticality (1 to 5).
 > - How to read a finding ID such as
 >   `objectives/command-and-control/reverse-shell/dev-tcp::dev-tcp-revshell`.
-> - `intel/feed/…` and `intel/reference/…` findings.
+> - `intel/feed/…` and `intel/ref/…` findings.
 
 ## Worked examples
 

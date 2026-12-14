@@ -1488,9 +1488,7 @@ fn reference(kind: RefKind, locator: &str, record: Option<&FetchRecord>) -> Opti
             name: locator.to_owned(),
             version: None,
             requested: None,
-            sha256: record
-                .filter(|_| kind == RefKind::UrlFetch)
-                .and_then(|r| r.content_sha256.clone()),
+            sha256: record.and_then(|r| r.content_sha256.clone()),
         }
     } else {
         let purl = fletch::purl::Purl::parse(locator).ok()?;
@@ -1509,7 +1507,7 @@ fn reference(kind: RefKind, locator: &str, record: Option<&FetchRecord>) -> Opti
                 .is_none()
                 .then(|| purl.requirement().unwrap_or("*").to_owned()),
             version: declared.or_else(|| exact(&fletch::purl::Purl::parse(&record?.locator).ok()?)),
-            sha256: None,
+            sha256: record.and_then(|r| r.content_sha256.clone()),
         }
     };
     let fits = r.name.len() <= MAX_NAME
@@ -1548,10 +1546,12 @@ fn bare_name(locator: &str) -> Option<String> {
 /// What a reference is, as a stored verdict names it: the kinds hopper keeps.
 /// Declared in the order their names sort, which is the order refs are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 enum RefKind {
+    #[serde(rename = "cmd")]
     Command,
+    #[serde(rename = "dep")]
     Dependency,
+    #[serde(rename = "url")]
     UrlFetch,
 }
 
@@ -1567,12 +1567,13 @@ impl RefKind {
     }
 
     /// The kind of a reference a compact report declares, which names it
-    /// as text, when it is one a verdict keeps.
+    /// as text, when it is one a verdict keeps. A cached report may hold the
+    /// long spelling earlier cleave releases wrote.
     fn named(kind: &str) -> Option<Self> {
         match kind {
-            "dependency" => Some(Self::Dependency),
-            "command" => Some(Self::Command),
-            "url_fetch" => Some(Self::UrlFetch),
+            "dep" | "dependency" => Some(Self::Dependency),
+            "cmd" | "command" => Some(Self::Command),
+            "url" | "url_fetch" => Some(Self::UrlFetch),
             _ => None,
         }
     }

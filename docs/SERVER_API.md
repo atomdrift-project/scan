@@ -215,7 +215,7 @@ front of this server serves a stored answer only to a caller whose
 | `schema` | Since |
 | -------- | ----- |
 | `1` | The original shape. |
-| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/reference/…` for a hostile dependency, URL or file the artifact points at or holds. `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
+| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/ref/…` for a hostile dependency, URL or file the artifact points at or holds (`intel/reference/…` before). `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
 | `3` | A finding says where, never what: a rule's `file` is the path inside the artifact (no longer led by the artifact's own name), beside `off` and `line`; a reference carries `pkg` or `url`, `sha256` and `fires_at`; a citation carries `feeds`. `reason` is only the interpreting model's sentence. A digest, or one artifact asked about alone, is answered with what hopper holds, not the known-good filters' word alone. |
 | `4` | `ingested_at` says when the bytes were first received (RFC 3339): by hopper, or, for an answer this server holds alone, when it first judged them. A reader keeps an answer about long-known bytes longer than one about bytes first seen minutes ago. |
 

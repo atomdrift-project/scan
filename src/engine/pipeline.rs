@@ -564,7 +564,8 @@ fn root_purl(
             // its origin; Hopper may have the acquisition record by digest.
             let has_github_dependency = compact.files.iter().any(|file| {
                 file.refs.iter().any(|reference| {
-                    reference.kind == "dependency" && reference.locator.starts_with("pkg:github/")
+                    matches!(reference.kind.as_str(), "dep" | "dependency")
+                        && reference.locator.starts_with("pkg:github/")
                 })
             });
             if has_github_dependency {

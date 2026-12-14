@@ -164,8 +164,13 @@ pub(crate) enum Settled {
 /// Findings no local rule produces: threat-feed and corpus citations.
 pub(crate) const INTEL_PREFIX: &str = "intel/";
 
-/// The ids of the findings that say what an artifact points at or holds.
-pub(crate) const REFERENCE_PREFIX: &str = "intel/reference/";
+/// The kind a finding that says what an artifact points at or holds names
+/// (`dep` for `intel/ref/dep`), or `None` for any other finding. Verdicts an
+/// older server or cache holds spell it `intel/reference/dependency`.
+pub(crate) fn reference_kind(id: &str) -> Option<&str> {
+    id.strip_prefix("intel/ref/")
+        .or_else(|| id.strip_prefix("intel/reference/"))
+}
 
 /// A citation at this criticality is a strong one: the corpus marks one
 /// that rests on a single weak voice at 4.
@@ -713,7 +718,7 @@ pub(crate) fn referenced(
     };
     let references = findings
         .iter()
-        .filter(|f| f.id.starts_with(REFERENCE_PREFIX))
+        .filter(|f| reference_kind(&f.id).is_some())
         .take(limit);
     let (mut digests, mut packages) = (Vec::new(), Vec::new());
     for finding in references {
@@ -818,6 +823,18 @@ mod uplink_cases;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cached verdict or an older server names references the long way.
+    #[test]
+    fn reference_kinds_read_either_prefix() {
+        assert_eq!(reference_kind("intel/ref/dep"), Some("dep"));
+        assert_eq!(
+            reference_kind("intel/reference/dependency"),
+            Some("dependency")
+        );
+        assert_eq!(reference_kind("intel/feed/malicious"), None);
+        assert_eq!(reference_kind("objectives/a::x"), None);
+    }
 
     #[test]
     fn only_mainstream_registry_coordinates_may_be_sent() {

@@ -1288,7 +1288,7 @@ pub(super) fn terminal_card(
         .iter()
         .cloned()
         .map(|mut finding| {
-            let unnamed = finding.id.starts_with(crate::remote::REFERENCE_PREFIX)
+            let unnamed = crate::remote::reference_kind(&finding.id).is_some()
                 && finding.file.as_deref().is_none_or(str::is_empty);
             let held = root
                 .zip(finding.digest())
@@ -2695,7 +2695,7 @@ mod tests {
         let quiet = tool(&serde_json::json!([]));
         let decision = decided(Classification::Hostile);
         let citations = [crate::hopper::Finding {
-            id: "intel/reference/dependency".to_owned(),
+            id: "intel/ref/dep".to_owned(),
             crit: 5,
             desc: Some("Depends on hostile pkg:golang/example.com/pass@v1.17.5".to_owned()),
             pkg: Some("pkg:golang/example.com/pass@v1.17.5".to_owned()),
@@ -2742,7 +2742,7 @@ mod tests {
         }));
         let decision = decided(Classification::Hostile);
         let citations = [crate::hopper::Finding {
-            id: "intel/reference/member".to_owned(),
+            id: "intel/ref/member".to_owned(),
             crit: 5,
             desc: Some(format!("Contains hostile {digest}")),
             sha256: Some(digest.clone()),

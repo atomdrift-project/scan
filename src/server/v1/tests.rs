@@ -1058,10 +1058,10 @@ fn what_raised_the_level_is_a_finding() {
     assert_eq!(
         wire["findings"],
         serde_json::json!([
-            {"id": "intel/reference/dependency", "crit": 5,
+            {"id": "intel/ref/dep", "crit": 5,
              "pkg": "pkg:npm/evil@1.0.0", "fires_at": 0,
              "desc": "Depends on hostile pkg:npm/evil@1.0.0"},
-            {"id": "intel/reference/member", "crit": 5,
+            {"id": "intel/ref/member", "crit": 5,
              "sha256": "b".repeat(64), "fires_at": 0,
              "desc": format!("Contains threat-cited {}", "b".repeat(64))},
             {"id": "objectives/a::x", "crit": 5},
@@ -1153,7 +1153,7 @@ fn a_contested_clearing_is_suspicious() {
         repeated["severity"], "benign",
         "one rule named twice is one"
     );
-    let cited = wire(&cleared(&["objectives/a::x", "intel/reference/member"]));
+    let cited = wire(&cleared(&["objectives/a::x", "intel/ref/member"]));
     assert_eq!(cited["severity"], "benign", "a citation is not a rule");
 
     let two = wire(&cleared(&["objectives/a::x", "objectives/b::y"]));

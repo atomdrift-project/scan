@@ -472,10 +472,13 @@ pub struct Raiser {
 #[serde(rename_all = "snake_case")]
 pub enum RaiserKind {
     /// A release the artifact declares it depends on.
+    #[serde(alias = "dep")]
     Dependency,
     /// A package an install command fetches.
+    #[serde(alias = "cmd")]
     Command,
     /// A URL the artifact downloads.
+    #[serde(alias = "url")]
     UrlFetch,
     /// A file the artifact holds.
     Member,
@@ -534,7 +537,7 @@ impl Finding {
 
 impl Raiser {
     /// The raiser as a finding a person can read:
-    /// `intel/reference/dependency`, "Depends on hostile pkg:npm/evil@1.0.0".
+    /// `intel/ref/dep`, "Depends on hostile pkg:npm/evil@1.0.0".
     /// The verdict comes before the name, so a row cut to fit a card loses
     /// neither. An `intel/` finding is one no local rule produces, which is
     /// how a reader tells evidence from analysis.
@@ -550,9 +553,9 @@ impl Raiser {
             (name, version) => format!("{name}@{version}"),
         };
         let (kind, verb) = match self.kind {
-            RaiserKind::Dependency => ("dependency", "Depends on"),
-            RaiserKind::Command => ("command", "Runs a command that fetches"),
-            RaiserKind::UrlFetch => ("url_fetch", "Downloads"),
+            RaiserKind::Dependency => ("dep", "Depends on"),
+            RaiserKind::Command => ("cmd", "Runs a command that fetches"),
+            RaiserKind::UrlFetch => ("url", "Downloads"),
             RaiserKind::Member => ("member", "Contains"),
             RaiserKind::Other => ("other", "Points at"),
         };
@@ -561,7 +564,7 @@ impl Raiser {
             RaiserWhy::Corroborated => "threat-cited",
         };
         Finding {
-            id: format!("intel/reference/{kind}"),
+            id: format!("intel/ref/{kind}"),
             crit: 5,
             desc: Some(format!("{verb} {what} {subject}")),
             // A file the artifact holds is a place in it, not a package.
@@ -755,7 +758,7 @@ pub struct Finding {
     /// A rule: the 1-based line of that byte, in a text file.
     #[serde(default)]
     pub line: Option<u64>,
-    /// A reference (`intel/reference/…`): the package the artifact points at.
+    /// A reference (`intel/ref/…`): the package the artifact points at.
     #[serde(default)]
     pub pkg: Option<String>,
     /// A reference: the URL it points at, when that is not a package.
@@ -780,6 +783,24 @@ mod tests {
 
     use super::*;
 
+    /// Hopper names a reference's kind either way while it moves to the
+    /// short spellings; both read as the same kind.
+    #[test]
+    fn raiser_kinds_read_either_spelling() {
+        for (short, long, kind) in [
+            ("dep", "dependency", RaiserKind::Dependency),
+            ("cmd", "command", RaiserKind::Command),
+            ("url", "url_fetch", RaiserKind::UrlFetch),
+        ] {
+            for spelling in [short, long] {
+                let raiser: Raiser =
+                    serde_json::from_value(serde_json::json!({ "kind": spelling }))
+                        .expect("parses");
+                assert_eq!(raiser.kind, kind, "{spelling}");
+            }
+        }
+    }
+
     /// A raiser kind or reason this build does not know, or one left out,
     /// still parses: a newer hopper must not fail the whole lookup.
     #[test]
@@ -794,7 +815,7 @@ mod tests {
             ..raiser
         }
         .finding();
-        assert_eq!(finding.id, "intel/reference/other");
+        assert_eq!(finding.id, "intel/ref/other");
         assert_eq!(finding.desc.as_deref(), Some("Points at hostile x"));
         // A file inside is named by where it sits.
         let member: Raiser = serde_json::from_value(serde_json::json!({

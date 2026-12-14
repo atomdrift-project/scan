@@ -522,13 +522,14 @@ fn record(json: serde_json::Value) -> FetchRecord {
 #[test]
 fn refs_carry_the_resolved_version_and_the_request() {
     let mut pkg = package();
+    // Short and long spellings mixed: a cached report keeps the long ones.
     pkg.files[1].refs = serde_json::from_value(serde_json::json!([
         {"to": "pkg:npm/left-pad?version_requirement=%5E1.3.0", "kind": "dependency", "off": 10},
-        {"to": "pkg:npm/is-even?vers=vers:npm%2F%3E%3D1.0.0", "kind": "dependency"},
-        {"to": "pkg:npm/is-number@latest", "kind": "command"},
+        {"to": "pkg:npm/is-even?vers=vers:npm%2F%3E%3D1.0.0", "kind": "dep"},
+        {"to": "pkg:npm/is-number@latest", "kind": "cmd"},
         {"to": "pkg:npm/is-odd@3.0.1", "kind": "dependency", "off": 40},
         {"to": "pkg:npm/is-odd@3.0.1", "kind": "dependency", "off": 90},
-        {"to": "https://example.com/x.sh", "kind": "url_fetch", "off": 70},
+        {"to": "https://example.com/x.sh", "kind": "url", "off": 70},
         {"to": "./lib/util.js", "kind": "local"}
     ]))
     .unwrap();
@@ -538,7 +539,7 @@ fn refs_carry_the_resolved_version_and_the_request() {
             "locator": "pkg:npm/left-pad@1.3.4", "content_sha256": sha('e'), "outcome": "ok"}),
         ),
         record(
-            serde_json::json!({"source_sha256": sha('b'), "source_offset": 70, "kind": "url_fetch",
+            serde_json::json!({"source_sha256": sha('b'), "source_offset": 70, "kind": "url",
             "locator": "https://example.com/x.sh", "content_sha256": sha('5'), "outcome": "ok"}),
         ),
     ];
@@ -548,11 +549,11 @@ fn refs_carry_the_resolved_version_and_the_request() {
     assert_eq!(
         lines[1]["refs"],
         serde_json::json!([
-            {"kind": "command", "name": "pkg:npm/is-number", "requested": "latest"},
-            {"kind": "dependency", "name": "pkg:npm/is-even", "requested": ">=1.0.0"},
-            {"kind": "dependency", "name": "pkg:npm/is-odd", "version": "3.0.1"},
-            {"kind": "dependency", "name": "pkg:npm/left-pad", "version": "1.3.4", "requested": "^1.3.0"},
-            {"kind": "url_fetch", "name": "https://example.com/x.sh", "sha256": sha('5')}
+            {"kind": "cmd", "name": "pkg:npm/is-number", "requested": "latest"},
+            {"kind": "dep", "name": "pkg:npm/is-even", "requested": ">=1.0.0"},
+            {"kind": "dep", "name": "pkg:npm/is-odd", "version": "3.0.1"},
+            {"kind": "dep", "name": "pkg:npm/left-pad", "version": "1.3.4", "requested": "^1.3.0", "sha256": sha('e')},
+            {"kind": "url", "name": "https://example.com/x.sh", "sha256": sha('5')}
         ]),
         "declared anywhere in the artifact, deduplicated, on the artifact's line"
     );
@@ -595,8 +596,8 @@ fn refs_name_what_scan_fetched_without_a_declaration() {
     assert_eq!(
         serde_json::to_value(refs(&pkg.files, &own, &records, None)).unwrap(),
         serde_json::json!([
-            {"kind": "dependency", "name": "pkg:pypi/helper", "version": "1.0.0"},
-            {"kind": "url_fetch", "name": "https://example.com/stage2.tgz", "sha256": sha('5')}
+            {"kind": "dep", "name": "pkg:pypi/helper", "version": "1.0.0", "sha256": sha('6')},
+            {"kind": "url", "name": "https://example.com/stage2.tgz", "sha256": sha('5')}
         ])
     );
 }
@@ -624,8 +625,8 @@ fn dependencies_omit_only_references_to_the_scanned_artifact() {
     assert_eq!(
         serde_json::to_value(&filtered).unwrap(),
         serde_json::json!([
-            {"kind": "dependency", "name": "pkg:github/example/project", "version": "v1"},
-            {"kind": "dependency", "name": "pkg:github/other/project", "requested": "master"}
+            {"kind": "dep", "name": "pkg:github/example/project", "version": "v1"},
+            {"kind": "dep", "name": "pkg:github/other/project", "requested": "master"}
         ])
     );
     assert_eq!(refs(&pkg.files, &own, &[], None).len(), 4);

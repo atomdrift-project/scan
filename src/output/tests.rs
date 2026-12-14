@@ -718,7 +718,7 @@ fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
     .expect("write whl");
     let mut whl_verdict = base_verdict;
     whl_verdict.findings.push(crate::hopper::Finding {
-        id: "intel/reference/member".to_owned(),
+        id: "intel/ref/member".to_owned(),
         crit: 5,
         file: Some("koi/modules/duplicate.py".to_owned()),
         sha256: Some("05".repeat(32)),

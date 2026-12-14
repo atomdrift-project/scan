@@ -370,9 +370,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "aws-lc-rs"
@@ -509,7 +509,7 @@ dependencies = [
 [[package]]
 name = "binform"
 version = "0.9.2"
-source = "git+https://github.com/atomdrift-project/binform.git#b993c0c19695b5535af5bf915199e7bba8903ccb"
+source = "git+https://github.com/atomdrift-project/binform.git#cf3392525c6a1a59da06e04403d8ff9fe1a16df5"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -1850,7 +1850,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.2.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#fdb946c28684f341fd6fb806c753da356c234523"
+source = "git+https://github.com/atomdrift-project/filefacts.git#c797390c3f9df3468612d4e66929c5e486e96c93"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -1969,7 +1969,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#7ad82c80d5e316694614dcd053b535e847cad735"
+source = "git+https://github.com/atomdrift-project/fletch.git#e19ca8d61d12a35b51186951f0a29441b1238f99"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -4037,9 +4037,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.278"
+version = "2.1.279"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a389ccc4db30e33615745df51ee7462554c95526b733c449030cb429db8e44df"
+checksum = "88286b9288524f2cdb712ba7ad86955745bab536a600e93adde907f7a2abcc22"
 dependencies = [
  "psl-types",
 ]
@@ -5943,7 +5943,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#fdb946c28684f341fd6fb806c753da356c234523"
+source = "git+https://github.com/atomdrift-project/filefacts.git#c797390c3f9df3468612d4e66929c5e486e96c93"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6106,9 +6106,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-scala"
-version = "0.26.14"
+version = "0.26.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1221e084be69d1a111bdfbe272395fb980d94703334ef0aafb178477a0f040a3"
+checksum = "c5b7977ba9e6f0747363d02815f94b85156fce0ac60a9a66fc84b27d97e0122f"
 dependencies = [
  "cc",
  "tree-sitter-language",

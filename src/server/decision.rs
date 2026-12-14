@@ -219,7 +219,7 @@ fn likelihood_of(
 ///
 /// 2: `fires_at` is the level, and `label` and `findings` say why. A review
 /// is `label`, never a sentence in `reason`; outside evidence is an `intel/`
-/// finding (`intel/feed/…`, `intel/reference/…`); `own_fires_at` and `feed`
+/// finding (`intel/feed/…`, `intel/ref/…`); `own_fires_at` and `feed`
 /// are gone, since `traits_at` dates rules the same way on every feed.
 ///
 /// 3: a finding says where, never what. A rule's `file` is the path inside

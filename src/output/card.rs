@@ -33,7 +33,7 @@ use super::{
 };
 use crate::hopper::{Finding, ReviewLabel};
 use crate::model::{Classification, Decision, Level};
-use crate::remote::{INTEL_PREFIX, REFERENCE_PREFIX, Settled};
+use crate::remote::{INTEL_PREFIX, Settled, reference_kind};
 
 /// Widest a card grows; a narrower terminal caps it sooner. Past this a line
 /// of code is skimmed, not read.
@@ -242,7 +242,7 @@ impl Card {
     ) {
         for finding in findings {
             let described = finding.desc.as_deref().map(str::trim).unwrap_or_default();
-            if let Some(kind) = finding.id.strip_prefix(REFERENCE_PREFIX) {
+            if let Some(kind) = reference_kind(&finding.id) {
                 self.nested.push(reference(kind, finding, known));
             } else if finding.id.starts_with(INTEL_PREFIX) {
                 let feeds = finding.feeds.unwrap_or(0);
@@ -431,9 +431,9 @@ fn reference(
     };
     let mut card = Card::new(verdict, name);
     card.relation = match kind {
-        "dependency" => "dependency",
-        "command" => "install command",
-        "url_fetch" => "download",
+        "dep" | "dependency" => "dependency",
+        "cmd" | "command" => "install command",
+        "url" | "url_fetch" => "download",
         "member" => "file inside",
         _ => "reference",
     };
@@ -1153,7 +1153,7 @@ mod tests {
             };
         let reference = |finding: Finding| known_as(finding, &HashMap::new());
         let whole = reference(Finding {
-            id: "intel/reference/dependency".into(),
+            id: "intel/ref/dep".into(),
             crit: 5,
             desc: Some("Depends on hostile pkg:npm/evil@1.0.0".into()),
             pkg: Some("pkg:npm/evil@1.0.0".into()),
@@ -1177,7 +1177,7 @@ mod tests {
             )
         );
         let sentence_only = reference(Finding {
-            id: "intel/reference/url_fetch".into(),
+            id: "intel/ref/url".into(),
             crit: 5,
             desc: Some("Downloads https://evil.test/a.sh, which atomscan holds hostile.".into()),
             ..Finding::default()
@@ -1215,7 +1215,7 @@ mod tests {
             ..Default::default()
         };
         let contained = Finding {
-            id: "intel/reference/member".into(),
+            id: "intel/ref/member".into(),
             crit: 5,
             desc: Some(format!("Contains {member}, which atomscan holds hostile.")),
             ..Finding::default()
