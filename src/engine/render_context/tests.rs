@@ -1317,6 +1317,38 @@ fn interpret_render_carries_file_identity_for_unregistered_artifacts() {
 }
 
 #[test]
+fn interpret_hides_collector_labels_without_hiding_normal_filenames() {
+    let collected = "2026-10-05_fa62c840afadd6d3cde459ef07a915a2_coinminer_quasar-rat";
+    assert_eq!(interpret_display_name(collected), "collected-sample");
+    assert_eq!(
+        interpret_display_name("Trojan-Downloader.Win32.Aphex.060"),
+        "collected-sample"
+    );
+    assert_eq!(
+        interpret_display_name("IRC-Worm.Win32.ClickIt.C"),
+        "collected-sample"
+    );
+    assert_eq!(
+        interpret_display_name("Trojan-Mailfinder.Win32.Blen.aq"),
+        "collected-sample"
+    );
+    assert_eq!(
+        interpret_display_name("Trojan-GameThief.Win32.OnLineGames.thuy"),
+        "collected-sample"
+    );
+    assert_eq!(
+        interpret_display_name("report.Win32.tool.exe"),
+        "report.Win32.tool.exe"
+    );
+    assert_eq!(
+        interpret_display_name("2026-10-05_backup_ledger.exe"),
+        "2026-10-05_backup_ledger.exe"
+    );
+    let url = "https://example.test/2026-10-05_fa62c840afadd6d3cde459ef07a915a2_ransom";
+    assert_eq!(interpret_display_name(url), url);
+}
+
+#[test]
 fn interpret_shows_the_grader_a_filename_not_its_directories() {
     assert_eq!(
         interpret_display_name("/corpus/hostile/2024/x.whl"),

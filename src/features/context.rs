@@ -208,7 +208,8 @@ impl ExtractContext {
     }
 
     /// This route's active raw-subtree needs (which optional families it emits).
-    pub(crate) fn raw_needs(&self) -> RawNeeds {
+    #[must_use]
+    pub fn raw_needs(&self) -> RawNeeds {
         RawNeeds {
             kv: self.kv,
             kv_shape: self.kv_shape,
@@ -229,7 +230,7 @@ impl ExtractContext {
     }
 
     /// Allocate and fill this route's feature vector from a shared [`ParsedReport`].
-    pub(crate) fn extract_from_parsed(&self, parsed: &ParsedReport) -> Vec<f32> {
+    pub fn extract_from_parsed(&self, parsed: &ParsedReport) -> Vec<f32> {
         if self.package_findings_v1 {
             let mut vector = super::package_findings::extract(&parsed.summaries);
             if self.total_features > vector.len() {

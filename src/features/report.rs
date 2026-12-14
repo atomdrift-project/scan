@@ -104,7 +104,7 @@ pub(super) struct FileSummary {
 /// Which optional feature families are active for this route, so
 /// [`FileSummary::from_compact`] only gathers the inputs they read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RawNeeds {
+pub struct RawNeeds {
     pub(super) kv: bool,
     pub(super) kv_shape: bool,
     pub(super) kv_split: bool,
@@ -156,7 +156,7 @@ impl RawNeeds {
 /// route's vocab — so the general pass and every ML route share one
 /// `ParsedReport` instead of each re-summarizing the same report.
 #[derive(Debug)]
-pub(crate) struct ParsedReport {
+pub struct ParsedReport {
     pub(super) trait_path_depth: usize,
     /// This parse rebuilt at other trait-path depths, built on first use.
     pub(super) depth_variants: Mutex<HashMap<usize, Arc<ParsedReport>>>,
@@ -235,7 +235,7 @@ impl ParsedReport {
     }
 
     /// Featurize a single compact file entry (an archive member) on its own.
-    pub(crate) fn from_compact_file(file: &cleave::types::CompactFile, needs: RawNeeds) -> Self {
+    pub fn from_compact_file(file: &cleave::types::CompactFile, needs: RawNeeds) -> Self {
         // Placement depth belongs to the enclosing archive. When grading this
         // member alone, its own metadata must match its training database row.
         Self::from_summaries(

@@ -716,6 +716,59 @@ fn tiny_context_slots_put_installer_hooks_before_higher_scored_payload() {
     );
 }
 
+/// An identified application should be visible beside its bundled libraries.
+#[test]
+fn tiny_context_slots_include_identified_application() {
+    let mut files: Vec<FileAnalysis> = (1..=5)
+        .map(|i| {
+            hit_file(
+                i,
+                &format!("/pkg/lib{i}.dll"),
+                100 - i,
+                &format!("LIBRARY_{i}"),
+            )
+        })
+        .collect();
+    let mut app = hit_file(6, "/pkg/Main.pyc", 3, "APPLICATION_CODE");
+    app.findings.push(finding_with(
+        "well-known/app/utility/example::identity",
+        Criticality::Notable,
+    ));
+    files.push(app);
+    let output = render(&report_with_files(files));
+    assert!(output.contains("APPLICATION_CODE"), "{output}");
+    assert!(!output.contains("LIBRARY_5"), "{output}");
+}
+
+/// An application identity must not hide a suspicious member.
+#[test]
+fn tiny_context_slots_prioritize_suspicious_before_application() {
+    let mut files: Vec<FileAnalysis> = (1..=5)
+        .map(|i| {
+            let mut f = hit_file(
+                i,
+                &format!("/pkg/lib{i}.dll"),
+                100 - i,
+                &format!("LIBRARY_{i}"),
+            );
+            f.findings.push(finding_with(
+                "objective::suspicious",
+                Criticality::Suspicious,
+            ));
+            f
+        })
+        .collect();
+    let mut app = hit_file(6, "/pkg/Main.pyc", 3, "APPLICATION_CODE");
+    app.findings.push(finding_with(
+        "well-known/app/utility/example::identity",
+        Criticality::Notable,
+    ));
+    files.push(app);
+    let output = render(&report_with_files(files));
+    assert!(output.contains("LIBRARY_5"), "{output}");
+    assert!(!output.contains("APPLICATION_CODE"), "{output}");
+}
+
 /// A package's per-architecture builds of one program differ in SHA-256 but
 /// show the same code, so they share one slot: the higher-scored build's.
 #[test]

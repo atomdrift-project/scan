@@ -300,6 +300,8 @@ struct Entry<'a> {
 ///   so that evidence is drawn.
 /// - An installer's hook scripts: what it does to the machine is there, and
 ///   payload binaries outscore them on breadth.
+/// - Files with suspicious or hostile findings.
+/// - Identified applications, so their bundled libraries do not hide them.
 /// - Score.
 ///
 /// Byte-identical copies take one slot between them (a package that ships its
@@ -336,6 +338,12 @@ fn context_files<'a>(
             !decoded_hosts.contains(f.path.as_str()),
             legs.contains_key(&f.id),
             is_install_hook(&f.path),
+            f.findings
+                .iter()
+                .any(|finding| finding.crit >= Criticality::Suspicious),
+            f.findings
+                .iter()
+                .any(|finding| finding.id.starts_with("well-known/app/")),
             rank_score(f),
         ))
     });

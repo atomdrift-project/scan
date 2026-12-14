@@ -508,6 +508,16 @@ pub(super) fn render_interpret_context(
         !index.is_fetched(f.id) && !registry_ids.contains(&f.id)
     });
     let shown = interpret_display_name(primary.label);
+    if shown == "collected-sample" {
+        let original = primary
+            .label
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(primary.label);
+        for file in &mut own.files {
+            file.path = file.path.replace(original, shown);
+        }
+    }
     let provenance = primary_provenance(shown, primary, now_secs);
     let identity = provenance
         .get("registry")
@@ -880,10 +890,63 @@ fn interpret_display_name(label: &str) -> &str {
     if label.contains("://") {
         return label;
     }
-    label
+    let name = label
         .rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
-        .unwrap_or(label)
+        .unwrap_or(label);
+    if is_collector_label(name) || is_antivirus_label(name) {
+        "collected-sample"
+    } else {
+        name
+    }
+}
+
+/// Some collection systems name samples DATE_MD5_family_family. The suffix
+/// records outside labels, not evidence supplied by the artifact itself.
+fn is_collector_label(name: &str) -> bool {
+    let mut parts = name.split('_');
+    let Some(date) = parts.next() else {
+        return false;
+    };
+    let Some(hash) = parts.next() else {
+        return false;
+    };
+    let date = date.as_bytes();
+    date.len() == 10
+        && date[4] == b'-'
+        && date[7] == b'-'
+        && date
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        && hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.next().is_some()
+}
+
+/// A corpus may use an antivirus detection label as the entire filename.
+fn is_antivirus_label(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let category = parts[0].to_ascii_lowercase();
+    let platform = parts[1].to_ascii_lowercase();
+    matches!(
+        category.as_str(),
+        "trojan"
+            | "trojan-downloader"
+            | "trojan-mailfinder"
+            | "trojan-gamethief"
+            | "trojan-spy"
+            | "irc-worm"
+            | "worm"
+            | "virus"
+            | "backdoor"
+    ) && matches!(platform.as_str(), "win32" | "win64" | "msil")
+        && parts[2..].iter().all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn primary_provenance(shown: &str, primary: &Primary<'_>, now_secs: i64) -> serde_json::Value {

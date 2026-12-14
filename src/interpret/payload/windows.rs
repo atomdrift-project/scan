@@ -19,7 +19,16 @@ pub(super) fn render_windows(
     plan: &[Planned<'_>],
     owed: &HashSet<&str>,
 ) {
-    if is_binary_file_type(&file.file_type) {
+    // Capture marks byte windows with no source line even for formats such
+    // as PDF that are not in the executable-type list. Treating those bytes
+    // as source strips the finding descriptions and renders compressed data
+    // as if it were readable text.
+    if is_binary_file_type(&file.file_type)
+        || file
+            .context
+            .first()
+            .is_some_and(|window| window.line.is_none())
+    {
         render_ascii_context(out, file, plan);
     } else {
         render_text_chunks(out, file, plan, owed);

@@ -118,7 +118,7 @@ mod structure;
 mod write;
 
 pub use self::context::ExtractContext;
-pub(crate) use self::report::{ParsedReport, RawNeeds};
+pub use self::report::{ParsedReport, RawNeeds};
 pub(crate) use self::spec::EnsembleAggregation;
 pub use self::spec::FeatureSpec;
 

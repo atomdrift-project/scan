@@ -3,6 +3,33 @@
 use super::*;
 
 #[test]
+fn opaque_pdf_windows_render_as_bytes_with_finding_description() {
+    let mut file = new_file(0, "/t/letter.pdf", "pdf", "sha", 100);
+    annotate(
+        &mut file,
+        vec![Win {
+            line: ContextLine {
+                loc: 64,
+                line: None,
+                col: None,
+                data: b"\x78\x9c\x00compressed".to_vec(),
+            },
+            notes: vec![ctx_note(
+                "objectives/lure::lottery",
+                Criticality::Hostile,
+                64,
+            )],
+        }],
+    );
+    let out = render(&report_with_files(vec![file]));
+    assert!(
+        out.contains("// H 40 objectives/lure::lottery desc"),
+        "byte offset and description must survive: {out:?}"
+    );
+    assert!(!out.contains("| compressed"), "not a source row: {out:?}");
+}
+
+#[test]
 fn captured_policy_context_survives_clipping_in_the_verdict_guard() {
     use crate::interpret::blend::{Evidence, LlmGrade, blend};
     use crate::interpret::prompt::addresses_the_analyzer;
