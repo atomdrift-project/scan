@@ -1969,7 +1969,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.1.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#6e534b38cc2fb22c85a9766cb90ebf6425d5e1ae"
+source = "git+https://github.com/atomdrift-project/fletch.git#69491cddf90b19368f812019bb3a02d40069c4c0"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
