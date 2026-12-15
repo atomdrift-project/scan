@@ -81,7 +81,7 @@ pub(super) const KEY_METRICS: &[(&str, &str, bool)] = &[
 /// of its feature names. Keys a spec's `keyword_vocabs`, so a source this
 /// build does not know is a parse error rather than a silently empty family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
-pub(super) enum KeywordSource {
+pub enum KeywordSource {
     /// Words of the rule part of a finding ID (after `::`, or its last segment).
     #[serde(rename = "ruleword")]
     RuleId,
@@ -101,7 +101,7 @@ pub(super) enum KeywordSource {
 
 impl KeywordSource {
     /// Every source, in feature-layout order.
-    pub(super) const ALL: [Self; 5] = [
+    pub const ALL: [Self; 5] = [
         Self::RuleId,
         Self::Description,
         Self::FullId,
@@ -110,7 +110,8 @@ impl KeywordSource {
     ];
 
     /// The source's name as a spec spells it, which prefixes its features.
-    pub(super) const fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::RuleId => "ruleword",
             Self::Description => "descword",

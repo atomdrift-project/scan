@@ -447,6 +447,22 @@ fn capped_triples_counts_the_bounded_enumeration() {
     }
 }
 
+/// An empty `atk` or `mbc` is no code. Collimator skips it, so counting it would
+/// put one technique or behavior more in every count than the model trained on.
+#[test]
+fn empty_attack_and_mbc_codes_are_not_codes() {
+    let report: cleave::types::CompactReport = serde_json::from_value(serde_json::json!({
+        "v": "8", "files": [{"id": 0, "sha": "root", "path": "pkg.tgz", "type": "npm", "size": 4096,
+            "depth": 0, "risk": 10, "traits": [
+                {"id": "micro-behaviors/os/sysinfo/hostname::raw", "crit": 2, "conf": 0.9, "atk": "", "mbc": ""},
+                {"id": "objectives/execution/shell::sh", "crit": 3, "conf": 0.9, "atk": "T1059", "mbc": "E1059"}
+            ]}]}))
+    .expect("empty code fixture");
+    let parsed = ParsedReport::from_compact_report(&report, RawNeeds::all(), None);
+    assert_eq!(parsed.attack_codes, ["T1059"]);
+    assert_eq!(parsed.mbc_codes, ["E1059"]);
+}
+
 #[test]
 fn aggregate_metadata_still_comes_only_from_root() {
     let report: cleave::types::CompactReport = serde_json::from_value(

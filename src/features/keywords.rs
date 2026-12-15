@@ -36,8 +36,9 @@ fn add_words(text: &str, into: &mut HashSet<String>) {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(super) struct FileKeywords {
+/// A file's words for every keyword source, gathered once when it is parsed.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileKeywords {
     ids: HashSet<String>,
     descriptions: HashSet<String>,
     full_ids: HashSet<String>,
@@ -45,6 +46,27 @@ pub(super) struct FileKeywords {
     /// The first finding whose description is blank, which a description
     /// model trained before ABI 23 cannot score.
     missing_description: Option<String>,
+}
+
+impl FileKeywords {
+    /// The words `source` reads in this file, as its features and training's
+    /// vocabulary discovery both read them. A pooled source may repeat a word.
+    pub fn words(&self, source: KeywordSource) -> impl Iterator<Item = &str> {
+        let (first, second) = match source {
+            KeywordSource::RuleId => (&self.ids, None),
+            KeywordSource::Description => (&self.descriptions, None),
+            KeywordSource::FullId => (&self.full_ids, None),
+            KeywordSource::IdAndDescription => (&self.full_ids, Some(&self.descriptions)),
+            KeywordSource::Context => (&self.context, None),
+        };
+        first.iter().chain(second.into_iter().flatten()).map(String::as_str)
+    }
+
+    /// Whether a finding that passed the confidence gate has a blank description.
+    #[must_use]
+    pub const fn misses_description(&self) -> bool {
+        self.missing_description.is_some()
+    }
 }
 
 pub(super) fn file_keywords(file: &cleave::types::CompactFile, needs: RawNeeds) -> FileKeywords {
@@ -131,21 +153,9 @@ impl ExtractContext {
     ) {
         for (source, slots) in &self.keyword_slots {
             for summary in &parsed.summaries {
-                let keywords = &summary.keywords;
-                let sets: &[&HashSet<String>] = match source {
-                    KeywordSource::RuleId => &[&keywords.ids],
-                    KeywordSource::Description => &[&keywords.descriptions],
-                    KeywordSource::FullId => &[&keywords.full_ids],
-                    KeywordSource::IdAndDescription => {
-                        &[&keywords.full_ids, &keywords.descriptions]
-                    }
-                    KeywordSource::Context => &[&keywords.context],
-                };
-                for words in sets {
-                    for word in *words {
-                        if let Some(&slot) = slots.get(word) {
-                            writer.set_slot(slot, 1.0);
-                        }
+                for word in summary.keywords.words(*source) {
+                    if let Some(&slot) = slots.get(word) {
+                        writer.set_slot(slot, 1.0);
                     }
                 }
             }

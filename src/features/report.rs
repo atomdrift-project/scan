@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use super::keywords::{self, FileKeywords};
 use super::names::{METRIC_EQUIVALENTS, legacy_finding_id};
@@ -27,7 +28,7 @@ pub(super) const BASE_TRAIT_PATH_DEPTH: usize = 3;
 /// The finding fields retained for cross-file aggregation: ID dedup and
 /// ATT&CK/MBC code rollups. Keeping just these avoids cloning the whole
 /// finding JSON subtree for every file.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct RawFinding {
     pub(super) id: String,
     pub(super) conf: f64,
@@ -72,7 +73,7 @@ pub(super) fn ranked_ngram_paths(findings: &[RawFinding], limit: usize) -> Vec<&
 ///
 /// Compact placement metadata supplies archive structure. Timestamps and text
 /// encodings remain unavailable in the retained-facts contract.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct FileSummary {
     pub(super) id: Option<u32>,
     pub(super) parent: Option<u32>,
@@ -116,9 +117,9 @@ pub struct RawNeeds {
 }
 
 impl RawNeeds {
-    /// Every optional input, for tests of the parse itself.
-    #[cfg(test)]
-    pub(crate) const fn all() -> Self {
+    /// Every optional input: what a parse kept for any route to read gathers.
+    #[must_use]
+    pub const fn all() -> Self {
         Self {
             kv: true,
             kv_shape: true,
@@ -131,10 +132,19 @@ impl RawNeeds {
         }
     }
 
+    /// These needs without the `symbol:` family, by far the largest input and one
+    /// few routes read.
+    #[must_use]
+    pub const fn without_symbols(mut self) -> Self {
+        self.symbol = false;
+        self
+    }
+
     /// The needs of any of two consumers — used to parse a report once for the
     /// general pass and every route, gathering an input if *any* of them reads it.
     /// `RawNeeds::default()` (no families) is the identity for folding these.
-    pub(crate) const fn union(self, other: Self) -> Self {
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
         Self {
             kv: self.kv || other.kv,
             kv_shape: self.kv_shape || other.kv_shape,
@@ -244,7 +254,10 @@ impl ParsedReport {
         )
     }
 
-    pub(crate) fn from_compact_files(
+    /// Featurize compact files as one report (an archive and its members), with
+    /// every input `needs` names: one parse that several routes then project.
+    #[must_use]
+    pub fn from_compact_files(
         files: &[&cleave::types::CompactFile],
         needs: RawNeeds,
     ) -> Self {
@@ -293,11 +306,13 @@ impl ParsedReport {
         let crit_tokens = crit_category_tokens(&combined);
         let mut attack_codes: HashSet<&str> = HashSet::new();
         let mut mbc_codes: HashSet<&str> = HashSet::new();
+        // An empty code is no code: collimator skips it, so counting it here would
+        // put one technique or behavior more in every count than the model trained on.
         for finding in summaries.iter().flat_map(|s| &s.raw_findings) {
-            if let Some(a) = &finding.atk {
+            if let Some(a) = finding.atk.as_deref().filter(|a| !a.is_empty()) {
                 attack_codes.insert(a);
             }
-            if let Some(m) = &finding.mbc {
+            if let Some(m) = finding.mbc.as_deref().filter(|m| !m.is_empty()) {
                 mbc_codes.insert(m);
             }
         }
@@ -321,6 +336,115 @@ impl ParsedReport {
             attack_codes,
             mbc_codes,
         }
+    }
+}
+
+/// One file's summary, detached from the sample it sat in: what a store keeps
+/// to featurize the file again, in any sample that holds it, without its report.
+///
+/// A file's summary depends on its own report, type, size and digest alone.
+/// Where it sat (its index, parent, depth and path) is the reader's to supply,
+/// as [`Placement`]. A document gathered with [`RawNeeds`] `n` featurizes as the
+/// report does for every route whose needs `n` includes: a route never reads an
+/// input it has no slot for.
+///
+/// The serialized form is this build's: it follows the summary's fields, so a
+/// store is read only by the build that wrote it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileDocument {
+    summary: FileSummary,
+    formula: Option<String>,
+    risk: i64,
+}
+
+/// Where a [`FileDocument`]'s file sits in the sample being featurized.
+#[derive(Debug, Clone, Copy)]
+pub struct Placement<'a> {
+    /// The file's index in the sample's files.
+    pub id: u32,
+    /// The containing file's index, for a file inside another.
+    pub parent: Option<u32>,
+    /// Archive nesting depth; 0 for the sample itself.
+    pub depth: u32,
+    /// Display path, members joined with `!!`.
+    pub path: &'a str,
+}
+
+impl FileDocument {
+    /// Summarize one compact file entry, gathering every input `needs` names.
+    /// The entry's own placement is not kept.
+    #[must_use]
+    pub fn from_compact_file(file: &cleave::types::CompactFile, needs: RawNeeds) -> Self {
+        let mut summary = FileSummary::from_compact(file, needs);
+        summary.id = None;
+        summary.parent = None;
+        summary.depth = 0;
+        summary.path = String::new();
+        Self {
+            summary,
+            formula: file.formula.clone(),
+            risk: file.risk,
+        }
+    }
+
+    /// The file's risk score, as its report gave it.
+    #[must_use]
+    pub const fn risk(&self) -> i64 {
+        self.risk
+    }
+
+    /// The file's type, as summarized.
+    #[must_use]
+    pub fn file_type(&self) -> &str {
+        &self.summary.file_type
+    }
+
+    /// The file's keyword words, for every source.
+    #[must_use]
+    pub const fn keywords(&self) -> &FileKeywords {
+        &self.summary.keywords
+    }
+
+    /// The file's size in bytes, as summarized.
+    #[must_use]
+    pub const fn size_bytes(&self) -> f64 {
+        self.summary.size_bytes
+    }
+
+    fn placed(self, place: &Placement<'_>) -> FileSummary {
+        let mut summary = self.summary;
+        summary.id = Some(place.id);
+        summary.parent = place.parent;
+        summary.depth = place.depth;
+        place.path.clone_into(&mut summary.path);
+        summary
+    }
+}
+
+impl ParsedReport {
+    /// [`Self::from_compact_files`] over documents put back where they sat.
+    #[must_use]
+    pub fn from_documents(files: Vec<(FileDocument, Placement<'_>)>) -> Self {
+        let primary = files
+            .iter()
+            .find(|(_, place)| place.depth == 0)
+            .map(|(doc, _)| (doc.formula.clone().unwrap_or_default(), doc.risk));
+        let summaries = files
+            .into_iter()
+            .map(|(doc, place)| doc.placed(&place))
+            .collect();
+        Self::from_summaries(
+            summaries,
+            primary.as_ref().map(|(formula, risk)| (formula.as_str(), *risk)),
+        )
+    }
+
+    /// [`Self::from_compact_file`] over a document: an archive member on its own.
+    #[must_use]
+    pub fn from_member_document(doc: FileDocument, place: &Placement<'_>) -> Self {
+        let formula = doc.formula.clone().unwrap_or_default();
+        let risk = doc.risk;
+        Self::from_summaries(vec![doc.placed(place)], Some((&formula, risk)))
     }
 }
 
@@ -426,7 +550,7 @@ impl FileSummary {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct FindingSummary {
     pub(super) sample_paths: HashMap<String, u32>,
     pub(super) path_confidences: HashMap<String, f64>,

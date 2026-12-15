@@ -23,7 +23,7 @@ pub(super) fn capped_triples(n: usize, cap: usize) -> usize {
     (1..n).map(|j| j * (n - 1 - j).min(cap - 1)).sum()
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileRiskStats {
     pub(super) suspicious_ratio: f32,
     pub(super) hostile_ratio: f32,
