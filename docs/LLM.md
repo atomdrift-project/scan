@@ -1,4 +1,4 @@
-## Optional LLM support
+# Optional LLM support
 
 If provided, atomscan sends the interpreted evidence (not the original file) to `http://localhost:8000/v1` - to be used with a local service like Ollama or vLLM; but it can also be setup to use a remote service like Claude, ChatGPT, or DeepSeek.
 

@@ -5,22 +5,21 @@
 [![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/atomdrift-project/scan/badge)](https://scorecard.dev/viewer/?uri=github.com/atomdrift-project/scan)
 
-Atomdrift Scan is a ML-based malware scanner designed to detect 0-day attacks against the software supply-chain, supporting 100+ file formats: from C to Lua to NPM to ELF. As of Dec 2, 2026 - it detects ~90% of zero-day attacks (30%+ more than any other scanner, commercial or OSS). 
-
-Rather than waiting for someone to report a sample Atomdrift Scan judges never-before-seen code by what it does. It's model data is powered by an intensive reinforcement-learning system, which ensures that detection gets better every day. AS is designed to be fast, embeddable, and determistic, and can operate against files, URLs, PURLs, or processes, even in an air-gapped environment.
+Atomdrift Scan is a ML-based malware scanner designed to detect 0-day attacks against the software supply-chain, supporting 170+ file formats: from C to Lua to NPM to ELF. As of December 2026 - it detects 90% of zero-day attacks (30%+ more than any other scanner, commercial or OSS). It's designed to be used by everyone from end-users to software and security engineers.
 
 <p align="center">
   <img src="media/screenshot.png" alt="Atomdrift Scan terminal output" width="760">
 </p>
 
-How does Atomdrift get such great results? First, it covers more ground than any other scanner:
+This tool takes a unique approach that allows it to detect malware no matter the file type:
 
-- Ensemble ML models for 100+ file formats: from C source to ELF to PDF
-- Integrated AST analysis using [tree-sitter](https://tree-sitter.github.io/)
-- Automated binary reverse engineering via [binform](https://github.com/atomdrift-project/binform)
-- Automatic rule and hash updates for fast local execution
-- (optional) OpenHash support for Cloud-based confirmation of suspicious samples
-- (optional) local or Cloud-based LLM support as a second opinion
+- We first break down a file into behavioral atoms using [cleave](https://github.com/atomdrift-project/cleave) and a database of 200,000+ deterministic rules.
+- These atoms are assembled into a molecule compound based on detected behaviors
+- We match these behaviors against previous malware observations using LightGBM ensembles (file type, file group, general)
+- We constantly monitor threat feeds for new attacks; and use a reinforcement learning system to improve our rules if new samples are inadequately detected.
+- We optionally use local LLM's as a 4th opinion (after heuristics, ML, and threat feeds)
+
+Atomdrift Scan is designed to be fast, embeddable, and deterministic, and can operate against files, URLs, PURLs, or processes, even in an air-gapped environment!
 
 ## Install
 
@@ -46,8 +45,7 @@ make install
 
 ```bash
 # Scan a file, directory, or archive recursively:
-atomscan ./project
-atomscan release.tgz
+atomscan ~/Downloads
 
 # Fetch a package from its registry and scan it.
 atomscan purl npm/left-pad@1.3.0
@@ -56,7 +54,7 @@ atomscan purl npm/left-pad@1.3.0
 atomscan url https://example.com/download
 
 # JSON output for programmatic access
-atomscan -f json ./project
+atomscan -f json /bin/ls
 ```
 
 Exit codes make CI integration trivial:
@@ -77,25 +75,15 @@ Exit codes make CI integration trivial:
 4. LightGBM model ensembles (the [azoth](https://github.com/atomdrift-project/azoth) model bundle) score the sample.
 5. If suspicious, sample is verified checked against [OpenHash](https://sha256.is) unless `--local` is passed.
  
-## Tune the false-positive level
+## False-positive levels
 
-Use `-l` to choose a pool-adjusted false-positive level:
+We offer two ways to tune the scanner sensitivity: using gzip-style levels (-0 through -9), or direct false-positive rates.
 
-- `-l0`: zero observed calibration FPs; the strictest setting.
-- `-l1`: one FP in the benign calibration pool.
-- `-l25`: the default; one FP plus an estimated additional 24 per 100 million
-  benign files (approximately “one plus 25 per 100 million”).
-
-Levels are calibration targets measured on a benign pool, not guaranteed
-future rates. The full definition is in the
-[integration guide](docs/INTEGRATION.md#set-the-false-positive-level).
+The default sensitivity level is 5; which, as of December 2026, equals 1250 ML false positives per 100 million files [the actual false-positive rate is lower, due to our jury model]. You can also specify `--fpr` to specify the exact ML false positive rate to tune for, in terms of per-100M files. For more information, see [LEVELS.md](https://github.com/atomdrift-project/azoth/blob/main/LEVELS.md)
 
 ### Optional local LLM (interpretation)
 
-For additional analysis, users can provide access to an LLM via the `--llm` flag, which adds:
-
-* A large-language model text interpretation of the results
-* Steering of edge cases based on agreement/disagreement with the ML model (up to 33%)
+For an additional opinion, users can provide access to an LLM via the `--llm` flag, which adds interpretation of results, and edge-case steering.
 
 ## Documentation
 
@@ -113,9 +101,7 @@ Start at the [documentation index](docs/README.md).
   to turn it off
 - [How it works](docs/how-it-works.md) — the pipeline, reproducibility, and
   the limits
-- [Fixing a wrong verdict](docs/wrong-verdicts.md) — report or fix a false
-  positive or a miss
-- [FAQ](docs/faq.md)
+- [FAQ](docs/FAQ.md)
 
 ## Related projects
 
@@ -133,4 +119,4 @@ Atomdrift Scan is available under the [Apache License 2.0](LICENSE).
 
 ## Contributing
 
-Contributions are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md)!

@@ -1,9 +1,8 @@
 # Environment variables
 
-Configuration is on the command line (`atomscan --help`). These are the
-variables scan reads, and the only ones: credentials, settings it shares with
-sibling tools, and switches set once for a whole host. A flag or number that
-does not parse is a startup error, not a silent default.
+For advanced users and integrations, we have a plethora of environment variables designed to tweak how the scanner operates.
+
+Normal configuration is done via the command line (`atomscan --help`). 
 
 ## Flags with an environment fallback
 

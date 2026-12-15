@@ -3,7 +3,7 @@
 //!
 //! Configuration belongs on the command line. What remains is what a flag
 //! cannot carry: credentials, settings shared with sibling tools, and switches
-//! an operator sets once for a whole host. `docs/ENVIRONMENT.md` documents each.
+//! an operator sets once for a whole host. `docs/env_vars.md` documents each.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -142,11 +142,11 @@ mod tests {
     /// Every variable scan reads is one an operator can look up.
     #[test]
     fn every_variable_is_documented() {
-        let doc = include_str!("../docs/ENVIRONMENT.md");
+        let doc = include_str!("../docs/env_vars.md");
         for var in ALL {
             assert!(
                 doc.contains(&format!("`{}`", var.name)),
-                "{} is not in docs/ENVIRONMENT.md",
+                "{} is not in docs/env_vars.md",
                 var.name
             );
         }

@@ -23,7 +23,7 @@ require a bearer token on every route.
 
 Global flags (`--follow`, `--llm`, `--fpr`, …) apply as they do to a scan;
 `atomscan --help` lists them. Environment variables are listed in
-[ENVIRONMENT.md](ENVIRONMENT.md).
+[Environment variables](env_vars.md).
 
 The listener binds before the model loads. Until it has, analyses answer
 `503` with code `starting`; retry until they stop. Models and traits are

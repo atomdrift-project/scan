@@ -2,8 +2,8 @@
 
 Thanks for helping. Bug reports, detection misses, false positives and pull
 requests are all welcome. For a miss or a false positive, start with
-[Fixing a wrong verdict](docs/wrong-verdicts.md). For security
-vulnerabilities, see [SECURITY.md](SECURITY.md).
+[It flagged a tool I trust](docs/FAQ.md#it-flagged-a-tool-i-trust-why). For
+security vulnerabilities, see [SECURITY.md](SECURITY.md).
 
 ## Toolchain
 

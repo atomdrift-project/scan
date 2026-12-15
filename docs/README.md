@@ -14,14 +14,14 @@ code does. It never runs it.
 | Gate a pipeline | [CI and automation](INTEGRATION.md) |
 | Know what leaves your machine | [Privacy and network behavior](privacy.md) |
 | Know how a verdict is reached, and where it falls short | [How it works](how-it-works.md) |
-| Report or fix a wrong verdict | [Fixing a wrong verdict](wrong-verdicts.md) |
-| Get a short answer | [FAQ](faq.md) |
+| Report a wrong verdict | [FAQ: It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why) |
+| Get a short answer | [FAQ](FAQ.md) |
 
 ## Reference
 
 - [JSON output](JSON.md)
 - [Server API](SERVER_API.md)
-- [Environment variables](ENVIRONMENT.md)
+- [Environment variables](env_vars.md)
 - Command line: `atomscan --help`, `atomscan <command> --help`
 
 ## Design notes
@@ -29,7 +29,6 @@ code does. It never runs it.
 For contributors.
 
 - [`--llm`: design and tuning](interpret-tuning.md)
-- [Dependency storage](design/dependencies.md) (proposal)
 
 ## Writing these documents
 

@@ -71,7 +71,7 @@ Use Atomdrift Scan as one layer, not the only one:
   clean result from that scan proves nothing.
 
 A new technique can slip past every rule and model. When one does, we want to
-know: see [Fixing a wrong verdict](wrong-verdicts.md).
+know: see [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why).
 
 ## One sample, start to finish
 
@@ -84,57 +84,3 @@ know: see [Fixing a wrong verdict](wrong-verdicts.md).
 ## Accuracy
 
 See [how it compares](https://atomdrift.org/compare/) with other scanners.
-
-> **To be written**
->
-> - Measured detection and false-positive rates, with the date and the rules
->   version.
-> - The method: corpus size and composition, how samples are labelled, what
->   is held out.
-> - How to reproduce the measurement.
-> - A link to the published comparison with other scanners, and its method.
-
-## Levels in detail
-
-> **To be written**
->
-> - How levels are calibrated: the benign pool, its size and its sources.
-> - What "one plus N per 100 million" means, with a worked example.
-> - Why a reader's real false-positive rate may differ from the target.
-> - How suspicious is derived from the hostile level.
-> - When rules override the model and raise a verdict.
-
-## Rules and models
-
-> **To be written**
->
-> - The kinds of rule: atomic, composite, third-party YARA; how many of each.
-> - The rule hierarchy and criticality, and its relation to the Malware
->   Behavior Catalog.
-> - Model routing: the general model and the format specialists.
-> - How often rules and models are released; the three feeds.
-> - The NSRL allowlist, and how known-good and known-bad conflicts resolve.
-> - Supported file formats, in full.
-
-## Evasion
-
-> **To be written**
->
-> - Known classes of evasion, and the current answer to each.
-> - How to report an evasion, and how such reports are handled.
-
-## Performance
-
-> **To be written**
->
-> - Throughput and memory on reference hardware, by mode and input type.
-> - What the caches hold, and their effect on a second scan.
-> - Tuning: `CLEAVE_RAYON_THREADS`, `--mode`, the server.
-
-## Compared with other tools
-
-> **To be written**
->
-> - Signature antivirus, YARA alone, sandboxes, dependency scanners: what
->   each sees that atomscan does not, and the reverse.
-> - Which tools to run together.

@@ -66,7 +66,7 @@ Uplink is asked, and how to turn it off.
    the SHA-256: it identifies the exact bytes to anyone you report it to.
 5. **If it's a published package, tell the registry.**
 6. **If atomscan got it wrong, tell us.** See
-   [Fixing a wrong verdict](wrong-verdicts.md).
+   [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why).
 
 atomscan reports; it will not quarantine or delete anything.
 
@@ -76,7 +76,7 @@ atomscan has no allow-list, and no way to suppress a finding, yet. If it
 flags something you have checked and trust:
 
 - **report it**, so the rule gets fixed for everyone: see
-  [Fixing a wrong verdict](wrong-verdicts.md)
+  [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why)
 - **gate on a stricter level**, such as `-0`, where fewer legitimate files
   fire
 - **keep the exception in your pipeline**: `-f json` gives you the SHA-256
@@ -94,46 +94,3 @@ recommendation. Higher presets are looser.
 Use `--fpr N` to pin an exact budget independent of the model's default.
 These are calibration targets, not guarantees. See
 [CI and automation](INTEGRATION.md#set-the-false-positive-level).
-
-## Every element of the output
-
-> **To be written**
->
-> - An annotated screenshot labelling each part of a card, a nested
->   dependency card, the header line and the summary line.
-> - The summary line counters (hostile, suspicious, known-bad, known-good).
-> - What `--show` and `--mode` change about what is printed.
-> - Color and symbol legend, and the `--light` and `--dark` themes.
-> - `atomscan render`: printing a saved report again.
-
-## Glossary
-
-> **To be written**
->
-> - Known-good, known-bad, sighted, conflicted, dual-use, labelled.
-> - Finding, rule, trait, criticality (1 to 5).
-> - How to read a finding ID such as
->   `objectives/command-and-control/reverse-shell/dev-tcp::dev-tcp-revshell`.
-> - `intel/feed/…` and `intel/ref/…` findings.
-
-## Worked examples
-
-> **To be written**
->
-> - One true positive for each common case: a malicious npm package, a
->   trojaned installer script, a packed Windows binary.
-> - One legitimate tool that is flagged (a penetration-testing tool, a remote
->   administration tool), and the reasoning that clears or confirms it.
-> - One file that is suspicious but not hostile, and how a reviewer decides.
-> - For each: the command, the card, the decision, the action taken.
-
-## Triage procedure
-
-> **To be written**
->
-> - A decision chart: flagged file, evidence, decision, action.
-> - What to record for an incident: `atomscan version` output, the SHA-256,
->   the `json-full` report.
-> - Who to notify: registry abuse contacts by ecosystem.
-> - A tested recipe for keeping an exception list in a pipeline, until
->   atomscan can suppress a finding itself.
