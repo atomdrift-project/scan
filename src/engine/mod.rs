@@ -562,6 +562,25 @@ pub struct FindingCounts {
     pub baseline: u32,
 }
 
+/// Warm cleave's process-global YARA engine once on a dedicated non-rayon
+/// thread before any rayon worker can reach it.
+///
+/// Cold YARA initialization computes `rules_source_tag` using `rayon::par_iter`
+/// while holding a `OnceLock`. If the first caller to win that `OnceLock` is a
+/// rayon worker, peer workers park on the `OnceLock` and the winner can
+/// work-steal a task waiting on those peers, deadlocking the global rayon pool.
+/// Once initialized, subsequent calls take only `Once`'s atomic fast path.
+pub(crate) fn ensure_yara_engine_warmed(enable_third_party: bool) {
+    static WITH_THIRD_PARTY: std::sync::Once = std::sync::Once::new();
+    static BUILTIN_ONLY: std::sync::Once = std::sync::Once::new();
+    let once = if enable_third_party {
+        &WITH_THIRD_PARTY
+    } else {
+        &BUILTIN_ONLY
+    };
+    once.call_once(|| cleave::prefetch_yara_engine(enable_third_party));
+}
+
 /// Warm cleave's YARA engine and capability mapper from a non-rayon thread,
 /// so the first analysis cannot race a rayon worker into the one-time init.
 /// Every scan entry point calls this before its first analysis.
@@ -575,12 +594,12 @@ pub struct FindingCounts {
 pub fn prefetch_cleave_resources() {
     match crate::traits_repo::load_mapper() {
         Ok(mapper) => {
-            cleave::prefetch_yara_engine(true);
+            ensure_yara_engine_warmed(true);
             mapper.warm_indexes();
         }
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), "failed to load traits");
-            cleave::prefetch_yara_engine(true);
+            ensure_yara_engine_warmed(true);
         }
     }
 }
@@ -608,12 +627,12 @@ pub fn prefetch_cleave_resources_for(paths: &[std::path::PathBuf]) {
 pub(crate) fn prefetch_cleave_resources_for_few_files() {
     match crate::traits_repo::load_mapper() {
         Ok(mapper) => {
-            cleave::prefetch_yara_engine(true);
+            ensure_yara_engine_warmed(true);
             mapper.warm_indexes_for_few_files();
         }
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), "failed to load traits");
-            cleave::prefetch_yara_engine(true);
+            ensure_yara_engine_warmed(true);
         }
     }
 }

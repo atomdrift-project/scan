@@ -88,6 +88,11 @@ impl Fixture {
             .env("SCAN_NO_UPDATE_CHECK", "1")
             // No test asks Atomdrift Uplink about anything.
             .env("SCAN_LOCAL", "1")
+            // fletch's startup cache sweep defaults to a 16 GiB free-space
+            // floor; on a host or CI runner below that floor it would evict
+            // pre-populated fixture entries in this tempdir before the scan
+            // reads them (`0` is ignored by fletch's positive parser, so `1`).
+            .env("FLETCH_CACHE_MIN_FREE_BYTES", "1")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             // Never refresh rules in the background; `rules update` still does.

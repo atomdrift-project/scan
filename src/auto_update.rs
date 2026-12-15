@@ -443,6 +443,7 @@ mod tests {
 
     #[test]
     fn status_line_checks_then_downloads_then_installs() {
+        let _plain = crate::output::PlainOutput::new();
         let line = status_line(&[], None, false, 0, 100);
         assert!(line.contains("Checking for rule updates\u{2026}"), "{line}");
 
@@ -476,6 +477,7 @@ mod tests {
     /// wait once nothing of ours downloads, but never hides a live bar.
     #[test]
     fn status_line_names_the_rules_compile_once_downloads_end() {
+        let _plain = crate::output::PlainOutput::new();
         let one_time = "Preparing rules (one-time)\u{2026}";
         let line = status_line(&[], None, true, 0, 100);
         assert!(line.contains(one_time), "{line}");
@@ -493,6 +495,7 @@ mod tests {
 
     #[test]
     fn eta_shows_only_beyond_two_seconds() {
+        let _plain = crate::output::PlainOutput::new();
         let line = status_line(
             &bloom(290 * MB, Some(300 * MB), 1),
             Some(Duration::from_secs(10)),
@@ -506,6 +509,7 @@ mod tests {
 
     #[test]
     fn an_unsized_download_shows_bytes_without_bar_or_eta() {
+        let _plain = crate::output::PlainOutput::new();
         let line = status_line(
             &bloom(5 * MB, None, 1),
             Some(Duration::from_secs(5)),
@@ -522,6 +526,7 @@ mod tests {
 
     #[test]
     fn status_line_names_only_open_bundles_and_never_wraps() {
+        let _plain = crate::output::PlainOutput::new();
         let tallies = [
             (
                 "Models",

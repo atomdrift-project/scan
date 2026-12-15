@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use cleave::output::terminal_width;
 use cleave::types::ENCODING_DELIMITER;
 use cleave::{Criticality, FileAnalysis, Finding};
 use fletch::fetch::FetchRecord;
@@ -1357,7 +1356,7 @@ pub(super) fn terminal_card(
         1 => card.trailer.push("1 more flagged dependency".to_owned()),
         n => card.trailer.push(format!("{n} more flagged dependencies")),
     }
-    output::card::render(&card, terminal_width())
+    output::card::render(&card, output::card_width())
 }
 
 /// Collapse cleave's decoded-region path duplication. A region decoded out
@@ -2413,6 +2412,7 @@ mod tests {
     }
 
     fn card(report: &cleave::AnalysisReport, head: &CardHead<'_>, members: &MemberEvals) -> String {
+        let _plain = output::PlainOutput::new();
         let files: Vec<&FileAnalysis> = report.files.iter().collect();
         output::strip_ansi(&terminal_card(&files, head, members, Vec::new()))
     }

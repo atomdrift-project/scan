@@ -160,6 +160,7 @@ fn shown_alone(verdict: &Verdict) -> bool {
 
 /// The plain terminal card for `verdict`, graded `class`.
 fn card(body: &serde_json::Value, verdict: &Verdict, class: Classification) -> String {
+    let _plain = crate::output::PlainOutput::new();
     let mut out = Vec::new();
     write_remote_verdict(
         &mut out,

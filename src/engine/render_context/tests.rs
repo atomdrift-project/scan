@@ -842,6 +842,7 @@ fn interpret_context_puts_provenance_before_each_packages_traits() {
 /// What the terminal nests under a card for `fetched`: each dependency's
 /// own card, as plain text.
 fn dependency_text(fetched: Fetched<'_>, report: &cleave::AnalysisReport, cleared: bool) -> String {
+    let _plain = crate::output::PlainOutput::new();
     let index = ReportIndex::new(report);
     crate::engine::render_cards::dependency_cards(fetched, report, &index, cleared)
         .iter()

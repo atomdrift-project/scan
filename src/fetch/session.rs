@@ -1140,6 +1140,14 @@ impl FetchSession {
             precheck: self.precheck.as_deref(),
         };
         let fanout = cleave::pool_has_headroom();
+        // `Payloads::analyze` calls `cleave::analyze_bytes_owned`, which lazily
+        // initializes cleave's process-global YARA `OnceLock`. Warm it once off
+        // the rayon pool before fanning out so rayon workers never race into
+        // cold YARA init (whose `rules_source_tag` runs `rayon::par_iter` under
+        // the `OnceLock`, deadlocking when the winner steals another batch job).
+        if fanout && analyzes_bytes && self.opts.yara {
+            crate::engine::ensure_yara_engine_warmed(self.opts.third_party_yara);
+        }
         let registries_of = |registries: &mut [Gated]| -> Vec<Option<AnalysisReport>> {
             registries
                 .iter_mut()

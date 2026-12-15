@@ -330,26 +330,37 @@ thread_local! {
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Renders on this thread without colour while held, whatever the
-/// environment says, so a test asserts on the plain text under test even on a
-/// host that sets `CLICOLOR_FORCE`. Per thread, so parallel tests are
-/// untouched; dropping it restores the environment's decision.
+/// Renders on this thread without colour (and at a fixed 100-column card width)
+/// while held, whatever the environment or controlling terminal says, so tests
+/// assert on deterministic plain text even on a TTY or under `CLICOLOR_FORCE`.
+/// Per thread, so parallel tests are untouched; dropping it restores the prior
+/// setting.
 #[cfg(test)]
-struct PlainOutput(());
+pub(crate) struct PlainOutput(bool);
 
 #[cfg(test)]
 impl PlainOutput {
     pub(crate) fn new() -> Self {
-        PLAIN.set(true);
-        Self(())
+        Self(PLAIN.replace(true))
     }
 }
 
 #[cfg(test)]
 impl Drop for PlainOutput {
     fn drop(&mut self) {
-        PLAIN.set(false);
+        PLAIN.set(self.0);
     }
+}
+
+/// Column width for terminal cards: the controlling terminal's width, or a
+/// fixed 100 columns under [`PlainOutput`] so card tests do not depend on the
+/// runner's PTY dimensions.
+pub(crate) fn card_width() -> usize {
+    #[cfg(test)]
+    if PLAIN.get() {
+        return 100;
+    }
+    cleave::output::terminal_width()
 }
 
 /// Whether stdout, where results go, may carry ANSI colour. Decided as the
@@ -905,7 +916,7 @@ fn remote_card(remote: Remote<'_>) -> String {
         verdict.reason.as_deref(),
         settled.is_some() || labelled_bad,
     );
-    card::render(&card, cleave::output::terminal_width())
+    card::render(&card, card_width())
 }
 
 /// The card of a file whose bytes this run already showed a card for, under
