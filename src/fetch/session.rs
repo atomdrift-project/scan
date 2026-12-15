@@ -27,8 +27,10 @@ use super::budget::{
     Deadline, FetchClass, RootBudget, TOTAL_BUDGET, fetch_count_budget_notice, live_fetch_usage,
 };
 use super::discover::{
-    CiRefs, LocalNpmPackages, TRAIT_SECURITY_HOLD_RECORD, collect_references_from_input,
-    image_carrier_urls, inherit_dependency_context, npm_import_name, paths_by_sha, skipped_record,
+    ArchiveSource, CiRefs, LocalNpmPackages, TRAIT_SECURITY_HOLD_RECORD,
+    collect_references_from_input, has_download_member_candidates, high_intent_source_shas,
+    hunt_download_members_from, image_carrier_urls, inherit_dependency_context, npm_import_name,
+    paths_by_sha, skipped_record,
 };
 use super::imports::{
     AST_IMPORT, annotate_python_import_candidate, attribute_undeclared_npm_imports,
@@ -48,11 +50,13 @@ use super::render::{
 use super::urls::{
     AsClient, MAX_REDIRECT_HOPS, client_user_agent, has_unexpanded_url_placeholder,
     is_browser_script_reference, is_download_to_file_url, is_eval_pipeline_url,
-    is_redirect_destination, looks_like_dropper_download_url, valid_discovered_url_host,
+    is_redirect_destination, looks_like_dropper_download_url, looks_like_raw_text_payload_url,
+    valid_discovered_url_host,
 };
 use super::{
     BATCH_PAYLOAD_TARGET, Coordinate, DependencyRegistry, FetchOutcome, Follow, Group, Resources,
     fetch_work_key, immutable_coordinate, locator, pin_verified, registry_digest, report_file_type,
+    unpinned_url_work_key,
 };
 
 fn is_explicit_url_fetch(reference: &Reference) -> bool {
@@ -170,6 +174,9 @@ pub(super) struct FetchSession {
     /// page-asset extension filter. Hop 0 only — later hops hunt payload bytes
     /// before any analysis, so there are no findings to vouch for one.
     pub(super) carriers: HashSet<String>,
+    /// Files with strong download/activation intent (ranks 0–2), whose raw
+    /// `.txt` download URLs are eligible for fetching.
+    high_intent_sources: HashSet<String>,
     /// source content-sha → the declaring manifest's path (relative to the root
     /// artifact), so each dependency row can name the file it came from. A
     /// source discovered only inside a fetched payload (a deeper hop) simply
@@ -275,6 +282,7 @@ impl FetchSession {
             pinned: HashSet::new(),
             redirect_credit: HashMap::new(),
             carriers: image_carrier_urls(report, worklist),
+            high_intent_sources: high_intent_source_shas(report),
             manifests: report
                 .files
                 .iter()
@@ -312,13 +320,15 @@ impl FetchSession {
             self.settle_declared_imports(report, &mut worklist);
             self.settle_local_packages(report, &mut worklist);
             for (_, refs) in &mut worklist {
-                refs.sort_by_key(dependency_execution_priority);
+                refs.sort_by_key(|r| {
+                    (dependency_execution_priority(r), self.url_fetch_priority(r))
+                });
             }
             worklist.sort_by_key(|(_, refs)| {
                 refs.iter()
-                    .map(dependency_execution_priority)
+                    .map(|r| (dependency_execution_priority(r), self.url_fetch_priority(r)))
                     .min()
-                    .unwrap_or(Priority::Development)
+                    .unwrap_or((Priority::Development, u8::MAX))
             });
             self.bid_versions(&worklist);
             worklist = self.hop(report, worklist, hop);
@@ -567,7 +577,7 @@ impl FetchSession {
             if (ci && !self.policy.ci) || !self.policy.wants(r.kind) {
                 continue;
             }
-            if let Some(reason) = self.fetch_skip_reason(&r) {
+            if let Some(reason) = self.fetch_skip_reason(source_sha, &r) {
                 // A downloader the code calls is evidence, so its exclusion is
                 // recorded; any other unfetchable reference only logs. So does
                 // a downloader whose argument is no real URL (`curl
@@ -616,7 +626,7 @@ impl FetchSession {
     /// boilerplate is filtered too, and only to *discovered* references:
     /// `scan url <url>` fetches whatever the operator names (see
     /// `crate::hosts`).
-    fn fetch_skip_reason(&self, r: &Reference) -> Option<&'static str> {
+    fn fetch_skip_reason(&self, source_sha: &str, r: &Reference) -> Option<&'static str> {
         let raw = match &r.locator {
             RefLocator::Purl(_) => return None,
             // Resolved against the artifact's own files, never fetched.
@@ -646,6 +656,8 @@ impl FetchSession {
             // An AST-observed fetch or code load can use an opaque endpoint.
             && !is_explicit_url_fetch(r)
             && !looks_like_dropper_download_url(&url)
+            && !(self.high_intent_sources.contains(source_sha)
+                && looks_like_raw_text_payload_url(&url))
             && !is_eval_pipeline_url(r)
             && !is_download_to_file_url(r)
             && !is_redirect_destination(r)
@@ -654,6 +666,40 @@ impl FetchSession {
             return Some("URL does not look like a dropper download or eval pipeline");
         }
         None
+    }
+
+    /// Relative priority among `UrlFetch` references so explicit downloader
+    /// edges and redirect continuations claim `max_url_fetches` slots before
+    /// incidental bare string URLs.
+    fn url_fetch_priority(&self, r: &Reference) -> u8 {
+        if r.kind != RefKind::UrlFetch {
+            return 0;
+        }
+        if is_redirect_destination(r) {
+            0
+        } else if is_eval_pipeline_url(r) || is_download_to_file_url(r) {
+            1
+        } else if is_explicit_url_fetch(r) || self.carriers.contains(locator(r)) {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Record redirect chain URLs and the final destination in `seen` so a
+    /// downloaded payload that names its own canonical URL is not refetched.
+    fn record_fetched_url_aliases(&mut self, landed: &Landed) {
+        if landed.reference.kind != RefKind::UrlFetch || landed.reference.pinned_hash.is_some() {
+            return;
+        }
+        for url in landed
+            .record
+            .redirects
+            .iter()
+            .chain(landed.record.final_url.iter())
+        {
+            self.seen.insert(unpinned_url_work_key(url));
+        }
     }
 
     /// Native-binary dependencies built for another platform are dropped before
@@ -925,7 +971,9 @@ impl FetchSession {
         }
         // Mark the to-fetch set in flight, then fetch. Dependencies go first
         // and are charged before URLs start, so both budgets hold between the
-        // two fletch calls.
+        // two fletch calls. Sort URLs by fetch intent so explicit downloaders
+        // claim budget slots before incidental bare string URLs.
+        urls.sort_by_key(|r| self.url_fetch_priority(r));
         self.reporter.fetching(&selected);
         let (dep_records, dep_notice) = self.fetch_class(FetchClass::Deps, &deps, &source_sha);
         let (url_records, url_notice) = self.fetch_class(FetchClass::Urls, &urls, &source_sha);
@@ -950,6 +998,7 @@ impl FetchSession {
         // re-settling a callback-landed row is idempotent) and print the
         // streamed line.
         for l in &mut landed {
+            self.record_fetched_url_aliases(l);
             if let Some(path) = self
                 .local_coverage
                 .get(&source_sha)
@@ -1004,40 +1053,53 @@ impl FetchSession {
         // arrive rather than when the whole concurrent batch returns.
         let reporter = &self.reporter;
         let on_fetched = |r: &Reference, rec: &FetchRecord| reporter.landed(r, rec);
-        let budget = FetchBudget {
-            max_count: grant.fetches,
-            max_bytes: grant.bytes,
-            ..FetchBudget::default()
+        let as_client = (class == FetchClass::Urls).then(|| AsClient {
+            net: &*self.res.net,
+            agents: refs
+                .iter()
+                .filter_map(|r| Some((locator(r).to_owned(), client_user_agent(r)?)))
+                .collect(),
+        });
+        let (url_fetches, net): (UrlFetches, &dyn fletch::fetch::Fetch) = match &as_client {
+            Some(client) => (UrlFetches::Include, client),
+            None => (UrlFetches::Skip, &*self.res.net),
         };
-        let mut records = match class {
-            FetchClass::Deps => fetch_references(
-                refs,
+        // Dispatch at most `remaining_fetches` items per concurrent batch so
+        // lower-priority references cannot race ahead of higher-priority ones
+        // for a contested cap; cache hits spend no slots and reopen room for
+        // the next slice. Once slots hit zero, one final pass serves any
+        // remaining cache hits and marks uncached overflow as `BudgetExceeded`.
+        let mut records = Vec::with_capacity(refs.len());
+        let mut remaining_fetches = grant.fetches;
+        let mut remaining_bytes = grant.bytes;
+        let mut rest = refs;
+        while !rest.is_empty() {
+            let take = if remaining_fetches == 0 {
+                rest.len()
+            } else {
+                remaining_fetches.min(rest.len())
+            };
+            let (chunk, tail) = rest.split_at(take);
+            let budget = FetchBudget {
+                max_count: remaining_fetches,
+                max_bytes: remaining_bytes,
+                ..FetchBudget::default()
+            };
+            let chunk_records = fetch_references(
+                chunk,
                 Some(source_sha),
-                UrlFetches::Skip,
-                &*self.res.net,
+                url_fetches,
+                net,
                 &self.res.cache,
                 budget,
                 &on_fetched,
-            ),
-            FetchClass::Urls => {
-                let net = AsClient {
-                    net: &*self.res.net,
-                    agents: refs
-                        .iter()
-                        .filter_map(|r| Some((locator(r).to_owned(), client_user_agent(r)?)))
-                        .collect(),
-                };
-                fetch_references(
-                    refs,
-                    Some(source_sha),
-                    UrlFetches::Include,
-                    &net,
-                    &self.res.cache,
-                    budget,
-                    &on_fetched,
-                )
-            }
-        };
+            );
+            let chunk_spent = live_fetch_usage(&chunk_records);
+            remaining_fetches = remaining_fetches.saturating_sub(chunk_spent.fetches);
+            remaining_bytes = remaining_bytes.saturating_sub(chunk_spent.bytes);
+            records.extend(chunk_records);
+            rest = tail;
+        }
         for record in &mut records {
             if matches!(record.outcome, Outcome::BudgetExceeded) {
                 record.coverage.push(Coverage::BudgetExceeded {
@@ -1472,21 +1534,42 @@ impl FetchSession {
         // it is captured or merged into its parent's report. Only with its
         // bytes in hand: the root's path is a download name, not a file, and
         // read from disk it would resolve against the working directory.
+        let ci = if self.policy.ci {
+            CiRefs::Include
+        } else {
+            CiRefs::Skip
+        };
+        let mut cached_bytes: Option<Option<Vec<u8>>> = None;
         if let Some(sub) = &mut payload.sub
             && let Some(root_path) = sub
                 .files
                 .first()
                 .filter(|f| report_file_type(&f.file_type) == FileType::Npm)
                 .map(|f| f.path.clone())
-            && let Some(bytes) = self.res.cache.load(&l.record.locator)
         {
-            let ci = if self.policy.ci {
-                CiRefs::Include
-            } else {
-                CiRefs::Skip
-            };
-            let refs = collect_references_from_input(sub, Path::new(&root_path), Some(&bytes), ci);
-            attribute_undeclared_npm_imports(sub, &refs);
+            let bytes = cached_bytes.get_or_insert_with(|| self.res.cache.load(&l.record.locator));
+            if let Some(bytes) = bytes.as_deref() {
+                let refs =
+                    collect_references_from_input(sub, Path::new(&root_path), Some(bytes), ci);
+                attribute_undeclared_npm_imports(sub, &refs);
+            }
+        }
+        // Hunt download-intent members of fetched archive payloads too, so a
+        // dependency tarball whose member downloads a stage-2 payload feeds the
+        // next hop (just as a directly scanned archive does).
+        let mut member_hunted = Vec::new();
+        if let Some(sub) = &payload.sub {
+            self.high_intent_sources
+                .extend(high_intent_source_shas(sub));
+            if sub.files.len() > 1 && has_download_member_candidates(sub, ci) {
+                let bytes =
+                    cached_bytes.get_or_insert_with(|| self.res.cache.load(&l.record.locator));
+                let source = match bytes.as_deref() {
+                    Some(data) => ArchiveSource::Bytes(data),
+                    None => ArchiveSource::None,
+                };
+                hunt_download_members_from(sub, source, ci, &mut member_hunted);
+            }
         }
         // Capture the dependency's standalone report before merge_payload
         // consumes the sub-report into the merged tree — only when a consumer
@@ -1503,6 +1586,7 @@ impl FetchSession {
                 .insert(payload.content_sha.clone(), verdict.clone());
         }
         let mut discovered = merge_payload(report, &mut self.graft, &l.record, payload);
+        discovered.extend(member_hunted);
         inherit_dependency_context(&l.reference, &mut discovered);
         next.extend(discovered);
     }

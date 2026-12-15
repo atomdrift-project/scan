@@ -89,12 +89,14 @@ const NON_PAYLOAD_URL_EXTENSIONS: &[&str] = &[
 /// Path components that make a URL explicitly file/download-shaped. These
 /// allow extensionless payload names and file routes on otherwise API-shaped
 /// hosts, while a bare `/download` still fails the basename check.
+///
+/// Deliberately excludes `blob`: on GitHub, GitLab, and Forgejo, `/blob/...`
+/// serves an HTML viewer page rather than raw file bytes.
 const DOWNLOAD_URL_PATH_COMPONENTS: &[&str] = &[
     "archive",
     "archives",
     "attachment",
     "attachments",
-    "blob",
     "download",
     "downloads",
     "file",
@@ -104,6 +106,45 @@ const DOWNLOAD_URL_PATH_COMPONENTS: &[&str] = &[
     "releases",
     "resolve",
 ];
+
+/// Hosts that serve raw text/file bodies directly even without a `/raw/` path
+/// segment (e.g. `raw.githubusercontent.com`).
+const RAW_CONTENT_HOSTS: &[&str] = &[
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "pastebin.com",
+    "paste.ee",
+    "rentry.co",
+    "rentry.org",
+    "dpaste.org",
+    "hastebin.com",
+];
+
+/// Whether `url` is an HTML web-viewer `/blob/` page on a code host rather than
+/// a raw file download (unless the query explicitly requests raw bytes via
+/// `?raw=1` / `?raw=true`).
+fn is_code_host_blob_viewer(url: &Url, components: &[&str]) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let code_host = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "www.github.com" | "gitlab.com" | "www.gitlab.com"
+    );
+    if !code_host {
+        return false;
+    }
+    let has_blob = components
+        .iter()
+        .any(|component| component.eq_ignore_ascii_case("blob"));
+    if !has_blob {
+        return false;
+    }
+    !url.query_pairs().any(|(k, v)| {
+        k.eq_ignore_ascii_case("raw")
+            && (v.is_empty() || v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
 
 /// Path components that are strong signs of an API or service endpoint.
 const API_URL_PATH_COMPONENTS: &[&str] = &[
@@ -241,6 +282,57 @@ fn public_ipv6(ip: Ipv6Addr) -> bool {
         && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
 }
 
+/// Parsed path properties of a file-shaped HTTP(S) URL, shared by the
+/// download-shape checks so scheme, directory, blob-viewer, version, and route
+/// rules live in one place.
+struct UrlFileShape<'a> {
+    components: Vec<&'a str>,
+    filename_lower: String,
+    explicit_download_path: bool,
+}
+
+fn url_file_shape(url: &Url) -> Option<UrlFileShape<'_>> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path();
+    // A path ending in `/` names a directory, not a file: whatever a server
+    // returns for it is an index or a landing page, never the download itself,
+    // even when the last component (`/project/x/0.40.0/`) parses as a filename.
+    if path.ends_with('/') {
+        return None;
+    }
+    let components: Vec<&str> = path
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    let filename = *components.last()?;
+    if is_code_host_blob_viewer(url, &components)
+        || filename == "."
+        || filename == ".."
+        || is_version_shaped(filename)
+    {
+        return None;
+    }
+    let filename_lower = filename.to_ascii_lowercase();
+    // A download route names the file that follows it, so the route word
+    // cannot also be the basename: `/repos/o/r/releases` is the listing API,
+    // not the asset, and unauthenticated it only ever answers 403.
+    if DOWNLOAD_URL_PATH_COMPONENTS.contains(&filename_lower.as_str()) {
+        return None;
+    }
+    let explicit_download_path = components.iter().any(|component| {
+        DOWNLOAD_URL_PATH_COMPONENTS
+            .iter()
+            .any(|route| component.eq_ignore_ascii_case(route))
+    });
+    Some(UrlFileShape {
+        components,
+        filename_lower,
+        explicit_download_path,
+    })
+}
+
 /// Whether a discovered URL looks enough like a dropper download to spend a
 /// network request on it.
 ///
@@ -248,58 +340,21 @@ fn public_ipv6(ip: Ipv6Addr) -> bool {
 /// direct scans still fetch exactly what the operator names, and a URL with a
 /// plausible payload basename remains eligible even when its host is unknown.
 pub(super) fn looks_like_dropper_download_url(url: &Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    let path = url.path();
-    // A path ending in `/` names a directory, not a file: whatever a server
-    // returns for it is an index or a landing page, never the download itself,
-    // even when the last component (`/project/x/0.40.0/`) parses as a filename.
-    if path.ends_with('/') {
-        return false;
-    }
-    let components: Vec<&str> = path
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .collect();
-    let Some(filename) = components.last().copied() else {
+    let Some(shape) = url_file_shape(url) else {
         return false;
     };
-    if filename == "." || filename == ".." {
-        return false;
-    }
-    // A version is not a file. `0.40.0`, `v2.1`, `1.2.3-rc1` all end in what
-    // looks like an extension, so the dotted-basename test reads them as
-    // downloads and pulls project pages, release-tag pages, and API version
-    // roots. Nothing named this way is an artifact.
-    if is_version_shaped(filename) {
-        return false;
-    }
-
-    let filename_lower = filename.to_ascii_lowercase();
-    let has_dot = filename_lower.contains('.');
-    let extension = filename_lower
+    let has_dot = shape.filename_lower.contains('.');
+    let extension = shape
+        .filename_lower
         .rsplit_once('.')
-        .and_then(|(stem, extension)| {
-            (!stem.is_empty() && !extension.is_empty()).then_some(extension)
-        });
-    let has_payload_extension = extension.is_some_and(|extension| {
-        extension.len() <= 12
-            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && !NON_PAYLOAD_URL_EXTENSIONS.contains(&extension)
+        .and_then(|(stem, ext)| (!stem.is_empty() && !ext.is_empty()).then_some(ext));
+    let has_payload_extension = extension.is_some_and(|ext| {
+        ext.len() <= 12
+            && ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && !NON_PAYLOAD_URL_EXTENSIONS.contains(&ext)
     });
-    // A download route names the file that follows it, so the route word
-    // cannot also be the basename: `/repos/o/r/releases` is the listing API,
-    // not the asset, and unauthenticated it only ever answers 403.
-    if DOWNLOAD_URL_PATH_COMPONENTS.contains(&filename_lower.as_str()) {
-        return false;
-    }
-    let explicit_download_path = components.iter().any(|component| {
-        DOWNLOAD_URL_PATH_COMPONENTS
-            .iter()
-            .any(|route| component.eq_ignore_ascii_case(route))
-    });
-    let extensionless_download = !has_dot && explicit_download_path && components.len() >= 2;
+    let extensionless_download =
+        !has_dot && shape.explicit_download_path && shape.components.len() >= 2;
 
     // A basename with a plausible extension is enough; an extensionless name
     // needs an explicit file/download route and at least one component before
@@ -317,12 +372,36 @@ pub(super) fn looks_like_dropper_download_url(url: &Url) -> bool {
         .host_str()
         .and_then(|host| host.split('.').next())
         .is_some_and(|label| label.eq_ignore_ascii_case("api"));
-    let api_path = components.iter().any(|component| {
+    let api_path = shape.components.iter().any(|component| {
         API_URL_PATH_COMPONENTS
             .iter()
             .any(|route| component.eq_ignore_ascii_case(route))
     });
-    !(api_host || api_path) || explicit_download_path
+    !(api_host || api_path) || shape.explicit_download_path
+}
+
+/// Whether `url` is a `.txt` payload hosted on an explicit raw/download route
+/// or raw-content host (e.g. `raw.githubusercontent.com/.../stage2.txt`,
+/// `.../raw/branch/master/data.txt`). Ordinary scans skip `.txt` as a page/doc
+/// asset; files with strong download+sink intent still follow these because
+/// staged base64/pickle/script payloads are frequently served as `.txt`.
+pub(super) fn looks_like_raw_text_payload_url(url: &Url) -> bool {
+    let Some(shape) = url_file_shape(url) else {
+        return false;
+    };
+    let is_txt = shape
+        .filename_lower
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext == "txt");
+    if !is_txt {
+        return false;
+    }
+    let raw_host = url.host_str().is_some_and(|host| {
+        RAW_CONTENT_HOSTS
+            .iter()
+            .any(|candidate| host.eq_ignore_ascii_case(candidate))
+    });
+    raw_host || shape.explicit_download_path
 }
 
 /// Whether `reference`'s URL is only a directory prefix cut back from a
@@ -713,22 +792,26 @@ pub(super) fn redirect_destinations(bytes: &[u8]) -> Vec<String> {
     if bytes.len() > REDIRECT_PAGE_MAX_BYTES {
         return Vec::new();
     }
-    let html = String::from_utf8_lossy(bytes);
-    let lower = html.to_ascii_lowercase();
-    // An HTML document opens with markup; a script that merely mentions a
-    // `<meta` tag in a comment or heredoc is not a redirect page.
-    let head = lower
-        .get(..lower.floor_char_boundary(1024))
-        .unwrap_or_default();
-    if !head
-        .trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n'])
-        .starts_with('<')
-        || !["<!doctype html", "<html", "<head", "<meta"]
-            .iter()
-            .any(|marker| head.contains(marker))
+    // Cheap byte-level precheck on the opening window before allocating a full
+    // UTF-8 + lowercased copy: every binary, archive, pickle, or script that
+    // does not open with HTML markup exits here with zero allocations.
+    let head_bytes = bytes.get(..bytes.len().min(1024)).unwrap_or_default();
+    let trimmed = head_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(head_bytes)
+        .trim_ascii_start();
+    if !trimmed.starts_with(b"<") {
+        return Vec::new();
+    }
+    let head = String::from_utf8_lossy(trimmed).to_ascii_lowercase();
+    if !["<!doctype html", "<html", "<head", "<meta"]
+        .iter()
+        .any(|marker| head.contains(marker))
     {
         return Vec::new();
     }
+    let html = String::from_utf8_lossy(bytes);
+    let lower = html.to_ascii_lowercase();
     let (html, lower): (&str, &str) = (&html, &lower);
     // A match inside an earlier same-name tag's body is attribute text, not a
     // tag, and once no `>` remains no later tag can close. Skipping both keeps the scan

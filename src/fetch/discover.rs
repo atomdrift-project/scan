@@ -183,7 +183,11 @@ pub(super) fn collect_references_from_input(
 ) -> Vec<Group> {
     let mut groups = declared_references(report, ci);
     hunt_root(report, root_path, root_bytes, ci, &mut groups);
-    hunt_download_members(report, root_path, root_bytes, ci, &mut groups);
+    let source = match root_bytes {
+        Some(bytes) => ArchiveSource::Bytes(bytes),
+        None => ArchiveSource::Path(root_path),
+    };
+    hunt_download_members_from(report, source, ci, &mut groups);
     reconcile_go_contexts(report, &mut groups);
     drop_self_references(report, &mut groups);
     groups
@@ -381,7 +385,12 @@ fn hunt_root(
         return;
     };
     let root_in_ci = root.file_type == FileType::GithubActions.label();
-    if (ci == CiRefs::Skip && root_in_ci) || root.size > ROOT_HUNT_MAX_BYTES {
+    let max_bytes = if member_hunt_trigger(root).is_some() {
+        MEMBER_HUNT_MAX_BYTES
+    } else {
+        ROOT_HUNT_MAX_BYTES
+    };
+    if (ci == CiRefs::Skip && root_in_ci) || root.size > max_bytes {
         return;
     }
     let Some(bytes) = root_bytes
@@ -504,13 +513,29 @@ const MEMBER_HUNT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// cleave trait ids this module reads. cleave owns the taxonomy; naming every
 /// id here keeps the module's dependence on it in one place.
-const TRAIT_DROPPER: &str = "objectives/command-and-control/dropper/";
-const TRAIT_DROPPER_EXECUTION: &str = "objectives/command-and-control/dropper/execution/";
-const TRAIT_STEGO_LOADER: &str = "objectives/command-and-control/dropper/execution/stego-loader";
+///
+/// `objectives/command-and-control/dropper/` was retired in cleave's taxonomy
+/// in favor of `objectives/execution/payload/`, `objectives/execution/staging/`,
+/// and `micro-behaviors/process/deploy/`; both legacy and current hierarchies
+/// are matched so rulesets across the transition work identically.
+const TRAIT_DROPPER_LEGACY: &str = "objectives/command-and-control/dropper/";
+const TRAIT_DROPPER_EXECUTION_LEGACY: &str = "objectives/command-and-control/dropper/execution/";
+const TRAIT_STEGO_LOADER_LEGACY: &str =
+    "objectives/command-and-control/dropper/execution/stego-loader";
+const TRAIT_EXECUTION_PAYLOAD: &str = "objectives/execution/payload/";
+const TRAIT_EXECUTION_STAGING: &str = "objectives/execution/staging/";
+const TRAIT_EXECUTION_LOLBIN: &str = "objectives/execution/lolbin/";
+const TRAIT_AUTOINSTALL: &str = "objectives/execution/autoinstall/";
+const TRAIT_C2: &str = "objectives/command-and-control/";
+const TRAIT_WELL_KNOWN_DOWNLOADER: &str = "well-known/malware/downloader/";
+const TRAIT_WELL_KNOWN_DROPPER: &str = "well-known/malware/dropper/";
 const TRAIT_STEGANOGRAPHY: &str = "objectives/anti-static/obfuscation/steganography/";
+const TRAIT_PROCESS_DEPLOY: &str = "micro-behaviors/process/deploy/";
 const TRAIT_SHELL_PIPELINE: &str = "micro-behaviors/process/create/shell/pipeline";
 const TRAIT_PROCESS_CREATE: &str = "micro-behaviors/process/create/";
-const TRAIT_AUTOINSTALL: &str = "objectives/execution/autoinstall/";
+const TRAIT_HTTP_DOWNLOAD: &str = "micro-behaviors/communications/http/download";
+const TRAIT_URL_NAMESPACE: &str = "micro-behaviors/communications/url/";
+const TRAIT_HTTP_URL_NAMESPACE: &str = "micro-behaviors/communications/http/url/";
 const TRAIT_GITHUB_RUNNER_SHELL: &str =
     "micro-behaviors/process/create/shell/bridge::github-runner-shell-execution";
 const TRAIT_IMAGE_FILE_URL: &str = "micro-behaviors/communications/http/url/path::image-file-url";
@@ -518,17 +543,230 @@ pub(super) const TRAIT_BROWSER_PAC_URL: &str =
     "micro-behaviors/os/network/webextension::chrome-pac-script-literal-url";
 pub(super) const TRAIT_SECURITY_HOLD_RECORD: &str = "registry-security-hold-record";
 
+/// HTTP/transfer client trait prefixes indicating programmatic network
+/// retrieval across scripts and native binaries (Mach-O, ELF, PE, Python,
+/// Ruby, PowerShell, JS/TS, Go, Rust, PHP, Java, C#, etc.), excluding passive
+/// HTTP parsing, server, header, or URL-only traits.
+const HTTP_FETCH_TRAIT_PREFIXES: &[&str] = &[
+    "micro-behaviors/communications/http/get",
+    "micro-behaviors/communications/http/download",
+    "micro-behaviors/communications/http/client",
+    "micro-behaviors/communications/http/request::",
+    "micro-behaviors/communications/http/request/client",
+    "micro-behaviors/communications/http/request/url",
+    "micro-behaviors/communications/http/request/verb",
+    "micro-behaviors/communications/transfer",
+];
+
+/// Activation / execution / unsafe-deserialization sink hierarchies in cleave's
+/// taxonomy across native binaries (Mach-O, ELF, PE) and scripts.
+const PAYLOAD_SINK_TRAIT_PREFIXES: &[&str] = &[
+    "micro-behaviors/data/serialize/unsafe",
+    "objectives/execution/",
+    "micro-behaviors/process/create/",
+    "micro-behaviors/process/deploy/",
+    "micro-behaviors/process/interpreter/",
+    "micro-behaviors/process/replace/",
+    "micro-behaviors/process/inject/",
+    "micro-behaviors/dylib/load/",
+    "micro-behaviors/mem/load/",
+    "micro-behaviors/mem/protect/",
+    "micro-behaviors/fs/chmod/",
+    "micro-behaviors/os/wsh/",
+    "micro-behaviors/os/wmi/",
+    "micro-behaviors/os/com/",
+];
+
+fn is_http_fetch_trait(id: &str) -> bool {
+    HTTP_FETCH_TRAIT_PREFIXES
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
+fn is_payload_sink_trait(id: &str) -> bool {
+    PAYLOAD_SINK_TRAIT_PREFIXES
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
+fn is_url_trait(id: &str) -> bool {
+    id.starts_with(TRAIT_URL_NAMESPACE)
+        || id.starts_with(TRAIT_HTTP_URL_NAMESPACE)
+        || id.contains("url-literal")
+}
+
+/// Whether a `micro-behaviors/process/create/` trait names a known command-line
+/// downloader or LOLBin fetch tool, checked on token boundaries for short names
+/// (`iwr`/`irm`) so words like `confirm` or `firmware` never false-positive.
+fn is_process_downloader_trait(id: &str) -> bool {
+    if !id.starts_with(TRAIT_PROCESS_CREATE) {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    if [
+        "curl",
+        "wget",
+        "bitsadmin",
+        "certutil",
+        "mshta",
+        "aria2",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "webclient",
+    ]
+    .iter()
+    .any(|tool| lower.contains(tool))
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "iwr" | "irm"))
+}
+
+/// Whether a retained AST call target names a programmatic HTTP client fetch
+/// (fallback when a language's client library has no dedicated HTTP trait).
+fn is_http_fetch_call(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    let method = lower.rsplit(['.', ':', '\\', '/']).next().unwrap_or(&lower);
+    if matches!(
+        method,
+        "urlopen"
+            | "urlretrieve"
+            | "downloadfile"
+            | "downloadstring"
+            | "downloaddata"
+            | "invoke-webrequest"
+            | "invoke-restmethod"
+            | "start-bitstransfer"
+            | "curl_exec"
+            | "fetch"
+    ) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "requests.get"
+            | "requests.post"
+            | "requests.request"
+            | "httpx.get"
+            | "httpx.post"
+            | "httpx.request"
+            | "axios.get"
+            | "axios.post"
+            | "axios.request"
+            | "http.get"
+            | "https.get"
+            | "http.request"
+            | "https.request"
+            | "reqwest::get"
+            | "reqwest::blocking::get"
+            | "ureq::get"
+            | "net::http.get"
+            | "uri.open"
+            | "httparty.get"
+            | "open-uri"
+            | "faraday.get"
+            | "restclient.get"
+    )
+}
+
+/// Whether a native binary import (Mach-O, ELF, or PE) names an OS or library
+/// HTTP download API, used as a fallback when no HTTP trait fired.
+fn is_http_fetch_import(name: &str) -> bool {
+    let bare = name.trim_start_matches('_');
+    let bare = bare.strip_prefix("OBJC_CLASS_$_").unwrap_or(bare);
+    let bare = bare.strip_prefix("OBJC_METACLASS_$_").unwrap_or(bare);
+    matches!(
+        bare,
+        "curl_easy_perform"
+            | "curl_multi_perform"
+            | "URLDownloadToFileA"
+            | "URLDownloadToFileW"
+            | "URLDownloadToCacheFileA"
+            | "URLDownloadToCacheFileW"
+            | "URLOpenBlockingStreamA"
+            | "URLOpenBlockingStreamW"
+            | "InternetOpenUrlA"
+            | "InternetOpenUrlW"
+            | "HttpSendRequestA"
+            | "HttpSendRequestW"
+            | "WinHttpSendRequest"
+            | "WinHttpOpenRequest"
+            | "CFReadStreamCreateForHTTPRequest"
+            | "NSURLSession"
+            | "NSURLConnection"
+    )
+}
+
+fn http_fetch_signal(file: &cleave::types::FileAnalysis) -> Option<&str> {
+    if let Some(finding) = file.findings.iter().find(|f| is_http_fetch_trait(&f.id)) {
+        return Some(finding.id.as_str());
+    }
+    // In compact-member mode cleave moves AST call targets and binary imports
+    // into `precompact_facts`; check both that and the uncompacted views.
+    if let Some(compact) = &file.precompact_facts {
+        if let Some(target) = compact.targets.iter().find(|t| is_http_fetch_call(t)) {
+            return Some(target.as_str());
+        }
+        if let Some(import) = compact
+            .imports
+            .iter()
+            .find(|imp| is_http_fetch_import(&imp.name))
+        {
+            return Some(import.name.as_str());
+        }
+    }
+    if let Some(import) = file
+        .imports
+        .iter()
+        .find(|imp| is_http_fetch_import(&imp.symbol))
+    {
+        return Some(import.symbol.as_str());
+    }
+    file.filefacts.as_ref()?.symbols.iter().find_map(|symbol| {
+        if let filefacts::Symbol::Call {
+            target: Some(name), ..
+        } = symbol
+            && is_http_fetch_call(name)
+        {
+            Some(name.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn has_url_signal(file: &cleave::types::FileAnalysis) -> bool {
+    file.filefacts_metrics
+        .as_ref()
+        .and_then(|metrics| metrics.get("strings.url_count"))
+        .is_some_and(|&count| count > 0.0)
+        || file.findings.iter().any(|f| is_url_trait(&f.id))
+}
+
 /// Trait-id namespaces whose findings show that a file downloads something in
-/// order to run it: dropper objectives, a pipeline into a shell or an
-/// auto-install / CI-runner shell bridge, a browser PAC configuration URL,
-/// and a process spawn of `curl`/`wget`. Ordered most- to least-specific; the first match
-/// names the reason a member was hunted.
-pub(super) fn download_intent(findings: &[Finding]) -> Option<&str> {
+/// order to run it: payload-delivery/staging/dropper objectives, known
+/// downloader/dropper malware families, acquisition-to-activation chains
+/// (`process/deploy/`), shell pipelines, auto-install / LOLBin / CI-runner
+/// shell bridges, explicit HTTP download APIs/commands, C2 objectives, browser
+/// PAC configuration URLs, downloader process spawns, or any HTTP/transfer
+/// client paired with an execution or unsafe-deserialization sink. Ordered
+/// most- to least-specific; the first match names the reason a member was
+/// hunted.
+fn download_intent_ranked(findings: &[Finding]) -> Option<(u8, &str)> {
     let rank = |id: &str| {
-        if id.starts_with(TRAIT_DROPPER) {
+        if id.starts_with(TRAIT_EXECUTION_PAYLOAD)
+            || id.starts_with(TRAIT_EXECUTION_STAGING)
+            || id.starts_with(TRAIT_DROPPER_LEGACY)
+            || id.starts_with(TRAIT_WELL_KNOWN_DOWNLOADER)
+            || id.starts_with(TRAIT_WELL_KNOWN_DROPPER)
+        {
             Some(0)
-        } else if id.starts_with(TRAIT_SHELL_PIPELINE)
+        } else if id.starts_with(TRAIT_PROCESS_DEPLOY)
+            || id.starts_with(TRAIT_SHELL_PIPELINE)
             || id.starts_with(TRAIT_AUTOINSTALL)
+            || id.starts_with(TRAIT_EXECUTION_LOLBIN)
             || id == TRAIT_GITHUB_RUNNER_SHELL
         {
             Some(1)
@@ -536,33 +774,117 @@ pub(super) fn download_intent(findings: &[Finding]) -> Option<&str> {
             // A PAC URL identifies executable proxy configuration, including
             // inside extension archives whose source bytes were discarded.
             Some(2)
-        } else if id.starts_with(TRAIT_PROCESS_CREATE)
-            && (id.contains("curl") || id.contains("wget"))
+        } else if id.starts_with(TRAIT_HTTP_DOWNLOAD)
+            || id.starts_with(TRAIT_C2)
+            || is_process_downloader_trait(id)
         {
             Some(2)
         } else {
             None
         }
     };
-    findings
+    let direct = findings
         .iter()
         .filter_map(|f| rank(&f.id).map(|r| (r, f.id.as_str())))
-        .min_by_key(|(r, _)| *r)
-        .map(|(_, id)| id)
+        .min_by_key(|(r, _)| *r);
+    if direct.is_some() {
+        return direct;
+    }
+    if findings.iter().any(|f| is_payload_sink_trait(&f.id))
+        && let Some(http) = findings.iter().find(|f| is_http_fetch_trait(&f.id))
+    {
+        return Some((2, http.id.as_str()));
+    }
+    None
+}
+
+/// See [`download_intent_ranked`].
+#[cfg(test)]
+pub(super) fn download_intent(findings: &[Finding]) -> Option<&str> {
+    download_intent_ranked(findings).map(|(_, id)| id)
+}
+
+/// Whether an archive member (or oversized binary root) warrants a raw-text
+/// hunt for URLs and commands, returning `(priority_rank, trigger_label)` where
+/// lower ranks run first under [`MEMBER_HUNT_MAX`].
+///
+/// Extends [`download_intent_ranked`] across all script and binary formats
+/// (Mach-O, ELF, PE, Python, Ruby, Shell, PowerShell, JS/TS, Go, Rust, etc.):
+/// - Rank 2 when an HTTP/transfer fetch signal (trait, compact call target, or
+///   binary import) is paired with an execution/deserialization sink (even if
+///   the URL is encoded or dynamically constructed);
+/// - Rank 3 when an HTTP/transfer fetch signal is paired with a URL signal
+///   (`strings.url_count > 0` or `communications/{url,http/url}/` findings),
+///   catching split-file downloaders without re-reading parameterized API
+///   wrappers that hold no URLs.
+fn member_hunt_trigger(file: &cleave::types::FileAnalysis) -> Option<(u8, &str)> {
+    if let Some(found) = download_intent_ranked(&file.findings) {
+        return Some(found);
+    }
+    let http = http_fetch_signal(file)?;
+    if file.findings.iter().any(|f| is_payload_sink_trait(&f.id)) {
+        return Some((2, http));
+    }
+    has_url_signal(file).then_some((3, http))
+}
+
+/// Where an archive's raw bytes can be read from when re-extracting flagged
+/// members.
+#[derive(Clone, Copy)]
+pub(super) enum ArchiveSource<'a> {
+    /// On-disk path of the scanned root archive.
+    Path(&'a Path),
+    /// In-memory bytes of an archive (e.g. from the blob cache for a fetched
+    /// dependency, where `report.files[0].path` is a virtual download name
+    /// rather than a safe filesystem path).
+    Bytes(&'a [u8]),
+    /// Archive bytes unavailable; fall back to retained context windows only.
+    None,
+}
+
+/// Content sha256s of files in `report` that exhibit strong download+activation
+/// intent (ranks 0–2: payload/staging/dropper/C2/LOLBin, shell pipeline,
+/// explicit download API, or HTTP fetch paired with an execution/deserialization
+/// sink). Used to admit raw `.txt` payloads on explicit raw/download routes.
+pub(super) fn high_intent_source_shas(report: &AnalysisReport) -> HashSet<String> {
+    report
+        .files
+        .iter()
+        .filter(|file| member_hunt_trigger(file).is_some_and(|(rank, _)| rank <= 2))
+        .map(|file| file.sha256.clone())
+        .collect()
+}
+
+/// Whether `report` has any archive member that [`hunt_download_members_from`]
+/// would inspect, so callers can avoid loading cached archive bytes when no
+/// member qualifies.
+pub(super) fn has_download_member_candidates(report: &AnalysisReport, ci: CiRefs) -> bool {
+    let Some((root, members)) = report.files.split_first() else {
+        return false;
+    };
+    let ci_files = CiFiles::of(&report.files);
+    members.iter().any(|file| {
+        !(ci == CiRefs::Skip && ci_files.contains(file))
+            && !(root.file_type == FileType::Npm.label()
+                && ordinary_npm_lock_archive(&file.path).is_some())
+            && file.size <= MEMBER_HUNT_MAX_BYTES
+            && member_hunt_trigger(file).is_some()
+    })
 }
 
 /// Give archive members that show download intent the raw-text hunt the root
 /// gets. A member's bytes are discarded after analysis, so a URL a source file
-/// hands to a spawned `curl` — in any language, including ones with no
-/// dedicated recognizer — never reached the work list: only the root's bytes
-/// are re-read. The member's own findings are the gate, so an ordinary source
-/// tree costs nothing; a flagged member is re-extracted from the root archive
-/// and hunted like a root. Its references keep their recognizer as `source`;
-/// the trait that justified the hunt is logged with it.
-fn hunt_download_members(
+/// passes to a spawned `curl` or programmatic HTTP client — in any language,
+/// including ones whose call arguments were stripped during compaction — never
+/// reached the work list: only the root's bytes are re-read. Candidates are
+/// ranked so droppers and download-and-execute/deserialize members are never
+/// starved by benign HTTP callers under [`MEMBER_HUNT_MAX`], and the archive is
+/// opened once via [`cleave::ArchiveMembers`] rather than re-decompressed per
+/// member. Nested archive members and decoded layers fall back to their
+/// retained context windows.
+pub(super) fn hunt_download_members_from(
     report: &AnalysisReport,
-    root_path: &Path,
-    root_bytes: Option<&[u8]>,
+    source: ArchiveSource<'_>,
     ci: CiRefs,
     groups: &mut Vec<Group>,
 ) {
@@ -571,45 +893,39 @@ fn hunt_download_members(
     };
     let prefix = format!("{}!!", root.path);
     let ci_files = CiFiles::of(&report.files);
-    let mut hunted_members = 0usize;
-    // Cleave extracts from a path; materialize in-memory input only if a member
-    // actually needs a text hunt, and reuse the temporary file for all members.
-    let mut staged: Option<tempfile::NamedTempFile> = None;
-    for file in members {
+
+    let mut candidates: Vec<(u8, usize, &cleave::types::FileAnalysis, &str)> = Vec::new();
+    for (idx, file) in members.iter().enumerate() {
         if ci == CiRefs::Skip && ci_files.contains(file) {
             continue;
         }
-        let Some(trigger) = download_intent(&file.findings) else {
-            continue;
-        };
-        // Only a direct member of the root archive can be re-read: a nested
-        // archive member (`!!`) or a decoded layer (`##`) has no path in it.
-        let Some(member) = file
-            .path
-            .strip_prefix(&prefix)
-            .filter(|m| !m.contains(ARCHIVE_DELIMITER) && !m.contains(ENCODING_DELIMITER))
-        else {
-            tracing::debug!(
-                member = %file.path,
-                trigger,
-                "download intent in a nested or decoded member; bytes not re-readable, text hunt skipped"
-            );
-            continue;
-        };
         if root.file_type == FileType::Npm.label()
             && ordinary_npm_lock_archive(&file.path).is_some()
         {
             continue;
         }
+        let Some((rank, trigger)) = member_hunt_trigger(file) else {
+            continue;
+        };
         if file.size > MEMBER_HUNT_MAX_BYTES {
             tracing::debug!(
-                member,
+                member = %file.path,
                 trigger,
                 size = file.size,
                 "download intent in an oversized member; text hunt skipped"
             );
             continue;
         }
+        candidates.push((rank, idx, file, trigger));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_by_key(|&(rank, idx, _, _)| (rank, idx));
+
+    let mut reader = LazyArchive::new(source);
+    let mut hunted_members = 0usize;
+    for (_, _, file, trigger) in candidates {
         if hunted_members == MEMBER_HUNT_MAX {
             tracing::info!(
                 cap = MEMBER_HUNT_MAX,
@@ -617,25 +933,31 @@ fn hunt_download_members(
             );
             break;
         }
+        let direct = file
+            .path
+            .strip_prefix(&prefix)
+            .filter(|m| !m.contains(ARCHIVE_DELIMITER) && !m.contains(ENCODING_DELIMITER));
+        let (name, bytes) = if let Some(member) = direct {
+            let Some(bytes) = reader
+                .read(member, trigger, file.size)
+                .or_else(|| context_bytes(&file.context))
+            else {
+                continue;
+            };
+            (member, bytes)
+        } else {
+            let Some(bytes) = context_bytes(&file.context) else {
+                tracing::debug!(
+                    member = %file.path,
+                    trigger,
+                    "download intent in a nested or decoded member with no retained context; text hunt skipped"
+                );
+                continue;
+            };
+            (hunt_member_name(&file.path, &file.file_type), bytes)
+        };
         hunted_members += 1;
-        let archive_path = match (root_bytes, &staged) {
-            (None, _) => root_path,
-            (Some(_), Some(file)) => file.path(),
-            (Some(data), None) => match tempfile::NamedTempFile::new().and_then(|mut file| {
-                std::io::Write::write_all(&mut file, data)?;
-                Ok(file)
-            }) {
-                Ok(file) => staged.insert(file).path(),
-                Err(error) => {
-                    tracing::warn!(member, trigger, %error, "staging archive for member hunt failed");
-                    break;
-                }
-            },
-        };
-        let Some(bytes) = reread_member(archive_path, member, trigger, file.size) else {
-            continue;
-        };
-        let mut hunted = found(find::references_in_bytes(&bytes, member), member);
+        let mut hunted = found(find::references_in_bytes(&bytes, name), name);
         if trigger == TRAIT_BROWSER_PAC_URL {
             // The lightweight trait only gates re-reading. Require the
             // API/mode/binding check before adding a PAC code dependency;
@@ -650,7 +972,7 @@ fn hunt_download_members(
         // unfiltered, the artifact's own modules among them.
         hunted.retain(|reference| !is_package_import(reference));
         tracing::info!(
-            member,
+            member = name,
             trigger,
             references = hunted.len(),
             "member shows download intent; hunted its text for references"
@@ -661,56 +983,159 @@ fn hunt_download_members(
     }
 }
 
-/// A flagged member's bytes, re-extracted from the root archive; `None`, with
-/// the reason logged, when they cannot be read or exceed
-/// [`MEMBER_HUNT_MAX_BYTES`].
-fn reread_member(archive: &Path, member: &str, trigger: &str, recorded: u64) -> Option<Vec<u8>> {
-    match cleave::extract_member(archive, member) {
-        Ok(Some(bytes)) if bytes.len() as u64 <= MEMBER_HUNT_MAX_BYTES => Some(bytes),
-        Ok(Some(bytes)) => {
-            tracing::warn!(
-                member,
-                trigger,
-                recorded,
-                extracted = bytes.len(),
-                "re-read member exceeds the hunt ceiling (duplicate entry name?); text hunt skipped"
-            );
-            None
-        }
-        Ok(None) => {
-            tracing::debug!(
-                member,
-                trigger,
-                "flagged member not re-readable from the root archive; text hunt skipped"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::warn!(
-                member,
-                trigger,
-                error = format!("{e:#}"),
-                "re-reading flagged member failed"
-            );
-            None
+/// Lazily opens an archive once via [`cleave::ArchiveMembers`] so hunting
+/// multiple tar members pays one decompression pass instead of one per member.
+struct LazyArchive<'a> {
+    source: ArchiveSource<'a>,
+    staged: Option<tempfile::NamedTempFile>,
+    opened: Option<Option<cleave::ArchiveMembers>>,
+}
+
+impl<'a> LazyArchive<'a> {
+    const fn new(source: ArchiveSource<'a>) -> Self {
+        Self {
+            source,
+            staged: None,
+            opened: None,
         }
     }
+
+    fn read(&mut self, member: &str, trigger: &str, recorded: u64) -> Option<Vec<u8>> {
+        if self.opened.is_none() {
+            let archive_path = match self.source {
+                ArchiveSource::Path(path) => Some(path),
+                ArchiveSource::Bytes(data) => {
+                    match tempfile::NamedTempFile::new().and_then(|mut file| {
+                        std::io::Write::write_all(&mut file, data)?;
+                        Ok(file)
+                    }) {
+                        Ok(file) => Some(self.staged.insert(file).path()),
+                        Err(error) => {
+                            tracing::warn!(
+                                member,
+                                trigger,
+                                %error,
+                                "staging archive for member hunt failed"
+                            );
+                            None
+                        }
+                    }
+                }
+                ArchiveSource::None => None,
+            };
+            let handle = archive_path.and_then(|path| match cleave::ArchiveMembers::open(path) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    tracing::warn!(
+                        member,
+                        trigger,
+                        error = format!("{error:#}"),
+                        "opening archive for member hunt failed"
+                    );
+                    None
+                }
+            });
+            self.opened = Some(handle);
+        }
+        let archive = self.opened.as_ref().and_then(Option::as_ref)?;
+        match archive.member(member) {
+            Ok(Some(bytes)) if bytes.len() as u64 <= MEMBER_HUNT_MAX_BYTES => Some(bytes),
+            Ok(Some(bytes)) => {
+                tracing::warn!(
+                    member,
+                    trigger,
+                    recorded,
+                    extracted = bytes.len(),
+                    "re-read member exceeds the hunt ceiling (duplicate entry name?); text hunt skipped"
+                );
+                None
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    member,
+                    trigger,
+                    "flagged member not re-readable from the root archive; text hunt skipped"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    member,
+                    trigger,
+                    error = format!("{e:#}"),
+                    "re-reading flagged member failed"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Reconstruct a member's retained context windows for text hunting when its
+/// original bytes cannot be re-extracted from the root archive (a nested
+/// archive member or a decoded layer).
+fn context_bytes(context: &[cleave::types::ContextLine]) -> Option<Vec<u8>> {
+    if context.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for line in context {
+        if (bytes.len() + line.data.len() + 1) as u64 > MEMBER_HUNT_MAX_BYTES {
+            break;
+        }
+        if !bytes.is_empty() {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(&line.data);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A filename for hunting a nested archive member or decoded layer's retained
+/// context windows, matching its detected file type rather than an enclosing
+/// container's extension.
+fn hunt_member_name<'a>(path: &'a str, file_type: &str) -> &'a str {
+    if path.contains(ENCODING_DELIMITER) {
+        return match report_file_type(file_type) {
+            FileType::Python => "decoded.py",
+            FileType::JavaScript => "decoded.js",
+            FileType::TypeScript => "decoded.ts",
+            FileType::Shell => "decoded.sh",
+            FileType::PowerShell => "decoded.ps1",
+            FileType::Batch => "decoded.bat",
+            FileType::Ruby => "decoded.rb",
+            FileType::Php => "decoded.php",
+            FileType::Go => "decoded.go",
+            FileType::Rust => "decoded.rs",
+            _ => "decoded.txt",
+        };
+    }
+    path.rsplit(ARCHIVE_DELIMITER).next().unwrap_or(path)
 }
 
 /// Image extensions a stego loader carves its payload out of.
 const IMAGE_CARRIER_EXTENSIONS: &[&str] = &["avif", "bmp", "gif", "jpeg", "jpg", "png", "webp"];
 
 /// Whether a file's findings show it pulls a payload out of an image: a
-/// stego-loader or steganography trait, or an image URL alongside a dropper
+/// stego-loader or steganography trait, or an image URL alongside a payload
 /// execution trait. Returns the trait that says so.
 fn image_carrier_evidence(findings: &[Finding]) -> Option<&str> {
     let ids = || findings.iter().map(|f| f.id.as_str());
     ids()
-        .find(|id| id.starts_with(TRAIT_STEGO_LOADER) || id.starts_with(TRAIT_STEGANOGRAPHY))
+        .find(|id| {
+            id.starts_with(TRAIT_STEGO_LOADER_LEGACY)
+                || id.starts_with(TRAIT_STEGANOGRAPHY)
+                || (id.starts_with(TRAIT_EXECUTION_PAYLOAD) && id.contains("stego"))
+        })
         .or_else(|| {
             ids()
                 .any(|id| id == TRAIT_IMAGE_FILE_URL)
-                .then(|| ids().find(|id| id.starts_with(TRAIT_DROPPER_EXECUTION)))
+                .then(|| {
+                    ids().find(|id| {
+                        id.starts_with(TRAIT_EXECUTION_PAYLOAD)
+                            || id.starts_with(TRAIT_DROPPER_EXECUTION_LEGACY)
+                    })
+                })
                 .flatten()
         })
 }

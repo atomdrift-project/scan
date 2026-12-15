@@ -528,8 +528,27 @@ fn coverage_text(rec: &FetchRecord) -> String {
     facts.join("; ")
 }
 
+/// Canonical URL key for loop-guard deduplication: WHATWG-normalized (lowercased
+/// scheme/host, default port elided) with any `#fragment` removed, since
+/// fragments never reach the server. Falls back to `raw` when unparseable.
+fn normalize_url_key(raw: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return std::borrow::Cow::Borrowed(raw);
+    };
+    url.set_fragment(None);
+    std::borrow::Cow::Owned(url.into())
+}
+
 fn fetch_work_key(reference: &Reference) -> String {
-    format!("{}|{:?}", locator(reference), reference.pinned_hash)
+    let key: std::borrow::Cow<'_, str> = match &reference.locator {
+        RefLocator::Url(raw) => normalize_url_key(raw),
+        _ => std::borrow::Cow::Borrowed(locator(reference)),
+    };
+    format!("{key}|{:?}", reference.pinned_hash)
+}
+
+fn unpinned_url_work_key(raw: &str) -> String {
+    format!("{}|None", normalize_url_key(raw))
 }
 
 /// A reference's locator as written — the key dedup, rows, memos, and
