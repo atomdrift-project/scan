@@ -1,7 +1,6 @@
 # Getting started
 
-Atomdrift Scan installs with one command and needs no account and no
-configuration.
+Atomdrift Scan installs with one command, and requires no login to use.
 
 ## Install
 
@@ -25,35 +24,6 @@ git clone https://github.com/atomdrift-project/scan.git
 cd scan && make install
 ```
 
-### What the installer checks
-
-The installer refuses a release binary whose SHA-256 is not the one in the
-release's checksum list. When `cosign` is installed, it also checks the
-list's Sigstore signature, and when the GitHub CLI is installed, the binary's
-build provenance.
-
-To check a release by hand, set `V` to the version and `T` to your platform,
-as named on the [releases page](https://github.com/atomdrift-project/scan/releases):
-
-```bash
-V=3.0.0-rc.4 T=x86_64-unknown-linux-gnu
-gh release download "v$V" --repo atomdrift-project/scan --pattern "atomscan-$V-$T.tar.gz" --pattern "SHA256SUMS*"
-shasum -a 256 --ignore-missing -c SHA256SUMS
-cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity "https://github.com/atomdrift-project/scan/.github/workflows/release.yml@refs/tags/v$V" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify "atomscan-$V-$T.tar.gz" --repo atomdrift-project/scan
-```
-
-### Optional tools
-
-For deeper binary analysis, also install [7-Zip](https://7-zip.org/),
-[upx](https://upx.github.io/), and
-[innoextract](https://github.com/dscharrer/innoextract).
-
-On Unix-like systems, install upstream 7-Zip rather than `p7zip` — its `7z`
-cannot read APFS, so `.dmg` contents go unscanned.
-
 ## Your first scan
 
 ```bash
@@ -61,9 +31,7 @@ atomscan ./project
 ```
 
 The first scan downloads the rules, models, and known-file filters it needs:
-about 700 MB.
-atomscan walks directories recursively and unpacks any archive or package it
-finds.
+about 700 MB. atomscan walks directories recursively and unpacks any archive or package it finds.
 
 You only see suspicious and hostile files; add `--show all` to see every
 file. A clean run prints a one-line summary and exits `0`.
@@ -95,7 +63,7 @@ atomscan reads the file; it never runs it. You should see something like:
 
 ```bash
 # Scan a file, directory, or archive recursively:
-atomscan ./project
+atomscan ~/Downloads
 
 # Fetch a package from its registry and scan it:
 atomscan purl npm/left-pad@1.3.0
@@ -108,13 +76,6 @@ atomscan -f json ./project
 
 # Scan without making a single network connection:
 atomscan --offline ./project
-
-# Show the engine, rules, models, and filters you have installed:
-atomscan version
-
-# EXPERIMENTAL: scan running process executables, or triage the wider host:
-atomscan ps
-atomscan sys
 ```
 
 ## Exit codes
@@ -143,47 +104,19 @@ atomscan picks up new rules without being asked:
 
 `atomscan version` shows what you have installed, and how old it is.
 
+### Optional tools
+
+For deeper binary analysis, also install [7-Zip](https://7-zip.org/),
+[upx](https://upx.github.io/), and
+[innoextract](https://github.com/dscharrer/innoextract).
+
+On Unix-like systems, install upstream 7-Zip rather than `p7zip` — its `7z`
+cannot read APFS, so `.dmg` contents go unscanned.
+
+
 ## Where to go next
 
 - [Understanding results](results.md) — read a verdict, and act on it
 - [Scanning packages and dependencies](packages.md) — vet code before it
   reaches your build
 - [Privacy and network behavior](privacy.md) — what leaves your machine
-
-## Installing with a package manager
-
-> **To be written**
->
-> - One table: platform, package manager, command (Homebrew tap, winget, and
->   any distribution packages).
-> - What the install script does, step by step, and its options
->   (`--method binary`).
-> - Supported platforms and architectures, with the support tier of each.
-> - A container image, if one is published.
-
-## Upgrading and uninstalling
-
-> **To be written**
->
-> - How to upgrade for each install method; what the daily release check
->   prints.
-> - How to uninstall completely, including downloaded rules and caches.
-> - Version compatibility: which rules work with which engine versions.
-
-## Files and disk use
-
-> **To be written**
->
-> - Where rules, models, filters and caches are stored on each platform.
-> - Disk and memory needed for a first install and for a typical scan.
-> - How to move or clear the cache.
-> - Running behind a proxy or a TLS-intercepting gateway.
-
-## A five-minute tour
-
-> **To be written**
->
-> - A scripted walk through one real, public, defanged sample of each kind:
->   a package, a binary, an installer script.
-> - Expected output for each step, so a reader can confirm the install works.
-> - A terminal recording.

@@ -21,6 +21,10 @@ This tool takes a unique approach that allows it to detect malware no matter the
 
 Atomdrift Scan is designed to be fast, embeddable, and deterministic, and can operate against files, URLs, PURLs, or processes, even in an air-gapped environment!
 
+We have a [speedy 5-question survey](https://atomdrift.org/survey) to learn how
+& why you are using Atomdrift, and what improvements we should make. We would
+love to hear from you! 🙏
+
 ## Install
 
 For UNIX-based users (macOS, Linux, BSD, illumos, Android):

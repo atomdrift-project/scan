@@ -79,9 +79,3 @@ atomscan tries common passwords on its own; give it more with
 ```bash
 atomscan --zip-password infected sample.zip
 ```
-
-## Supported registries
-
-atomscan fetches packages through
-[fletch](https://github.com/atomdrift-project/fletch), whose README lists the
-ecosystems it resolves.
