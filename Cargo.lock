@@ -874,7 +874,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#0f99a4cd9f4516cadd20ebdcc0f86c1a152cdf50"
+source = "git+https://github.com/atomdrift-project/cleave.git#998e54d33d7770335e89d18cf44910618d943bf5"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#0f99a4cd9f4516cadd20ebdcc0f86c1a152cdf50"
+source = "git+https://github.com/atomdrift-project/cleave.git#998e54d33d7770335e89d18cf44910618d943bf5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3134,7 +3134,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#0f99a4cd9f4516cadd20ebdcc0f86c1a152cdf50"
+source = "git+https://github.com/atomdrift-project/cleave.git#998e54d33d7770335e89d18cf44910618d943bf5"
 
 [[package]]
 name = "lzxd"
@@ -5307,7 +5307,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#0f99a4cd9f4516cadd20ebdcc0f86c1a152cdf50"
+source = "git+https://github.com/atomdrift-project/cleave.git#998e54d33d7770335e89d18cf44910618d943bf5"
 
 [[package]]
 name = "tap"
@@ -5700,9 +5700,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -5729,9 +5729,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -7155,7 +7155,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#0f99a4cd9f4516cadd20ebdcc0f86c1a152cdf50"
+source = "git+https://github.com/atomdrift-project/cleave.git#998e54d33d7770335e89d18cf44910618d943bf5"
 
 [[package]]
 name = "yara-x"
