@@ -59,7 +59,10 @@ impl FileKeywords {
             KeywordSource::IdAndDescription => (&self.full_ids, Some(&self.descriptions)),
             KeywordSource::Context => (&self.context, None),
         };
-        first.iter().chain(second.into_iter().flatten()).map(String::as_str)
+        first
+            .iter()
+            .chain(second.into_iter().flatten())
+            .map(String::as_str)
     }
 
     /// Whether a finding that passed the confidence gate has a blank description.

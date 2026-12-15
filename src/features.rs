@@ -118,9 +118,9 @@ mod structure;
 mod write;
 
 pub use self::context::ExtractContext;
+pub use self::keywords::FileKeywords;
 pub use self::report::{FileDocument, ParsedReport, Placement, RawNeeds};
 pub(crate) use self::spec::EnsembleAggregation;
-pub use self::keywords::FileKeywords;
 pub use self::spec::{FeatureSpec, KeywordSource};
 
 #[cfg(test)]

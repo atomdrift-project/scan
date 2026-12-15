@@ -257,10 +257,7 @@ impl ParsedReport {
     /// Featurize compact files as one report (an archive and its members), with
     /// every input `needs` names: one parse that several routes then project.
     #[must_use]
-    pub fn from_compact_files(
-        files: &[&cleave::types::CompactFile],
-        needs: RawNeeds,
-    ) -> Self {
+    pub fn from_compact_files(files: &[&cleave::types::CompactFile], needs: RawNeeds) -> Self {
         // Small warm-cache reports are cheaper to summarize serially than to fan
         // out into rayon jobs.
         let file_summaries: Vec<FileSummary> = if files.len() < 8 {
@@ -435,7 +432,9 @@ impl ParsedReport {
             .collect();
         Self::from_summaries(
             summaries,
-            primary.as_ref().map(|(formula, risk)| (formula.as_str(), *risk)),
+            primary
+                .as_ref()
+                .map(|(formula, risk)| (formula.as_str(), *risk)),
         )
     }
 
