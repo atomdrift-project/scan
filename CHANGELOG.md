@@ -2,6 +2,39 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0-rc.5 (2026-12-15)
+
+### Features
+
+- Decisions move to schema 4 with `ingested_at`, recording when the bytes were first received.
+- breaking: reference findings shorten to `intel/ref/` and refs use dep, cmd and url; old spellings are still accepted.
+- Stored `refs` keep undeclared fetched payloads and record the downloaded sha256 on every fetched edge, not just URLs.
+- Direct package and URL scans now fetch artifacts up to 2 GiB; large ML wheels no longer bounce.
+- `update-rules` returns as a hidden alias for rules update, because breaking existing scripts served nobody.
+- URL hunting now inspects nested archives, decoded layers, fetched dependencies, and programmatic HTTP clients paired with execution sinks.
+- Files with clear dropper intent now follow staged `.txt` payloads on pastebin and raw-content hosts.
+
+### Fixes
+
+- Cached replays keep the run's graded verdict, so repeat scans under `--fpr` stop flipping exit codes.
+- `--format tiny` and interpret always analyze locally, because Uplink answers carry no payload to render.
+- Collector and antivirus filenames are scrubbed to `collected-sample` before LLM grading; a filename is not evidence.
+- Non-executable binaries without line numbers, like PDFs, render as hex windows for the LLM instead of garbled text.
+- LLM payloads now prioritize suspicious files and identified apps ahead of bundled libraries.
+- Explicit downloaders and redirects now claim URL fetch slots before incidental strings, dispatched in budget-sized batches.
+- GitHub and GitLab `/blob/` HTML pages are skipped unless raw is requested; viewer markup is not a payload.
+- URL deduplication drops fragments, normalizes hosts, and remembers redirect targets so payloads stop refetching themselves.
+- Cache cleanup now accepts directories group-writable by `wheel` or root instead of refusing to sweep them.
+
+### Optimizations
+
+- Uplink and hopper answers survive rules updates and cache for the sample's known age, up to 30 days.
+- Clean verdicts from hopper or Uplink stand at any age, skipping downloads and re-analysis for benign dependencies.
+- Versionless dependencies that resolve to an immutable release are prechecked before downloading their archive.
+- Identical fetched payloads landing multiple times in one batch are analyzed once, not once per reference.
+- Member URL hunting opens each archive once instead of re-decompressing it for every flagged file.
+- Daemon cache sweeps run hourly instead of every six hours, reclaiming blob cache disk space sooner.
+
 ## 3.0.0-rc.4 (2026-12-10)
 
 ### Features
