@@ -11,16 +11,17 @@ check, an ingestion pipeline.
 ## Start in one minute
 
 ```bash
-# install (Linux/macOS via Homebrew)
-brew install atomdrift-project/tap/scan
-
-# or build from source — needs Rust 1.97+
-git clone https://github.com/atomdrift-project/scan.git && cd scan && make install
+# install on macOS, Linux, BSD or illumos
+curl -fsSL https://install.atomdrift.org/scan.sh | sh
 
 # scan a file, a directory, or an archive (archives unpack automatically)
 atomscan suspicious_package.tar.gz
 atomscan ./incoming/
 ```
+
+[Getting started](getting-started.md) covers Windows, building from source,
+and what the installer verifies. For a pipeline, start from
+[CI recipes](#ci-recipes).
 
 A clean run prints a one-line summary and exits `0`. A finding is printed
 inline and changes the exit code. For most integrations, that exit code is
@@ -79,32 +80,71 @@ a failed build rather than a flagged artifact, and do not let it fall into a
 `>= 2` bucket that a policy reads as "suspicious, needs a human" — nobody can
 review a scan that did not fully happen.
 
-## Set the false-positive level
+## Choose a sensitivity level
 
-An FPR is a model calibration target, in false positives per 100 million
-benign files. Lower values are stricter. This is a model-only target for
-one file, not a guarantee for live traffic or the chance of flagging a
-package because of a member, rule, review or external sighting.
+atomscan grades a file by false-positive rate: how many of 100 million benign
+files the model would flag at the line that file crosses. You choose where the
+line sits, one of two ways.
+
+**A sensitivity level, `-0` through `-9`.** Level 5, the default, uses the
+model's recommended false-positive-rate level. Each level up doubles the
+false-positive-rate level and each level down halves it, so a higher
+sensitivity level flags more malware and more legitimate files. With the
+current models, which recommend 1250:
+
+| Sensitivity level | `-0` | `-1` | `-2` | `-3` | `-4` | `-5` | `-6` | `-7` | `-8` | `-9` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| False-positive-rate level | 39 | 78 | 156 | 313 | 625 | **1250** | 2500 | 5000 | 10000 | 20000 |
+
+The recommendation moves with each model release, and every sensitivity level
+moves with it. `cutoff` in the [JSON output](JSON.md) is the recommendation of
+the models you have installed.
+
+**A false-positive-rate level, `--fpr N`.** `N` false positives per 100
+million benign files, from 0 to 32767, whatever the models recommend.
+`--fpr 0` targets 0.5 per 100 million. Use it when a gate must not move
+between model releases. Give atomscan a sensitivity level or a
+false-positive-rate level, not both; it refuses the pair.
 
 ```bash
-atomscan ./pkg/                # use the bundle's recommendation, same as -5
-atomscan -4 ./pkg/             # one step stricter (half the recommendation)
-atomscan -9 ./pkg/             # the loosest preset, capped at 32767
-atomscan --fpr 5000 ./pkg/     # exact target, independent of the model default
-atomscan --fpr 0 ./pkg/        # fitted cut targeting 0.5 per 100 million
+atomscan ./pkg/                # sensitivity level 5, the model's recommendation
+atomscan -4 ./pkg/             # one level less sensitive: half the false-positive-rate level
+atomscan -9 ./pkg/             # the most sensitive level
+atomscan --fpr 5000 ./pkg/     # false-positive-rate level 5000, whatever the model recommends
 ```
 
-Presets `-0` through `-9` halve or double the default per step around `-5`
-(`default_fpr * 2^(level - 5)`, rounded to a whole number, floored at 1 when
-positive and capped at 32767). On a continuous-curve bundle, `--fpr 0` targets
-0.5 per 100 million, half the FPR 1 target. Exact FPR accepts integers
-from 0 to 32767 and is not rescaled. Use one preset or one exact budget.
-Replace an old `-l N` or `--level N` invocation with `--fpr N` to keep
-the same numeric budget. Legacy records without policy metadata use 25.
+At false-positive-rate level `N`, a file is **hostile** when its own level,
+`fires_at` in the JSON, is `N` or lower, and **suspicious** when it is higher
+but no more than `32 × N` (at least 500, at most 32767). Anything else is
+benign, unless a rule, a review, or a known-bad match settles the verdict on
+its own.
 
-The chosen FPR grades the compact answer and display, without changing the
-evidence the scan collects or its archived full JSON. API callers can set
-the policy per request. See [Server API](SERVER_API.md#false-positive-rate).
+The reverse shell from [Getting started](getting-started.md#see-a-detection)
+fires at 1131:
+
+```bash
+atomscan -f json test.sh | jq -c '{severity, fires_at, cutoff}'
+atomscan -0 -f json test.sh | jq -c '{severity, fires_at, cutoff}'
+```
+
+```text
+{"severity":"hostile","fires_at":1131,"cutoff":1250}
+{"severity":"suspicious","fires_at":1131,"cutoff":1250}
+```
+
+At the default, the line is 1250 and 1131 is under it: hostile, exit `1`. At
+`-0` the line is 39, and 1131 is within `32 × 39 = 1248`: suspicious, exit
+`2`.
+
+A false-positive-rate level is a target for the model alone, measured on one
+file at a time. It is not a promise about your traffic, and a package of many
+files gets as many chances to cross it.
+
+The level grades the verdict, the exit code and the compact JSON. It changes
+neither the evidence a scan collects nor the full JSON it archives. API
+callers can set it per request; see
+[Server API](SERVER_API.md#false-positive-rate). An old `-l N` or
+`--level N` is now `--fpr N`, with the same number.
 
 ## Output formats
 
@@ -119,7 +159,8 @@ atomscan ./pkg/            # default: human-readable terminal output
 
 JSON gives you one line per file whatever the verdict: the same decision
 `/v1/analyze` answers with. Read `decision` to act, `severity` for the grade
-and `fires_at` for the level (`-1` means not flagged). `json-full` is the
+and `fires_at` for the false-positive-rate level at which the file turns
+hostile (`-1` means it never does). `json-full` is the
 whole result: every juror's opinion, the archive's members and each file's
 findings. [JSON.md](JSON.md) describes both.
 
@@ -159,7 +200,7 @@ account's home.
 ### Failing over between endpoints
 
 Comma-separate `--llm` to name a chain, tried in order. For example, the
-Atomdrift Uplink hosted endpoint with OpenRouter behind it:
+Atomdrift OpenHash hosted endpoint with OpenRouter behind it:
 
 ```bash
 atomscan --llm 'https://llm.example/v1,openrouter' ./project
@@ -175,13 +216,13 @@ that actually graded, not the one configured first.
 Each link resolves independently. `--llm-model` pairs with `--llm`
 positionally — a blank slot asks that endpoint what it serves, and a single
 name (no comma) applies to the whole chain — and each takes its own key, so the
-example above asks the Uplink endpoint what it serves, authenticating with `~/.tok/llm`, and
+example above asks the OpenHash endpoint what it serves, authenticating with `~/.tok/llm`, and
 sends `openrouter/auto` to OpenRouter with `~/.tok/openrouter`; adding
 `--llm-model ',qwen/qwen3.8-27b'` would pin that second slot instead. A link
 that cannot be used (no key) is dropped with a warning while the rest carry on; only
 when *nothing* is usable does the scan stop, and a lone endpoint with a
 problem is still an error rather than a silent no-op. Which samples qualify is
-not a flag: a sample is sent when ML flagged it at any calibrated level — the
+not a flag: a sample is sent when ML flagged it at any calibrated false-positive-rate level — the
 model's own per-route cutoff — or when cleave surfaced a suspicious/hostile
 finding, whichever comes first.
 
@@ -194,19 +235,19 @@ install/download commands (`references`), or third-party CI actions
 (`ci-actions`, which also implies dependencies). A bare `--follow` and the
 default select `dependencies,references`; `all` also includes CI actions.
 
-`--follow-depth N` sets how many levels are followed, the same for every kind
+`--follow-depth N` sets how many steps are followed, the same for every kind
 of reference. `0` follows nothing; `1`, the default for a scan, fetches what
 the scanned artifact references (its declared dependencies, the packages its code imports,
 the URLs and packages its commands fetch) but nothing those payloads reference
-in turn. Each further level follows one more step: `2` reaches a dependency's
+in turn. Each further step goes one reference further: `2` reaches a dependency's
 own dependencies and a downloaded script's second stage, and a script that
 pulls a loader that runs a `curl | bash` dropper needs `3` to be caught as one
-chain. Each level multiplies the registry lookups and downloads. A service that
+chain. Each step multiplies the registry lookups and downloads. A service that
 answers for other hosts (`atomscan serve`) defaults to `2`.
 
 ```bash
 atomscan --follow=dependencies ./pkg/             # manifests and lockfiles only
-atomscan --follow --follow-depth 3 ./pkg/          # dependencies and references, 3 levels
+atomscan --follow --follow-depth 3 ./pkg/          # dependencies and references, 3 steps deep
 atomscan --follow=all --follow-depth 3 ./pkg/      # include CI actions too
 ```
 
@@ -227,15 +268,74 @@ envelope as every other path.
 
 ## CI recipes
 
-> **To be written**
->
-> - A complete job for GitHub Actions, GitLab CI and Jenkins: install, cache
->   the rules between runs, scan, act on the exit status.
-> - Signing a runner in with `SCAN_TOKEN`.
-> - Failing only on what a change introduces
->   ([isomer-action](https://github.com/atomdrift-project/isomer-action)).
-> - A pre-commit hook.
-> - A container image, if one is published.
+Each recipe installs atomscan and the tools it unpacks with, scans the
+checkout, and fails the job on anything but a clean scan. On a fresh runner
+the first scan downloads about 700 MB of rules and models (7 seconds in our
+test), so caching them between runs buys little.
+
+### GitHub Actions
+
+```yaml
+name: atomscan
+on: [pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install atomscan
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq upx-ucl 7zip innoextract
+          curl -fsSL https://install.atomdrift.org/scan.sh | sh -s -- --method binary --dir "$HOME/.local/bin" --no-tools
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Scan
+        run: atomscan .
+```
+
+`--method binary` installs the release binary rather than going through the
+Homebrew that GitHub's runners carry. `--no-tools` is there because the
+installer cannot ask for `sudo` without a terminal, so the job installs the
+unpacking tools itself.
+
+To block on hostile but only warn on suspicious, replace the Scan step:
+
+```yaml
+      - name: Scan
+        run: |
+          status=0
+          atomscan . || status=$?
+          case $status in
+            0) ;;
+            2) echo "::warning::atomscan flagged a suspicious file: read the job log before you merge" ;;
+            *) exit $status ;;
+          esac
+```
+
+To scan with a paid rule feed, give the job your sign-in token as
+`SCAN_TOKEN`; see [Environment variables](env_vars.md).
+
+### GitLab CI
+
+```yaml
+atomscan:
+  image: ubuntu:24.04
+  script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates upx-ucl 7zip innoextract
+    - curl -fsSL https://install.atomdrift.org/scan.sh | sh -s -- --method binary --dir /usr/local/bin --no-tools
+    - atomscan .
+```
+
+### Anywhere else
+
+Any Linux runner takes the same three steps: install `upx`, 7-Zip, and
+`innoextract` from the distribution, run the installer with
+`--method binary --no-tools`, and [gate on the exit code](#gate-on-the-exit-code)
+of `atomscan .`.
 
 ## Gate policies
 
@@ -243,7 +343,7 @@ envelope as every other path.
 >
 > - A policy table by pipeline type: which exit status blocks, which warns,
 >   which retries.
-> - A recommended level for each: pull-request check, release gate, registry
+> - A recommended sensitivity level for each: pull-request check, release gate, registry
 >   upload, triage queue.
 > - Handling a suspicious result without blocking the team.
 > - Recording an accepted finding, so it does not block again.

@@ -124,8 +124,8 @@ the most expensive layer any row reached, in that order.
 
 | `decision`    | Meaning |
 | ------------- | ------- |
-| `allow`       | Analyzed; not hostile at the caller's budget. |
-| `block`       | Analyzed; hostile at the caller's budget. |
+| `allow`       | Analyzed; not hostile at the caller's level. |
+| `block`       | Analyzed; hostile at the caller's level. |
 | `unanalyzed`  | Nobody has analyzed it. |
 | `unavailable` | We could not answer. Says nothing about the artifact. |
 
@@ -134,37 +134,37 @@ us; a caller's policy is entitled to treat them differently.
 
 #### False-positive rate
 
-Both lookup and analyze accept `level=0..9`, a preset relative to each
-artifact's recommendation. For existing callers, `fpr=0..32767` is an exact
-budget per 100 million benign files, and the legacy `false_positive_budget`
-scales with the recommendation (25 is the recommendation; a legacy record
-gets the budget as sent). Send at most one of these parameters.
+Both lookup and analyze accept `level=0..9`, a sensitivity level relative to
+each artifact's recommendation, or `fpr=0..32767`, a false-positive-rate level
+per 100 million benign files. The legacy `false_positive_budget` scales with
+the recommendation (25 is the recommendation; a legacy record gets the number
+as sent). Send at most one of these parameters.
 Duplicates, conflicts, empty values, nonintegers and out-of-range values
 are a 400. Omission and `level=5` use each artifact's recorded recommendation
-(or FPR 25 for a legacy record with no policy). A mixed-model batch can
-therefore resolve the same preset to different budgets. For example, if
-the default is 3000, `level=4` and `fpr=1500` agree.
+(or 25 for a legacy record with no policy). A mixed-model batch can
+therefore resolve the same sensitivity level to different false-positive-rate
+levels. With today's recommendation of 1250, `level=4` and `fpr=625` agree.
 
-The response can carry `cutoff` (the bundle's recommended hostile cutoff per
-100 million benign files) and `likelihood` (estimated probability `0.0`–`1.0`
+The response can carry `cutoff` (the bundle's recommended false-positive-rate
+level) and `likelihood` (estimated probability `0.0`–`1.0`
 that the artifact is hostile at a 1-in-1,000 reference base rate; `0.0` for
-clean/cleared, `1.0` for confirmed bad, omitted without a level).
-`fires_at` is the artifact's firing marker (`-1` means it did not fire at any
-calibrated budget). Against the requested
-budget `N`, `decision` is `block` and `severity` is `hostile` when
+clean/cleared, `1.0` for confirmed bad, omitted without a measured level).
+`fires_at` is the strictest false-positive-rate level at which the artifact
+is hostile (`-1` means it is hostile at none). Against the requested
+false-positive-rate level `N`, `decision` is `block` and `severity` is `hostile` when
 `fires_at <= N`, `suspicious` when
 `fires_at <= min(32767, max(500, 32 × N))` (capped at `25000` for legacy
 records), and otherwise `benign`. That rule is the whole of it, so a client
-can rescore any answer at its own budget. A grade nothing measured travels as
-a level: a conviction is `0`, a clearing `-1`, and a suspicious grade (an
+can rescore any answer at its own level. A grade nothing measured travels as
+a `fires_at`: a conviction is `0`, a clearing `-1`, and a suspicious grade (an
 assigned class, an uncorroborated sighting, or a clearing hostile rules
 contest) sits mid-band, at the geometric middle of the suspicious range at
 `cutoff` (`model::suspicious_level`). Only a `dual-use` review overrides
 `severity` (below). `severity` is `null` when there is no verdict.
 
-A requested FPR changes how Scan grades the answer, not what it analyzes.
-Different FPRs can share an analysis. `full=1` returns canonical evidence
-and classes, without the caller's effective FPR.
+A requested level changes how Scan grades the answer, not what it analyzes.
+Different levels can share an analysis. `full=1` returns canonical evidence
+and classes, without the caller's level.
 
 `label` is a person's ruling on these exact bytes, and `null` when no review
 settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
@@ -194,7 +194,7 @@ field but `id` and `crit` is there only when the answer has it to give.
 | `pkg`      | a reference | The package the artifact points at. |
 | `url`      | a reference | The URL it points at, when that is not a package. |
 | `sha256`   | a reference | The bytes it resolved to. |
-| `fires_at` | a reference | The level of those bytes. |
+| `fires_at` | a reference | The `fires_at` of those bytes. |
 | `feeds`    | `intel/`    | How many independent threat feeds hold it hostile; absent when nobody counted. |
 
 A finding says where, never what: no answer carries a sample's bytes. A
@@ -215,11 +215,11 @@ front of this server serves a stored answer only to a caller whose
 | `schema` | Since |
 | -------- | ----- |
 | `1` | The original shape. |
-| `2` | `fires_at` is the level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/ref/…` for a hostile dependency, URL or file the artifact points at or holds (`intel/reference/…` before). `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
+| `2` | `fires_at` is the false-positive-rate level; `label` and `findings` say why. A review is `label`, never a sentence in `reason`. Outside evidence is an `intel/` finding: `intel/feed/…` for a threat-feed citation, `intel/ref/…` for a hostile dependency, URL or file the artifact points at or holds (`intel/reference/…` before). `own_fires_at` and `feed` are gone: `traits_at` dates rules the same way on every feed. |
 | `3` | A finding says where, never what: a rule's `file` is the path inside the artifact (no longer led by the artifact's own name), beside `off` and `line`; a reference carries `pkg` or `url`, `sha256` and `fires_at`; a citation carries `feeds`. `reason` is only the interpreting model's sentence. A digest, or one artifact asked about alone, is answered with what hopper holds, not the known-good filters' word alone. |
 | `4` | `ingested_at` says when the bytes were first received (RFC 3339): by hopper, or, for an answer this server holds alone, when it first judged them. A reader keeps an answer about long-known bytes longer than one about bytes first seen minutes ago. |
 
-Levels are defined in [INTEGRATION.md](INTEGRATION.md#set-the-false-positive-level).
+[Choose a sensitivity level](INTEGRATION.md#choose-a-sensitivity-level) explains both kinds of level.
 
 ### `POST /v1/analyze`
 
@@ -303,7 +303,7 @@ upload of the same bytes would get.
 
 | Code | Cause |
 | ---- | ----- |
-| 400  | Malformed request: a bad locator or budget, or a `follow` wider than the server's. |
+| 400  | Malformed request: a bad locator or level, or a `follow` wider than the server's. |
 | 401  | Missing or wrong bearer token. |
 | 409  | Two kinds of locator in one request (`multiple_locators`). |
 | 403  | Peer not allowed, or a `?path=` refused. |

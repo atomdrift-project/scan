@@ -55,15 +55,15 @@ Choose what to follow:
 
 A bare `--follow`, and the default, select `dependencies,references`.
 
-`--follow-depth N` sets how many levels to follow. The default is `1`: what
+`--follow-depth N` sets how many steps to follow. The default is `1`: what
 the artifact refers to, and nothing those payloads refer to in turn. `2`
-reaches a dependency's own dependencies. Each level multiplies the downloads,
+reaches a dependency's own dependencies. Each step multiplies the downloads,
 so raise it deliberately.
 
 ```bash
 atomscan --follow=none ./project              # this tree only
 atomscan --follow=all ./project               # include CI actions too
-atomscan --follow --follow-depth 2 ./project  # two levels deep
+atomscan --follow --follow-depth 2 ./project  # two steps deep
 ```
 
 `SCAN_FOLLOW` sets the default for a whole deployment.

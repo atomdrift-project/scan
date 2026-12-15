@@ -18,12 +18,14 @@ the code does, instead of waiting for its hash to appear on a list.
 4. **Models.** Model ensembles (the
    [azoth](https://github.com/atomdrift-project/azoth) model bundle) score
    the sample.
-5. **Level.** Your preset or exact budget (`--fpr`) turns that score into benign,
+5. **Sensitivity.** Your
+   [sensitivity level](INTEGRATION.md#choose-a-sensitivity-level), or a
+   false-positive-rate level set with `--fpr`, turns that score into benign,
    suspicious, or hostile.
 
 Three optional steps can change the answer:
 
-- [Atomdrift Uplink](privacy.md#atomdrift-uplink) answers for files it has
+- [Atomdrift OpenHash](privacy.md#atomdrift-openhash) answers for files it has
   already judged.
 - [`--follow`](packages.md#following-references) analyzes what the artifact
   refers to, and folds those verdicts in.
@@ -63,8 +65,9 @@ Use Atomdrift Scan as one layer, not the only one:
   vulnerabilities.
 - **It reports; it does not protect.** There is no on-access scanning,
   quarantine, or removal.
-- **Levels are targets.** L0 means no false positive was observed in
-  calibration, not that none can happen.
+- **False-positive rates are targets.** They are measured on benign files
+  in calibration. Even `--fpr 0` aims for 0.5 false positives per 100 million
+  benign files, not none.
 - **Rules have an age.** The `oss` feed trails the newest rules by up to
   eight days.
 - **Exit code `4` means a degraded scan.** Fewer rules ran than exist, so a
@@ -78,7 +81,8 @@ know: see [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why).
 > **To be written**
 >
 > - A single real sample traced through each stage, with the intermediate
->   output of each: extracted strings, findings, score, level, verdict.
+>   output of each: extracted strings, findings, score, false-positive-rate
+>   level, verdict.
 > - The pipeline diagram (`media/diagram.png`), redrawn to match these steps.
 
 ## Accuracy

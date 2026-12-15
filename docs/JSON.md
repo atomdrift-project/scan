@@ -26,11 +26,11 @@ One JSON object per line, per file, whatever the verdict:
 | --- | --- |
 | `decision` | `allow`, `block`, `unanalyzed` or `unavailable` |
 | `severity` | `benign`, `suspicious`, `hostile` or `dual-use`; `null` when there is no verdict |
-| `fires_at` | tightest FPR marker (0–32767) at which this artifact grades hostile, or `-1` when it never fires |
-| `cutoff` | model's recommended hostile cutoff (per 100M benign files), when known |
+| `fires_at` | the strictest false-positive-rate level (0–32767) at which this artifact is hostile, or `-1` when it is hostile at none ([reading it](#reading-fires_at)) |
+| `cutoff` | the model's recommended false-positive-rate level, which sensitivity level 5 uses, when known |
 | `likelihood` | estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate; `0.0` for clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed |
 | `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
-| `label` | a person's ruling on these exact bytes, when Uplink holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
+| `label` | a person's ruling on these exact bytes, when OpenHash holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/ref/…` (`dep`, `cmd`, `url`, `member`) a hostile dependency, install command, URL or file the artifact points at or holds; earlier releases wrote `intel/reference/dependency`, `…/command`, `…/url_fetch` and `…/member` |
 | `sha256`, `purl` | what the file is |
 | `engine_version`, `analyzed_at` | which scan build produced it, and when |
@@ -44,9 +44,9 @@ CLI adds: `path`, the file it was asked about; `source`, what answered for a
 file the CLI did not analyze (`bloom` or `uplink`); and for `atomscan ps`,
 `pids` and `deleted`.
 
-Compact JSON and the terminal use the selected FPR to grade the model
-evidence. The server supports the same relative presets and exact budgets.
-A review or assigned class can settle severity independently of the budget.
+Compact JSON and the terminal grade the model's evidence at your sensitivity
+level or false-positive-rate level. The server accepts both. A review or an
+assigned class can settle severity whatever the level.
 
 Files the CLI did not analyze still get a line:
 
@@ -54,23 +54,25 @@ Files the CLI did not analyze still get a line:
 | --- | --- | --- | --- |
 | known good to the bloom filters | `allow`, severity `benign` | `bloom` | `known good` |
 | in neither filter set, fast mode | `unanalyzed` | `bloom` | why it was not analyzed |
-| taken from the corpus (Atomdrift Uplink) | the corpus verdict at the CLI's level | `uplink` | the corpus's |
+| taken from the corpus (Atomdrift OpenHash) | the corpus verdict at your sensitivity level | `uplink` | the corpus's |
 | analysis failed | `unavailable` | | the error |
 
 A failed file still makes the process exit 3.
 
-### Measured and assigned markers
+### Reading `fires_at`
 
-`fires_at` from 0 through 32767 is the strictest integer budget where the file
-fires; `-1` means it never fired on the calibrated curve or grid, and `null`
-means no numeric marker applies (for example, a manual threshold). On a
-continuous curve the marker is the ceiling of the file's real-valued firing
-point.
+`fires_at` from 0 through 32767 is the strictest false-positive-rate level at
+which the file is hostile; `-1` means it never fired on the calibrated curve or
+grid, and `null` means no numeric level applies (for example, a manual
+threshold). On a continuous curve it is the ceiling of the file's real-valued
+firing point.
 
-For model-only grading, a marker at or below the requested budget is hostile.
-A higher marker up to `min(32767, max(500, 32 × budget))` is
-suspicious. Otherwise the grade is benign. Grades nothing measured carry a
-level that reads the same way (a suspicious one sits at the geometric middle
+For model-only grading, a `fires_at` at or below your false-positive-rate
+level `N` is hostile. A higher one up to `min(32767, max(500, 32 × N))` is
+suspicious. Otherwise the grade is benign.
+[Choose a sensitivity level](INTEGRATION.md#choose-a-sensitivity-level) works
+one file through. Grades nothing measured carry a
+`fires_at` that reads the same way (a suspicious one sits at the geometric middle
 of the range at `cutoff`), so the arithmetic holds for every answer except a
 `dual-use` review. See [Server API](SERVER_API.md#false-positive-rate) for
 response policy.
@@ -81,7 +83,7 @@ The body scan uploads to hopper, written to stdout: JSON lines, a header,
 one line per file, then one line per report. Several files scanned in one
 run write one body each, each starting with its header. The types that
 write it are in `src/engine/v8.rs`. It records the evidence collected at the
-analysis operating point. CLI presets and `--fpr` affect compact decisions
+analysis operating point. Sensitivity levels and `--fpr` change compact decisions
 and display, not the full report or its archived class.
 
 The lines are:
@@ -90,14 +92,14 @@ The lines are:
   `ruleset` is the installed traits' full commit (cleave's own revision for a
   git checkout); `ruleset_at`, when it was committed, and `feed`, where it came
   from, are present only when the install says.
-  For a calibrated bundle, `cutoff` is its recommended hostile cutoff per 100
-  million benign files (the wire maximum is fixed at 32767).
+  For a calibrated bundle, `cutoff` is its recommended false-positive-rate
+  level, per 100 million benign files (the wire maximum is fixed at 32767).
   An upload also names its `worker`, which hopper requires, and postdoc's
   adds `ms`, how long the analysis took.
 - **File lines:** the scanned artifact first, then up to 256 of its members,
   the gravest first, and the containers on the way to them. Each carries
   `sha256`, `size`, `type`, its `verdict`, one object per juror (`ml`,
-  `floor`, and on the artifact `llm`, and `uplink` when Uplink was asked:
+  `floor`, and on the artifact `llm`, and `uplink` when OpenHash was asked:
   `class`, `fires_at`, `reason`, `label` (a review's label:
   `good`, `bad` or `dual-use`), `analyzed_at`, `engine`, `ruleset` (the
   rules it was reached under; equal to the header's, they are this run's)
@@ -118,12 +120,12 @@ The lines are:
 - **Report lines:** each file's cleave findings and facts, with nothing that
   says where the file sat; a source in another file is cited by its sha256.
 
-A file with no analysis has no full result: a bloom, Uplink or failed file
-gets its decision line instead, as in `--format json`. When the Uplink juror
+A file with no analysis has no full result: a bloom, OpenHash or failed file
+gets its decision line instead, as in `--format json`. When the OpenHash juror
 moved an analyzed file's verdict, its full result shows where to
 (`"by":"uplink"`), with the local jurors beside it.
 The `uplink` juror is never uploaded, and an upload carries scan's own
-verdict: hopper is Uplink's source. A reader tells the two apart by the
+verdict: hopper is OpenHash's source. A reader tells the two apart by the
 header's `"v":8` against a decision's `decision` key.
 
 `--all-members` (hidden, for coverage tools) gives every member cleave listed

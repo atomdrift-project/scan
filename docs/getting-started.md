@@ -25,8 +25,25 @@ git clone https://github.com/atomdrift-project/scan.git
 cd scan && make install
 ```
 
-To check a download yourself instead, see [Install](../README.md#install) in
-the README.
+### What the installer checks
+
+The installer refuses a release binary whose SHA-256 is not the one in the
+release's checksum list. When `cosign` is installed, it also checks the
+list's Sigstore signature, and when the GitHub CLI is installed, the binary's
+build provenance.
+
+To check a release by hand, set `V` to the version and `T` to your platform,
+as named on the [releases page](https://github.com/atomdrift-project/scan/releases):
+
+```bash
+V=3.0.0-rc.4 T=x86_64-unknown-linux-gnu
+gh release download "v$V" --repo atomdrift-project/scan --pattern "atomscan-$V-$T.tar.gz" --pattern "SHA256SUMS*"
+shasum -a 256 --ignore-missing -c SHA256SUMS
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/atomdrift-project/scan/.github/workflows/release.yml@refs/tags/v$V" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify "atomscan-$V-$T.tar.gz" --repo atomdrift-project/scan
+```
 
 ### Optional tools
 
@@ -43,7 +60,8 @@ cannot read APFS, so `.dmg` contents go unscanned.
 atomscan ./project
 ```
 
-The first scan downloads the rules, models, and known-file filters it needs.
+The first scan downloads the rules, models, and known-file filters it needs:
+about 700 MB.
 atomscan walks directories recursively and unpacks any archive or package it
 finds.
 
