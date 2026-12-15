@@ -12,7 +12,10 @@
 #
 #     gh workflow run release.yml --ref main -f tag=v2.5.0 -f publish=true
 #
-# To retry one missing target without rebuilding unrelated platforms:
+# A tag push that fails has its failed jobs re-run once, automatically, by
+# release-retry.yml. That covers macOS runners GitHub never hands out. If a
+# target is still missing after the retry, rebuild just that target without
+# rebuilding unrelated platforms:
 #
 #     gh workflow run release.yml --ref main -f tag=v2.5.0 -f publish=true \
 #       -f target=x86_64-unknown-openbsd

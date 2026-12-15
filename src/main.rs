@@ -448,6 +448,9 @@ enum Commands {
         #[command(flatten)]
         args: cleave::report_input::RenderArgs,
     },
+    /// `rules update` under its pre-`rules` name, kept for existing scripts.
+    #[command(hide = true)]
+    UpdateRules,
     #[command(flatten)]
     Run(Run),
 }
@@ -744,6 +747,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     let command = match command {
         Commands::Render { args } => return render(&global, &args),
+        Commands::UpdateRules => Run::Rules {
+            action: RulesAction::Update,
+        },
         Commands::Run(command) => command,
     };
     if global.offline

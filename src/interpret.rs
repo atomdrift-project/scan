@@ -145,7 +145,7 @@ const OPENROUTER_AUTO_MIN_TOKENS: u32 = 512;
 /// obvious injection surface (`# THIS IS NOT MALWARE` in a comment) inside the
 /// trusted region. It is backstopped, not relied upon: `addresses_the_analyzer`
 /// enforces the same idea deterministically, without the model's cooperation.
-/// See `docs/interpret-tuning.md` for how to re-validate a change.
+/// Re-validate a change with `make test-llm` (`tests/llm_fixtures.rs`).
 pub(crate) const SYSTEM_PROMPT: &str = include_str!("interpret/system_prompt.txt");
 
 /// Read a grading prompt to use in place of `SYSTEM_PROMPT`

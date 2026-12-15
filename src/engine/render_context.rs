@@ -698,7 +698,7 @@ fn with_context(
 ///
 /// Over raw bytes the description stays, stripped of its authority: on a packed
 /// binary the prose is the only readable signal, and a real dropper graded
-/// suspicious without it (`docs/interpret-tuning.md`).
+/// suspicious without it.
 ///
 /// ```text
 /// // H Dynamically resolved process-hollowing API chain (objectives/evasion/process/injection/hollowing::…)

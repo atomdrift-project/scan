@@ -102,7 +102,7 @@ pub(super) struct FileSummary {
 }
 
 /// Which optional feature families are active for this route, so
-/// [`FileSummary::from_compact`] only gathers the inputs they read.
+/// `FileSummary::from_compact` only gathers the inputs they read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RawNeeds {
     pub(super) kv: bool,

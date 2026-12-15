@@ -195,9 +195,8 @@ pub(super) const MAX_STEER: f32 = 0.33;
 ///
 /// Both values reproduce, at L25, the window the gate admitted when it was
 /// measured on scan's former display-confidence table; they have not yet been
-/// retuned from a measured `p`. Retune with the corpus procedure in
-/// `docs/interpret-tuning.md`, and re-measure `p` whenever the LLM, its system
-/// prompt or the render changes.
+/// retuned from a measured `p`. Re-measure `p`, and retune, whenever the LLM,
+/// its system prompt or the render changes.
 const CROSSING_BELOW: f64 = 4.5;
 
 /// How far above the hostile cutoff, as a factor of the active level, ML may

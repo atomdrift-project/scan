@@ -1,0 +1,51 @@
+# Retry a tag-push release once when it fails.
+#
+# The usual cause is not the code. v3.0.0-rc.4 shipped without
+# aarch64-apple-darwin because GitHub never handed out a macos-26 runner:
+# "The job was not acquired by Runner of type hosted even after multiple
+# attempts", after 87 minutes in the queue. rc.2 lost its signing preflight
+# the same way. A runner that never arrives fails no test, and the same jobs
+# on a second attempt usually get one.
+#
+# "Re-run failed jobs" reruns the failed and cancelled jobs and the jobs that
+# depend on them, at the tag's own commit. The retry therefore uploads the
+# missing archives (publish-assets skips any already on the release), rewrites
+# SHA256SUMS, and signs SLSA provenance over the full set. A recovery dispatch
+# from main cannot sign that provenance. Only the first attempt is retried, so
+# a real failure costs one more build and then waits for a person (see the
+# recovery dispatch at the top of release.yml).
+#
+# workflow_run runs this file from the default branch, with a token that can
+# write Actions state. It checks nothing out and runs no code from the release.
+# Its only input is the run id GitHub hands it, and it acts only on tag pushes,
+# which need write access to the repository.
+
+name: release retry
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # re-run the failed jobs of the release run
+    steps:
+      - name: Re-run failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          echo "::notice::release run $RUN_ID for $TAG failed on its first attempt; re-running its failed jobs"
+          gh run rerun "$RUN_ID" --failed

@@ -3,7 +3,7 @@ use super::{
     resolve_hopper_value, with_default_subcommand,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use scan::OutputFormat;
 use scan::cli::LlmEnv;
 use std::ffi::OsString;
@@ -15,13 +15,14 @@ use std::path::PathBuf;
 fn run_of(command: Option<Commands>) -> Option<Run> {
     match command? {
         Commands::Run(run) => Some(run),
-        Commands::Render { .. } => None,
+        Commands::Render { .. } | Commands::UpdateRules => None,
     }
 }
 
-/// `rules` (and its `feeds` alias) runs rule management; the old `update-rules` is gone.
+/// `rules` (and its `feeds` alias) runs rule management; the old
+/// `update-rules` still parses, but is left out of the help.
 #[test]
-fn rules_update_is_the_only_spelling() {
+fn rules_update_spellings() {
     for name in ["rules", "feeds"] {
         let cli =
             Cli::try_parse_from(with_default_subcommand(["atomscan", name, "update"])).unwrap();
@@ -50,7 +51,11 @@ fn rules_update_is_the_only_spelling() {
         };
         assert_eq!(got, want);
     }
-    assert!(Cli::try_parse_from(["atomscan", "update-rules"]).is_err());
+    let cli = Cli::try_parse_from(with_default_subcommand(["atomscan", "update-rules"])).unwrap();
+    assert!(matches!(cli.command, Some(Commands::UpdateRules)));
+    let command = Cli::command();
+    let legacy = command.find_subcommand("update-rules").unwrap();
+    assert!(legacy.is_hide_set());
 }
 
 #[test]

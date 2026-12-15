@@ -906,7 +906,7 @@ impl<'a> Session<'a> {
             tally_bloom(lookup.decide_sha256(&digest), &path.display().to_string());
         }
         tracing::info!(path = %path.display(), sha256 = %replay.sha256, "scan replayed");
-        self.tally.count(replay.class, replay.dual_use);
+        self.tally.count(replay.response_class, replay.dual_use);
         self.tally
             .static_flags
             .fetch_add(u32::from(replay.severe), Ordering::Relaxed);

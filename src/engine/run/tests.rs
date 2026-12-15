@@ -38,7 +38,7 @@ fn replays_answer_for_all_only_when_no_file_is_left() {
     };
     let kept = || {
         hashed(Some(
-            r#"{"at":0,"expires":false,"label":"a.bin","class":0,"dual_use":false,"severe":false,
+            r#"{"at":0,"expires":false,"label":"a.bin","response_class":0,"dual_use":false,"severe":false,
                 "flagged_candidates":0,"notes":"","output":null}"#,
         ))
     };

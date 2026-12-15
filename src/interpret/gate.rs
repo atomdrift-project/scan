@@ -18,8 +18,7 @@ use crate::model::Classification;
 /// gate alone: the gate prefixes cover the low-probability tail at a far
 /// better exchange rate. A lone floor low enough to match the whole gate's
 /// coverage would send more than twice the benign volume and still reach
-/// fewer malicious samples. `docs/interpret-tuning.md` describes how to
-/// re-measure it.
+/// fewer malicious samples.
 pub const DEFAULT_LLM_MIN_PROB: f32 = 0.55;
 
 const ENCRYPTED_ARCHIVE_MEMBER: &[&str] = &[

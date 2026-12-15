@@ -103,7 +103,12 @@ pub(super) struct Replay {
     pub(super) sha256: String,
     /// The path the scan was shown under.
     label: String,
-    pub(super) class: Classification,
+    /// The class the scan was tallied as: graded at the run's false-positive
+    /// policy, as its card was. Not the archived class, which is graded at
+    /// the model's own operating point and differs under `-0`..`-9` or
+    /// `--fpr`. A replay stored before this was named so held the archived
+    /// class, and does not decode.
+    pub(super) response_class: Classification,
     /// Whether a review ruled the file dual-use, which is tallied as that.
     /// A replay stored before this was kept does not decode, and is a miss.
     pub(super) dual_use: bool,
@@ -133,7 +138,7 @@ impl Replay {
             expires: config.fetch_policy().enabled() || crate::remote::asking(),
             sha256: result.sha256.clone(),
             label: label.to_string(),
-            class: result.classification,
+            response_class: result.response_class(),
             dual_use: result.review() == Some(crate::hopper::ReviewLabel::DualUse),
             severe: !result.cleared() && result.has_severe_findings(),
             flagged_candidates: result.dependency_attention.flagged_candidates,
@@ -143,12 +148,12 @@ impl Replay {
     }
 
     /// The replay of Uplink's verdict on the bytes `sha256`, shown as `label`
-    /// as `class`, which wrote `output`. The service may change its mind, so
+    /// as `response_class`, which wrote `output`. The service may change its mind, so
     /// it expires as a followed scan does.
     pub(super) fn remote(
         sha256: &str,
         label: &str,
-        class: Classification,
+        response_class: Classification,
         dual_use: bool,
         output: Option<String>,
     ) -> Self {
@@ -157,7 +162,7 @@ impl Replay {
             expires: true,
             sha256: sha256.to_string(),
             label: label.to_string(),
-            class,
+            response_class,
             dual_use,
             severe: false,
             flagged_candidates: 0,
@@ -430,7 +435,7 @@ mod tests {
             expires,
             sha256: "ab".repeat(32),
             label: String::new(),
-            class: Classification::Hostile,
+            response_class: Classification::Hostile,
             dual_use: false,
             severe: true,
             flagged_candidates: 1,
@@ -475,7 +480,7 @@ mod tests {
             .and_then(|hashed| hashed.replay)
             .expect("kept a moment ago");
         assert_eq!(found.sha256, sha256);
-        assert_eq!(found.class, Classification::Hostile);
+        assert_eq!(found.response_class, Classification::Hostile);
         assert!(found.severe);
         assert_eq!(found.flagged_candidates, 1);
         assert_eq!(found.notes, kept.notes);
@@ -548,7 +553,7 @@ mod tests {
             assert_eq!(copied.output.as_deref(), Some(render(copy).as_str()));
             assert_eq!(copied.notes, "    \u{26a0} gap\n");
             assert_eq!(copied.label, copy);
-            assert_eq!(copied.class, Classification::Hostile);
+            assert_eq!(copied.response_class, Classification::Hostile);
         }
         // A copy's own replay answers for the first file in turn.
         let back = shown(copy, "", Some(&decision(copy))).shown_as(first, Json);
@@ -771,7 +776,7 @@ mod tests {
         .store(Role::Found, &config);
         for label in [&first, &copy] {
             let replay = Replay::find(&sha256, label, Role::Found, &config).expect("kept");
-            assert_eq!(replay.class, Classification::Hostile);
+            assert_eq!(replay.response_class, Classification::Hostile);
             assert_eq!(replay.output, Some(shown(label)), "{label}");
             assert!(replay.notes.is_empty());
         }
@@ -843,7 +848,7 @@ mod tests {
         let kept = Replay::kept(None, key).expect("scanned a moment ago");
         assert_eq!(kept.label, scanned.label);
         assert_eq!(kept.output, scanned.output);
-        assert_eq!(kept.class, scanned.class);
+        assert_eq!(kept.response_class, scanned.response_class);
         assert!(Replay::kept(None, "another.replay").is_none());
     }
 
@@ -867,7 +872,8 @@ mod tests {
     }
 
     /// A replay stored before a field existed is a miss, not a replay with
-    /// that field guessed.
+    /// that field guessed. One that kept the archived `class` is a miss too:
+    /// it tallied the model's grade, not the run's.
     #[test]
     fn a_replay_missing_a_field_does_not_decode() {
         let old = serde_json::json!({
@@ -875,8 +881,25 @@ mod tests {
             "flagged_candidates": 0, "notes": "", "output": null,
         });
         assert!(serde_json::from_value::<Replay>(old.clone()).is_err());
-        let mut current = old;
-        current["dual_use"] = false.into();
+        let mut archived = old;
+        archived["dual_use"] = false.into();
+        assert!(serde_json::from_value::<Replay>(archived.clone()).is_err());
+        let mut current = archived;
+        current["response_class"] = current["class"].take();
         assert!(serde_json::from_value::<Replay>(current).is_ok());
+    }
+
+    /// A replay is tallied as its card was graded: at the run's sensitivity
+    /// level, not the model's. A file hostile at the model's default and
+    /// suspicious at `-0` replays as suspicious under `-0`, so a repeat scan
+    /// exits 2 as the first did, not 1.
+    #[test]
+    fn a_replay_keeps_the_class_graded_at_the_runs_level() {
+        let mut result = crate::engine::envelope::tests::base_result();
+        result.classification = Classification::Hostile;
+        result.response_grade = Some((Classification::Suspicious, 39));
+        let config = ScanConfig::new("models", OutputFormat::Json, None).expect("config");
+        let replay = Replay::new(&result, "test.sh", String::new(), None, &config);
+        assert_eq!(replay.response_class, Classification::Suspicious);
     }
 }

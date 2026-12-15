@@ -24,12 +24,6 @@ code does. It never runs it.
 - [Environment variables](env_vars.md)
 - Command line: `atomscan --help`, `atomscan <command> --help`
 
-## Design notes
-
-For contributors.
-
-- [`--llm`: design and tuning](interpret-tuning.md)
-
 ## Writing these documents
 
 - One topic per file. Start with a `# Title`. No front matter.
