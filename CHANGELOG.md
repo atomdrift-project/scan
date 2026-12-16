@@ -4,28 +4,25 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 ## 3.0.0 (2026-12-16)
 
-### Security
-
-- HTTP response bodies are size-capped; a hostile endpoint could exhaust memory before.
-- breaking: `--allow-local-paths` requires a token on Unix; tunnels let remote callers read local files unauthenticated.
-- Uploaded bytes are keyed by digest alone; unchecked `?purl=` parameters let callers poison caches under trusted names.
-- Corpus refusals and mismatched digests now answer `unavailable`, because failing open breaks every gate.
-- Mixed locators on `/v1/lookup` earn a 409; pairing a digest with a PURL previously mislabelled answers.
-- Submitted URLs carrying credentials and discovered URLs targeting NAT64, 6to4, or `0.0.0.0/8` addresses are refused.
-- LLM source rows carry a gutter so hostile samples cannot spoof analyzer annotations.
-
 ### Features
 
-- breaking: `--fpr N` replaces --level, scoring false positives per 100 million files on a continuous log-odds curve.
-- `atomscan login` connects to Atomdrift Uplink for zero-hour rules, remote verdicts, human reviews, and hosted LLM grading.
-- breaking: `--local` stays off Uplink and hopper while honoring configured LLMs; --offline forbids all network traffic.
-- breaking: decisions move to schema 4 with `ingested_at`, refs, cutoff, likelihood, and --format json matching server output.
-- breaking: a human-reviewed `dual-use` verdict stands on its own: shown, exit 2, never a block.
-- Terminal cards display matched source lines, decoded base64, binary signatures, anomalies, and one-line dependency branches.
+- Atomdrift OpenHash integration for opensource threat-feed ingestion (disable with `--local`)
+- Support for human-reviewed `dual-use` verdicts
+- Rizin integration is gone; reverse-engineering binaries is now handled by `binform`
+- Terminal display is now much cooler looking.
 - URL hunting now inspects nested archives, decoded layers, pastebin droppers, and malicious GGUF chat templates.
-- breaking: rizin is gone, replaced by `binform` 1.0 alongside cleave 3.3, fletch 3.3, filefacts 3.2, and unpack 1.0.
-- breaking: legacy non-v1 endpoints, the `worker` subcommand, old single-file models, and the ATOMDRIFT_ env vars are gone.
-- Releases ship SLSA level 3 provenance and `THIRD_PARTY_LICENSES`, and rules self-heal once on load failure.
+- API: Dropped legacy non-v1 endpoints, the `worker` subcommand, old single-file models, and the ATOMDRIFT_ env vars are gone.
+- `--fpr N` replaces --level, scoring false positives per 100 million files on a continuous log-odds curve.
+
+### Security
+
+- LLM source rows carry a gutter so hostile samples cannot spoof analyzer annotations.
+- HTTP response bodies are size-capped; a hostile endpoint could exhaust memory before.
+- API: breaking: `--allow-local-paths` always requires a token
+- API: Uploaded bytes are keyed by digest alone; unchecked `?purl=` parameters let callers poison caches under trusted names.
+- API: Corpus refusals and mismatched digests now answer `unavailable`, because failing open breaks every gate.
+- API: Mixed locators on `/v1/lookup` earn a 409; pairing a digest with a PURL previously mislabelled answers.
+- API: Submitted URLs carrying credentials and discovered URLs targeting NAT64, 6to4, or `0.0.0.0/8` addresses are refused.
 
 ### Fixes
 
