@@ -2,6 +2,50 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0 (2026-12-16)
+
+### Security
+
+- HTTP response bodies are size-capped; a hostile endpoint could exhaust memory before.
+- breaking: `--allow-local-paths` requires a token on Unix; tunnels let remote callers read local files unauthenticated.
+- Uploaded bytes are keyed by digest alone; unchecked `?purl=` parameters let callers poison caches under trusted names.
+- Corpus refusals and mismatched digests now answer `unavailable`, because failing open breaks every gate.
+- Mixed locators on `/v1/lookup` earn a 409; pairing a digest with a PURL previously mislabelled answers.
+- Submitted URLs carrying credentials and discovered URLs targeting NAT64, 6to4, or `0.0.0.0/8` addresses are refused.
+- LLM source rows carry a gutter so hostile samples cannot spoof analyzer annotations.
+
+### Features
+
+- breaking: `--fpr N` replaces --level, scoring false positives per 100 million files on a continuous log-odds curve.
+- `atomscan login` connects to Atomdrift Uplink for zero-hour rules, remote verdicts, human reviews, and hosted LLM grading.
+- breaking: `--local` stays off Uplink and hopper while honoring configured LLMs; --offline forbids all network traffic.
+- breaking: decisions move to schema 4 with `ingested_at`, refs, cutoff, likelihood, and --format json matching server output.
+- breaking: a human-reviewed `dual-use` verdict stands on its own: shown, exit 2, never a block.
+- Terminal cards display matched source lines, decoded base64, binary signatures, anomalies, and one-line dependency branches.
+- URL hunting now inspects nested archives, decoded layers, pastebin droppers, and malicious GGUF chat templates.
+- breaking: rizin is gone, replaced by `binform` 1.0 alongside cleave 3.3, fletch 3.3, filefacts 3.2, and unpack 1.0.
+- breaking: legacy non-v1 endpoints, the `worker` subcommand, old single-file models, and the ATOMDRIFT_ env vars are gone.
+- Releases ship SLSA level 3 provenance and `THIRD_PARTY_LICENSES`, and rules self-heal once on load failure.
+
+### Fixes
+
+- Cold YARA initialization now warms off the `rayon` pool before batch fetches, eliminating a work-stealing deadlock.
+- Fetch commands redirecting stdout or omitting a scheme now download properly, falling back from HTTPS to `http://`.
+- Directory walks now scan `.git` hooks, config, and .github/, and exit 3 whenever any path cannot be read.
+- breaking: the suspicious band ends at 32 times the `--fpr` budget instead of 100, so fewer files cry wolf.
+- Collector filenames are scrubbed to `collected-sample` before LLM grading, because a filename is not evidence.
+- Cached replays preserve the run's graded verdict so repeat scans under `--fpr` stop flipping exit codes.
+- Server connections cap at 1,024 with 30-second header timeouts, and overloaded servers return `429` instead of queuing forever.
+
+### Optimizations
+
+- Known-good files matching the NSRL Modern allowlist skip local analysis and `Uplink` lookups completely.
+- Uplink and hopper verdicts survive rule updates and cache up to 30 days; clean verdicts stand indefinitely.
+- Scans compile `YARA` and regex indexes lazily for encountered file types, cutting startup CPU by half a second.
+- Duplicate files and identical fetched payloads analyze once per run, and directory walks start largest files first.
+- Releases build with thin `LTO` and profile-guided optimization, matching fat LTO speed without a 23 GB compiler.
+- `tree-sitter` allocates through jemalloc or mimalloc, keeping C parser memory budgeted and returned like Rust's.
+
 ## 3.0.0-rc.5 (2026-12-15)
 
 ### Features
