@@ -16,8 +16,6 @@ ignore = [
     # not confine paths. cleave extracts through its own callback, which
     # sanitizes every entry path, and carries the same ignore.
     { id = "RUSTSEC-2026-0245", reason = "cleave never calls decompress_impl" },
-    # ruzstd 0.8 via cleave -> rust-fs-squashfs, which has no release on 0.9.
-    { id = "RUSTSEC-2026-0344", reason = "ruzstd via rust-fs-squashfs; no release with the fix" },
     # tract-nnef: the overflow is in the NNEF `.dat` tensor reader. scan loads
     # only ONNX (src/model), whose tensors tract-onnx parses itself. The fixed
     # 0.21.16 pins libm =0.2.11, which wasmtime (via yara-x) cannot share;
@@ -58,6 +56,7 @@ unknown-git = "deny"
 allow-git = [
     "https://github.com/copper-project/cu-bincode",
     "https://github.com/tstromberg/regex",
+    "https://github.com/tstromberg/rust-fs-squashfs",
     "https://github.com/tstromberg/tree-sitter",
     "https://github.com/tstromberg/tree-sitter-bash",
 ]

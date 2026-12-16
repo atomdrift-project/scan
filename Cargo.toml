@@ -281,3 +281,6 @@ tree-sitter-bash = { git = "https://github.com/tstromberg/tree-sitter-bash" }
 # the same source (`links = "tree-sitter-language"`).
 tree-sitter = { git = "https://github.com/tstromberg/tree-sitter" }
 tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
+# Bumps ruzstd to 0.9.1 (RUSTSEC-2026-0344) and lru to 0.19 (RUSTSEC-2026-0002,
+# RUSTSEC-2026-0253) on the 0.4 line while upstream stays on ruzstd 0.8 / lru 0.12.
+rust-fs-squashfs = { git = "https://github.com/tstromberg/rust-fs-squashfs", branch = "v0.4" }
