@@ -1,0 +1,55 @@
+# OSV-Scanner / OpenSSF Scorecard ignore list for advisories in Cargo.lock that
+# do not affect atomdrift-scan. Keep in step with deny.toml and remove each
+# entry once the underlying dependency is updated or replaced.
+#
+# Intentionally NOT ignored:
+#   - RUSTSEC-2026-0344 (ruzstd 0.8.3 via cleave -> rust-fs-squashfs):
+#     rust-fs-squashfs feeds zstd-compressed SquashFS blocks to
+#     ruzstd::decoding::StreamingDecoder; the bug expands inside ruzstd's
+#     execute_sequences before Read::take() runs, so a crafted SquashFS/Snap
+#     input can still trigger OOM DoS until rust-fs-squashfs moves to
+#     ruzstd >= 0.9.1.
+
+# --- Unmaintained notices (not vulnerabilities) ------------------------------
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0319"
+reason = "anymap2 is unmaintained (not a vulnerability) and is only a build-dependency of tract-linalg via liquid; it is never compiled into atomscan."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+reason = "bincode 1.3.3 is an unmaintained notice (not a vulnerability), pulled in transitively via cleave -> dmgwiz."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is an unmaintained notice (not a vulnerability), pulled in transitively via cleave, apple-xar, x509-certificate, and yara-x-proto."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+reason = "paste is an unmaintained compile-time proc-macro (not a vulnerability), pulled in transitively via cleave (tikv-jemalloc-ctl) and tract."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0246"
+reason = "sevenz-rust is an unmaintained notice (not a vulnerability), pulled in transitively via cleave; replacement with sevenz-rust2 is tracked upstream."
+
+# --- Vulnerabilities / soundness advisories not reachable in scan ------------
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0002"
+reason = "Direct lru (0.18.5) and cleave's lru (0.19.2) are patched (>= 0.16.3). Only transitive lru 0.12.5 via cleave -> rust-fs-squashfs is affected, and rust-fs-squashfs never calls iter_mut()."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0253"
+reason = "Direct lru (0.18.5) and cleave's lru (0.19.2) are patched (>= 0.18.2). Only transitive lru 0.12.5 via cleave -> rust-fs-squashfs is affected; rust-fs-squashfs never calls pop() and only uses primitive integer keys whose Drop cannot panic."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0245"
+reason = "sevenz-rust via cleave: cleave extracts through SevenZReader callbacks with its own path sanitization and never calls decompress_impl."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0217"
+reason = "tract-nnef integer overflow is in the NNEF .dat tensor reader (DatLoader); scan only loads ONNX models (src/model/backend.rs) and never invokes NNEF parsing."
+
+[[IgnoredVulns]]
+id = "GHSA-h668-6x6g-f8r5"
+reason = "TractOnnxBackend::load (src/model/backend.rs) opens the file and calls model_for_read(&mut file) without a model directory, so tract refuses external_data tensors; FastTreeBackend::load (src/model/fast_tree.rs) only decodes the protobuf via proto_model_for_path and never resolves external data."
