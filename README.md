@@ -66,8 +66,7 @@ Exit codes make CI integration trivial:
 - `0`: all samples are benign
 - `1`: hostile sample detected
 - `2`: suspicious or dual-use sample detected
-- `3`: analysis error
-- `4`: incomplete rule set
+- `3`+: analysis error
 
 ## How it works
 
@@ -79,11 +78,11 @@ Exit codes make CI integration trivial:
 4. LightGBM model ensembles (the [azoth](https://github.com/atomdrift-project/azoth) model bundle) score the sample.
 5. If suspicious, sample is verified checked against [OpenHash](https://sha256.is) unless `--local` is passed.
  
-## Sensitivity
+## False-Positive Sensitivity
 
 We offer two ways to tune the scanner: a gzip-style sensitivity level (`-0` through `-9`), or a false-positive-rate level (`--fpr N`).
 
-The default sensitivity level is 5; which, as of December 2026, is a false-positive-rate level of 1250: 1250 ML false positives per 100 million files [the actual false-positive rate is lower, due to our jury model]. Each level up doubles it, and each level down halves it. `--fpr N` sets the false-positive-rate level directly, in false positives per 100 million files. See [Choose a sensitivity level](docs/INTEGRATION.md#choose-a-sensitivity-level), and [LEVELS.md](https://github.com/atomdrift-project/azoth/blob/main/LEVELS.md) for how the models are calibrated.
+The default sensitivity level is 5, calibrated as of December 2026 to 1161 false positives per 100M files (0.001161%); though our goal is far fewer. For more info, see [Choose a sensitivity level](docs/INTEGRATION.md#choose-a-sensitivity-level) and [LEVELS.md](https://github.com/atomdrift-project/azoth/blob/main/LEVELS.md) for how the models are calibrated.
 
 ### Optional local LLM (interpretation)
 
