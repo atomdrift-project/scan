@@ -625,8 +625,8 @@ jobs:
           retention-days: 14
 
   # The notices every release archive carries: LICENSE and THIRD_PARTY_LICENSES,
-  # the license texts of everything linked into the binary (about.toml,
-  # about.hbs). One file covers every target; publish-assets adds both to each
+  # the license texts of everything linked into the binary (.github/about.toml,
+  # .github/about.hbs). One file covers every target; publish-assets adds both to each
   # archive. Runs in CI too, so a dependency under an unaccepted license fails
   # before a release does.
   notices:
@@ -655,9 +655,9 @@ jobs:
         run: |
           set -eu
           mkdir notices
-          cargo about generate --locked --fail about.hbs -o notices/THIRD_PARTY_LICENSES
+          cargo about generate --locked --fail -c .github/about.toml .github/about.hbs -o notices/THIRD_PARTY_LICENSES
           # UnRAR's own license is not SPDX-listed, so cargo-about cannot
-          # carry it; append the vendored text (see about.toml).
+          # carry it; append the vendored text (see .github/about.toml).
           unrar=$(cargo metadata --locked --format-version 1 \
             | jq -r '.packages[] | select(.name == "unrar-ng-sys") | .manifest_path')
           {

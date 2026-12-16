@@ -710,24 +710,20 @@ fn a_named_feed_refuses_a_traits_override() {
     );
 }
 
-/// `--local` sends files to no LLM but one on this machine, whatever else
-/// asks for one: a remote endpoint is dropped, with a warning, before it is
-/// ever contacted — not refused, so a host's `SCAN_LLM` cannot break it.
+/// `--local` turns off Atomdrift Uplink and hopper while still respecting
+/// `SCAN_LLM` (even off this machine).
 #[test]
-fn local_drops_an_llm_endpoint_off_this_machine() {
+fn local_respects_scan_llm() {
     let fixture = Fixture::new();
-    let output = fixture.smoke(
-        &[
-            "--local",
-            "--llm",
-            "https://llm.example.invalid/v1",
-            "version",
-        ],
-        0,
-    );
+    let mut cmd = fixture.command(&["--local", "version"]);
+    cmd.env("SCAN_LLM", "https://llm.example.invalid/v1")
+        .env("SCAN_LLM_MODEL", "Qwen/Qwen3.8-27B")
+        .env("RUST_LOG", "atomscan=info");
+    let output = fixture.run(&mut cmd, 0, Duration::from_secs(60));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--local: not sending files to an LLM endpoint off this machine"),
+        stderr.contains("LLM interpretation enabled")
+            && stderr.contains("https://llm.example.invalid/v1"),
         "{stderr}"
     );
 }

@@ -897,6 +897,64 @@ fn openrouter_key_falls_back_to_tok_file() -> Result<()> {
     Ok(())
 }
 
+/// `--local` turns off Atomdrift Uplink and hopper while still honoring both
+/// `--llm` and `SCAN_LLM`; `--offline` disables the LLM unconditionally.
+#[test]
+fn local_honors_llm_flag_and_env() -> Result<()> {
+    let empty_home = tempfile::tempdir()?;
+    let env = llm_env(Some(empty_home.path()));
+
+    let cli = Cli::try_parse_from(with_default_subcommand([
+        "atomscan",
+        "--local",
+        "--llm",
+        "http://10.9.8.149:8000/v1",
+        "--llm-model",
+        "Qwen/Qwen3.8-27B",
+        "/tmp/a",
+    ]))?;
+    let cfg = cli
+        .global
+        .interpret_config_with(&env)?
+        .context("explicit --llm should still resolve under --local")?;
+    assert_eq!(cfg.base_url, "http://10.9.8.149:8000/v1");
+    assert_eq!(cfg.model, "Qwen/Qwen3.8-27B");
+
+    let env_remote = LlmEnv {
+        target: Some("http://10.9.8.149:8000/v1".into()),
+        model: Some("Qwen/Qwen3.8-27B".into()),
+        ..llm_env(Some(empty_home.path()))
+    };
+    let cli = Cli::try_parse_from(with_default_subcommand(["atomscan", "--local", "/tmp/a"]))?;
+    let cfg = cli
+        .global
+        .interpret_config_with(&env_remote)?
+        .context("SCAN_LLM should still resolve under --local")?;
+    assert_eq!(cfg.base_url, "http://10.9.8.149:8000/v1");
+    assert_eq!(cfg.model, "Qwen/Qwen3.8-27B");
+
+    let cli = Cli::try_parse_from(with_default_subcommand([
+        "atomscan",
+        "--offline",
+        "--llm",
+        "http://10.9.8.149:8000/v1",
+        "--llm-model",
+        "Qwen/Qwen3.8-27B",
+        "/tmp/a",
+    ]))?;
+    assert!(
+        cli.global.interpret_config_with(&env)?.is_none(),
+        "--offline must disable --llm"
+    );
+
+    let cli = Cli::try_parse_from(with_default_subcommand(["atomscan", "--offline", "/tmp/a"]))?;
+    assert!(
+        cli.global.interpret_config_with(&env_remote)?.is_none(),
+        "--offline must disable SCAN_LLM"
+    );
+    Ok(())
+}
+
 /// A flag's value is not a path: the shorthand inserts `fs` only when an
 /// operand clap would actually see is present, and leaves a named subcommand
 /// alone even when a value-taking flag comes first.

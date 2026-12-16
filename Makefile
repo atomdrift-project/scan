@@ -322,4 +322,4 @@ $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
 
 # Benchmark and profiling targets; they need a corpus of your own.
-include bench.mk
+include scripts/bench.mk

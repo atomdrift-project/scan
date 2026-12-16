@@ -51,7 +51,7 @@ use super::urls::{
     AsClient, MAX_REDIRECT_HOPS, client_user_agent, has_unexpanded_url_placeholder,
     is_browser_script_reference, is_download_to_file_url, is_eval_pipeline_url,
     is_redirect_destination, looks_like_dropper_download_url, looks_like_raw_text_payload_url,
-    valid_discovered_url_host,
+    supports_http_fallback, valid_discovered_url_host,
 };
 use super::{
     BATCH_PAYLOAD_TARGET, Coordinate, DependencyRegistry, FetchOutcome, Follow, Group, Resources,
@@ -1058,6 +1058,11 @@ impl FetchSession {
             agents: refs
                 .iter()
                 .filter_map(|r| Some((locator(r).to_owned(), client_user_agent(r)?)))
+                .collect(),
+            http_fallback: refs
+                .iter()
+                .filter(|r| supports_http_fallback(r))
+                .map(|r| locator(r).to_owned())
                 .collect(),
         });
         let (url_fetches, net): (UrlFetches, &dyn fletch::fetch::Fetch) = match &as_client {

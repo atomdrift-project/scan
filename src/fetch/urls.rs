@@ -1,7 +1,7 @@
 //! Which discovered URLs are payloads worth fetching, how to ask for them as
 //! the client that would have, and where an HTML redirect page points.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use fletch::fetch::{Fetch, FetchError, Fetched, Method, Request};
@@ -652,6 +652,30 @@ pub(super) fn is_download_to_file_url(reference: &Reference) -> bool {
         if active == FetchClient::Curl && lowered == "--remote-name" {
             return true;
         }
+        // Shell stdout redirection (`> file`, `>> file`, `1> file`, `url>file`)
+        // writes the fetched body to disk; ignore stderr (`2>`) and sinks.
+        if !lowered.starts_with("2>")
+            && !lowered.starts_with("&>")
+            && let Some((_, after_gt)) = word.split_once('>')
+        {
+            let target = after_gt.trim_start_matches('>');
+            let target = if target.is_empty() {
+                match tokens.peek() {
+                    Some(CommandToken::Word(next)) => *next,
+                    _ => "",
+                }
+            } else {
+                target
+            };
+            let target_lower = target.to_ascii_lowercase();
+            if !target.is_empty()
+                && !matches!(target_lower.as_str(), "-" | "/dev/null" | "nul" | "nul:")
+                && !target.starts_with('&')
+            {
+                return true;
+            }
+            continue;
+        }
         // The value an output flag names: attached (`-ofile`, `--output=f`,
         // `-qO-`, `-OutFile:f`) or the following word.
         let value = if let Some(long) = lowered.strip_prefix("--") {
@@ -728,27 +752,53 @@ pub(super) fn client_user_agent(reference: &Reference) -> Option<&'static str> {
 }
 
 /// A fetch backend that requests each URL with the User-Agent of the client
-/// that names it (see [`client_user_agent`]), keyed by locator. Only a plain
-/// GET is dressed so; every other request — one carrying headers of its own,
-/// one asking for any status, a POST — passes through unchanged.
+/// that names it (see [`client_user_agent`]), keyed by locator, and retries
+/// synthesized protocol-less `https://` URLs over `http://` on transport/TLS
+/// failure. Only a plain GET is dressed so; every other request passes through
+/// unchanged.
 pub(super) struct AsClient<'a> {
     pub(super) net: &'a dyn Fetch,
     pub(super) agents: HashMap<String, &'static str>,
+    pub(super) http_fallback: HashSet<String>,
+}
+
+/// Whether `reference` was synthesized from a protocol-less fetch command
+/// (`curl 203.0.113.5:8080/a.bin` -> `https://203.0.113.5:8080/a.bin`), making
+/// an `http://` fallback appropriate when HTTPS fails at transport/TLS level.
+pub(super) fn supports_http_fallback(reference: &Reference) -> bool {
+    let RefLocator::Url(url) = &reference.locator else {
+        return false;
+    };
+    reference.kind == RefKind::UrlFetch
+        && url.starts_with("https://")
+        && !reference.evidence.to_ascii_lowercase().contains("https://")
 }
 
 impl Fetch for AsClient<'_> {
     fn send(&self, request: &Request<'_>) -> Result<Fetched, FetchError> {
         let plain =
             request.method == Method::Get && request.headers.is_empty() && !request.any_status;
-        match self.agents.get(request.url) {
+        let send_one = |req: &Request<'_>| match self.agents.get(request.url) {
             Some(&agent) if plain => {
                 let headers = [("User-Agent", agent)];
-                let mut request = *request;
-                request.headers = &headers;
-                self.net.send(&request)
+                let mut dressed = *req;
+                dressed.headers = &headers;
+                self.net.send(&dressed)
             }
-            _ => self.net.send(request),
+            _ => self.net.send(req),
+        };
+        let result = send_one(request);
+        if plain
+            && matches!(result, Err(FetchError::Transport(_)))
+            && self.http_fallback.contains(request.url)
+            && let Some(rest) = request.url.strip_prefix("https://")
+        {
+            let fallback_url = format!("http://{rest}");
+            let mut retry = *request;
+            retry.url = &fallback_url;
+            return send_one(&retry);
         }
+        result
     }
 
     fn allows_oci(&self) -> bool {

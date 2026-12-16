@@ -13,7 +13,7 @@ Normal configuration is done via the command line (`atomscan --help`).
 | `SCAN_FOLLOW` | `--follow` |
 | `SCAN_REGISTRY_MAP` | `--registry-map` |
 | `SCAN_TOKEN` | An Atomdrift sign-in token, in place of `atomscan login`: how CI reaches the paid feeds and OpenHash with no saved sign-in. |
-| `SCAN_LOCAL` | `--local`: keep analysis on this machine — no Atomdrift OpenHash, no hopper, no LLM off this machine. Rules still update. |
+| `SCAN_LOCAL` | `--local`: never ask Atomdrift OpenHash or report to hopper; `--llm` / `SCAN_LLM` and rule updates still run. |
 | `SCAN_FEED` | `--feed`: the rule feed for this run (`auto`, the default, or `zero-day`, `supporter`, `oss`). |
 
 ## LLM second opinion

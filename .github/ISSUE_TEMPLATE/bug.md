@@ -14,4 +14,4 @@ labels: bug
 
 **Sample** (if any): its SHA-256 and where it can be found. Never attach live
 malware. Missed detections and false positives are welcome here; security
-vulnerabilities are described in SECURITY.md.
+vulnerabilities are described in .github/SECURITY.md.

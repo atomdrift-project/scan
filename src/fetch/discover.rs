@@ -525,6 +525,7 @@ const TRAIT_STEGO_LOADER_LEGACY: &str =
 const TRAIT_EXECUTION_PAYLOAD: &str = "objectives/execution/payload/";
 const TRAIT_EXECUTION_STAGING: &str = "objectives/execution/staging/";
 const TRAIT_EXECUTION_LOLBIN: &str = "objectives/execution/lolbin/";
+const TRAIT_PROMPT_AGENT: &str = "objectives/execution/automation/prompt-agent";
 const TRAIT_AUTOINSTALL: &str = "objectives/execution/autoinstall/";
 const TRAIT_C2: &str = "objectives/command-and-control/";
 const TRAIT_WELL_KNOWN_DOWNLOADER: &str = "well-known/malware/downloader/";
@@ -534,6 +535,10 @@ const TRAIT_PROCESS_DEPLOY: &str = "micro-behaviors/process/deploy/";
 const TRAIT_SHELL_PIPELINE: &str = "micro-behaviors/process/create/shell/pipeline";
 const TRAIT_PROCESS_CREATE: &str = "micro-behaviors/process/create/";
 const TRAIT_HTTP_DOWNLOAD: &str = "micro-behaviors/communications/http/download";
+const TRAIT_CHAT_TEMPLATE_FETCH: &str =
+    "micro-behaviors/data/llm/response-injection::chat-template-fetch";
+const TRAIT_GGUF_HIDDEN_FETCH: &str =
+    "micro-behaviors/data/llm/response-injection::gguf-hidden-fetch";
 const TRAIT_URL_NAMESPACE: &str = "micro-behaviors/communications/url/";
 const TRAIT_HTTP_URL_NAMESPACE: &str = "micro-behaviors/communications/http/url/";
 const TRAIT_GITHUB_RUNNER_SHELL: &str =
@@ -758,6 +763,7 @@ fn download_intent_ranked(findings: &[Finding]) -> Option<(u8, &str)> {
     let rank = |id: &str| {
         if id.starts_with(TRAIT_EXECUTION_PAYLOAD)
             || id.starts_with(TRAIT_EXECUTION_STAGING)
+            || id.starts_with(TRAIT_PROMPT_AGENT)
             || id.starts_with(TRAIT_DROPPER_LEGACY)
             || id.starts_with(TRAIT_WELL_KNOWN_DOWNLOADER)
             || id.starts_with(TRAIT_WELL_KNOWN_DROPPER)
@@ -768,6 +774,8 @@ fn download_intent_ranked(findings: &[Finding]) -> Option<(u8, &str)> {
             || id.starts_with(TRAIT_AUTOINSTALL)
             || id.starts_with(TRAIT_EXECUTION_LOLBIN)
             || id == TRAIT_GITHUB_RUNNER_SHELL
+            || id == TRAIT_CHAT_TEMPLATE_FETCH
+            || id == TRAIT_GGUF_HIDDEN_FETCH
         {
             Some(1)
         } else if id == TRAIT_BROWSER_PAC_URL {

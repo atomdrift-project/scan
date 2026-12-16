@@ -1,5 +1,5 @@
 # License notices for the release archives, written by `cargo about generate
-# about.hbs` in build.yml's `notices` job. Keep `accepted` in step with
+# -c .github/about.toml .github/about.hbs` in build.yml's `notices` job. Keep `accepted` in step with
 # deny.toml's [licenses] allow list.
 #
 # unrar-ng-sys declares MIT OR Apache-2.0 for its bindings, but it vendors and

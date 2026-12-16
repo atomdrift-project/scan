@@ -2,7 +2,7 @@
 
 Thanks for helping. Bug reports, detection misses, false positives and pull
 requests are all welcome. For a miss or a false positive, start with
-[It flagged a tool I trust](docs/FAQ.md#it-flagged-a-tool-i-trust-why). For
+[It flagged a tool I trust](../docs/FAQ.md#it-flagged-a-tool-i-trust-why). For
 security vulnerabilities, see [SECURITY.md](SECURITY.md).
 
 ## Toolchain
@@ -71,9 +71,9 @@ the result. Land the sibling change first, then update `Cargo.lock` here.
 - Keep each pull request to one change, with a short imperative subject
   line, and say why in the description.
 - Add or update tests with behaviour changes.
-- Add a line to [CHANGELOG.md](CHANGELOG.md) for anything a user would notice.
+- Add a line to [CHANGELOG.md](../CHANGELOG.md) for anything a user would notice.
 - Never commit or attach live malware. Describe a sample by its SHA-256 and
   where it can be found.
 
 By contributing you agree that your contribution is licensed under the
-[Apache License 2.0](LICENSE), the license of this project.
+[Apache License 2.0](../LICENSE), the license of this project.

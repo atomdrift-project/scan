@@ -276,11 +276,10 @@ pub struct GlobalArgs {
     #[arg(long, global = true, conflicts_with = "update")]
     pub offline: bool,
 
-    /// Keep analysis on this machine: never ask Atomdrift Uplink, and send
-    /// files to no hopper and no LLM but one on this machine, whatever other
-    /// flags and environment variables say. Rules and models still update,
-    /// and following references still fetches what they name. Also settable
-    /// via `SCAN_LOCAL`.
+    /// Keep analysis off Atomdrift Uplink and hopper, whatever other flags and
+    /// environment variables say. Configured LLM endpoints (`--llm` /
+    /// `SCAN_LLM`), rule and model updates, and following references still run.
+    /// Also settable via `SCAN_LOCAL`.
     #[arg(
         long,
         global = true,
@@ -477,27 +476,6 @@ impl GlobalArgs {
             flag_or(self.llm_model.as_deref(), env.model.as_deref()),
             targets.len(),
         );
-        // `--local`: an endpoint on this machine still answers; files go to
-        // no other.
-        let (targets, pinned): (Vec<_>, Vec<_>) = if self.local {
-            let (kept, dropped): (Vec<_>, Vec<_>) =
-                targets.into_iter().zip(pinned).partition(|(base_url, _)| {
-                    reqwest::Url::parse(base_url).is_ok_and(|url| crate::hosts::is_loopback(&url))
-                });
-            if !dropped.is_empty() {
-                let dropped: Vec<_> = dropped.into_iter().map(|(url, _)| url).collect();
-                tracing::warn!(
-                    dropped = %dropped.join(","),
-                    "--local: not sending files to an LLM endpoint off this machine"
-                );
-            }
-            if kept.is_empty() {
-                return Ok(None);
-            }
-            kept.into_iter().unzip()
-        } else {
-            (targets, pinned)
-        };
         // `SCAN_LLM_KEY` is the operator naming one credential, for the kind
         // of endpoint named first: an OpenRouter key never goes to another
         // host, and another host's key never to OpenRouter, whichever the

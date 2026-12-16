@@ -21,7 +21,7 @@ SCAN_THREADS   ?=
 	balanced-benchmark-existing sampled-benchmark heap-build heap-benchmark
 
 # $(call need_path,<path>): fail with a hint when a corpus path is missing.
-need_path = @[ -e "$(1)" ] || { echo "error: corpus not found: '$(1)' (set BENCHMARK_ROOT; see bench.mk)" >&2; exit 1; }
+need_path = @[ -e "$(1)" ] || { echo "error: corpus not found: '$(1)' (set BENCHMARK_ROOT; see scripts/bench.mk)" >&2; exit 1; }
 
 benchmark: release
 	$(call need_path,$(BENCHMARK_PATH))

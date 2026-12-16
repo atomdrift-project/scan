@@ -83,7 +83,7 @@ know: see [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why).
 > - A single real sample traced through each stage, with the intermediate
 >   output of each: extracted strings, findings, score, false-positive-rate
 >   level, verdict.
-> - The pipeline diagram (`media/diagram.png`), redrawn to match these steps.
+> - The pipeline diagram (`docs/media/diagram.png`), redrawn to match these steps.
 
 ## Accuracy
 

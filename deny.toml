@@ -26,7 +26,7 @@ ignore = [
 ]
 
 [licenses]
-# Keep in step with about.toml, which writes the notices for these licenses.
+# Keep in step with .github/about.toml, which writes the notices for these licenses.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",

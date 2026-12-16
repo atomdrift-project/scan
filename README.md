@@ -8,7 +8,7 @@
 Atomdrift Scan is a ML-based malware scanner designed to detect 0-day attacks against the software supply-chain, supporting 170+ file formats: from C to Lua to NPM to ELF. As of December 2026 - it detects 90% of zero-day attacks (30%+ more than any other scanner, commercial or OSS). It's designed to be used by everyone from end-users to software and security engineers.
 
 <p align="center">
-  <img src="media/screenshot.png" alt="Atomdrift Scan terminal output" width="760">
+  <img src="docs/media/screenshot.png" alt="Atomdrift Scan terminal output" width="760">
 </p>
 
 This tool takes a unique approach that allows it to detect malware no matter the file type:
@@ -71,7 +71,7 @@ Exit codes make CI integration trivial:
 
 ## How it works
 
-![Diagram](media/diagram.png "Atomdrift Scan Diagram")
+![Diagram](docs/media/diagram.png "Atomdrift Scan Diagram")
 
 1. [stng](https://github.com/atomdrift-project/stng) extracts content, even if obfuscated
 2. [cleave](https://github.com/atomdrift-project/cleave) unpacks containers and extracts capabilities
@@ -123,4 +123,4 @@ Atomdrift Scan is available under the [Apache License 2.0](LICENSE).
 
 ## Contributing
 
-Contributions are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md)!
+Contributions are welcome - see [CONTRIBUTING.md](.github/CONTRIBUTING.md)!
