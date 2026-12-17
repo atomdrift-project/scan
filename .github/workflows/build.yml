@@ -38,6 +38,13 @@ on:
           (thin LTO + one codegen unit per crate, distribution builds).
         type: string
         default: release
+      macos-intel:
+        description: >-
+          Also cross-build x86_64-apple-darwin on a second macOS arm64 runner.
+          Release builds and manual dispatches enable this; everyday CI keeps it
+          off so each push or PR acquires one macOS runner instead of two.
+        type: boolean
+        default: true
       pgo:
         description: >-
           Profile-guided optimization for the targets built on their own
@@ -117,7 +124,7 @@ jobs:
     name: PGO profile ${{ matrix.target }}
     if: ${{ inputs.pgo && (inputs.wave == '' || inputs.wave == 'fast') && (inputs.target == '' || contains(' x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc ', format(' {0} ', inputs.target))) }}
     # Same runner image as the job that applies the profile.
-    runs-on: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || matrix.target == 'aarch64-apple-darwin' && 'macos-26' || matrix.target == 'x86_64-pc-windows-msvc' && 'windows-2025' || matrix.target == 'aarch64-pc-windows-msvc' && 'windows-11-arm' || 'ubuntu-22.04' }}
+    runs-on: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || matrix.target == 'aarch64-apple-darwin' && 'macos-15' || matrix.target == 'x86_64-pc-windows-msvc' && 'windows-2025' || matrix.target == 'aarch64-pc-windows-msvc' && 'windows-11-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 60
     continue-on-error: true
     permissions:
@@ -191,7 +198,7 @@ jobs:
     # `!cancelled()`: build whether training succeeded, failed or was skipped.
     needs: pgo-train
     if: ${{ !cancelled() && (inputs.wave == '' || inputs.wave == 'fast') && (inputs.target == '' || contains(' x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin ', format(' {0} ', inputs.target))) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || (matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-apple-darwin') && 'macos-15' || 'ubuntu-22.04' }}
     # A publishing release may spend up to four hours waiting for Apple's
     # asynchronous notary service after the build. Keep the ordinary CI/dry-run
     # ceiling at 150m; those wait only 10m for notarization.
@@ -201,31 +208,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # glibc floor comes from the runner: 22.04 is glibc 2.35. Bumping to
-          # ubuntu-24.04 raises it to 2.39 and silently drops older distros.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            native: true
-            pgo: true
-            test: true
-
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            native: true
-            pgo: true
-
-          - target: aarch64-apple-darwin
-            os: macos-26
-            native: true
-            pgo: true
-            test: true
-
-          # Cross-built on the arm64 runner: the macOS SDK carries both slices,
-          # and GitHub is retiring the Intel runners. Build-only — Rosetta is
-          # not guaranteed on the arm64 image, so we can't smoke it here.
-          - target: x86_64-apple-darwin
-            os: macos-26
+        # glibc floor comes from the Linux x86_64 runner: 22.04 is glibc 2.35
+        # (bumping to ubuntu-24.04 raises it to 2.39 and silently drops older
+        # distros). Both Darwin slices build on macos-15 (arm64) rather than
+        # the capacity-starved macos-26 pool: the macOS SDK carries both
+        # slices, and GitHub is retiring the Intel runners. x86_64-apple-darwin
+        # is build-only (Rosetta is not guaranteed on arm64 images) and omitted
+        # when `macos-intel` is false so everyday CI needs only one macOS runner.
+        target: ${{ fromJSON(inputs.target != '' && format('["{0}"]', inputs.target) || inputs.macos-intel && '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","aarch64-apple-darwin","x86_64-apple-darwin"]' || '["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","aarch64-apple-darwin"]') }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -269,7 +259,7 @@ jobs:
       # hash-mismatch noise from it and nothing else.
       - name: Download PGO profile
         id: pgo
-        if: inputs.pgo && matrix.pgo
+        if: inputs.pgo && matrix.target != 'x86_64-apple-darwin'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -277,7 +267,7 @@ jobs:
           path: ${{ runner.temp }}/pgo
 
       - name: Use PGO profile
-        if: inputs.pgo && matrix.pgo
+        if: inputs.pgo && matrix.target != 'x86_64-apple-darwin'
         env:
           PROFILE: ${{ inputs.profile }}
         run: |
@@ -315,11 +305,11 @@ jobs:
 
       # Keep the full integration suite separate: most cases require models.
       - name: Test
-        if: matrix.test
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
         run: cargo test --locked --lib
 
       - name: CLI integration tests (including live rule updates)
-        if: matrix.test
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
         env:
           TARGET: ${{ matrix.target }}
           PROFILE: ${{ inputs.profile }}
@@ -591,7 +581,7 @@ jobs:
       # ------------------------------------------------------------------------
 
       - name: Smoke test
-        if: matrix.native
+        if: matrix.target != 'x86_64-apple-darwin'
         env:
           TARGET: ${{ matrix.target }}
           PROFILE: ${{ inputs.profile }}

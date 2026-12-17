@@ -169,9 +169,9 @@ jobs:
 
   # Check both Apple credential sets within minutes, beside the build matrix
   # rather than ahead of it: no build waits for it, since a macOS runner can
-  # take half an hour to arrive. Uses macos-15 rather than macos-26 so it does
-  # not compete with the build matrix's own macos-26 jobs or the contended
-  # macos-latest pool; skipped when recovering a non-macOS target; advisory
+  # take half an hour to arrive. Uses macos-15 rather than the capacity-starved
+  # macos-26 or contended macos-latest pools; skipped when recovering a
+  # non-macOS target; advisory
   # (`continue-on-error`) because the macOS build jobs themselves fail loudly
   # if credentials are actually broken, while a runner-acquisition timeout on
   # the probe should not turn an otherwise green release red. This job

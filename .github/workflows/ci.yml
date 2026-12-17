@@ -144,4 +144,9 @@ jobs:
       # Training doubles the native jobs' build time; release.yml (tag pushes
       # and branch dry runs) builds profile-guided and exercises the step.
       pgo: false
+      # Cross-building x86_64-apple-darwin takes a second macOS arm64 runner
+      # for a build-only slice (no Rosetta smoke test), doubling macOS queue
+      # pressure. aarch64-apple-darwin already compiles and tests the Darwin
+      # tree natively; release.yml and manual CI dispatches still build both.
+      macos-intel: ${{ github.event_name == 'workflow_dispatch' }}
     # No secrets passed. CI never touches the signing identity.
