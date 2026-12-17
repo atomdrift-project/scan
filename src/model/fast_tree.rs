@@ -1,40 +1,133 @@
-//! A direct evaluator for ONNX tree-ensemble classifiers, accepted only for
-//! graphs it provably evaluates exactly as tract would.
+//! Direct evaluator for ONNX `TreeEnsembleClassifier` models (e.g., LightGBM
+//! exported via `onnxmltools.convert_lightgbm`).
+//!
+//! Standard binary LightGBM graphs (`BRANCH_LEQ` splits, `LOGISTIC` or `NONE`
+//! post-transform, at most one target-class weight per leaf) are compiled into
+//! a 12-byte-per-node DFS pre-order layout ([`CompactLeq`]) with inline leaf
+//! weights and branchless child selection. Any other valid
+//! `TreeEnsembleClassifier` graph (`SOFTMAX`, other comparison operators, or
+//! multi-weight leaves) runs on the exact [`GeneralTree`] evaluator.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Class-score accumulator size kept on the stack. The route models are
-/// binary; anything wider falls back to a heap vector.
+use super::onnx_proto::{self, Attribute, Graph, Node};
+
+/// Class-score accumulator size kept on the stack for the general evaluator.
 const FAST_TREE_STACK_CLASSES: usize = 8;
 
+/// Loaded `TreeEnsembleClassifier` ready for single-sample scoring.
+#[derive(Debug)]
 pub(super) struct FastTreeBackend {
     pub(super) n_features: usize,
-    pub(super) n_classes: usize,
-    pub(super) trees: Vec<usize>,
-    pub(super) nodes: Vec<FastTreeNode>,
-    pub(super) leaves: Vec<(u32, f32)>,
-    pub(super) base_values: Vec<f32>,
-    pub(super) post_transform: FastPostTransform,
-    pub(super) binary_result_layout: bool,
+    kernel: TreeKernel,
 }
 
 #[derive(Debug)]
-pub(super) enum FastPostTransform {
-    None,
-    /// The logistic kernel, built once at load. The factory behind
-    /// `tract_linalg::ops().sigmoid_f32` allocates a fresh boxed op on every
-    /// call, and this runs once per route per embedded member — tens of
-    /// thousands of times in a directory scan — to transform `n_classes`
-    /// floats. `ElementWise<f32>` is `Send + Sync`, so one instance serves
-    /// every thread.
-    Logistic(Box<dyn tract_linalg::element_wise::ElementWise<f32>>),
-    Softmax,
+enum TreeKernel {
+    CompactLeq(CompactLeq),
+    General(GeneralTree),
+}
+
+/// 12-byte tree node laid out in DFS pre-order.
+///
+/// For a branch at index `i`, the true child is always `i + 1` and the false
+/// child is `false_id`. Leaves store their target-class weight inline in
+/// `value`, avoiding a second indirection into a separate leaf table.
+#[derive(Debug, Clone, Copy)]
+struct CompactNode {
+    /// Split threshold for branches; target-class weight for leaves.
+    value: f32,
+    /// [`Self::LEAF_SENTINEL`] marks a leaf. Otherwise bits `0..31` hold
+    /// `feature_id` (`< FEATURE_MASK`) and bit `31` holds `nan_is_true`.
+    feature_and_nan: u32,
+    /// Node index of the false child (valid when not a leaf).
+    false_id: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CompactNode>() == 12);
+
+impl CompactNode {
+    const LEAF_SENTINEL: u32 = u32::MAX;
+    const NAN_IS_TRUE_BIT: u32 = 1u32 << 31;
+    const FEATURE_MASK: u32 = 0x7FFF_FFFF;
+
+    #[inline]
+    const fn branch(feature_id: u32, threshold: f32, nan_is_true: bool) -> Self {
+        let flags = if nan_is_true {
+            Self::NAN_IS_TRUE_BIT
+        } else {
+            0
+        };
+        Self {
+            value: threshold,
+            feature_and_nan: feature_id | flags,
+            false_id: 0,
+        }
+    }
+
+    #[inline]
+    const fn leaf(weight: f32) -> Self {
+        Self {
+            value: weight,
+            feature_and_nan: Self::LEAF_SENTINEL,
+            false_id: 0,
+        }
+    }
+
+    #[inline]
+    const fn is_leaf(self) -> bool {
+        self.feature_and_nan == Self::LEAF_SENTINEL
+    }
+
+    #[inline]
+    const fn feature_id(self) -> usize {
+        (self.feature_and_nan & Self::FEATURE_MASK) as usize
+    }
+
+    #[inline]
+    const fn nan_is_true(self) -> bool {
+        (self.feature_and_nan & Self::NAN_IS_TRUE_BIT) != 0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum FastCmp {
+enum CompactPostTransform {
+    None,
+    Logistic,
+}
+
+/// Fast path for binary LightGBM classifiers: `BRANCH_LEQ` splits, non-NaN
+/// thresholds, single target-class weight per leaf, and `LOGISTIC` or `NONE`
+/// post-transform.
+struct CompactLeq {
+    trees: Vec<u32>,
+    nodes: Vec<CompactNode>,
+    base_value: f32,
+    post_transform: CompactPostTransform,
+}
+
+impl std::fmt::Debug for CompactLeq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactLeq")
+            .field("trees", &self.trees.len())
+            .field("nodes", &self.nodes.len())
+            .field("post_transform", &self.post_transform)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastPostTransform {
+    None,
+    Logistic,
+    Softmax,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastCmp {
     Equal,
     NotEqual,
     Less,
@@ -43,11 +136,8 @@ pub(super) enum FastCmp {
     GreaterEqual,
 }
 
-// Compact indices keep more of the model in cache during per-member
-// inference. All narrowing is checked while loading; scoring keeps the same
-// tree order, branch comparisons and floating-point accumulation order.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum FastTreeNode {
+enum GeneralTreeNode {
     Branch {
         feature_id: u32,
         threshold: f32,
@@ -62,15 +152,49 @@ pub(super) enum FastTreeNode {
     },
 }
 
-impl std::fmt::Debug for FastTreeBackend {
+/// Exact fallback evaluator for general `TreeEnsembleClassifier` graphs
+/// (`SOFTMAX`, non-`BRANCH_LEQ` comparisons, NaN thresholds, or multi-weight
+/// leaves).
+struct GeneralTree {
+    n_classes: usize,
+    trees: Vec<usize>,
+    nodes: Vec<GeneralTreeNode>,
+    leaves: Vec<(u32, f32)>,
+    base_values: Vec<f32>,
+    post_transform: FastPostTransform,
+    binary_result_layout: bool,
+}
+
+impl std::fmt::Debug for GeneralTree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FastTreeBackend")
-            .field("n_features", &self.n_features)
+        f.debug_struct("GeneralTree")
             .field("n_classes", &self.n_classes)
             .field("trees", &self.trees.len())
             .field("post_transform", &self.post_transform)
             .finish_non_exhaustive()
     }
+}
+
+/// Decoded `TreeEnsembleClassifier` arrays before compiling into a kernel.
+struct RawEnsemble {
+    n_features: usize,
+    n_classes: usize,
+    n_trees: usize,
+    nodes_featureids: Vec<u32>,
+    node_ids: Vec<u32>,
+    tree_ids: Vec<u32>,
+    true_ids: Vec<u32>,
+    false_ids: Vec<u32>,
+    node_values: Vec<f32>,
+    node_modes: Vec<Option<FastCmp>>,
+    nan_is_true: Vec<bool>,
+    leaf_node_ids: Vec<u32>,
+    leaf_tree_ids: Vec<u32>,
+    leaf_class_ids: Vec<u32>,
+    leaf_weights: Vec<f32>,
+    base_values: Vec<f32>,
+    post_transform: FastPostTransform,
+    binary_result_layout: bool,
 }
 
 /// The `TreeEnsembleClassifier` attributes [`FastTreeBackend::from_graph`]
@@ -96,286 +220,65 @@ const KNOWN_ATTRIBUTES: &[&str] = &[
     "post_transform",
 ];
 
-/// Whether `name` is an initializer holding the single value `1.0`.
-fn is_constant_one(graph: &tract_onnx::pb::GraphProto, name: &str) -> bool {
-    graph
-        .initializer
-        .iter()
-        .find(|tensor| tensor.name == name)
-        .is_some_and(|tensor| {
-            tensor.dims.iter().all(|&dim| dim == 1)
-                && (tensor.float_data == [1.0] || tensor.raw_data == 1.0f32.to_le_bytes())
-        })
-}
-
-/// The graph's `TreeEnsembleClassifier`, when it reads the graph input and
-/// its probabilities reach the output through pass-through nodes alone. What
-/// happens to the label output is irrelevant; it is never read.
-fn ensemble_node(graph: &tract_onnx::pb::GraphProto) -> Result<&tract_onnx::pb::NodeProto> {
-    let node = graph
-        .node
-        .iter()
-        .find(|node| node.op_type == "TreeEnsembleClassifier")
-        .ok_or_else(|| anyhow::anyhow!("ONNX graph has no TreeEnsembleClassifier node"))?;
-    if node.input.first() != graph.input.first().map(|input| &input.name) {
-        anyhow::bail!("TreeEnsembleClassifier does not read the graph input directly");
-    }
-    // ONNX nodes are topologically sorted, so one pass follows every tensor
-    // derived from the probabilities.
-    let mut probabilities: std::collections::HashSet<&str> =
-        node.output.get(1).map(String::as_str).into_iter().collect();
-    for other in graph
-        .node
-        .iter()
-        .filter(|other| !std::ptr::eq(*other, node))
-    {
-        if !other
-            .input
-            .iter()
-            .any(|input| probabilities.contains(input.as_str()))
-        {
-            continue;
-        }
-        let pass_through = match other.op_type.as_str() {
-            "ZipMap" | "Identity" => true,
-            // LightGBM's exporter multiplies the probabilities by a constant 1.
-            "Mul" => other
-                .input
-                .iter()
-                .find(|input| !probabilities.contains(input.as_str()))
-                .is_some_and(|factor| is_constant_one(graph, factor)),
-            _ => false,
-        };
-        if !pass_through {
-            anyhow::bail!(
-                "ONNX graph transforms the probabilities with {}, which the fast evaluator does not run",
-                other.op_type
-            );
-        }
-        probabilities.extend(other.output.iter().map(String::as_str));
-    }
-    Ok(node)
-}
-
-/// Every tree must be one: each branch points inside its own tree, and no
-/// node is reached twice from the root. Together these make every walk in
-/// `predict` end at a leaf.
-fn check_trees(roots: &[usize], nodes: &[FastTreeNode]) -> Result<()> {
-    let mut seen = vec![false; nodes.len()];
-    for (tree, &root) in roots.iter().enumerate() {
-        let end = roots.get(tree + 1).copied().unwrap_or(nodes.len());
-        let mut stack = vec![root];
-        while let Some(idx) = stack.pop() {
-            if !(root..end).contains(&idx) || std::mem::replace(&mut seen[idx], true) {
-                anyhow::bail!("TreeEnsembleClassifier tree {tree} is not a tree");
-            }
-            if let FastTreeNode::Branch {
-                true_id, false_id, ..
-            } = nodes[idx]
-            {
-                stack.extend([true_id as usize, false_id as usize]);
-            }
-        }
-    }
-    Ok(())
-}
-
 impl FastTreeBackend {
+    /// Load one `.onnx` `TreeEnsembleClassifier` from disk.
     pub(super) fn load(path: &Path) -> Result<Self> {
-        use tract_onnx::prelude::Framework;
-        let proto = tract_onnx::onnx()
-            .proto_model_for_path(path)
-            .with_context(|| format!("parsing ONNX protobuf {}", path.display()))?;
-        let graph = proto
-            .graph
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("ONNX model has no graph"))?;
-        Self::from_graph(graph)
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading ONNX model {}", path.display()))?;
+        Self::from_bytes(&bytes).with_context(|| format!("parsing ONNX model {}", path.display()))
     }
 
-    /// Accept only a graph this evaluator computes exactly; see
-    /// [`ensemble_node`]. Anything else is left to tract.
-    pub(super) fn from_graph(graph: &tract_onnx::pb::GraphProto) -> Result<Self> {
-        let node = ensemble_node(graph)?;
-        // An attribute this evaluator does not read is one it does not apply:
-        // `base_values_as_tensor` from a newer exporter would silently score
-        // without the base values tract adds. Only a known one passes.
-        if let Some(unknown) = node
-            .attribute
-            .iter()
-            .find(|attr| !KNOWN_ATTRIBUTES.contains(&attr.name.as_str()))
-        {
-            anyhow::bail!(
-                "TreeEnsembleClassifier attribute {} is one the fast evaluator does not apply",
-                unknown.name
-            );
-        }
-        let n_features = onnx_input_feature_count(graph)?;
-        let n_classes = onnx_class_count(node)?;
-        let nodes_featureids = attr_usizes(node, "nodes_featureids")?;
-        if nodes_featureids.is_empty() {
-            anyhow::bail!("TreeEnsembleClassifier has no nodes");
-        }
-        let n_nodes = nodes_featureids.len();
-        let node_ids = attr_usizes_exact(node, "nodes_nodeids", n_nodes)?;
-        let tree_ids = attr_usizes_exact(node, "nodes_treeids", n_nodes)?;
-        let true_ids = attr_usizes_exact(node, "nodes_truenodeids", n_nodes)?;
-        let false_ids = attr_usizes_exact(node, "nodes_falsenodeids", n_nodes)?;
-        let node_values = attr_floats_exact(node, "nodes_values", n_nodes)?;
-        let node_modes = attr_strings_exact(node, "nodes_modes", n_nodes)?;
-        let nan_is_true = optional_attr_bools(node, "nodes_missing_value_tracks_true", n_nodes)?;
-
-        let leaf_node_ids = attr_usizes(node, "class_nodeids")?;
-        if leaf_node_ids.is_empty() {
-            anyhow::bail!("TreeEnsembleClassifier has no class leaves");
-        }
-        let n_leaves = leaf_node_ids.len();
-        let leaf_tree_ids = attr_usizes_exact(node, "class_treeids", n_leaves)?;
-        let leaf_class_ids = attr_usizes_exact(node, "class_ids", n_leaves)?;
-        let leaf_weights = attr_floats_exact(node, "class_weights", n_leaves)?;
-
-        if tree_ids.first().copied() != Some(0) || leaf_tree_ids.first().copied() != Some(0) {
-            anyhow::bail!("TreeEnsembleClassifier tree ids must start at 0");
-        }
-        let last_tree = tree_ids
-            .last()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier has no tree ids"))?;
-        // Every tree has at least one node, so a larger id is corrupt — and
-        // would otherwise size an allocation (or overflow `+ 1`) before any
-        // other check could refuse it.
-        anyhow::ensure!(
-            last_tree < n_nodes,
-            "TreeEnsembleClassifier tree id {last_tree} exceeds its {n_nodes} nodes"
-        );
-        let n_trees = last_tree + 1;
-        if leaf_tree_ids.last().copied() != Some(n_trees - 1) {
-            anyhow::bail!("TreeEnsembleClassifier node/leaf tree counts mismatch");
-        }
-
-        let mut node_order: Vec<usize> = (0..n_nodes).collect();
-        node_order.sort_by_key(|&idx| (tree_ids[idx], node_ids[idx]));
-        let mut leaf_order: Vec<usize> = (0..n_leaves).collect();
-        leaf_order.sort_by_key(|&idx| (leaf_tree_ids[idx], leaf_node_ids[idx]));
-
-        let mut trees = Vec::with_capacity(n_trees);
-        let mut nodes = Vec::with_capacity(n_nodes);
-        let mut leaves = Vec::with_capacity(n_leaves);
-        let mut current_tree_id = None;
-        let mut in_leaf_idx = 0usize;
-        for node_idx in node_order {
-            let tree_id = tree_ids[node_idx];
-            if Some(tree_id) != current_tree_id {
-                current_tree_id = Some(tree_id);
-                trees.push(nodes.len());
-            }
-
-            let tree_offset = *trees
-                .last()
-                .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier missing tree root"))?;
-            // Branch targets index this layout by node id, so a tree's ids
-            // must be exactly 0, 1, 2, … in the sorted order above.
-            if node_ids[node_idx] != nodes.len() - tree_offset {
-                anyhow::bail!("TreeEnsembleClassifier tree {tree_id} node ids are not dense");
-            }
-            if let Some(cmp) = parse_fast_cmp(&node_modes[node_idx])? {
-                nodes.push(FastTreeNode::Branch {
-                    feature_id: u32::try_from(nodes_featureids[node_idx])
-                        .context("ONNX feature index exceeds compact node capacity")?,
-                    threshold: node_values[node_idx],
-                    true_id: u32::try_from(
-                        true_ids[node_idx]
-                            .checked_add(tree_offset)
-                            .context("ONNX true branch index overflow")?,
-                    )
-                    .context("ONNX true branch exceeds compact node capacity")?,
-                    false_id: u32::try_from(
-                        false_ids[node_idx]
-                            .checked_add(tree_offset)
-                            .context("ONNX false branch index overflow")?,
-                    )
-                    .context("ONNX false branch exceeds compact node capacity")?,
-                    cmp,
-                    nan_is_true: nan_is_true[node_idx],
-                });
-            } else {
-                let start = leaves.len();
-                while in_leaf_idx < leaf_order.len() {
-                    let leaf_idx = leaf_order[in_leaf_idx];
-                    if leaf_tree_ids[leaf_idx] != tree_id
-                        || leaf_node_ids[leaf_idx] != node_ids[node_idx]
-                    {
-                        break;
-                    }
-                    leaves.push((
-                        u32::try_from(leaf_class_ids[leaf_idx])
-                            .context("ONNX class index exceeds compact node capacity")?,
-                        leaf_weights[leaf_idx],
-                    ));
-                    in_leaf_idx += 1;
-                }
-                nodes.push(FastTreeNode::Leaf {
-                    start: u32::try_from(start)
-                        .context("ONNX leaf index exceeds compact node capacity")?,
-                    end: u32::try_from(leaves.len())
-                        .context("ONNX leaf index exceeds compact node capacity")?,
-                });
-            }
-        }
-
-        if in_leaf_idx != leaf_order.len() {
-            anyhow::bail!("TreeEnsembleClassifier has leaves that do not match any node");
-        }
-        check_trees(&trees, &nodes)?;
-        let max_feature = nodes_featureids.iter().copied().max().unwrap_or(0);
-        if max_feature >= n_features {
-            anyhow::bail!(
-                "TreeEnsembleClassifier uses feature {max_feature}, input has {n_features}"
-            );
-        }
-        if leaf_class_ids.iter().any(|&class_id| class_id >= n_classes) {
-            anyhow::bail!("TreeEnsembleClassifier leaf class id exceeds class count");
-        }
-
-        let mut base_values = optional_onnx_attr(node, "base_values")
-            .map_or_else(Vec::new, |attr| attr.floats.clone());
-        if base_values.is_empty() {
-            base_values.resize(n_classes, 0.0);
-        }
-        if base_values.len() != n_classes {
-            anyhow::bail!(
-                "TreeEnsembleClassifier base_values length {} != class count {}",
-                base_values.len(),
-                n_classes
-            );
-        }
-
-        let post_transform = match optional_attr_string(node, "post_transform")?.as_deref() {
-            None | Some("NONE") => FastPostTransform::None,
-            Some("LOGISTIC") => FastPostTransform::Logistic((tract_linalg::ops().sigmoid_f32)()),
-            Some("SOFTMAX") => FastPostTransform::Softmax,
-            Some(other) => anyhow::bail!("unsupported post_transform {other}"),
-        };
-        let binary_result_layout =
-            n_classes < 3 && leaves.iter().all(|(class_id, _)| *class_id == 0);
-
-        Ok(Self {
-            n_features,
-            n_classes,
-            trees,
-            nodes,
-            leaves,
-            base_values,
-            post_transform,
-            binary_result_layout,
-        })
+    /// Decode and validate a `TreeEnsembleClassifier` from raw `.onnx` bytes.
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let graph = onnx_proto::parse_model(bytes)?;
+        Self::from_graph(&graph)
     }
 
-    /// Score one vector of `n_features` as a probability (tests compare it
-    /// with tract's; scoring uses [`Self::predict_logit`]).
+    /// Build an evaluator from a parsed ONNX graph, refusing any graph or
+    /// attribute that this evaluator does not implement identically.
+    pub(super) fn from_graph(graph: &Graph<'_>) -> Result<Self> {
+        let raw = parse_raw_ensemble(graph)?;
+        let n_features = raw.n_features;
+        let kernel = build_kernel(&raw)?;
+        Ok(Self { n_features, kernel })
+    }
+
+    /// Build the general kernel unconditionally so tests can cross-check
+    /// [`CompactLeq`] against [`GeneralTree`] on identical graphs.
+    #[cfg(test)]
+    pub(super) fn from_graph_general(graph: &Graph<'_>) -> Result<Self> {
+        let raw = parse_raw_ensemble(graph)?;
+        let n_features = raw.n_features;
+        let kernel = build_kernel_general_only(&raw)?;
+        Ok(Self { n_features, kernel })
+    }
+
+    pub(super) fn tree_count(&self) -> usize {
+        match &self.kernel {
+            TreeKernel::CompactLeq(c) => c.trees.len(),
+            TreeKernel::General(g) => g.trees.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_compact(&self) -> bool {
+        matches!(self.kernel, TreeKernel::CompactLeq(_))
+    }
+
+    /// Score one vector of `n_features` as a probability (tests check
+    /// post-transform behavior; production scoring uses [`Self::predict_logit`]).
     #[cfg(test)]
     pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
-        self.with_scores(features, |scores| self.transform(scores))
+        anyhow::ensure!(
+            features.len() >= self.n_features,
+            "feature vector length {} < expected {}",
+            features.len(),
+            self.n_features
+        );
+        match &self.kernel {
+            TreeKernel::CompactLeq(c) => Ok(c.predict(features)),
+            TreeKernel::General(g) => g.predict(features),
+        }
     }
 
     /// The positive class's log-odds: the raw margin before the logistic
@@ -383,8 +286,84 @@ impl FastTreeBackend {
     /// probability would round to 1. Graphs without a logistic transform
     /// fall back to the log-odds of their output.
     pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
+        anyhow::ensure!(
+            features.len() >= self.n_features,
+            "feature vector length {} < expected {}",
+            features.len(),
+            self.n_features
+        );
+        match &self.kernel {
+            TreeKernel::CompactLeq(c) => Ok(c.predict_logit(features)),
+            TreeKernel::General(g) => g.predict_logit(features),
+        }
+    }
+}
+
+impl CompactLeq {
+    #[inline]
+    fn accumulate(&self, features: &[f32]) -> f32 {
+        let mut score = 0.0f32;
+        let nodes = &self.nodes;
+        for &root in &self.trees {
+            let mut idx = root as usize;
+            loop {
+                let node = nodes[idx];
+                if node.is_leaf() {
+                    score += node.value;
+                    break;
+                }
+                let feature = features[node.feature_id()];
+                // Every threshold in CompactLeq is non-NaN, so:
+                // - nan_is_true == false: `feature <= threshold` is false on NaN.
+                // - nan_is_true == true: `!(feature > threshold)` is true on NaN.
+                #[expect(
+                    clippy::neg_cmp_op_on_partial_ord,
+                    reason = "intentional NaN-as-true: !(NaN > threshold) is true with a single fcmp"
+                )]
+                let leq_nan_true = !(feature > node.value);
+                let go_true = std::hint::select_unpredictable(
+                    node.nan_is_true(),
+                    leq_nan_true,
+                    feature <= node.value,
+                );
+                idx = std::hint::select_unpredictable(go_true, idx + 1, node.false_id as usize);
+            }
+        }
+        score + self.base_value
+    }
+
+    #[inline]
+    fn predict_logit(&self, features: &[f32]) -> f64 {
+        let score = self.accumulate(features);
+        match self.post_transform {
+            CompactPostTransform::Logistic => f64::from(score),
+            CompactPostTransform::None => super::logodds::logit(f64::from(score)),
+        }
+    }
+
+    #[cfg(test)]
+    fn predict(&self, features: &[f32]) -> f32 {
+        let score = self.accumulate(features);
+        match self.post_transform {
+            CompactPostTransform::None => score,
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "ONNX LOGISTIC post-transform outputs f32 probabilities"
+            )]
+            CompactPostTransform::Logistic => super::logodds::expit(f64::from(score)) as f32,
+        }
+    }
+}
+
+impl GeneralTree {
+    #[cfg(test)]
+    fn predict(&self, features: &[f32]) -> Result<f32> {
+        self.with_scores(features, |scores| self.transform(scores))
+    }
+
+    fn predict_logit(&self, features: &[f32]) -> Result<f64> {
         self.with_scores(features, |scores| {
-            if matches!(self.post_transform, FastPostTransform::Logistic(_)) {
+            if self.post_transform == FastPostTransform::Logistic {
                 let index = usize::from(!self.binary_result_layout);
                 return scores
                     .get(index)
@@ -396,17 +375,11 @@ impl FastTreeBackend {
         })
     }
 
-    /// Run `finish` over the accumulated raw class scores (leaf sums plus base
-    /// values, before any post-transform).
     fn with_scores<T>(
         &self,
         features: &[f32],
         finish: impl FnOnce(&mut [f32]) -> Result<T>,
     ) -> Result<T> {
-        // Class counts are tiny (2 for the binary route models). Keeping the
-        // accumulator on the stack for the common case avoids a heap
-        // allocation per prediction on a path that runs once per route per
-        // embedded member.
         let mut score_buf = [0.0f32; FAST_TREE_STACK_CLASSES];
         let mut score_heap;
         let scores: &mut [f32] = if self.n_classes <= FAST_TREE_STACK_CLASSES {
@@ -424,7 +397,7 @@ impl FastTreeBackend {
             let mut node_idx = root;
             loop {
                 match self.nodes.get(node_idx) {
-                    Some(FastTreeNode::Branch {
+                    Some(GeneralTreeNode::Branch {
                         feature_id,
                         threshold,
                         true_id,
@@ -439,7 +412,7 @@ impl FastTreeBackend {
                             *false_id as usize
                         };
                     }
-                    Some(FastTreeNode::Leaf { start, end }) => {
+                    Some(GeneralTreeNode::Leaf { start, end }) => {
                         for &(class_id, weight) in &self.leaves[*start as usize..*end as usize] {
                             scores[class_id as usize] += weight;
                         }
@@ -451,21 +424,25 @@ impl FastTreeBackend {
                 }
             }
         }
-
         for (score, base) in scores.iter_mut().zip(self.base_values.iter()) {
             *score += *base;
         }
         Ok(())
     }
 
-    /// Apply the post-transform and pick the positive-class probability.
     fn transform(&self, scores: &mut [f32]) -> Result<f32> {
-        match &self.post_transform {
+        match self.post_transform {
             FastPostTransform::None => {}
-            FastPostTransform::Logistic(sigmoid) => {
-                sigmoid
-                    .run(scores)
-                    .context("ONNX sigmoid post-transform failed")?;
+            FastPostTransform::Logistic => {
+                for score in scores.iter_mut() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "ONNX LOGISTIC post-transform outputs f32 probabilities"
+                    )]
+                    {
+                        *score = super::logodds::expit(f64::from(*score)) as f32;
+                    }
+                }
             }
             FastPostTransform::Softmax => {
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -496,102 +473,536 @@ impl FastTreeBackend {
     }
 }
 
-fn onnx_attr<'a>(
-    node: &'a tract_onnx::pb::NodeProto,
-    name: &str,
-) -> Result<&'a tract_onnx::pb::AttributeProto> {
+/// Decode and validate every attribute of the graph's `TreeEnsembleClassifier`.
+fn parse_raw_ensemble(graph: &Graph<'_>) -> Result<RawEnsemble> {
+    let node = ensemble_node(graph)?;
+    // Reject unknown attributes so newer exporter features (e.g.
+    // `base_values_as_tensor`) never get silently dropped, and reject
+    // duplicate attribute names.
+    let mut seen_attrs = HashSet::with_capacity(node.attributes.len());
+    for attr in &node.attributes {
+        if !KNOWN_ATTRIBUTES.contains(&attr.name) {
+            anyhow::bail!(
+                "TreeEnsembleClassifier attribute {} is not supported",
+                attr.name
+            );
+        }
+        anyhow::ensure!(
+            seen_attrs.insert(attr.name),
+            "TreeEnsembleClassifier has duplicate attribute {}",
+            attr.name
+        );
+    }
+
+    let n_features = onnx_input_feature_count(graph)?;
+    let n_classes = onnx_class_count(node)?;
+
+    let nodes_featureids = attr_u32s(node, "nodes_featureids")?;
+    anyhow::ensure!(
+        !nodes_featureids.is_empty(),
+        "TreeEnsembleClassifier has no nodes"
+    );
+    let n_nodes = nodes_featureids.len();
+    let node_ids = attr_u32s_exact(node, "nodes_nodeids", n_nodes)?;
+    let tree_ids = attr_u32s_exact(node, "nodes_treeids", n_nodes)?;
+    let true_ids = attr_u32s_exact(node, "nodes_truenodeids", n_nodes)?;
+    let false_ids = attr_u32s_exact(node, "nodes_falsenodeids", n_nodes)?;
+    let node_values = attr_floats_exact(node, "nodes_values", n_nodes)?;
+    let node_modes = attr_modes_exact(node, "nodes_modes", n_nodes)?;
+    let nan_is_true = optional_attr_bools(node, "nodes_missing_value_tracks_true", n_nodes)?;
+
+    let leaf_node_ids = attr_u32s(node, "class_nodeids")?;
+    anyhow::ensure!(
+        !leaf_node_ids.is_empty(),
+        "TreeEnsembleClassifier has no class leaves"
+    );
+    let n_leaves = leaf_node_ids.len();
+    let leaf_tree_ids = attr_u32s_exact(node, "class_treeids", n_leaves)?;
+    let leaf_class_ids = attr_u32s_exact(node, "class_ids", n_leaves)?;
+    let leaf_weights = attr_floats_exact(node, "class_weights", n_leaves)?;
+
+    anyhow::ensure!(
+        tree_ids.first().copied() == Some(0) && leaf_tree_ids.first().copied() == Some(0),
+        "TreeEnsembleClassifier tree ids must start at 0"
+    );
+    let last_tree = tree_ids
+        .last()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier has no tree ids"))?
+        as usize;
+    // Every tree has at least one node, so a larger id is corrupt — and would
+    // otherwise size an allocation (or overflow `+ 1`).
+    anyhow::ensure!(
+        last_tree < n_nodes,
+        "TreeEnsembleClassifier tree id {last_tree} exceeds its {n_nodes} nodes"
+    );
+    let n_trees = last_tree + 1;
+    anyhow::ensure!(
+        leaf_tree_ids.last().copied().map(|v| v as usize) == Some(n_trees - 1),
+        "TreeEnsembleClassifier node/leaf tree counts mismatch"
+    );
+
+    let max_feature = nodes_featureids.iter().copied().max().unwrap_or(0) as usize;
+    anyhow::ensure!(
+        max_feature < n_features,
+        "TreeEnsembleClassifier uses feature {max_feature}, input has {n_features}"
+    );
+    anyhow::ensure!(
+        leaf_class_ids.iter().all(|&cid| (cid as usize) < n_classes),
+        "TreeEnsembleClassifier leaf class id exceeds class count"
+    );
+
+    let mut base_values = optional_onnx_attr(node, "base_values")
+        .map(|attr| onnx_proto::decode_f32s(&attr.floats, "base_values", None))
+        .transpose()?
+        .unwrap_or_default();
+    if base_values.is_empty() {
+        base_values.resize(n_classes, 0.0);
+    }
+    anyhow::ensure!(
+        base_values.len() == n_classes,
+        "TreeEnsembleClassifier base_values length {} != class count {n_classes}",
+        base_values.len(),
+    );
+
+    let post_transform = match optional_attr_str(node, "post_transform")? {
+        None | Some("NONE") => FastPostTransform::None,
+        Some("LOGISTIC") => FastPostTransform::Logistic,
+        Some("SOFTMAX") => FastPostTransform::Softmax,
+        Some(other) => anyhow::bail!("unsupported post_transform {other}"),
+    };
+    let binary_result_layout = n_classes < 3 && leaf_class_ids.iter().all(|&cid| cid == 0);
+
+    Ok(RawEnsemble {
+        n_features,
+        n_classes,
+        n_trees,
+        nodes_featureids,
+        node_ids,
+        tree_ids,
+        true_ids,
+        false_ids,
+        node_values,
+        node_modes,
+        nan_is_true,
+        leaf_node_ids,
+        leaf_tree_ids,
+        leaf_class_ids,
+        leaf_weights,
+        base_values,
+        post_transform,
+        binary_result_layout,
+    })
+}
+
+/// Compile a validated [`RawEnsemble`] into [`TreeKernel::CompactLeq`] when
+/// eligible, else [`TreeKernel::General`].
+fn build_kernel(raw: &RawEnsemble) -> Result<TreeKernel> {
+    build_kernel_impl(raw, true)
+}
+
+#[cfg(test)]
+fn build_kernel_general_only(raw: &RawEnsemble) -> Result<TreeKernel> {
+    build_kernel_impl(raw, false)
+}
+
+fn build_kernel_impl(raw: &RawEnsemble, allow_compact: bool) -> Result<TreeKernel> {
+    let n_nodes = raw.nodes_featureids.len();
+    let sorted_nodes = is_sorted_pairs(&raw.tree_ids, &raw.node_ids);
+    let node_order: Vec<usize> = if sorted_nodes {
+        Vec::new()
+    } else {
+        let mut order: Vec<usize> = (0..n_nodes).collect();
+        order.sort_by_key(|&i| (raw.tree_ids[i], raw.node_ids[i]));
+        order
+    };
+    let src_idx = |flat: usize| -> usize { if sorted_nodes { flat } else { node_order[flat] } };
+
+    // Verify dense tree ids (0..n_trees) and dense per-tree node ids (0..len).
+    let mut tree_offsets = Vec::with_capacity(raw.n_trees);
+    let mut current_tree: Option<u32> = None;
+    for flat in 0..n_nodes {
+        let src = src_idx(flat);
+        let tree_id = raw.tree_ids[src];
+        if Some(tree_id) != current_tree {
+            anyhow::ensure!(
+                tree_id as usize == tree_offsets.len(),
+                "TreeEnsembleClassifier tree ids are not dense (expected {}, got {tree_id})",
+                tree_offsets.len()
+            );
+            current_tree = Some(tree_id);
+            tree_offsets.push(flat);
+        }
+        let tree_offset = *tree_offsets
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier missing tree root"))?;
+        anyhow::ensure!(
+            raw.node_ids[src] as usize == flat - tree_offset,
+            "TreeEnsembleClassifier tree {tree_id} node ids are not dense"
+        );
+    }
+    anyhow::ensure!(
+        tree_offsets.len() == raw.n_trees,
+        "TreeEnsembleClassifier tree count mismatch"
+    );
+
+    if allow_compact && let Some(compact) = try_build_compact_leq(raw, &tree_offsets, src_idx)? {
+        return Ok(TreeKernel::CompactLeq(compact));
+    }
+    build_general(raw, &tree_offsets, src_idx).map(TreeKernel::General)
+}
+
+/// Build the 12-byte DFS pre-order [`CompactLeq`] kernel directly if the model
+/// uses only `BRANCH_LEQ` with non-NaN thresholds, `LOGISTIC`/`NONE`
+/// post-transform, and at most one target-class weight per leaf.
+fn try_build_compact_leq(
+    raw: &RawEnsemble,
+    tree_offsets: &[usize],
+    src_idx: impl Fn(usize) -> usize,
+) -> Result<Option<CompactLeq>> {
+    let post_transform = match raw.post_transform {
+        FastPostTransform::Logistic => CompactPostTransform::Logistic,
+        FastPostTransform::None => CompactPostTransform::None,
+        FastPostTransform::Softmax => return Ok(None),
+    };
+    let target_class = usize::from(!raw.binary_result_layout);
+    let n_nodes = raw.nodes_featureids.len();
+    if target_class >= raw.n_classes
+        || raw.n_features >= CompactNode::FEATURE_MASK as usize
+        || n_nodes >= u32::MAX as usize
+    {
+        return Ok(None);
+    }
+    for i in 0..n_nodes {
+        if let Some(cmp) = raw.node_modes[i]
+            && (cmp != FastCmp::LessEqual || raw.node_values[i].is_nan())
+        {
+            return Ok(None);
+        }
+    }
+
+    // Map each leaf's (tree_id, node_id) in O(1) directly to its flat node
+    // slot, validating every leaf entry points to an actual LEAF node.
+    let mut leaf_weights = vec![0.0f32; n_nodes];
+    let mut leaf_seen_target = vec![false; n_nodes];
+    let target_u32 = u32::try_from(target_class).context("target class exceeds u32")?;
+    for i in 0..raw.leaf_node_ids.len() {
+        let tree_id = raw.leaf_tree_ids[i] as usize;
+        let Some(&start) = tree_offsets.get(tree_id) else {
+            anyhow::bail!("TreeEnsembleClassifier has leaves that do not match any node");
+        };
+        let end = tree_offsets.get(tree_id + 1).copied().unwrap_or(n_nodes);
+        let flat = start
+            .checked_add(raw.leaf_node_ids[i] as usize)
+            .filter(|&idx| idx < end)
+            .ok_or_else(|| {
+                anyhow::anyhow!("TreeEnsembleClassifier has leaves that do not match any node")
+            })?;
+        anyhow::ensure!(
+            raw.node_modes[src_idx(flat)].is_none(),
+            "TreeEnsembleClassifier has leaves that do not match any node"
+        );
+        if raw.leaf_class_ids[i] == target_u32 {
+            // Multiple target-class weights on the same leaf could alter f32
+            // summation order; leave that exotic shape to GeneralTree.
+            if std::mem::replace(&mut leaf_seen_target[flat], true) {
+                return Ok(None);
+            }
+            leaf_weights[flat] = raw.leaf_weights[i];
+        }
+    }
+
+    // Single iterative DFS pass per tree: validates acyclicity and tree
+    // containment while laying out CompactNodes in DFS pre-order so every
+    // branch's true child sits immediately at `idx + 1`.
+    let mut trees = Vec::with_capacity(tree_offsets.len());
+    let mut nodes: Vec<CompactNode> = Vec::with_capacity(n_nodes);
+    let mut seen = vec![false; n_nodes];
+    let mut stack: Vec<(usize, Option<usize>)> = Vec::with_capacity(64);
+    for (tree, &root) in tree_offsets.iter().enumerate() {
+        let end = tree_offsets.get(tree + 1).copied().unwrap_or(n_nodes);
+        trees.push(u32::try_from(nodes.len()).context("compact tree root exceeds u32")?);
+        stack.push((root, None));
+        while let Some((flat, patch_slot)) = stack.pop() {
+            if !(root..end).contains(&flat) || std::mem::replace(&mut seen[flat], true) {
+                anyhow::bail!("TreeEnsembleClassifier tree {tree} is not a tree");
+            }
+            let new_idx = nodes.len();
+            if let Some(slot) = patch_slot {
+                nodes[slot].false_id =
+                    u32::try_from(new_idx).context("compact false branch exceeds u32")?;
+            }
+            let src = src_idx(flat);
+            if raw.node_modes[src].is_some() {
+                nodes.push(CompactNode::branch(
+                    raw.nodes_featureids[src],
+                    raw.node_values[src],
+                    raw.nan_is_true[src],
+                ));
+                let true_flat = root
+                    .checked_add(raw.true_ids[src] as usize)
+                    .context("ONNX true branch index overflow")?;
+                let false_flat = root
+                    .checked_add(raw.false_ids[src] as usize)
+                    .context("ONNX false branch index overflow")?;
+                // Push false first so true is popped immediately next at `new_idx + 1`.
+                stack.push((false_flat, Some(new_idx)));
+                stack.push((true_flat, None));
+            } else {
+                nodes.push(CompactNode::leaf(leaf_weights[flat]));
+            }
+        }
+    }
+
+    Ok(Some(CompactLeq {
+        trees,
+        nodes,
+        base_value: raw.base_values[target_class],
+        post_transform,
+    }))
+}
+
+fn build_general(
+    raw: &RawEnsemble,
+    tree_offsets: &[usize],
+    src_idx: impl Fn(usize) -> usize,
+) -> Result<GeneralTree> {
+    let n_nodes = raw.nodes_featureids.len();
+    let n_leaves = raw.leaf_node_ids.len();
+    let sorted_leaves = is_sorted_pairs(&raw.leaf_tree_ids, &raw.leaf_node_ids);
+    let leaf_order: Vec<usize> = if sorted_leaves {
+        Vec::new()
+    } else {
+        let mut order: Vec<usize> = (0..n_leaves).collect();
+        order.sort_by_key(|&i| (raw.leaf_tree_ids[i], raw.leaf_node_ids[i]));
+        order
+    };
+    let leaf_src = |pos: usize| -> usize { if sorted_leaves { pos } else { leaf_order[pos] } };
+
+    let mut nodes = Vec::with_capacity(n_nodes);
+    let mut leaves = Vec::with_capacity(n_leaves);
+    let mut in_leaf_idx = 0usize;
+
+    for (tree, &tree_offset) in tree_offsets.iter().enumerate() {
+        let end = tree_offsets.get(tree + 1).copied().unwrap_or(n_nodes);
+        for flat in tree_offset..end {
+            let src = src_idx(flat);
+            if let Some(cmp) = raw.node_modes[src] {
+                nodes.push(GeneralTreeNode::Branch {
+                    feature_id: raw.nodes_featureids[src],
+                    threshold: raw.node_values[src],
+                    true_id: u32::try_from(
+                        (raw.true_ids[src] as usize)
+                            .checked_add(tree_offset)
+                            .context("ONNX true branch index overflow")?,
+                    )
+                    .context("ONNX true branch exceeds compact node capacity")?,
+                    false_id: u32::try_from(
+                        (raw.false_ids[src] as usize)
+                            .checked_add(tree_offset)
+                            .context("ONNX false branch index overflow")?,
+                    )
+                    .context("ONNX false branch exceeds compact node capacity")?,
+                    cmp,
+                    nan_is_true: raw.nan_is_true[src],
+                });
+            } else {
+                let start = leaves.len();
+                let tree_u32 = raw.tree_ids[src];
+                let node_u32 = raw.node_ids[src];
+                while in_leaf_idx < n_leaves {
+                    let li = leaf_src(in_leaf_idx);
+                    if raw.leaf_tree_ids[li] != tree_u32 || raw.leaf_node_ids[li] != node_u32 {
+                        break;
+                    }
+                    leaves.push((raw.leaf_class_ids[li], raw.leaf_weights[li]));
+                    in_leaf_idx += 1;
+                }
+                nodes.push(GeneralTreeNode::Leaf {
+                    start: u32::try_from(start)
+                        .context("ONNX leaf index exceeds compact node capacity")?,
+                    end: u32::try_from(leaves.len())
+                        .context("ONNX leaf index exceeds compact node capacity")?,
+                });
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        in_leaf_idx == n_leaves,
+        "TreeEnsembleClassifier has leaves that do not match any node"
+    );
+    check_general_trees(tree_offsets, &nodes)?;
+
+    Ok(GeneralTree {
+        n_classes: raw.n_classes,
+        trees: tree_offsets.to_vec(),
+        nodes,
+        leaves,
+        base_values: raw.base_values.clone(),
+        post_transform: raw.post_transform,
+        binary_result_layout: raw.binary_result_layout,
+    })
+}
+
+/// Every tree must be acyclic and stay within its own slice of `nodes`.
+fn check_general_trees(roots: &[usize], nodes: &[GeneralTreeNode]) -> Result<()> {
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = Vec::with_capacity(64);
+    for (tree, &root) in roots.iter().enumerate() {
+        let end = roots.get(tree + 1).copied().unwrap_or(nodes.len());
+        stack.push(root);
+        while let Some(idx) = stack.pop() {
+            if !(root..end).contains(&idx) || std::mem::replace(&mut seen[idx], true) {
+                anyhow::bail!("TreeEnsembleClassifier tree {tree} is not a tree");
+            }
+            if let GeneralTreeNode::Branch {
+                true_id, false_id, ..
+            } = nodes[idx]
+            {
+                stack.extend([true_id as usize, false_id as usize]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_sorted_pairs(a: &[u32], b: &[u32]) -> bool {
+    a.windows(2)
+        .zip(b.windows(2))
+        .all(|(aw, bw)| (aw[0], bw[0]) <= (aw[1], bw[1]))
+}
+
+/// Whether `name` is an inline initializer holding the single value `1.0`.
+fn is_constant_one(graph: &Graph<'_>, name: &str) -> bool {
+    const ONNX_FLOAT: i32 = 1;
+    graph
+        .initializers
+        .iter()
+        .find(|tensor| tensor.name == name)
+        .is_some_and(|tensor| {
+            if tensor.has_external_data {
+                return false;
+            }
+            let Ok(dims) = onnx_proto::decode_i64s(&tensor.dims) else {
+                return false;
+            };
+            if !dims.iter().all(|&dim| dim == 1) {
+                return false;
+            }
+            if let Ok(floats) = onnx_proto::decode_f32s(&tensor.float_data, "float_data", None)
+                && floats == [1.0]
+            {
+                return true;
+            }
+            (tensor.data_type == 0 || tensor.data_type == ONNX_FLOAT)
+                && tensor.raw_data == 1.0f32.to_le_bytes()
+        })
+}
+
+/// The graph's `TreeEnsembleClassifier`, when it reads the graph input and
+/// its probabilities reach the output through pass-through nodes alone. What
+/// happens to the label output is irrelevant; it is never read.
+fn ensemble_node<'a>(graph: &'a Graph<'a>) -> Result<&'a Node<'a>> {
+    let node = graph
+        .nodes
+        .iter()
+        .find(|node| node.op_type == "TreeEnsembleClassifier")
+        .ok_or_else(|| anyhow::anyhow!("ONNX graph has no TreeEnsembleClassifier node"))?;
+    if node.inputs.first() != graph.inputs.first().map(|input| &input.name) {
+        anyhow::bail!("TreeEnsembleClassifier does not read the graph input directly");
+    }
+    // ONNX nodes are topologically sorted, so one pass follows every tensor
+    // derived from the probabilities.
+    let mut probabilities: HashSet<&str> = node.outputs.get(1).copied().into_iter().collect();
+    for other in graph
+        .nodes
+        .iter()
+        .filter(|other| !std::ptr::eq(*other, node))
+    {
+        if !other
+            .inputs
+            .iter()
+            .any(|input| probabilities.contains(input))
+        {
+            continue;
+        }
+        let pass_through = match other.op_type {
+            "ZipMap" | "Identity" => true,
+            // LightGBM's exporter multiplies the probabilities by a constant 1.
+            "Mul" => other
+                .inputs
+                .iter()
+                .find(|input| !probabilities.contains(**input))
+                .is_some_and(|factor| is_constant_one(graph, factor)),
+            _ => false,
+        };
+        if !pass_through {
+            anyhow::bail!(
+                "ONNX graph transforms the probabilities with {}, which is not supported",
+                other.op_type
+            );
+        }
+        probabilities.extend(other.outputs.iter().copied());
+    }
+    Ok(node)
+}
+
+fn onnx_attr<'a>(node: &'a Node<'a>, name: &str) -> Result<&'a Attribute<'a>> {
     optional_onnx_attr(node, name)
         .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier missing attribute {name}"))
 }
 
-fn optional_onnx_attr<'a>(
-    node: &'a tract_onnx::pb::NodeProto,
-    name: &str,
-) -> Option<&'a tract_onnx::pb::AttributeProto> {
-    node.attribute.iter().find(|attr| attr.name == name)
+fn optional_onnx_attr<'a>(node: &'a Node<'a>, name: &str) -> Option<&'a Attribute<'a>> {
+    node.attributes.iter().find(|attr| attr.name == name)
 }
 
-fn attr_usizes(node: &tract_onnx::pb::NodeProto, name: &str) -> Result<Vec<usize>> {
-    onnx_attr(node, name)?
-        .ints
-        .iter()
-        .map(|&value| {
-            usize::try_from(value)
-                .with_context(|| format!("attribute {name} has negative value {value}"))
-        })
-        .collect()
+fn attr_u32s(node: &Node<'_>, name: &str) -> Result<Vec<u32>> {
+    onnx_proto::decode_u32s(&onnx_attr(node, name)?.ints, name, None)
 }
 
-/// `values` of attribute `name`, refused unless there are exactly `expected`.
-fn exact_len<T>(name: &str, values: Vec<T>, expected: usize) -> Result<Vec<T>> {
+fn attr_u32s_exact(node: &Node<'_>, name: &str, expected: usize) -> Result<Vec<u32>> {
+    onnx_proto::decode_u32s(&onnx_attr(node, name)?.ints, name, Some(expected))
+}
+
+fn attr_floats_exact(node: &Node<'_>, name: &str, expected: usize) -> Result<Vec<f32>> {
+    onnx_proto::decode_f32s(&onnx_attr(node, name)?.floats, name, Some(expected))
+}
+
+fn attr_modes_exact(node: &Node<'_>, name: &str, expected: usize) -> Result<Vec<Option<FastCmp>>> {
+    let raw = &onnx_attr(node, name)?.strings;
     anyhow::ensure!(
-        values.len() == expected,
+        raw.len() == expected,
         "attribute {name} length {} != expected {expected}",
-        values.len()
+        raw.len()
     );
-    Ok(values)
+    let mut out = Vec::with_capacity(expected);
+    for bytes in raw {
+        out.push(parse_fast_cmp(bytes)?);
+    }
+    Ok(out)
 }
 
-fn attr_usizes_exact(
-    node: &tract_onnx::pb::NodeProto,
-    name: &str,
-    expected: usize,
-) -> Result<Vec<usize>> {
-    exact_len(name, attr_usizes(node, name)?, expected)
+fn optional_attr_str<'a>(node: &'a Node<'a>, name: &str) -> Result<Option<&'a str>> {
+    let Some(bytes) = optional_onnx_attr(node, name).and_then(|attr| attr.s) else {
+        return Ok(None);
+    };
+    std::str::from_utf8(bytes)
+        .map(Some)
+        .with_context(|| format!("attribute {name} contains non-UTF8 string"))
 }
 
-fn attr_floats_exact(
-    node: &tract_onnx::pb::NodeProto,
-    name: &str,
-    expected: usize,
-) -> Result<Vec<f32>> {
-    exact_len(name, onnx_attr(node, name)?.floats.clone(), expected)
-}
-
-fn attr_strings_exact(
-    node: &tract_onnx::pb::NodeProto,
-    name: &str,
-    expected: usize,
-) -> Result<Vec<String>> {
-    let values = onnx_attr(node, name)?
-        .strings
-        .iter()
-        .map(|bytes| {
-            std::str::from_utf8(bytes)
-                .map(str::to_owned)
-                .with_context(|| format!("attribute {name} contains non-UTF8 string"))
-        })
-        .collect::<Result<_>>()?;
-    exact_len(name, values, expected)
-}
-
-fn optional_attr_string(node: &tract_onnx::pb::NodeProto, name: &str) -> Result<Option<String>> {
-    optional_onnx_attr(node, name)
-        .map(|attr| {
-            std::str::from_utf8(&attr.s)
-                .map(str::to_owned)
-                .with_context(|| format!("attribute {name} contains non-UTF8 string"))
-        })
-        .transpose()
-}
-
-fn optional_attr_bools(
-    node: &tract_onnx::pb::NodeProto,
-    name: &str,
-    expected: usize,
-) -> Result<Vec<bool>> {
+fn optional_attr_bools(node: &Node<'_>, name: &str, expected: usize) -> Result<Vec<bool>> {
     let Some(attr) = optional_onnx_attr(node, name) else {
         return Ok(vec![false; expected]);
     };
-    exact_len(
-        name,
-        attr.ints.iter().map(|&value| value != 0).collect(),
-        expected,
-    )
+    onnx_proto::decode_bools_exact(&attr.ints, name, expected)
 }
 
-fn onnx_class_count(node: &tract_onnx::pb::NodeProto) -> Result<usize> {
-    let int_count = optional_onnx_attr(node, "classlabels_int64s").map(|attr| attr.ints.len());
+fn onnx_class_count(node: &Node<'_>) -> Result<usize> {
+    let int_count = optional_onnx_attr(node, "classlabels_int64s")
+        .map(|attr| onnx_proto::count_ints(&attr.ints))
+        .transpose()?;
     let string_count =
         optional_onnx_attr(node, "classlabels_strings").map(|attr| attr.strings.len());
     match (int_count, string_count) {
@@ -603,46 +1014,44 @@ fn onnx_class_count(node: &tract_onnx::pb::NodeProto) -> Result<usize> {
     }
 }
 
-fn onnx_input_feature_count(graph: &tract_onnx::pb::GraphProto) -> Result<usize> {
+fn onnx_input_feature_count(graph: &Graph<'_>) -> Result<usize> {
     let input = graph
-        .input
+        .inputs
         .first()
         .ok_or_else(|| anyhow::anyhow!("ONNX graph has no input"))?;
-    let value = input
-        .r#type
-        .as_ref()
-        .and_then(|ty| ty.value.as_ref())
-        .ok_or_else(|| anyhow::anyhow!("ONNX input has no type"))?;
-    let tract_onnx::pb::type_proto::Value::TensorType(tensor_type) = value;
-    let shape = tensor_type
+    anyhow::ensure!(input.has_type, "ONNX input has no type");
+    anyhow::ensure!(input.has_tensor_type, "ONNX input is not a tensor");
+    let shape = input
         .shape
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| anyhow::anyhow!("ONNX input tensor has no shape"))?;
     let feature_dim = shape
-        .dim
         .get(1)
-        .and_then(|dim| dim.value.as_ref())
         .ok_or_else(|| anyhow::anyhow!("ONNX input has no feature dimension"))?;
-    match feature_dim {
-        tract_onnx::pb::tensor_shape_proto::dimension::Value::DimValue(value) => {
-            usize::try_from(*value).context("ONNX feature dimension is negative")
+    match *feature_dim {
+        onnx_proto::Dim::Value(value) => {
+            usize::try_from(value).context("ONNX feature dimension is negative")
         }
-        tract_onnx::pb::tensor_shape_proto::dimension::Value::DimParam(param) => {
+        onnx_proto::Dim::Param(param) => {
             anyhow::bail!("ONNX feature dimension is symbolic: {param}")
         }
+        onnx_proto::Dim::Unknown => anyhow::bail!("ONNX input has no feature dimension"),
     }
 }
 
-fn parse_fast_cmp(mode: &str) -> Result<Option<FastCmp>> {
+fn parse_fast_cmp(mode: &[u8]) -> Result<Option<FastCmp>> {
     match mode {
-        "BRANCH_LEQ" => Ok(Some(FastCmp::LessEqual)),
-        "BRANCH_LT" => Ok(Some(FastCmp::Less)),
-        "BRANCH_GTE" => Ok(Some(FastCmp::GreaterEqual)),
-        "BRANCH_GT" => Ok(Some(FastCmp::Greater)),
-        "BRANCH_EQ" => Ok(Some(FastCmp::Equal)),
-        "BRANCH_NEQ" => Ok(Some(FastCmp::NotEqual)),
-        "LEAF" => Ok(None),
-        other => anyhow::bail!("unsupported tree node mode {other}"),
+        b"BRANCH_LEQ" => Ok(Some(FastCmp::LessEqual)),
+        b"BRANCH_LT" => Ok(Some(FastCmp::Less)),
+        b"BRANCH_GTE" => Ok(Some(FastCmp::GreaterEqual)),
+        b"BRANCH_GT" => Ok(Some(FastCmp::Greater)),
+        b"BRANCH_EQ" => Ok(Some(FastCmp::Equal)),
+        b"BRANCH_NEQ" => Ok(Some(FastCmp::NotEqual)),
+        b"LEAF" => Ok(None),
+        other => anyhow::bail!(
+            "unsupported tree node mode {}",
+            String::from_utf8_lossy(other)
+        ),
     }
 }
 

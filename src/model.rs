@@ -3,9 +3,10 @@
 //! ## Model file format
 //!
 //! Only **`.onnx`** is supported: the portable inference graph the training
-//! pipeline exports (LightGBM through `onnxmltools.convert_lightgbm`). It is
-//! loaded with `tract` (pure Rust, no FFI), or walked directly when it is a
-//! plain tree ensemble. Any other model artifact is rejected at load.
+//! pipeline exports (LightGBM through `onnxmltools.convert_lightgbm`). The
+//! `TreeEnsembleClassifier` protobuf is decoded and walked directly in pure
+//! Rust with no external ONNX runtime. Any other model artifact is rejected at
+//! load.
 //!
 //! ## Bundle layout
 //!
@@ -860,6 +861,7 @@ mod curve;
 mod fast_tree;
 mod load;
 mod logodds;
+mod onnx_proto;
 mod policy;
 mod verdict;
 

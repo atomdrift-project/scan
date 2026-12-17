@@ -86,9 +86,6 @@ toml = "1"
 semver = "1"
 anyhow = "1"
 dirs = "6.0"
-# Pure-Rust ONNX inference for the LightGBM route models.
-tract-onnx = { version = "0.21", default-features = false }
-tract-linalg = "0.21"
 sha2 = "0.11"
 # Encodes non-JSON registry documents in an upload's provenance (already in the graph).
 base64 = "0.22"

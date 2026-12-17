@@ -1,44 +1,27 @@
-//! Running one ONNX graph: tract, or the fast tree evaluator when the graph
-//! is a plain tree ensemble.
+//! Running one ONNX `TreeEnsembleClassifier` route member, or an ensemble of
+//! multi-seed members.
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::fast_tree::FastTreeBackend;
 use crate::features::EnsembleAggregation;
 
-/// One trained route member: a serialized ONNX graph scored single-sample,
-/// returning the positive-class probability. ONNX is the only model format
-/// scan loads.
+/// Maximum ensemble member count kept on the stack during scoring; multi-seed
+/// bundles typically carry 3–5 seeds.
+const STACK_MEMBERS: usize = 8;
+
+/// One trained route member: a serialized ONNX `TreeEnsembleClassifier` graph
+/// scored single-sample, returning the positive-class log-odds. ONNX is the
+/// only model format scan loads.
 ///
 /// The graph is `onnxmltools.convert_lightgbm`'s standard output:
 /// inputs `("input", float32, [N, n_features])`, outputs
 /// `[label (int64, [N]), probabilities (float32, [N, 2])]`. We
 /// ignore the label output and use column 1 of probabilities.
-///
-/// A plain tree ensemble is walked directly ([`FastTreeBackend`]); any other
-/// graph falls back to tract.
 #[derive(Debug)]
-pub(super) enum OnnxModel {
-    Fast(FastTreeBackend),
-    Tract(TractOnnxBackend),
-}
-
-pub(super) struct TractOnnxBackend {
-    /// Pre-optimized tract plan. Stored as a runnable model so
-    /// `.run` calls don't re-optimize each prediction.
-    pub(super) plan: tract_onnx::prelude::TypedRunnableModel<tract_onnx::prelude::TypedModel>,
-    pub(super) n_features: usize,
-}
-
-impl std::fmt::Debug for TractOnnxBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TractOnnxBackend")
-            .field("n_features", &self.n_features)
-            .finish_non_exhaustive()
-    }
-}
+pub(super) struct OnnxModel(FastTreeBackend);
 
 impl OnnxModel {
     /// Load one `.onnx` member.
@@ -49,141 +32,33 @@ impl OnnxModel {
                 path.display(),
             );
         }
-        match FastTreeBackend::load(path) {
-            Ok(fast) => {
-                tracing::debug!(
-                    path = %path.display(),
-                    features = fast.n_features,
-                    trees = fast.trees.len(),
-                    "loaded fast ONNX tree ensemble"
-                );
-                return Ok(Self::Fast(fast));
-            }
-            Err(error) => {
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %error,
-                    "fast ONNX tree loader did not accept model; falling back to tract"
-                );
-            }
-        }
-        Ok(Self::Tract(TractOnnxBackend::load(path)?))
+        let fast = FastTreeBackend::load(path)?;
+        tracing::debug!(
+            path = %path.display(),
+            features = fast.n_features,
+            trees = fast.tree_count(),
+            "loaded ONNX tree ensemble"
+        );
+        Ok(Self(fast))
     }
 
-    /// Positive-class log-odds. The fast evaluator returns the raw margin;
-    /// tract only exposes an f32 probability, whose log-odds saturate near 1
-    /// (no shipped route takes that path; see LEVEL_PLAN.md).
+    /// Positive-class log-odds (raw tree margin before logistic transform).
+    #[inline]
     pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
-        match self {
-            Self::Fast(fast) => fast.predict_logit(features),
-            Self::Tract(tract) => tract
-                .predict(features)
-                .map(|p| super::logodds::logit(f64::from(p))),
-        }
+        self.0.predict_logit(features)
     }
 
+    #[inline]
     pub(super) const fn n_features(&self) -> usize {
-        match self {
-            Self::Fast(fast) => fast.n_features,
-            Self::Tract(tract) => tract.n_features,
-        }
+        self.0.n_features
     }
 }
 
-impl TractOnnxBackend {
-    pub(super) fn load(path: &Path) -> Result<Self> {
-        use tract_onnx::prelude::*;
-        // Parse the ONNX graph first to recover n_features from the
-        // (dynamic-batch) input fact.
-        // Read from an open file rather than by path: given a path, tract
-        // resolves a tensor's `external_data` location against the model's
-        // directory with no containment, so a downloaded model could read any
-        // local file into its weights. Without a directory, it refuses.
-        let mut file = std::fs::File::open(path)
-            .with_context(|| format!("opening ONNX model {}", path.display()))?;
-        let mut model = tract_onnx::onnx()
-            .model_for_read(&mut file)
-            .with_context(|| format!("parsing ONNX model {}", path.display()))?;
-        let input_fact_dyn = model
-            .input_fact(0)
-            .with_context(|| format!("reading input fact from {}", path.display()))?
-            .clone();
-        // input fact's shape is a ShapeFactoid with per-dim factoids.
-        // batch dim is unknown (the converter set it dynamic); the
-        // feature dim is concrete (the converter pinned n_features
-        // explicitly). Resolve the concrete feature dim via the
-        // Factoid::concretize trait method, then to_usize.
-        use tract_onnx::tract_hir::infer::Factoid;
-        use tract_onnx::tract_hir::internal::DimLike;
-        let n_features = input_fact_dyn
-            .shape
-            .dim(1)
-            .ok_or_else(|| {
-                anyhow::anyhow!("ONNX input has no feature dimension in {}", path.display())
-            })?
-            .concretize()
-            .ok_or_else(|| anyhow::anyhow!("non-concrete feature dim in {}", path.display()))?
-            .to_usize()
-            .with_context(|| format!("feature dim not usize in {}", path.display()))?;
-        // Pin batch dim to 1 so tract can optimize the graph.
-        // Scan infers one file at a time; multi-seed
-        // ensembling averages across seed members, not across a
-        // batch dimension. If we ever want batched scoring, swap
-        // this for a symbolic dim via tract_pulse.
-        let pinned_fact = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, n_features));
-        model = model
-            .with_input_fact(0, pinned_fact)
-            .with_context(|| format!("pinning batch dim for {}", path.display()))?;
-        let plan = model
-            .into_optimized()
-            .with_context(|| format!("optimizing ONNX model {}", path.display()))?
-            .into_runnable()
-            .with_context(|| format!("making ONNX model runnable {}", path.display()))?;
-        Ok(Self { plan, n_features })
-    }
-
-    /// Score one vector of `n_features` (checked by [`Backend::predict`]).
-    pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
-        use tract_onnx::prelude::*;
-        // Build a (1, n_features) f32 tensor. We copy because tract
-        // takes owned input. For single-sample inference at scan time
-        // this is a single allocation per call; perfectly cheap.
-        let input: Tensor =
-            tract_ndarray::Array2::from_shape_vec((1, self.n_features), features.to_vec())
-                .context("building ONNX input tensor")?
-                .into();
-        let outputs = self
-            .plan
-            .run(tvec!(input.into()))
-            .context("ONNX inference run failed")?;
-        // onnxmltools' LightGBM classifier exports outputs in
-        // [label, probabilities] order. probabilities is (1, 2) where
-        // column 1 is the positive-class probability — matches the
-        // contract the rest of model.rs expects from .predict().
-        let probs = outputs
-            .get(1)
-            .ok_or_else(|| anyhow::anyhow!("ONNX missing probabilities output"))?;
-        let view = probs
-            .to_array_view::<f32>()
-            .context("ONNX probabilities output not f32")?;
-        let probs_slice = view
-            .as_slice()
-            .ok_or_else(|| anyhow::anyhow!("ONNX probabilities not contiguous"))?;
-        if probs_slice.len() != 2 {
-            anyhow::bail!(
-                "ONNX probabilities length {} != 2 (expected binary [neg, pos])",
-                probs_slice.len()
-            );
-        }
-        Ok(probs_slice[1])
-    }
-}
-
-/// Inference backend powering a loaded [`Model`].
+/// Inference backend powering a loaded [`super::Model`].
 ///
 /// Holds one or more trained models for a route: a single `model.onnx` is
 /// `first` with no `rest`; a multi-seed route (`models/seed_NN.onnx`) loads
-/// every seed, and `predict` combines scores as specified by the bundle.
+/// every seed, and `predict_logit` combines scores as specified by the bundle.
 ///
 /// Every member has the same `num_features`; a mismatch is rejected at load.
 #[derive(Debug)]
@@ -212,13 +87,25 @@ impl Backend {
                 self.num_features()
             );
         }
-        let mut margins = std::iter::once(&self.first)
-            .chain(&self.rest)
-            .map(|member| member.predict_logit(features))
-            .collect::<Result<Vec<_>>>()?;
+        if self.rest.is_empty() {
+            return self.first.predict_logit(features);
+        }
+        let n = 1 + self.rest.len();
+        let mut stack_buf = [0.0f64; STACK_MEMBERS];
+        let mut heap_buf;
+        let margins: &mut [f64] = if n <= STACK_MEMBERS {
+            &mut stack_buf[..n]
+        } else {
+            heap_buf = vec![0.0f64; n];
+            &mut heap_buf[..]
+        };
+        margins[0] = self.first.predict_logit(features)?;
+        for (slot, member) in margins[1..].iter_mut().zip(&self.rest) {
+            *slot = member.predict_logit(features)?;
+        }
         Ok(match self.aggregation {
-            EnsembleAggregation::Median => super::logodds::median_logit(&mut margins),
-            EnsembleAggregation::Mean => super::logodds::mean_probability_logit(&margins),
+            EnsembleAggregation::Median => super::logodds::median_logit(margins),
+            EnsembleAggregation::Mean => super::logodds::mean_probability_logit(margins),
         })
     }
 

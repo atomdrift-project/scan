@@ -1,5 +1,5 @@
 //! Atomdrift Scan classifies files as benign, suspicious, or hostile using
-//! `cleave` static analysis plus an ensemble of ONNX models (run via `tract`).
+//! `cleave` static analysis plus an ensemble of ONNX tree models.
 //!
 //! Library users want [`Analyzer`], or [`ScanConfig`] with [`engine::run`]:
 //! - [`Analyzer`] scans bytes or a file and returns a [`ScanResult`].

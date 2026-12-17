@@ -16,11 +16,6 @@ ignore = [
     # not confine paths. cleave extracts through its own callback, which
     # sanitizes every entry path, and carries the same ignore.
     { id = "RUSTSEC-2026-0245", reason = "cleave never calls decompress_impl" },
-    # tract-nnef: the overflow is in the NNEF `.dat` tensor reader. scan loads
-    # only ONNX (src/model), whose tensors tract-onnx parses itself. The fixed
-    # 0.21.16 pins libm =0.2.11, which wasmtime (via yara-x) cannot share;
-    # the way out is tract 0.22.2+.
-    { id = "RUSTSEC-2026-0217", reason = "NNEF DatLoader only; scan loads ONNX" },
 ]
 
 [licenses]

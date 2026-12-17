@@ -5,10 +5,6 @@
 # --- Unmaintained notices (not vulnerabilities) ------------------------------
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2026-0319"
-reason = "anymap2 is unmaintained (not a vulnerability) and is only a build-dependency of tract-linalg via liquid; it is never compiled into atomscan."
-
-[[IgnoredVulns]]
 id = "RUSTSEC-2025-0141"
 reason = "bincode 1.3.3 is an unmaintained notice (not a vulnerability), pulled in transitively via cleave -> dmgwiz."
 
@@ -18,7 +14,7 @@ reason = "chrono is an unmaintained notice (not a vulnerability), pulled in tran
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0436"
-reason = "paste is an unmaintained compile-time proc-macro (not a vulnerability), pulled in transitively via cleave (tikv-jemalloc-ctl) and tract."
+reason = "paste is an unmaintained compile-time proc-macro (not a vulnerability), pulled in transitively via cleave (tikv-jemalloc-ctl)."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0246"
@@ -29,11 +25,3 @@ reason = "sevenz-rust is an unmaintained notice (not a vulnerability), pulled in
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0245"
 reason = "sevenz-rust via cleave: cleave extracts through SevenZReader callbacks with its own path sanitization and never calls decompress_impl."
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0217"
-reason = "tract-nnef integer overflow is in the NNEF .dat tensor reader (DatLoader); scan only loads ONNX models (src/model/backend.rs) and never invokes NNEF parsing."
-
-[[IgnoredVulns]]
-id = "GHSA-h668-6x6g-f8r5"
-reason = "TractOnnxBackend::load (src/model/backend.rs) opens the file and calls model_for_read(&mut file) without a model directory, so tract refuses external_data tensors; FastTreeBackend::load (src/model/fast_tree.rs) only decodes the protobuf via proto_model_for_path and never resolves external data."
