@@ -270,8 +270,8 @@ impl FastTreeBackend {
     #[cfg(test)]
     pub(super) fn predict(&self, features: &[f32]) -> Result<f32> {
         anyhow::ensure!(
-            features.len() >= self.n_features,
-            "feature vector length {} < expected {}",
+            features.len() == self.n_features,
+            "feature vector length {} != expected {}",
             features.len(),
             self.n_features
         );
@@ -287,8 +287,8 @@ impl FastTreeBackend {
     /// fall back to the log-odds of their output.
     pub(super) fn predict_logit(&self, features: &[f32]) -> Result<f64> {
         anyhow::ensure!(
-            features.len() >= self.n_features,
-            "feature vector length {} < expected {}",
+            features.len() == self.n_features,
+            "feature vector length {} != expected {}",
             features.len(),
             self.n_features
         );
@@ -521,32 +521,42 @@ fn parse_raw_ensemble(graph: &Graph<'_>) -> Result<RawEnsemble> {
     let leaf_class_ids = attr_u32s_exact(node, "class_ids", n_leaves)?;
     let leaf_weights = attr_floats_exact(node, "class_weights", n_leaves)?;
 
-    anyhow::ensure!(
-        tree_ids.first().copied() == Some(0) && leaf_tree_ids.first().copied() == Some(0),
-        "TreeEnsembleClassifier tree ids must start at 0"
-    );
-    let last_tree = tree_ids
-        .last()
+    // Compute min/max across all entries rather than checking first/last so
+    // valid ONNX files with unsorted tree or leaf arrays still load cleanly.
+    let min_tree = tree_ids.iter().copied().min();
+    let max_tree = tree_ids
+        .iter()
         .copied()
+        .max()
         .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier has no tree ids"))?
         as usize;
+    anyhow::ensure!(
+        min_tree == Some(0),
+        "TreeEnsembleClassifier tree ids must start at 0"
+    );
     // Every tree has at least one node, so a larger id is corrupt — and would
     // otherwise size an allocation (or overflow `+ 1`).
     anyhow::ensure!(
-        last_tree < n_nodes,
-        "TreeEnsembleClassifier tree id {last_tree} exceeds its {n_nodes} nodes"
+        max_tree < n_nodes,
+        "TreeEnsembleClassifier tree id {max_tree} exceeds its {n_nodes} nodes"
     );
-    let n_trees = last_tree + 1;
+    let n_trees = max_tree + 1;
+    let max_leaf_tree = leaf_tree_ids.iter().copied().max().unwrap_or(0) as usize;
     anyhow::ensure!(
-        leaf_tree_ids.last().copied().map(|v| v as usize) == Some(n_trees - 1),
-        "TreeEnsembleClassifier node/leaf tree counts mismatch"
+        max_leaf_tree < n_trees,
+        "TreeEnsembleClassifier leaf tree id {max_leaf_tree} exceeds tree count {n_trees}"
     );
 
-    let max_feature = nodes_featureids.iter().copied().max().unwrap_or(0) as usize;
-    anyhow::ensure!(
-        max_feature < n_features,
-        "TreeEnsembleClassifier uses feature {max_feature}, input has {n_features}"
-    );
+    // Check feature bounds on branch nodes (leaf nodes never read a feature).
+    for (i, mode) in node_modes.iter().enumerate() {
+        if mode.is_some() {
+            let fid = nodes_featureids[i] as usize;
+            anyhow::ensure!(
+                fid < n_features,
+                "TreeEnsembleClassifier uses feature {fid}, input has {n_features}"
+            );
+        }
+    }
     anyhow::ensure!(
         leaf_class_ids.iter().all(|&cid| (cid as usize) < n_classes),
         "TreeEnsembleClassifier leaf class id exceeds class count"
@@ -890,31 +900,48 @@ fn is_constant_one(graph: &Graph<'_>, name: &str) -> bool {
             if !dims.iter().all(|&dim| dim == 1) {
                 return false;
             }
-            if let Ok(floats) = onnx_proto::decode_f32s(&tensor.float_data, "float_data", None)
-                && floats == [1.0]
-            {
-                return true;
+            if !tensor.float_data.is_empty() {
+                return onnx_proto::decode_f32s(&tensor.float_data, "float_data", None)
+                    .is_ok_and(|floats| floats == [1.0]);
             }
             (tensor.data_type == 0 || tensor.data_type == ONNX_FLOAT)
                 && tensor.raw_data == 1.0f32.to_le_bytes()
         })
 }
 
-/// The graph's `TreeEnsembleClassifier`, when it reads the graph input and
-/// its probabilities reach the output through pass-through nodes alone. What
-/// happens to the label output is irrelevant; it is never read.
+/// The graph's single `TreeEnsembleClassifier`, when it reads the graph input
+/// directly and its probabilities reach the output through pass-through nodes
+/// alone. What happens to the label output is irrelevant; it is never read.
 fn ensemble_node<'a>(graph: &'a Graph<'a>) -> Result<&'a Node<'a>> {
-    let node = graph
+    let mut classifiers = graph
         .nodes
         .iter()
-        .find(|node| node.op_type == "TreeEnsembleClassifier")
+        .filter(|node| node.op_type == "TreeEnsembleClassifier");
+    let node = classifiers
+        .next()
         .ok_or_else(|| anyhow::anyhow!("ONNX graph has no TreeEnsembleClassifier node"))?;
-    if node.inputs.first() != graph.inputs.first().map(|input| &input.name) {
+    anyhow::ensure!(
+        classifiers.next().is_none(),
+        "ONNX graph has multiple TreeEnsembleClassifier nodes"
+    );
+    let graph_input = graph
+        .inputs
+        .first()
+        .map(|input| input.name)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ONNX graph has no input"))?;
+    if node.inputs.len() != 1 || node.inputs[0] != graph_input {
         anyhow::bail!("TreeEnsembleClassifier does not read the graph input directly");
     }
+    let prob_output = node
+        .outputs
+        .get(1)
+        .copied()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("TreeEnsembleClassifier has no probabilities output"))?;
     // ONNX nodes are topologically sorted, so one pass follows every tensor
     // derived from the probabilities.
-    let mut probabilities: HashSet<&str> = node.outputs.get(1).copied().into_iter().collect();
+    let mut probabilities: HashSet<&str> = HashSet::from([prob_output]);
     for other in graph
         .nodes
         .iter()
@@ -930,11 +957,14 @@ fn ensemble_node<'a>(graph: &'a Graph<'a>) -> Result<&'a Node<'a>> {
         let pass_through = match other.op_type {
             "ZipMap" | "Identity" => true,
             // LightGBM's exporter multiplies the probabilities by a constant 1.
-            "Mul" => other
-                .inputs
-                .iter()
-                .find(|input| !probabilities.contains(**input))
-                .is_some_and(|factor| is_constant_one(graph, factor)),
+            "Mul" => {
+                other.inputs.len() == 2
+                    && other
+                        .inputs
+                        .iter()
+                        .find(|input| !probabilities.contains(**input))
+                        .is_some_and(|factor| is_constant_one(graph, factor))
+            }
             _ => false,
         };
         if !pass_through {
@@ -943,7 +973,15 @@ fn ensemble_node<'a>(graph: &'a Graph<'a>) -> Result<&'a Node<'a>> {
                 other.op_type
             );
         }
-        probabilities.extend(other.outputs.iter().copied());
+        probabilities.extend(other.outputs.iter().copied().filter(|s| !s.is_empty()));
+    }
+    if let Some(&graph_prob_out) = graph.outputs.get(1)
+        && !graph_prob_out.is_empty()
+    {
+        anyhow::ensure!(
+            probabilities.contains(graph_prob_out),
+            "ONNX graph probabilities output {graph_prob_out:?} does not come from TreeEnsembleClassifier"
+        );
     }
     Ok(node)
 }
@@ -984,9 +1022,12 @@ fn attr_modes_exact(node: &Node<'_>, name: &str, expected: usize) -> Result<Vec<
 }
 
 fn optional_attr_str<'a>(node: &'a Node<'a>, name: &str) -> Result<Option<&'a str>> {
-    let Some(bytes) = optional_onnx_attr(node, name).and_then(|attr| attr.s) else {
+    let Some(attr) = optional_onnx_attr(node, name) else {
         return Ok(None);
     };
+    let bytes = attr.s.ok_or_else(|| {
+        anyhow::anyhow!("TreeEnsembleClassifier attribute {name} has no string payload")
+    })?;
     std::str::from_utf8(bytes)
         .map(Some)
         .with_context(|| format!("attribute {name} contains non-UTF8 string"))
@@ -1015,20 +1056,28 @@ fn onnx_class_count(node: &Node<'_>) -> Result<usize> {
 }
 
 fn onnx_input_feature_count(graph: &Graph<'_>) -> Result<usize> {
+    const ONNX_FLOAT: i32 = 1;
     let input = graph
         .inputs
         .first()
         .ok_or_else(|| anyhow::anyhow!("ONNX graph has no input"))?;
     anyhow::ensure!(input.has_type, "ONNX input has no type");
     anyhow::ensure!(input.has_tensor_type, "ONNX input is not a tensor");
+    anyhow::ensure!(
+        input.elem_type == 0 || input.elem_type == ONNX_FLOAT,
+        "ONNX input tensor element type {} is not float32",
+        input.elem_type
+    );
     let shape = input
         .shape
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("ONNX input tensor has no shape"))?;
-    let feature_dim = shape
-        .get(1)
-        .ok_or_else(|| anyhow::anyhow!("ONNX input has no feature dimension"))?;
-    match *feature_dim {
+    anyhow::ensure!(
+        shape.len() == 2,
+        "ONNX input tensor must be 2-D [N, n_features], got rank {}",
+        shape.len()
+    );
+    match shape[1] {
         onnx_proto::Dim::Value(value) => {
             usize::try_from(value).context("ONNX feature dimension is negative")
         }

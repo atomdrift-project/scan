@@ -16,6 +16,7 @@ pub(super) struct Graph<'a> {
     pub(super) nodes: Vec<Node<'a>>,
     pub(super) initializers: Vec<TensorInit<'a>>,
     pub(super) inputs: Vec<ValueInfo<'a>>,
+    pub(super) outputs: Vec<&'a str>,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +51,7 @@ pub(super) struct ValueInfo<'a> {
     pub(super) name: &'a str,
     pub(super) has_type: bool,
     pub(super) has_tensor_type: bool,
+    pub(super) elem_type: i32,
     pub(super) shape: Option<Vec<Dim<'a>>>,
 }
 
@@ -283,8 +285,8 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn read_tag(&mut self) -> Result<(u32, u8)> {
-        let tag = self.read_varint()?;
-        let field = u32::try_from(tag >> 3).context("protobuf field number overflow")?;
+        let tag = u32::try_from(self.read_varint()?).context("protobuf tag overflow")?;
+        let field = tag >> 3;
         anyhow::ensure!(field != 0, "invalid protobuf field number 0");
         let wire = (tag & 7) as u8;
         Ok((field, wire))
@@ -380,11 +382,28 @@ fn parse_graph<'a>(bytes: &'a [u8], graph: &mut Graph<'a>) -> Result<()> {
                 .initializers
                 .push(parse_tensor_init(cursor.read_bytes()?)?),
             (11, WIRE_LEN) => graph.inputs.push(parse_value_info(cursor.read_bytes()?)?),
-            (1 | 5 | 11, _) => anyhow::bail!("unexpected wire type {wire} in GraphProto"),
+            (12, WIRE_LEN) => graph
+                .outputs
+                .push(parse_value_info_name(cursor.read_bytes()?)?),
+            (1 | 5 | 11 | 12, _) => anyhow::bail!("unexpected wire type {wire} in GraphProto"),
             _ => cursor.skip_field(wire)?,
         }
     }
     Ok(())
+}
+
+fn parse_value_info_name(bytes: &[u8]) -> Result<&str> {
+    let mut cursor = Cursor(bytes);
+    let mut name = "";
+    while !cursor.is_empty() {
+        let (field, wire) = cursor.read_tag()?;
+        match (field, wire) {
+            (1, WIRE_LEN) => name = cursor.read_str()?,
+            (1, _) => anyhow::bail!("unexpected wire type {wire} in ValueInfoProto.name"),
+            _ => cursor.skip_field(wire)?,
+        }
+    }
+    Ok(name)
 }
 
 fn parse_node<'a>(bytes: &'a [u8]) -> Result<Node<'a>> {
@@ -503,11 +522,15 @@ fn parse_tensor_type<'a>(bytes: &'a [u8], info: &mut ValueInfo<'a>) -> Result<()
     while !cursor.is_empty() {
         let (field, wire) = cursor.read_tag()?;
         match (field, wire) {
+            (1, WIRE_VARINT) => {
+                info.elem_type = i32::try_from(raw_to_i64(cursor.read_varint()?))
+                    .context("TypeProto.Tensor.elem_type out of i32 range")?;
+            }
             (2, WIRE_LEN) => {
                 let dims = info.shape.get_or_insert_with(Vec::new);
                 parse_shape(cursor.read_bytes()?, dims)?;
             }
-            (2, _) => anyhow::bail!("unexpected wire type {wire} in TypeProto.Tensor.shape"),
+            (1 | 2, _) => anyhow::bail!("unexpected wire type {wire} in TypeProto.Tensor"),
             _ => cursor.skip_field(wire)?,
         }
     }
