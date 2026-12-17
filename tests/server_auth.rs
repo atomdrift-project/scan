@@ -121,14 +121,93 @@ async fn accepts_a_valid_token() -> Result<()> {
     Ok(())
 }
 
-/// No path is exempt from the token — including the retired `/_/health`
-/// probe path, which once was — and an unknown path is refused by the ACL
-/// before the router can say it does not exist.
+/// `/healthz` is the one route reachable without a credential, so a kubelet,
+/// load balancer or tunnel probe works without holding a secret. An invalid
+/// token there is ignored rather than rejected: a stale credential must not
+/// take monitoring down.
 #[tokio::test]
-async fn no_path_is_exempt_from_the_token() -> Result<()> {
+async fn healthz_never_requires_a_token() -> Result<()> {
     let app = build_app(&config(true)?).await?;
 
-    for uri in ["/_/health", "/_/info", "/healthz", "/", "/v1/nope"] {
+    for header in [None, Some("Bearer nonsense-nonsense"), Some("garbage")] {
+        let response = app
+            .clone()
+            .oneshot(loopback(get("/healthz", header)?))
+            .await
+            .context("request failed")?;
+        // The server never becomes ready (see `config`), so a probe the ACL
+        // lets through is answered 503 by the handler — never 401 by the ACL.
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "healthz rejected for {header:?}",
+        );
+    }
+    Ok(())
+}
+
+/// The probe is public, so it says whether the server can serve and nothing
+/// else: no version, no load, no sample names, with or without a token.
+#[tokio::test]
+async fn healthz_reports_status_alone() -> Result<()> {
+    let app = build_app(&config(true)?).await?;
+    let authorization = format!("Bearer {TOKEN}");
+
+    for header in [None, Some(authorization.as_str())] {
+        let response = app
+            .clone()
+            .oneshot(loopback(get("/healthz", header)?))
+            .await
+            .context("request failed")?;
+        let (status, body) = common::status_and_json(response).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let object = body.as_object().context("healthz body is not an object")?;
+        assert_eq!(
+            object.keys().collect::<Vec<_>>(),
+            ["status"],
+            "healthz said more than its status: {body}",
+        );
+        assert!(
+            matches!(body["status"].as_str(), Some("starting" | "failed")),
+            "unexpected status for a server that cannot become ready: {body}",
+        );
+    }
+    Ok(())
+}
+
+/// The token is waived for the probe; the peer gate is not. A peer outside
+/// `--allow-cidr` learns nothing from it.
+#[tokio::test]
+async fn healthz_does_not_bypass_the_ip_acl() -> Result<()> {
+    let app = build_app(&config(true)?).await?;
+
+    let response = app
+        .oneshot(with_peer(get("/healthz", None)?, [203, 0, 113, 7]))
+        .await
+        .context("request failed")?;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// The exemption is an exact path match, so no other path is exempt from the
+/// token — including the retired `/_/health` probe path, which once was — and
+/// an unknown path is refused by the ACL before the router can say it does
+/// not exist.
+#[tokio::test]
+async fn no_other_path_is_exempt_from_the_token() -> Result<()> {
+    let app = build_app(&config(true)?).await?;
+
+    for uri in [
+        "/_/health",
+        "/_/info",
+        "/healthz/",
+        "/healthz/x",
+        "/healthzz",
+        "/v1/healthz",
+        "/",
+        "/v1/nope",
+    ] {
         let response = app
             .clone()
             .oneshot(loopback(get(uri, None)?))

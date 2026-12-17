@@ -5,7 +5,8 @@
 //! a decision.
 //!
 //! Routes:
-//!   GET  /v1/lookup     — decisions for one or many artifacts (no slot)
+//!   GET  /healthz       — readiness probe (the one route needing no token)
+//!   GET  /v1/lookup    — decisions for one or many artifacts (no slot)
 //!   POST /v1/analyze    — a decision, streamed if the analysis is slow
 //!
 //! [`ServerConfig`] is plain data: [`Startup::resolve`] builds it from a
@@ -31,8 +32,10 @@ pub use config::{DEFAULT_ANALYSIS_TIMEOUT_SECS, ServerConfig, Startup};
 use crate::analysis::{ActiveRequest, ModelResources, RequestPhase};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::StatusCode;
 use axum::middleware;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -430,10 +433,28 @@ impl AppState {
     }
 }
 
+/// GET /healthz — whether this server can analyze: `200` once the model
+/// bundle has loaded, `503` while it loads or after startup failed.
+///
+/// The route needs no token, so the body is the status and nothing else: why
+/// startup failed is in the log, never here.
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let (code, status) = match &*state
+        .readiness
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        Readiness::Ready(_) => (StatusCode::OK, "ok"),
+        Readiness::Starting => (StatusCode::SERVICE_UNAVAILABLE, "starting"),
+        Readiness::Failed(_) => (StatusCode::SERVICE_UNAVAILABLE, "failed"),
+    };
+    (code, Json(serde_json::json!({ "status": status }))).into_response()
+}
+
 /// Build the axum [`Router`] and start loading resources in the background.
 ///
-/// The router answers immediately; until the model bundle loads, analyses
-/// answer 503. Useful for integration tests
+/// The router answers immediately; until the model bundle loads, the probe
+/// and analyses answer 503. Useful for integration tests
 /// that need the app without binding a port. Background tasks stop when the
 /// router is dropped.
 ///
@@ -512,6 +533,7 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
     // `.layer()` runs first per request; the ACL runs before the body limit so
     // a rejected peer never gets to upload bytes.
     let app = Router::new()
+        .route(acl::HEALTH_ROUTE, get(healthz))
         .route("/v1/lookup", get(v1::v1_lookup))
         .route("/v1/analyze", post(v1::v1_analyze))
         .layer(DefaultBodyLimit::max(state.config.max_body_size))
