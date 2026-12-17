@@ -171,14 +171,17 @@ settled them: `good` (cleared, `fires_at` `-1`), `bad` (confirmed malicious,
 `fires_at` `0`) or `dual-use` (legitimate, but capable of misuse). A dual-use
 artifact keeps its measured `fires_at`, answers `severity: "dual-use"` and is
 never a `block`: whether to run such a tool is the caller's policy, which can
-read the label. `reason` and `findings` stay the analysis's,
+read the label. `findings` stay the analysis's, and so does `reason` unless
+the reviewer described the artifact,
 so a ruling that confirms the analysis can be told from one that overturns it. One exception: a
 `good` ruling on bytes that two or more distinct hostile rules still match is
 held at `severity: "suspicious"`, and still allowed.
 
-`reason` is one sentence the interpreting model wrote about the artifact, and
-`null` when none did. It is never a citation, a label or a rule's description:
-those are findings.
+`reason` is one sentence about the artifact: the description a reviewer gave
+when they ruled on it, else the sentence the interpreting model wrote, and
+`null` when neither did. A reviewer's description holds only while their ruling
+does. It is never a citation, a label or a rule's description: those are
+findings.
 
 `findings` are the strongest reasons the artifact is at its level. Every
 field but `id` and `crit` is there only when the answer has it to give.

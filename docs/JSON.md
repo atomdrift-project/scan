@@ -29,7 +29,7 @@ One JSON object per line, per file, whatever the verdict:
 | `fires_at` | the strictest false-positive-rate level (0–32767) at which this artifact is hostile, or `-1` when it is hostile at none ([reading it](#reading-fires_at)) |
 | `cutoff` | the model's recommended false-positive-rate level, which sensitivity level 5 uses, when known |
 | `likelihood` | estimated probability (`0.0`–`1.0`) the artifact is hostile at a 1-in-1,000 base rate; `0.0` for clean/cleared, `1.0` for confirmed bad, omitted when unmeasured or fixed |
-| `reason` | one sentence from the analysis: the LLM's own account of the artifact when one ran, whether or not the verdict followed it; a review does not replace it (its ruling is `label`) |
+| `reason` | one sentence about the artifact: when a person reviewed it and described it, their description; otherwise the analysis's, the LLM's own account when one ran, whether or not the verdict followed it. The ruling itself is `label` |
 | `label` | a person's ruling on these exact bytes, when OpenHash holds one: `good` (cleared), `bad` (confirmed malicious) or `dual-use` (legitimate, but capable of misuse); `null` otherwise. `dual-use` is its own `severity` and never a `block` |
 | `findings` | at most three findings at crit 4 or 5, worst first; with `label`, they say why `fires_at` is what it is. An `intel/` finding is outside evidence no local rule produced: `intel/feed/…` a threat-feed citation, `intel/ref/…` (`dep`, `cmd`, `url`, `member`) a hostile dependency, install command, URL or file the artifact points at or holds; earlier releases wrote `intel/reference/dependency`, `…/command`, `…/url_fetch` and `…/member` |
 | `sha256`, `purl` | what the file is |

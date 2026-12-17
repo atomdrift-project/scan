@@ -601,7 +601,13 @@ impl V1Decision {
             sha256: Some(verdict.sha256),
             severity: Some(severity),
             fires_at,
-            reason: verdict.why.or_else(|| result.uplink_reason.clone()),
+            // A review's account outranks this machine's model; otherwise the
+            // local interpretation leads and Uplink's stands in for none.
+            reason: if review.is_some() {
+                result.uplink_reason.clone().or(verdict.why)
+            } else {
+                verdict.why.or_else(|| result.uplink_reason.clone())
+            },
             label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),

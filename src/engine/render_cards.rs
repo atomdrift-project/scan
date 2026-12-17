@@ -136,7 +136,8 @@ pub(super) struct CardHead<'a> {
     /// confidence.
     pub(super) settled: Option<Settled>,
     pub(super) interpretation: Option<&'a Interpretation>,
-    /// Uplink's reason, when no LLM interpretation was asked for.
+    /// Uplink's reason, when no LLM interpretation was asked for, or when a
+    /// review stands behind it.
     pub(super) uplink_reason: Option<&'a str>,
     /// What Uplink holds for the things `citations` point at
     /// ([`crate::remote::referenced`]).
@@ -170,6 +171,12 @@ impl CardHead<'_> {
     /// at, describes something other than why the card reads as it does, and
     /// the evidence leads instead.
     fn said(&self) -> Option<&str> {
+        // A reviewed artifact reads as the review describes it.
+        if self.review.is_some()
+            && let Some(reason) = self.uplink_reason
+        {
+            return Some(reason);
+        }
         match self.interpretation {
             Some(Interpretation::Graded(graded)) => {
                 let read = match graded.grade {
@@ -2426,6 +2433,47 @@ mod tests {
                 "findings": findings
             }]
         }))
+    }
+
+    /// A review's account leads the card, even over this machine's own
+    /// interpretation; without a review the interpretation does.
+    #[test]
+    fn a_reviewed_card_reads_as_the_review_describes_it() {
+        let graded = Interpretation::Graded(crate::interpret::Graded {
+            grade: LlmGrade::Benign,
+            outcome: Classification::Benign,
+            blended: 0.9,
+            interpretation: "legitimate vendor file".to_string(),
+            model: "m".to_string(),
+            analyzer_directed: false,
+            before: crate::interpret::MlVerdict {
+                class: Classification::Benign,
+                prob: 0.1,
+                lvl: Level::Clean,
+            },
+            corroborated: false,
+            suspicious_finding: false,
+            readable: true,
+            may_soften: true,
+            cached: false,
+        });
+        let decision = decided(Classification::Benign);
+        let unreviewed = CardHead {
+            interpretation: Some(&graded),
+            uplink_reason: Some("dropper fetching a second stage"),
+            ..head(&decision)
+        };
+        assert_eq!(unreviewed.said(), Some("legitimate vendor file"));
+        let reviewed = CardHead {
+            review: Some(ReviewLabel::Bad),
+            ..unreviewed
+        };
+        assert_eq!(reviewed.said(), Some("dropper fetching a second stage"));
+        let undescribed = CardHead {
+            uplink_reason: None,
+            ..reviewed
+        };
+        assert_eq!(undescribed.said(), Some("legitimate vendor file"));
     }
 
     /// The whole local card for each way Uplink settles a file: the mark in

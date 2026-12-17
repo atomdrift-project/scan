@@ -107,7 +107,7 @@ pub(super) fn jury(
 /// against an answer this run already holds, so its digest is not sent for
 /// nothing. `named` is also what a lower answer has to get past
 /// ([`crate::remote::weigh`]). Uplink lends the card its reason when it moved the
-/// verdict, or when no LLM was asked. An answer a review settled is not
+/// verdict, when no LLM was asked, or when a review stands behind it. An answer a review settled is not
 /// weighed: the review's label decides, against the `hostile` distinct hostile
 /// rules that fired here ([`crate::remote::settle`], [`hostile_rules`]).
 ///
@@ -164,9 +164,12 @@ fn uplink_opinion(
         "Uplink juror weighed its answer"
     );
     // Uplink's interpretation, and nothing standing in for one: a finding's
-    // sentence is shown where the finding is.
+    // sentence is shown where the finding is. A reviewed artifact's reason is
+    // kept even beside a local interpretation: it is the reviewer's account
+    // when they gave one, and outranks what this machine's model read.
     let reason = verdict.reason.clone().filter(|reason| {
-        (moved_to.is_some() || req.interpret.is_none()) && !reason.trim().is_empty()
+        (moved_to.is_some() || req.interpret.is_none() || verdict.reviewed.is_some())
+            && !reason.trim().is_empty()
     });
     let (class, level) = moved_to.unwrap_or((decision.class, decision.level));
     let shown = Decision {
