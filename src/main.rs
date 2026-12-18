@@ -216,6 +216,7 @@ use scan::cli::GlobalArgs;
 use scan::interpret::InterpretConfig;
 use scan::memory::{MaxRssPolicy, log_max_rss_resolution};
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -484,6 +485,13 @@ enum Run {
         /// to hopper only when hostile. Without it they scan like any file.
         #[arg(long)]
         enable_sidecar: bool,
+
+        /// Browse flagged results in a full-screen view while the scan runs.
+        /// On exit the usual output is printed, so nothing is lost. Needs a
+        /// terminal on stdin and stdout and the terminal format; otherwise the
+        /// normal output is shown.
+        #[arg(long)]
+        tui: bool,
     },
 
     /// Scan executables of all running processes
@@ -778,9 +786,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             hopper,
             registry_map,
             enable_sidecar,
+            tui,
         } => {
+            let refusal = tui
+                .then(|| {
+                    tui_refusal(
+                        global.format,
+                        std::io::stdin().is_terminal(),
+                        std::io::stdout().is_terminal(),
+                    )
+                })
+                .flatten();
+            if let Some(reason) = refusal {
+                eprintln!("{reason}; showing normal output");
+            }
             let config = scan_config(&global, interpret, fetch, hopper.hopper)?
-                .with_sidecars(enable_sidecar);
+                .with_sidecars(enable_sidecar)
+                .with_tui(tui && refusal.is_none());
             scan_paths(&global, config, &paths, registry_map.as_deref())
         }
         Run::Ps => {
@@ -1116,6 +1138,25 @@ fn fetch_policy(global: &GlobalArgs, command: &Run) -> scan::fetch::FetchPolicy 
         scan::fetch::DEFAULT_MAX_DEP_AGE_DAYS,
         daemon,
     )
+}
+
+/// Why `--tui` cannot open the results browser here, or `None` when it can:
+/// the browser draws on the terminal format, takes keys from stdin and owns
+/// stdout, and (for now) captures stderr the unix way.
+fn tui_refusal(
+    format: scan::OutputFormat,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> Option<&'static str> {
+    if !cfg!(unix) {
+        Some("--tui is not available on this platform yet")
+    } else if format != scan::OutputFormat::Terminal {
+        Some("--tui needs the terminal format")
+    } else if !(stdin_tty && stdout_tty) {
+        Some("--tui needs a terminal on stdin and stdout")
+    } else {
+        None
+    }
 }
 
 /// The configuration every interactive scan runs with.
