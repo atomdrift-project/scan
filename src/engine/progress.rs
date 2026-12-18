@@ -270,7 +270,7 @@ fn progress_stats(done: u32, total: u32, elapsed: Duration) -> String {
 
 /// Compact status text for external work currently shared by the scan's
 /// concurrent workers. Keep it short enough to coexist with the file counter.
-fn external_fetch_note(dependencies: u32, urls: u32) -> Option<String> {
+pub(crate) fn external_fetch_note(dependencies: u32, urls: u32) -> Option<String> {
     fn noun(count: u32, singular: &str, plural: &str) -> String {
         format!("{count} {}", if count == 1 { singular } else { plural })
     }

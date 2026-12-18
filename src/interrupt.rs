@@ -104,11 +104,22 @@ fn cancel_all() -> Vec<&'static str> {
 fn interrupted() {
     let notices = cancel_all();
     if notices.is_empty() {
+        // An open results browser holds the terminal and the output: give
+        // both back before leaving, or the shell is left in raw mode and the
+        // results are lost.
+        #[cfg(unix)]
+        crate::tui::teardown_now();
         std::process::exit(130);
     }
     for notice in notices {
         crate::engine::print_above_bar(|| eprintln!("\n{notice}"));
     }
+}
+
+/// A Ctrl-C the results browser read as a key (raw mode delivers it as one,
+/// not as a signal): handled exactly as the signal would be.
+pub(crate) fn interrupt_from_terminal() {
+    interrupted();
 }
 
 #[cfg(test)]

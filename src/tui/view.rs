@@ -38,6 +38,9 @@ pub(crate) struct Status {
     pub(crate) suspicious: u32,
     /// Files that failed to scan.
     pub(crate) errors: u32,
+    /// A short-lived note from the browser itself ("copied SHA-256"), shown in
+    /// place of the latest stderr line.
+    pub(crate) flash: Option<String>,
 }
 
 /// Cards converted from ANSI to ratatui text, by card index, converted on
@@ -206,7 +209,7 @@ pub(crate) fn draw(
         " {} hostile · {} suspicious · {} errors",
         status.hostile, status.suspicious, status.errors
     ))];
-    if let Some(notice) = log.last_stderr_line() {
+    if let Some(notice) = status.flash.clone().or_else(|| log.last_stderr_line()) {
         spans.push(Span::styled(
             format!("  {}", tty_text(&notice)),
             Style::default().fg(color(p.dim)),
@@ -239,6 +242,7 @@ mod tests {
             hostile: 2,
             suspicious: 1,
             errors: 0,
+            flash: None,
         }
     }
 
