@@ -51,6 +51,9 @@ make install
 # Scan a file, directory, or archive recursively:
 atomscan ~/Downloads
 
+# Browse flagged results full-screen while a large scan runs (macOS, Linux):
+atomscan ~/Downloads --tui
+
 # Fetch a package from its registry and scan it.
 atomscan purl npm/left-pad@1.3.0
 

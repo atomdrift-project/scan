@@ -6,6 +6,7 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 ### Features
 
+- `--tui` opens a full-screen browser over a multi-file scan: flagged files are listed as they are found, the selected file's card is shown in full, and `f` filters by verdict. On exit the usual output is printed, so nothing is lost and exit codes are unchanged. macOS and Linux only for now.
 - Multi-arch Wolfi OCI images bundle rules and models in separate layers for offline non-root scans via `make oci`.
 - A hardened Kubernetes manifest in `packaging/k8s/atomscan.yaml` runs restricted non-root pods with read-only filesystems, network policies and graceful drain.
 - Deployment guides now cover rootless Podman, Docker, Kubernetes clusters and scale-to-zero Cloud Run with IAM or bearer tokens.
