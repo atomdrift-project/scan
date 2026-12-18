@@ -115,7 +115,7 @@ fn audit_per_route_divergences() {
                     .zip(sample.expected_features.iter())
                     .enumerate()
                 {
-                    let name = spec.feature_names()[j].as_str();
+                    let name = spec.feature_names().get(j).unwrap_or("?");
                     let fam = family_of(name);
                     if p.abs() > 1e-5 || r.abs() > 1e-5 {
                         *by_family_nonzero.entry(fam).or_default() += 1;

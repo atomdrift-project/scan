@@ -7,8 +7,9 @@
     reason = "bounded counts and quantile positions are converted to f32 model inputs"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
+use super::name_index::NameIndex;
 use super::report::FileSummary;
 
 pub(super) const SPEC_VERSION: u32 = 26;
@@ -83,7 +84,7 @@ fn distribution(
     name: &str,
     mut values: Vec<f64>,
     total: f64,
-    slots: &HashMap<String, usize>,
+    slots: &NameIndex,
     features: &mut [f32],
 ) {
     if values.is_empty() {
@@ -101,13 +102,13 @@ fn distribution(
         ("upper_spread", values[values.len() - 1] - median),
     ];
     for (name_suffix, value) in pairs {
-        if let Some(&slot) = slots.get(&format!("package_shape:{role}:{name}:{name_suffix}")) {
+        if let Some(slot) = slots.get(&format!("package_shape:{role}:{name}:{name_suffix}")) {
             features[slot] = value as f32;
         }
     }
 }
 
-pub(super) fn write(files: &[FileSummary], slots: &HashMap<String, usize>, features: &mut [f32]) {
+pub(super) fn write(files: &[FileSummary], slots: &NameIndex, features: &mut [f32]) {
     for &kind in ROLES {
         let members: Vec<_> = files
             .iter()
@@ -118,10 +119,10 @@ pub(super) fn write(files: &[FileSummary], slots: &HashMap<String, usize>, featu
         }
         let total = members.len() as f64;
         let facts = members.iter().filter(|file| file.has_facts).count() as f64;
-        if let Some(&slot) = slots.get(&format!("package_shape:{kind}:file_count")) {
+        if let Some(slot) = slots.get(&format!("package_shape:{kind}:file_count")) {
             features[slot] = total.ln_1p() as f32;
         }
-        if let Some(&slot) = slots.get(&format!("package_shape:{kind}:with_facts")) {
+        if let Some(slot) = slots.get(&format!("package_shape:{kind}:with_facts")) {
             features[slot] = (facts / total) as f32;
         }
         distribution(

@@ -335,7 +335,7 @@ fn per_route_feature_extraction_matches_collimator() {
                 {
                     let diff = (rust_val - python_val).abs();
                     if diff > 1e-5 {
-                        let name = spec.feature_names().get(j).map_or("?", String::as_str);
+                        let name = spec.feature_names().get(j).unwrap_or("?");
                         if !is_in_scope(name) {
                             continue;
                         }
@@ -350,7 +350,7 @@ fn per_route_feature_extraction_matches_collimator() {
                         n = divergences.len()
                     );
                     for &(j, rv, pv, diff) in divergences.iter().take(10) {
-                        let name = spec.feature_names().get(j).map_or("?", String::as_str);
+                        let name = spec.feature_names().get(j).unwrap_or("?");
                         msg.push_str(&format!(
                             "  [{j}] {name}: rust={rv:.6} python={pv:.6} diff={diff:.2e}\n"
                         ));

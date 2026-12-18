@@ -9,8 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use super::name_index::{NameIndex, Slots};
 use super::report::{FileSummary, FindingSummary, ParsedReport, RawNeeds, ranked_ngram_paths};
 use super::spec::{FeatureSpec, KEY_METRICS, KeywordSource};
+use super::str_list::StrList;
 use super::structure::{
     MetricMap, derived_metric, write_derived_metric_features, write_external_summary_features,
     write_format_hint_features, write_intent_gap_features, write_logic_gap_features,
@@ -40,7 +42,8 @@ pub(super) struct MetricSlot {
 pub struct ExtractContext {
     /// A description-keyword model refuses a finding with no description.
     pub(super) strict_keyword_descriptions: bool,
-    pub(super) keyword_slots: HashMap<KeywordSource, HashMap<String, usize>>,
+    /// Per source that has any: its vocabulary's words, and the slot of each.
+    pub(super) keyword_slots: HashMap<KeywordSource, (NameIndex, Slots)>,
     /// Archive structure is measured relative to the sample, not absolutely.
     pub(super) relative_structure: bool,
     pub(super) explicit_metrics: bool,
@@ -48,9 +51,9 @@ pub struct ExtractContext {
     pub(super) trait_path_depth: usize,
     pub(super) tiered_min_crit: [u32; 3],
     pub(super) tiered_branch_min_crit: HashMap<String, u32>,
-    pub(super) presence_lookup: HashMap<String, usize>,
+    pub(super) presence_lookup: NameIndex,
     /// Global feature name → index lookup for name-written features.
-    pub(super) absolute_lookup: HashMap<String, usize>,
+    pub(super) absolute_lookup: NameIndex,
     /// Group 5: the base [`KEY_METRICS`] then the spec's extended metric
     /// vocab, each resolved to its slot (absent ones dropped).
     pub(super) metric_slots: Vec<MetricSlot>,
@@ -88,30 +91,20 @@ pub struct ExtractContext {
     // `trigram_id_lookup`) produce, so a family that is a SUBSET of its (possibly
     // shared) vocab still writes each present member to its true slot — no
     // contiguous `base + idx` block required. See `new()`.
-    pub(super) present_slots: Vec<Option<usize>>,
-    pub(super) maxcrit_slots: Vec<Option<usize>>,
-    pub(super) bigram_slots: Vec<Option<usize>>,
-    pub(super) trigram_slots: Vec<Option<usize>>,
-    pub(super) unsigned_bigram_slots: Vec<Option<usize>>,
+    pub(super) present_slots: Slots,
+    pub(super) maxcrit_slots: Slots,
+    pub(super) bigram_slots: Slots,
+    pub(super) trigram_slots: Slots,
+    pub(super) unsigned_bigram_slots: Slots,
 }
 
 impl ExtractContext {
     /// Build lookup tables from a feature specification.
     #[must_use]
     pub fn new(spec: &FeatureSpec) -> Self {
-        let presence_lookup: HashMap<String, usize> = spec
-            .presence_vocab
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.clone(), i))
-            .collect();
+        let presence_lookup = NameIndex::new(std::sync::Arc::clone(&spec.presence_vocab));
         let (path_to_id, bigram_id_lookup, trigram_id_lookup) = ngram_id_lookups(spec);
-        let absolute_lookup: HashMap<String, usize> = spec
-            .feature_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i))
-            .collect();
+        let absolute_lookup = NameIndex::new(std::sync::Arc::clone(&spec.feature_names));
 
         // Resolve each offset-written family (presence, max-crit, bigram, trigram,
         // unsigned-bigram) to the real `feature_names` slot of every vocab member,
@@ -120,10 +113,10 @@ impl ExtractContext {
         // family that keeps only a SUBSET of its (often shared) vocab maps each
         // kept member to its true slot, so writes never land on the wrong
         // feature.
-        let family_slots = |prefix: &str, vocab: &[String]| -> Vec<Option<usize>> {
+        let family_slots = |prefix: &str, vocab: &StrList| -> Slots {
             vocab
                 .iter()
-                .map(|v| absolute_lookup.get(&format!("{prefix}{v}")).copied())
+                .map(|v| absolute_lookup.get(&format!("{prefix}{v}")))
                 .collect()
         };
         let present_slots = family_slots("present:", &spec.presence_vocab);
@@ -156,8 +149,8 @@ impl ExtractContext {
                 .ghost_vocab
                 .iter()
                 .filter_map(|path| {
-                    let slot = *absolute_lookup.get(&format!("ghost:{path}"))?;
-                    Some((path.clone(), slot))
+                    let slot = absolute_lookup.get(&format!("ghost:{path}"))?;
+                    Some((path.to_owned(), slot))
                 })
                 .collect(),
             total_features: spec.total_features,
@@ -356,16 +349,16 @@ impl ExtractContext {
         };
         for (path, &max_ord) in &summary.sample_paths {
             if max_ord >= CRIT_BASELINE
-                && let Some(&idx) = self.presence_lookup.get(path.as_str())
-                && let Some(&Some(slot)) = self.present_slots.get(idx)
+                && let Some(idx) = self.presence_lookup.get(path.as_str())
+                && let Some(slot) = self.present_slots.get(idx)
             {
                 let conf = summary.path_confidences.get(path).copied().unwrap_or(1.0);
                 w.set_slot(slot, (score_weight * conf) as f32);
             }
         }
         for (path, &max_ord) in &summary.sample_paths {
-            if let Some(&idx) = self.presence_lookup.get(path.as_str())
-                && let Some(&Some(slot)) = self.maxcrit_slots.get(idx)
+            if let Some(idx) = self.presence_lookup.get(path.as_str())
+                && let Some(slot) = self.maxcrit_slots.get(idx)
             {
                 let conf = summary.path_confidences.get(path).copied().unwrap_or(1.0);
                 w.set_slot(slot, (f64::from(max_ord) * score_weight * conf) as f32);
@@ -498,13 +491,13 @@ impl ExtractContext {
         &self,
         summaries: &[FileSummary],
         w: &mut FeatureWriter<'_>,
-        slots: &[Option<usize>],
+        slots: &Slots,
     ) {
         for s in summaries {
             let ids = self.sorted_path_ids(s, 512);
             let n = ids.len();
             let mut mark = |idx: usize| {
-                if let Some(&Some(slot)) = slots.get(idx) {
+                if let Some(slot) = slots.get(idx) {
                     w.set_slot(slot, 1.0);
                 }
             };
@@ -552,7 +545,7 @@ impl ExtractContext {
             let ids = self.sorted_path_ids(s, 128);
             let n = ids.len();
             let mut mark = |idx: usize| {
-                if let Some(&Some(slot)) = self.trigram_slots.get(idx) {
+                if let Some(slot) = self.trigram_slots.get(idx) {
                     w.set_slot(slot, 1.0);
                 }
             };
@@ -619,20 +612,19 @@ fn ngram_id_lookups(
 /// none is left out.
 fn keyword_slots(
     spec: &FeatureSpec,
-    lookup: &HashMap<String, usize>,
-) -> HashMap<KeywordSource, HashMap<String, usize>> {
+    lookup: &NameIndex,
+) -> HashMap<KeywordSource, (NameIndex, Slots)> {
     spec.keyword_vocabs
         .iter()
         .filter_map(|(&source, words)| {
-            let slots: HashMap<String, usize> = words
+            let slots: Vec<Option<usize>> = words
                 .iter()
-                .filter_map(|word| {
-                    lookup
-                        .get(&format!("{}:{word}", source.name()))
-                        .map(|&slot| (word.clone(), slot))
-                })
+                .map(|word| lookup.get(&format!("{}:{word}", source.name())))
                 .collect();
-            (!slots.is_empty()).then_some((source, slots))
+            slots.iter().any(Option::is_some).then(|| {
+                let words = NameIndex::new(std::sync::Arc::clone(words));
+                (source, (words, slots.into_iter().collect()))
+            })
         })
         .collect()
 }
@@ -655,11 +647,11 @@ fn tiered_slots(spec: &FeatureSpec) -> Vec<(usize, Vec<String>)> {
 /// Resolve the `metrics:` family to slots: every [`KEY_METRICS`] entry, then
 /// each extended-vocab key (`<group>_<field>`) that is not a base metric.
 /// Extended keys are log-scaled when the field names a count or size.
-fn metric_slots(lookup: &HashMap<String, usize>, spec: &FeatureSpec) -> Vec<MetricSlot> {
+fn metric_slots(lookup: &NameIndex, spec: &FeatureSpec) -> Vec<MetricSlot> {
     if let Some(transforms) = &spec.metric_transforms {
         return lookup
             .iter()
-            .filter_map(|(name, &slot)| {
+            .filter_map(|(name, slot)| {
                 let suffix = name.strip_prefix("metrics:")?;
                 let (group, field) = suffix.split_once('_')?;
                 Some(MetricSlot {
@@ -692,7 +684,7 @@ fn metric_slots(lookup: &HashMap<String, usize>, spec: &FeatureSpec) -> Vec<Metr
         .collect();
     let extended = metric_vocab.iter().filter_map(|key| {
         let (group, field) = key.split_once('_')?;
-        if base_keys.contains(key.as_str()) {
+        if base_keys.contains(key) {
             return None;
         }
         let log = ["count", "size", "total", "bytes", "length"]
@@ -708,7 +700,7 @@ fn metric_slots(lookup: &HashMap<String, usize>, spec: &FeatureSpec) -> Vec<Metr
     base.chain(extended)
         .filter_map(|(name, group, field, log)| {
             Some(MetricSlot {
-                slot: *lookup.get(&name)?,
+                slot: lookup.get(&name)?,
                 group,
                 field,
                 log,

@@ -50,7 +50,7 @@ pub(super) fn write_optional_finding_features(parsed: &ParsedReport, w: &mut Fea
         "agg:confidence_kurtosis",
     ]
     .iter()
-    .any(|name| w.lookup.contains_key(*name));
+    .any(|name| w.lookup.contains_key(name));
     if needs_moments {
         let values: Vec<f64> = parsed
             .summaries
@@ -107,7 +107,7 @@ pub(super) fn write_optional_finding_features(parsed: &ParsedReport, w: &mut Fea
         "agg:docobf_has_any",
     ]
     .iter()
-    .any(|name| w.lookup.contains_key(*name))
+    .any(|name| w.lookup.contains_key(name))
     {
         let mut counts = [0u32; 3];
         let prefixes = [

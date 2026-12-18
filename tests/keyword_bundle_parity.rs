@@ -69,7 +69,7 @@ fn collimator_bundles_match_features_and_probabilities() -> Result<()> {
                         "{} {} feature {}: Scan={}, Python={}",
                         bundle.directory.display(),
                         case.name,
-                        spec.feature_names()[index],
+                        spec.feature_names().get(index).unwrap_or("?"),
                         got,
                         want,
                     );
@@ -84,7 +84,7 @@ fn collimator_bundles_match_features_and_probabilities() -> Result<()> {
                     if got != want {
                         eprintln!(
                             "differing input {}: Scan={got:?}, Python={want:?}",
-                            spec.feature_names()[index]
+                            spec.feature_names().get(index).unwrap_or("?")
                         );
                     }
                 }

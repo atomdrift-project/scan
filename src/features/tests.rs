@@ -10,7 +10,9 @@ use super::structure::{
 use super::write::{capped_triples, ranked_tiered_path_tokens, write_code_features};
 use super::*;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 
 #[test]
 fn ranked_tokens_keep_strongest_with_stable_ties() {
@@ -87,9 +89,8 @@ fn paths(id: &str) -> Vec<&str> {
 fn attack_tactic_prefix_tolerates_non_ascii_technique_id() {
     // T(0) ü(1..3) ─(3..6) — byte 4 lands inside the box char.
     let codes = ["T\u{fc}\u{2500}x".to_string(), "T1059.001".to_string()];
-    let lookup: HashMap<String, usize> = [("agg:attack_tactic_count".to_string(), 0)]
-        .into_iter()
-        .collect();
+    let lookup =
+        super::name_index::NameIndex::new(Arc::new(["agg:attack_tactic_count"].iter().collect()));
     let mut vec = vec![0.0f32; 1];
     write_code_features(
         &FindingSummary::default(),
@@ -517,7 +518,7 @@ fn member_features_match_training_fixture() -> Result<()> {
             assert!(
                 actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= 1e-5,
                 "{}: serving={actual}, training={expected}",
-                spec.feature_names[i]
+                spec.feature_names.get(i).unwrap_or("?")
             );
         }
     }
@@ -644,34 +645,34 @@ fn test_standardize() {
         abi_version: 20,
         base_feature_abi: None,
         keyword_vocabs: HashMap::new(),
-        presence_vocab: vec![],
-        filetype_vocab: vec![],
-        element_vocab: vec![],
-        bigram_vocab: vec![],
-        ghost_vocab: vec![],
-        skeleton_vocab: vec![],
-        rare_element_vocab: vec![],
-        trigram_vocab: vec![],
-        metric_vocab: vec![],
+        presence_vocab: Arc::default(),
+        filetype_vocab: StrList::default(),
+        element_vocab: StrList::default(),
+        bigram_vocab: StrList::default(),
+        ghost_vocab: StrList::default(),
+        skeleton_vocab: StrList::default(),
+        rare_element_vocab: StrList::default(),
+        trigram_vocab: StrList::default(),
+        metric_vocab: StrList::default(),
         metric_transforms: None,
         metric_getters: Vec::new(),
         metric_reference_year: 0,
         metric_correlations: HashMap::new(),
-        crit_unigram_vocab: vec![],
-        crit_bigram_vocab: vec![],
-        crit_trigram_vocab: vec![],
-        attack_bigram_vocab: vec![],
-        attack_trigram_vocab: vec![],
-        mbc_bigram_vocab: vec![],
-        mbc_trigram_vocab: vec![],
-        tiered_bigram_vocab: vec![],
-        tiered_trigram_vocab: vec![],
-        tiered_quadgram_vocab: vec![],
-        kv_vocab: vec![],
-        symbol_vocab: vec![],
-        symbol_bigram_vocab: vec![],
-        symbol_trigram_vocab: vec![],
-        feature_names: vec![],
+        crit_unigram_vocab: StrList::default(),
+        crit_bigram_vocab: StrList::default(),
+        crit_trigram_vocab: StrList::default(),
+        attack_bigram_vocab: StrList::default(),
+        attack_trigram_vocab: StrList::default(),
+        mbc_bigram_vocab: StrList::default(),
+        mbc_trigram_vocab: StrList::default(),
+        tiered_bigram_vocab: StrList::default(),
+        tiered_trigram_vocab: StrList::default(),
+        tiered_quadgram_vocab: StrList::default(),
+        kv_vocab: StrList::default(),
+        symbol_vocab: StrList::default(),
+        symbol_bigram_vocab: StrList::default(),
+        symbol_trigram_vocab: StrList::default(),
+        feature_names: Arc::default(),
         total_features: 3,
         feature_means: Some(vec![0.0, 1.0, 2.0]),
         feature_stds: Some(vec![1.0, 2.0, 0.5]),
@@ -715,35 +716,35 @@ fn anchor_spec(
         abi_version: 20,
         base_feature_abi: None,
         keyword_vocabs: HashMap::new(),
-        presence_vocab,
-        bigram_vocab,
-        trigram_vocab,
+        presence_vocab: Arc::new(presence_vocab.into()),
+        bigram_vocab: bigram_vocab.into(),
+        trigram_vocab: trigram_vocab.into(),
         total_features: feature_names.len(),
-        feature_names,
-        filetype_vocab: vec![],
-        element_vocab: vec![],
-        ghost_vocab: vec![],
-        skeleton_vocab: vec![],
-        rare_element_vocab: vec![],
-        metric_vocab: vec![],
+        feature_names: Arc::new(feature_names.into()),
+        filetype_vocab: StrList::default(),
+        element_vocab: StrList::default(),
+        ghost_vocab: StrList::default(),
+        skeleton_vocab: StrList::default(),
+        rare_element_vocab: StrList::default(),
+        metric_vocab: StrList::default(),
         metric_transforms: None,
         metric_getters: Vec::new(),
         metric_reference_year: 0,
         metric_correlations: HashMap::new(),
-        crit_unigram_vocab: vec![],
-        crit_bigram_vocab: vec![],
-        crit_trigram_vocab: vec![],
-        attack_bigram_vocab: vec![],
-        attack_trigram_vocab: vec![],
-        mbc_bigram_vocab: vec![],
-        mbc_trigram_vocab: vec![],
-        tiered_bigram_vocab: vec![],
-        tiered_trigram_vocab: vec![],
-        tiered_quadgram_vocab: vec![],
-        kv_vocab: vec![],
-        symbol_vocab: vec![],
-        symbol_bigram_vocab: vec![],
-        symbol_trigram_vocab: vec![],
+        crit_unigram_vocab: StrList::default(),
+        crit_bigram_vocab: StrList::default(),
+        crit_trigram_vocab: StrList::default(),
+        attack_bigram_vocab: StrList::default(),
+        attack_trigram_vocab: StrList::default(),
+        mbc_bigram_vocab: StrList::default(),
+        mbc_trigram_vocab: StrList::default(),
+        tiered_bigram_vocab: StrList::default(),
+        tiered_trigram_vocab: StrList::default(),
+        tiered_quadgram_vocab: StrList::default(),
+        kv_vocab: StrList::default(),
+        symbol_vocab: StrList::default(),
+        symbol_bigram_vocab: StrList::default(),
+        symbol_trigram_vocab: StrList::default(),
         feature_means: None,
         feature_stds: None,
         standardized: false,
@@ -1053,8 +1054,8 @@ fn crit_tokens_come_from_the_spec_vocabularies() -> Result<()> {
         "critbi:h:objectives + h:objectives/c2".to_string(),
     ];
     let mut spec = anchor_spec(vec![], vec![], vec![], names);
-    spec.crit_unigram_vocab = vec!["h:objectives".into()];
-    spec.crit_bigram_vocab = vec!["h:objectives + h:objectives/c2".into()];
+    spec.crit_unigram_vocab = ["h:objectives"].iter().collect();
+    spec.crit_bigram_vocab = ["h:objectives + h:objectives/c2"].iter().collect();
     let ctx = ExtractContext::new(&spec);
     assert_eq!(
         ctx.crit_tokens,

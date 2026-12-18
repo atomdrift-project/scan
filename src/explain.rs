@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::features::FeatureSpec;
+use crate::features::{FeatureSpec, StrList};
 
 /// Emit the feature-space mismatch warning at most once per process (it would
 /// otherwise fire per file on a directory scan).
@@ -52,7 +52,7 @@ pub struct ShapImportance {
 
 /// SHA-256 over the ordered feature names, newline-joined — byte-for-byte
 /// the digest the training pipeline stamps.
-fn feature_names_digest(feature_names: &[String]) -> String {
+fn feature_names_digest(feature_names: &StrList) -> String {
     let mut hasher = Sha256::new();
     for (i, name) in feature_names.iter().enumerate() {
         if i > 0 {
@@ -124,7 +124,7 @@ impl ShapImportance {
 
     /// Resolve `file`'s features to slots in `feature_names`, which must be
     /// the feature space it was computed against.
-    fn bind(file: ShapFile, feature_names: &[String]) -> Result<Self> {
+    fn bind(file: ShapFile, feature_names: &StrList) -> Result<Self> {
         match &file.feature_names_sha256 {
             Some(stamp) if *stamp == feature_names_digest(feature_names) => {}
             Some(_) => anyhow::bail!("feature space does not match the loaded model (stale SHAP)"),
@@ -135,7 +135,7 @@ impl ShapImportance {
         let slots: HashMap<&str, usize> = feature_names
             .iter()
             .enumerate()
-            .map(|(i, n)| (n.as_str(), i))
+            .map(|(i, n)| (n, i))
             .collect();
         let mut features: Vec<BoundFeature> = file
             .top_features
@@ -210,8 +210,8 @@ fn describe_feature(name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| (*n).to_string()).collect()
+    fn names(names: &[&str]) -> StrList {
+        names.iter().collect()
     }
 
     fn shap_file(stamp: Option<String>) -> ShapFile {

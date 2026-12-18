@@ -610,9 +610,10 @@ pub fn prefetch_cleave_resources() {
 const FEW_FILES: usize = 4;
 
 /// [`prefetch_cleave_resources`] for a scan of `paths`. A scan of a few
-/// named files leaves cleave's fan-out indexes to their first use: building
-/// every file type's regex set costs ~0.5 s of CPU, and such a scan meets one
-/// or two types. Anything else (a directory, a large batch) warms them all.
+/// named files leaves cleave's fan-out indexes to their first use: such a
+/// scan meets one or two file types, and an index over just their traits
+/// builds faster than the one over every trait that a fan-out's workers
+/// share. Anything else (a directory, a large batch) builds the shared ones.
 pub fn prefetch_cleave_resources_for(paths: &[std::path::PathBuf]) {
     if paths.len() <= FEW_FILES && paths.iter().all(|path| path.is_file()) {
         prefetch_cleave_resources_for_few_files();

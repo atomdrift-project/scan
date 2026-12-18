@@ -12,6 +12,7 @@ use super::names::{
     STRUCT_EXTENSION_FEATURES, STRUCT_FEATURES, TAIL_FEATURES, TEXTENC_FEATURES,
     metric_base_feature_names,
 };
+use super::str_list::StrList;
 use super::structure::known_metric_getter;
 use super::{
     EXPECTED_MODEL_ABI_VERSION, EXPECTED_SPEC_VERSION, EXTENDED_KEYWORD_ABI, KEYWORD_ABI,
@@ -150,25 +151,25 @@ pub struct FeatureSpec {
     #[serde(default)]
     pub(super) base_feature_abi: Option<u32>,
     #[serde(default)]
-    pub(super) keyword_vocabs: HashMap<KeywordSource, Vec<String>>,
+    pub(super) keyword_vocabs: HashMap<KeywordSource, std::sync::Arc<StrList>>,
     #[serde(default)]
-    pub(super) presence_vocab: Vec<String>,
+    pub(super) presence_vocab: std::sync::Arc<StrList>,
     #[serde(default)]
-    pub(super) filetype_vocab: Vec<String>,
+    pub(super) filetype_vocab: StrList,
     #[serde(default)]
-    pub(super) element_vocab: Vec<String>,
+    pub(super) element_vocab: StrList,
     #[serde(default)]
-    pub(super) bigram_vocab: Vec<String>,
+    pub(super) bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) ghost_vocab: Vec<String>,
+    pub(super) ghost_vocab: StrList,
     #[serde(default)]
-    pub(super) skeleton_vocab: Vec<String>,
+    pub(super) skeleton_vocab: StrList,
     #[serde(default)]
-    pub(super) rare_element_vocab: Vec<String>,
+    pub(super) rare_element_vocab: StrList,
     #[serde(default)]
-    pub(super) trigram_vocab: Vec<String>,
+    pub(super) trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) metric_vocab: Vec<String>,
+    pub(super) metric_vocab: StrList,
     #[serde(default)]
     pub(super) metric_transforms: Option<HashMap<String, String>>,
     #[serde(default)]
@@ -178,35 +179,35 @@ pub struct FeatureSpec {
     #[serde(default)]
     pub(super) metric_correlations: HashMap<String, [[String; 2]; 2]>,
     #[serde(default)]
-    pub(super) crit_unigram_vocab: Vec<String>,
+    pub(super) crit_unigram_vocab: StrList,
     #[serde(default)]
-    pub(super) crit_bigram_vocab: Vec<String>,
+    pub(super) crit_bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) crit_trigram_vocab: Vec<String>,
+    pub(super) crit_trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) attack_bigram_vocab: Vec<String>,
+    pub(super) attack_bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) attack_trigram_vocab: Vec<String>,
+    pub(super) attack_trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) mbc_bigram_vocab: Vec<String>,
+    pub(super) mbc_bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) mbc_trigram_vocab: Vec<String>,
+    pub(super) mbc_trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) tiered_bigram_vocab: Vec<String>,
+    pub(super) tiered_bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) tiered_trigram_vocab: Vec<String>,
+    pub(super) tiered_trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) tiered_quadgram_vocab: Vec<String>,
+    pub(super) tiered_quadgram_vocab: StrList,
     #[serde(default)]
-    pub(super) kv_vocab: Vec<String>,
+    pub(super) kv_vocab: StrList,
     #[serde(default)]
-    pub(super) symbol_vocab: Vec<String>,
+    pub(super) symbol_vocab: StrList,
     #[serde(default)]
-    pub(super) symbol_bigram_vocab: Vec<String>,
+    pub(super) symbol_bigram_vocab: StrList,
     #[serde(default)]
-    pub(super) symbol_trigram_vocab: Vec<String>,
+    pub(super) symbol_trigram_vocab: StrList,
     #[serde(default)]
-    pub(super) feature_names: Vec<String>,
+    pub(super) feature_names: std::sync::Arc<StrList>,
     #[serde(default)]
     pub(super) total_features: usize,
     pub(super) feature_means: Option<Vec<f32>>,
@@ -283,7 +284,7 @@ impl FeatureSpec {
 
     /// Names of all features in model input order.
     #[must_use]
-    pub fn feature_names(&self) -> &[String] {
+    pub fn feature_names(&self) -> &StrList {
         &self.feature_names
     }
 
@@ -353,20 +354,18 @@ impl FeatureSpec {
             anyhow::ensure!(
                 self.version >= super::package_findings::SPEC_VERSION
                     && !self.standardized
-                    && self.feature_names.starts_with(&prefix),
+                    && self.feature_names.len() >= prefix.len()
+                    && self.feature_names.iter().zip(&prefix).all(|(a, b)| a == b),
                 "package findings require the ordered v25 bucket layout without standardization"
             );
             return self.validate_package_shapes(
-                self.feature_names[prefix.len()..]
-                    .iter()
-                    .map(String::as_str),
+                self.feature_names.iter().skip(prefix.len()),
                 super::package_shapes::SPEC_VERSION,
             );
         }
         self.validate_package_shapes(
             self.feature_names
                 .iter()
-                .map(String::as_str)
                 .filter(|name| name.starts_with("package_shape:")),
             super::package_shapes::ADDITIVE_SPEC_VERSION,
         )?;
@@ -503,7 +502,7 @@ impl FeatureSpec {
     /// same list as fatal (see [`Self::degraded_feature_names`]).
     fn note_unknown_features(&self) {
         let expected = self.expected_feature_names();
-        if self.feature_names == expected {
+        if self.feature_names.iter().eq(&expected) {
             return;
         }
         let unknown = self.unknown_feature_names(&expected);
@@ -534,7 +533,6 @@ impl FeatureSpec {
         let expected_set: HashSet<&str> = expected.iter().map(String::as_str).collect();
         self.feature_names
             .iter()
-            .map(String::as_str)
             .filter(|n| !expected_set.contains(*n))
             .collect()
     }
@@ -565,7 +563,7 @@ impl FeatureSpec {
             names.extend(super::package_shapes::feature_names());
             return names;
         }
-        fn vocab(names: &mut Vec<String>, prefix: &str, vocab: &[String]) {
+        fn vocab(names: &mut Vec<String>, prefix: &str, vocab: &StrList) {
             names.extend(vocab.iter().map(|v| format!("{prefix}{v}")));
         }
         fn fixed(names: &mut Vec<String>, fixed: &[&str]) {
@@ -605,7 +603,7 @@ impl FeatureSpec {
             self.feature_names
                 .iter()
                 .filter(|n| n.starts_with("mbc:"))
-                .cloned(),
+                .map(str::to_owned),
         );
         vocab(&mut names, "ghost:", &self.ghost_vocab);
         vocab(&mut names, "skeleton:", &self.skeleton_vocab);

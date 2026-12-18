@@ -154,10 +154,10 @@ impl ExtractContext {
         parsed: &ParsedReport,
         writer: &mut FeatureWriter<'_>,
     ) {
-        for (source, slots) in &self.keyword_slots {
+        for (source, (words, slots)) in &self.keyword_slots {
             for summary in &parsed.summaries {
                 for word in summary.keywords.words(*source) {
-                    if let Some(&slot) = slots.get(word) {
+                    if let Some(slot) = words.get(word).and_then(|member| slots.get(member)) {
                         writer.set_slot(slot, 1.0);
                     }
                 }
@@ -268,8 +268,12 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing fixture"))?;
         let mut spec: FeatureSpec = serde_json::from_value(case["spec"].clone())?;
         let description = ExtractContext::new(&spec);
-        spec.feature_names
-            .retain(|name| !name.starts_with("descword:"));
+        spec.feature_names = std::sync::Arc::new(
+            spec.feature_names
+                .iter()
+                .filter(|name| !name.starts_with("descword:"))
+                .collect(),
+        );
         spec.total_features = spec.feature_names.len();
         let ids = ExtractContext::new(&spec);
         let report = serde_json::from_value(case["report"].clone())?;

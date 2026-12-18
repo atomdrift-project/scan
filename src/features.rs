@@ -8,15 +8,13 @@
 //! (a disabled group, or a vocabulary token the model never saw) writes
 //! nothing — that is how pruned and partial specs "just work".
 
-use std::collections::HashMap;
-
 use self::names::FIXED_FEATURE_NAMES;
 
 /// Name-based feature assignment: one route's feature vector plus the spec's
 /// name → slot lookup.
 struct FeatureWriter<'a> {
     vec: &'a mut [f32],
-    lookup: &'a HashMap<String, usize>,
+    lookup: &'a name_index::NameIndex,
 }
 
 impl FeatureWriter<'_> {
@@ -38,7 +36,7 @@ impl FeatureWriter<'_> {
     /// normal case.
     #[inline]
     fn set_token(&mut self, name: &str, value: f32) {
-        if let Some(&idx) = self.lookup.get(name) {
+        if let Some(idx) = self.lookup.get(name) {
             self.vec[idx] = value;
         }
     }
@@ -109,11 +107,13 @@ pub(crate) fn trait_path(id: &str) -> &str {
 
 mod context;
 mod keywords;
+mod name_index;
 mod names;
 mod package_findings;
 mod package_shapes;
 mod report;
 mod spec;
+mod str_list;
 mod structure;
 mod write;
 
@@ -122,6 +122,7 @@ pub use self::keywords::FileKeywords;
 pub use self::report::{FileDocument, ParsedReport, Placement, RawNeeds};
 pub(crate) use self::spec::EnsembleAggregation;
 pub use self::spec::{FeatureSpec, KeywordSource};
+pub use self::str_list::StrList;
 
 #[cfg(test)]
 mod reader_equivalence_tests;
