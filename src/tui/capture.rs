@@ -104,15 +104,15 @@ impl Drop for StderrCapture {
     }
 }
 
+/// fd 2 is process-wide: tests that capture it must not overlap each other.
+#[cfg(test)]
+pub(crate) static CAPTURE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
-
-    /// fd 2 is process-wide: these tests must not overlap each other.
-    static CAPTURE_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn captures_and_restores() {

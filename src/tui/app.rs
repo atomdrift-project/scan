@@ -129,6 +129,7 @@ impl Default for App {
 impl App {
     /// Take in the cards that arrived since the last sync.
     pub(crate) fn sync(&mut self, log: &Log) {
+        let listed = self.visible.len();
         for index in self.cards.len()..log.card_count() {
             let Some(card) = log.card(index) else { break };
             self.cards.push((card.class, card.sha256.clone()));
@@ -136,7 +137,9 @@ impl App {
                 self.visible.push(index);
             }
         }
-        if self.follow {
+        // Only a newly listed card moves a followed selection, so a card
+        // being read keeps its scroll from frame to frame.
+        if self.follow && self.visible.len() != listed {
             self.select(self.visible.len().checked_sub(1));
         }
     }
@@ -413,6 +416,26 @@ mod tests {
         assert_eq!(app.scroll, 0);
         app.handle(Key::PageUp);
         assert_eq!(app.scroll, 0, "scroll saturates at the top");
+    }
+
+    /// The browser syncs before every frame; a followed card must stay
+    /// scrolled until a newer card actually arrives.
+    #[test]
+    fn followed_card_keeps_its_scroll_until_a_new_card() {
+        let mut log = log_of(&[H]);
+        let mut app = App::default();
+        app.sync(&log);
+        app.handle(Key::PageDown);
+        app.sync(&log);
+        assert_eq!(app.scroll, 10);
+        log.push_card(Card {
+            sha256: "new".into(),
+            label: "new".into(),
+            class: H,
+            bytes: Vec::new(),
+        });
+        app.sync(&log);
+        assert_eq!((app.selected_row(), app.scroll), (Some(1), 0));
     }
 
     #[test]
