@@ -2,7 +2,7 @@
 
 `atomscan serve` is an HTTP daemon that takes an artifact and answers whether
 to let it through. It binds to loopback by default. Pass `--token-file` to
-require a bearer token on every route.
+require a bearer token on every route but `/healthz`.
 
 ## Running the server
 
@@ -26,18 +26,19 @@ Global flags (`--follow`, `--llm`, `--fpr`, …) apply as they do to a scan;
 [Environment variables](env_vars.md).
 
 The listener binds before the model loads. Until it has, analyses answer
-`503` with code `starting`; retry until they stop. Models and traits are
+`503` with code `starting`; poll `/healthz` until it answers `200`. Models and traits are
 refreshed once at startup (`-u` forces it, `--no-update` skips it), so picking
 up new ones means a restart. If the traits cannot be refreshed the server exits;
 `--no-update` runs on the installed ones. A models refresh that fails is logged
 and the installed models are used. If the traits still cannot be resolved the
 server never becomes ready: every analysis answers `503` with code
-`init_failed`, and the log names the path.
+`init_failed`, `/healthz` answers `503` with status `failed`, and the log
+names the path.
 
 ## Authentication
 
 `--token-file PATH` reads the token from the first non-empty line of `PATH`
-and requires it on every route:
+and requires it on every route except `/healthz`:
 
     curl -H "Authorization: Bearer $(cat ~/.tok/scan)" …
 
@@ -302,6 +303,33 @@ directories, or is not a regular file gets the same `403 path_not_allowed`,
 so the route does not reveal which paths exist. The answer is the decision an
 upload of the same bytes would get.
 
+### `GET /healthz`
+
+Whether the server can analyze: `200` once the model has loaded, `503` while
+it loads or after startup failed. The only route that needs no token, so a
+kubelet, load balancer or tunnel can probe it without holding a credential.
+
+    {"status": "ok"}
+
+`status` is `ok`, `starting` or `failed`, and the body says nothing else, with
+or without a token. The peer check still applies: a probe from outside
+loopback must come from an `--allow-cidr` network.
+
+In Kubernetes one route serves all three probes. A failed startup never
+recovers, so letting the liveness probe restart the pod is the right outcome:
+
+    startupProbe:
+      httpGet: { path: /healthz, port: 49999 }
+      periodSeconds: 5
+      failureThreshold: 60
+    readinessProbe:
+      httpGet: { path: /healthz, port: 49999 }
+    livenessProbe:
+      httpGet: { path: /healthz, port: 49999 }
+
+The kubelet probes from the node's address, so `--allow-cidr` must cover it
+as well as the clients, and `--bind` must leave loopback.
+
 ## Status codes
 
 | Code | Cause |
@@ -333,13 +361,16 @@ response is ready, and every other line about it repeats its `id`:
 | `dur_ms`    | Wall time from arrival to response. |
 | `peer`      | Socket peer. Behind a tunnel, always loopback. |
 | `fwd`       | Client address a proxy reported. Logged, never trusted. |
-| `auth`      | `token`, `open`, or the reason a request was refused. |
+| `auth`      | `token`, `open`, `anon`, or the reason a request was refused. |
 | `shared`    | `true` when the request rode an analysis already in flight. |
 | `streamed`  | `true` when the answer was streamed. |
 | `sha256`, `purl`, `url`, `path` | The artifact, as validated. Caller text is control-stripped and bounded, so it cannot forge a line. |
 | `cred_len`, `cred_fp` | On a `bad-token` rejection: the length and first four SHA-256 bytes of what was sent, to tell a wrong token from a server that has not been restarted since rotation. |
 | `trace`     | The caller's `X-Request-Id`. |
 | `ua`        | `User-Agent`, truncated. |
+
+A `/healthz` probe answered `200` is logged at `debug`, so a probe every few
+seconds does not fill the log; one answered `503` is a warning like any other.
 
 `RUST_LOG` overrides the default levels (`scan=info,cleave=warn`).
 
@@ -362,6 +393,8 @@ response is ready, and every other line about it repeats its `id`:
 
     $ atomscan serve --token-file ~/.tok/scan &
     $ AUTH="Authorization: Bearer $(cat ~/.tok/scan)"
+    $ curl -s http://127.0.0.1:49999/healthz | jq -r .status
+    ok
     $ curl -s -H "$AUTH" -X POST \
         'http://127.0.0.1:49999/v1/analyze?purl=pkg:npm/left-pad@1.3.0' | jq .decision
     "allow"
