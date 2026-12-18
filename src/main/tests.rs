@@ -1035,7 +1035,8 @@ fn tui_is_a_path_scan_flag() -> Result<()> {
         (vec!["scan", "--tui", "/tmp/a"], true),
         (vec!["scan", "/tmp/a"], false),
     ] {
-        let cli = Cli::try_parse_from(with_default_subcommand(args)).context("parse should work")?;
+        let cli =
+            Cli::try_parse_from(with_default_subcommand(args)).context("parse should work")?;
         match run_of(cli.command).context("path subcommand expected")? {
             Run::Path { tui, .. } => assert_eq!(tui, want),
             other => anyhow::bail!("unexpected command: {other:?}"),
