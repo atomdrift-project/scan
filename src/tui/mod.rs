@@ -7,5 +7,6 @@
 //! the real stdout and stderr when the browser closes, so the scrollback ends
 //! up as it would have without `--tui`.
 
+pub(crate) mod app;
 pub(crate) mod capture;
 pub(crate) mod log;
