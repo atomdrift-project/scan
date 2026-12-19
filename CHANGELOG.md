@@ -2,6 +2,35 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.1.0 (unreleased)
+
+### Security
+
+- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the fixed decoder caps every block.
+
+### Features
+
+- Perl finally gets real data-flow tracing, following `%ENV` reads, string interpolation, file handles and loops into dangerous calls.
+- Perl hiding C or Python inside `Inline`, HTML::Mason or Template Toolkit is now analyzed in its own language.
+- CPAN distributions are recognized even with missing or ancient metadata, and `META.json` dependencies are now listed.
+- Binary analysis now recovers constant arguments at library calls, so `setsockopt` abuse is no longer anonymous.
+- A human reviewer's description now leads the card and the JSON `reason`, outranking whatever the local model imagined.
+
+### Fixes
+
+- Typosquatted npm dependency names are reported again; symbol rules with only an `is:` check never matched anything.
+- Typosquat checks now compare against the 1,000 most used npm and `PyPI` packages, up from under 100.
+- Inline interpreter code is now extracted when other options precede `-e`, or when it spans several lines.
+- Duplicate payloads fetched by several packages could stall a scan for 180 seconds; idle waiters now give up quickly.
+
+### Optimizations
+
+- The `tract` ONNX runtime is gone, replaced by a small native tree evaluator and dozens fewer dependencies to trust.
+- Directory scans build raw-content regex sets on demand, saving 360 MB that was never read.
+- Model feature names are stored once instead of copied per route, saving about 9 MB for each.
+- Comment-ignoring and sibling `AST` queries now start only where they can match, instead of walking the entire tree.
+- The heaviest archive members are analyzed first, so one large file no longer holds up the end of a scan.
+
 ## 3.0.0 (2026-12-16)
 
 ### Features
