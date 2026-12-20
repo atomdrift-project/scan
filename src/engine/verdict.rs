@@ -12,16 +12,18 @@ use super::MemberEvals;
 use super::{EmbeddedFile, compact_crit};
 use crate::model::{Classification, Decision, Level, Model};
 
-/// Estimated probability (1–99%) that an artifact firing at `level` is hostile
-/// under a 0.1% (1-in-1,000) reference base rate, given the bundle's `default_fpr`.
+/// Estimated probability (1–99%) that an artifact firing at `level` is hostile,
+/// given the bundle's `default_fpr` (the hostile cutoff, `S5`).
 ///
-/// Derived from Bayes' rule with the ladder's 10%-per-recall-point marginal
-/// elasticity (`LR(L) = 10^7 * sqrt(Ld) / L^1.5`):
-/// `P(hostile | L, Ld) = 1 / (1 + (L / 10_000) * sqrt(L / max(Ld, 1)))`.
+/// Exact Bayes' rule with 4:1 odds (80%) at the cutoff and linear FPR scaling:
+/// `P(hostile | L, Ld) = 4 * Ld / (4 * Ld + L)`, where `Ld = max(default_fpr, 1)`.
+/// That places `S0` (`Ld / 32`) at 99%, `S5` (`Ld`) at 80%, and `S10` (`32 * Ld`,
+/// the suspicious ceiling) at 11% across every model cutoff.
 ///
 /// Display-only: never written to the wire. Keep in lockstep with Prism's
-/// `levelConfidenceFor`. Nothing reads 100%; a level that never fires reads 0%;
-/// manual-threshold mode has no axis and returns `None`.
+/// `levelConfidenceFor` and Beamline's `hostileLikelihood`. Nothing reads 100%;
+/// a level that never fires reads 0%; manual-threshold mode has no axis and
+/// returns `None`.
 #[must_use]
 pub fn level_confidence_for(level: Level, default_fpr: Option<u16>) -> Option<u8> {
     let n = match level {
@@ -34,8 +36,7 @@ pub fn level_confidence_for(level: Level, default_fpr: Option<u16>) -> Option<u8
             .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL)
             .max(1),
     );
-    let odds_inv = (n / 10_000.0) * (n / ld).sqrt();
-    let percent = 100.0 / (1.0 + odds_inv);
+    let percent = (400.0 * ld) / (4.0 * ld + n);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -1204,31 +1205,33 @@ mod tests {
 
     #[test]
     fn level_confidence_meets_its_anchors() {
-        // Legacy default (25): strict cut stays near 99%, tapering through the suspicious band.
+        // Legacy default (25): 99% at L0/S0, 80% at cutoff (L25), 11% at suspicious ceiling (L800).
         let legacy_cases = [
             (Level::Manual, None),
             (Level::Clean, Some(0)),
             (Level::At(0), Some(99)),
-            (Level::At(25), Some(99)),
-            (Level::At(500), Some(82)),
-            (Level::At(2500), Some(29)),
+            (Level::At(1), Some(99)),
+            (Level::At(25), Some(80)),
+            (Level::At(500), Some(17)),
+            (Level::At(800), Some(11)),
+            (Level::At(2500), Some(4)),
             (Level::At(25000), Some(1)),
             (Level::At(u16::MAX), Some(1)),
         ];
         for (level, want) in legacy_cases {
             assert_eq!(level_confidence(level), want, "legacy level {level:?}");
         }
-        // Calibrated default (6000): Bayesian PPV at 0.1% reference prevalence.
+        // Calibrated default (6000): scale-invariant across model cutoffs.
         let calibrated_cases = [
             (Level::At(0), Some(99)),
             (Level::At(188), Some(99)),
             (Level::At(750), Some(97)),
-            (Level::At(1500), Some(93)),
-            (Level::At(3000), Some(82)),
-            (Level::At(6000), Some(63)),
-            (Level::At(12000), Some(37)),
-            (Level::At(24000), Some(17)),
-            (Level::At(u16::MAX), Some(4)),
+            (Level::At(1500), Some(94)),
+            (Level::At(3000), Some(89)),
+            (Level::At(6000), Some(80)),
+            (Level::At(12000), Some(67)),
+            (Level::At(24000), Some(50)),
+            (Level::At(u16::MAX), Some(27)),
         ];
         for (level, want) in calibrated_cases {
             assert_eq!(
