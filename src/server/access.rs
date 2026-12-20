@@ -144,6 +144,8 @@ pub(super) enum Auth {
     Token,
     /// Trusted because no `--token-file` is configured: the API is open.
     Open,
+    /// No valid credential, on the one route that does not require one.
+    Anonymous,
     /// Refused: peer address unavailable. A wiring bug, not a client error.
     NoPeerInfo,
     /// Refused: peer IP matched no `--allow-cidr` network.
@@ -164,6 +166,7 @@ impl Auth {
         match self {
             Self::Token => "token",
             Self::Open => "open",
+            Self::Anonymous => "anon",
             Self::NoPeerInfo => "no-peer-info",
             Self::PeerDenied => "peer-denied",
             Self::NoCredential => "no-credential",
@@ -175,7 +178,7 @@ impl Auth {
     /// Whether this outcome refused the request. Denials are the security
     /// record, so they are logged a level above ordinary traffic.
     fn denied(self) -> bool {
-        !matches!(self, Self::Token | Self::Open)
+        !matches!(self, Self::Token | Self::Open | Self::Anonymous)
     }
 }
 
@@ -341,13 +344,17 @@ pub(super) async fn access_log(
             )
         };
     }
-    // Server faults are warnings — they are the lines an operator greps for
-    // first — and a missing peer address is an error because it means the
-    // ConnectInfo wiring is broken, not the client.
+    // A healthy probe every few seconds is not a record worth keeping;
+    // anything else about the probe route is. Server faults are warnings —
+    // they are the lines an operator greps for first — and a missing peer
+    // address is an error because it means the ConnectInfo wiring is broken,
+    // not the client.
     if auth == Some(Auth::NoPeerInfo) {
         emit!(tracing::Level::ERROR);
     } else if status.is_server_error() || auth.is_some_and(Auth::denied) {
         emit!(tracing::Level::WARN);
+    } else if path == super::acl::HEALTH_ROUTE {
+        emit!(tracing::Level::DEBUG);
     } else {
         emit!(tracing::Level::INFO);
     }

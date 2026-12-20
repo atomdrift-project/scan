@@ -5,8 +5,8 @@
 //!
 //! 1. **Peer IP.** Loopback connections pass. Every other peer must match one
 //!    of the configured `--allow-cidr` networks.
-//! 2. **Bearer token.** When a token is configured, every route requires
-//!    `Authorization: Bearer <token>`. Loopback is
+//! 2. **Bearer token.** When a token is configured, every route except
+//!    [`HEALTH_ROUTE`] requires `Authorization: Bearer <token>`. Loopback is
 //!    deliberately *not* exempt: the server is meant to sit behind a
 //!    Cloudflare tunnel, where `cloudflared` runs on the host and dials the
 //!    service over loopback, so every remote request arrives with a loopback
@@ -317,6 +317,12 @@ fn tag(mut response: Response, auth: Auth) -> Response {
 /// 401 for a missing *or* invalid token. The two are deliberately
 /// indistinguishable, so the endpoint cannot be used as an oracle for whether
 /// a guessed token exists.
+/// The one route reachable without a bearer token, so that a kubelet, load
+/// balancer or tunnel health check can probe readiness without holding a
+/// credential. It still passes the peer gate, and its answer is the same
+/// with or without a token.
+pub(super) const HEALTH_ROUTE: &str = "/healthz";
+
 fn unauthorized() -> Response {
     let mut response = ApiError::new(
         StatusCode::UNAUTHORIZED,
@@ -361,10 +367,14 @@ pub(super) async fn acl(
     }
 
     // Gate 2: bearer token. Loopback is not exempt — see the module docs.
+    // The match is on the exact path, so nothing beside the probe is opened.
+    let auth_exempt = req.uri().path() == HEALTH_ROUTE;
     let auth = match state.config.auth_digest {
         None => Auth::Open,
         Some(digest) => match bearer_credential(req.headers()) {
             Presented::Bearer(credential) if digest.matches(credential) => Auth::Token,
+            // A stale or mangled credential must not take monitoring down.
+            _ if auth_exempt => Auth::Anonymous,
             // The response is identical in all three cases — only the log
             // distinguishes them, so the endpoint stays useless as an oracle.
             Presented::None => return tag(unauthorized(), Auth::NoCredential),
