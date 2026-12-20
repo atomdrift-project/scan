@@ -72,12 +72,18 @@ def main():
             measurement = json.loads(measurement_path.read_text())
             measurements.append(measurement)
             print(json.dumps(dict(run=run, wall_s=measurement["wall_s"],
+                                  cpu_s=measurement["cpu_s"],
+                                  max_child_rss_bytes=measurement["max_child_rss_bytes"],
                                   output_records=measurement["output_records"],
                                   error_records=measurement["error_records"],
+                                  yara_errors=measurement["yara_errors"],
+                                  bloom_records=measurement["bloom_records"],
                                   passed=result.returncode == 0)), flush=True)
         times = [m["wall_s"] for m in measurements]
         summary = dict(runs=args.runs, limit_s=args.limit, all_passed=passed,
                        min_s=min(times), median_s=statistics.median(times), max_s=max(times),
+                       median_cpu_s=statistics.median(m["cpu_s"] for m in measurements),
+                       median_rss_bytes=statistics.median(m["max_child_rss_bytes"] for m in measurements),
                        measurements=measurements)
         Path(f"{args.output}.series.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps({k:v for k,v in summary.items() if k != "measurements"}))
@@ -123,7 +129,14 @@ def main():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     # Validate completeness outside the timed interval. A hostile-file exit
     # code can coexist with errors, so the process status alone is insufficient.
-    records = errors = skipped = invalid = 0
+    # A bucket timeout still produces a valid verdict. Cleave reports the
+    # incomplete scan on stderr, even when the JSON record has no error.
+    with Path(f"{args.output}.log").open(errors="replace") as log:
+        yara_errors = sum(
+            "YARA bucket scan failed" in line or "YARA scan panicked" in line
+            or "YARA rule source failed to compile" in line for line in log
+        )
+    records = errors = skipped = invalid = bloom = 0
     with Path(f"{args.output}.jsonl").open() as output:
         for line in output:
             if not line.strip():
@@ -134,12 +147,14 @@ def main():
                 invalid += 1
                 continue
             records += 1
+            bloom += record.get("source") == "bloom"
             errors += bool(record.get("err"))
             skipped += record.get("scanned") is False
     measurement = dict(
         command=command, files=len(files), bytes=total_bytes,
         output_records=records, error_records=errors, skipped_records=skipped,
-        invalid_records=invalid,
+        invalid_records=invalid, bloom_records=bloom, yara_errors=yara_errors,
+        cpu_s=usage.ru_utime + usage.ru_stime,
         wall_s=elapsed, user_s=usage.ru_utime, system_s=usage.ru_stime,
         max_child_rss_bytes=usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
         start_monotonic_s=start,
@@ -180,7 +195,8 @@ def main():
     )
     Path(f"{args.output}.time.json").write_text(json.dumps(measurement, indent=2) + "\n")
     print(json.dumps(measurement, indent=2))
-    if interrupted or exit_code not in (0, 1, 2) or records != len(files) or errors or skipped or invalid:
+    if (interrupted or exit_code not in (0, 1, 2) or records != len(files)
+            or errors or skipped or invalid or yara_errors):
         return 1
     return int(args.limit is not None and elapsed > args.limit)
 
