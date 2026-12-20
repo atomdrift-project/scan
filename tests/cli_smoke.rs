@@ -298,11 +298,13 @@ traits:
     };
 
     // `entry.js` imports the module that imports the child: the child is two
-    // levels down, past the default depth of one and within an explicit two.
+    // levels down, within a URL-scanned script's default depth of four and an
+    // explicit two, past an explicit one.
     for (target, remote, depth, blocked) in [
         (loader.to_str().unwrap(), false, None, true),
         (image.to_str().unwrap(), false, None, false),
-        (ENTRY, true, None, false),
+        (ENTRY, true, None, true),
+        (ENTRY, true, Some("--follow-depth=1"), false),
         (ENTRY, true, Some("--follow-depth=2"), true),
         (CLEAN, true, Some("--follow-depth=2"), false),
     ] {
