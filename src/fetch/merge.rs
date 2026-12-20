@@ -484,7 +484,7 @@ pub(super) fn merge_payload(
     {
         for (sha, refs) in &mut next {
             if *sha == analyzed.content_sha {
-                resolve_relative_browser_scripts(refs, base);
+                resolve_relative_browser_scripts(refs, base, None);
             }
         }
     }
@@ -686,6 +686,20 @@ pub(super) fn prepare_dependency_report_with(
     };
     let artifact = sub_findings(sub);
     graft(sub, &payload.content_sha, &artifact, registry, opts);
+}
+
+/// The digests of `files`' root and of the inline scripts unwrapped from it,
+/// which all run in the one document.
+pub(super) fn document_shas(files: &[cleave::FileAnalysis]) -> Vec<String> {
+    let Some(root) = files.first() else {
+        return Vec::new();
+    };
+    let layer = format!("{}##", root.path);
+    files
+        .iter()
+        .filter(|file| file.path == root.path || file.path.starts_with(&layer))
+        .map(|file| file.sha256.clone())
+        .collect()
 }
 
 /// The URL that served a fetch's bytes: where the redirects ended, else where

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Mutex, PoisonError};
 
 use fletch::fetch::{Fetch, FetchError, Fetched, Method, Request};
 use fletch::{RefKind, RefLocator, Reference};
@@ -15,6 +16,7 @@ pub(super) fn is_browser_script_reference(reference: &Reference) -> bool {
         && matches!(
             reference.source.as_str(),
             "browser.script.src"
+                | "browser.xhr-script"
                 | "browser.html-script"
                 | "browser.worker"
                 | "javascript.dynamic-import"
@@ -22,22 +24,44 @@ pub(super) fn is_browser_script_reference(reference: &Reference) -> bool {
         )
 }
 
-/// Resolve only references whose base is the fetched document or module.
-/// A DOM-created script and a worker can instead use the embedding page's URL.
-pub(super) fn resolve_relative_browser_scripts(references: &mut [Reference], base: &str) {
-    let Ok(base) = Url::parse(base) else { return };
-    if !matches!(base.scheme(), "http" | "https") {
-        return;
-    }
+/// Anything a browser loads by opening a page: a script, or a frame with a
+/// page of its own.
+pub(super) fn is_browser_reference(reference: &Reference) -> bool {
+    is_browser_script_reference(reference)
+        || matches!(
+            reference.source.as_str(),
+            "browser.html-frame" | "browser.frame.src"
+        )
+}
+
+/// Resolve the relative URLs a page or script loads. Markup and modules
+/// resolve against `base`, the document or module that names them; a script
+/// element built in the DOM resolves against `page`, the document it runs in,
+/// and is left alone when that is unknown. So is a worker.
+pub(super) fn resolve_relative_browser_scripts(
+    references: &mut [Reference],
+    base: &str,
+    page: Option<&str>,
+) {
+    let parse = |url: &str| {
+        Url::parse(url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+    };
+    let (base, page) = (parse(base), page.and_then(parse));
     for reference in references {
-        if reference.kind != RefKind::Local
-            || !matches!(
-                reference.source.as_str(),
-                "browser.html-script" | "javascript.dynamic-import" | "javascript.module-source"
-            )
-        {
+        if reference.kind != RefKind::Local {
             continue;
         }
+        let base = match reference.source.as_str() {
+            "browser.html-script"
+            | "browser.html-frame"
+            | "javascript.dynamic-import"
+            | "javascript.module-source" => &base,
+            "browser.script.src" | "browser.xhr-script" | "browser.frame.src" => &page,
+            _ => continue,
+        };
+        let Some(base) = base else { continue };
         let RefLocator::Path(path) = &reference.locator else {
             continue;
         };
@@ -726,20 +750,52 @@ pub(super) const WGET_USER_AGENT: &str = "Wget/1.21.4";
 pub(super) const POWERSHELL_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.4648";
 
+/// The browser a page's scripts and frames are fetched as. Drive-by kits serve
+/// their stages to the device they target and a 404 to anything else, and
+/// those seen in the wild on compromised sites target iPhones.
+pub(super) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+
+/// The same iPhone a few iOS releases back, asked once when the current one is
+/// refused: a kit serves only the versions its chain can exploit.
+pub(super) const OLDER_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
+
+/// The `Referer` a browser sends for a cross-origin load from `page` under its
+/// default policy: the page's origin. Kits serve their stages only to visitors
+/// arriving from the sites they infected.
+pub(super) fn page_referer(page: &str) -> Option<String> {
+    let origin = Url::parse(page).ok()?.origin();
+    origin
+        .is_tuple()
+        .then(|| format!("{}/", origin.ascii_serialization()))
+}
+
+/// Whether `page` is the warning Cloudflare serves in place of a URL it blocks
+/// for distributing malware.
+fn is_malware_warning(page: &[u8]) -> bool {
+    let contains = |needle: &[u8]| page.windows(needle.len()).any(|bytes| bytes == needle);
+    contains(b"<title>Suspected Malware | Cloudflare</title>") && contains(b"/cdn-cgi/phish-bypass")
+}
+
+/// Most of a refusal read to see whether it is a malware warning.
+const WARNING_MAX_BYTES: u64 = 64 * 1024;
+
 /// The User-Agent the command that names a URL reference would send.
 ///
 /// Staging servers routinely answer only the client their one-liner uses: a
 /// C2 behind `curl -L … | sh` returns 403 to a browser or a scanner that
 /// announces itself, so fetching as `fletch` retrieves nothing. A redirect
 /// destination continues a download chain and is fetched as curl, the client
-/// such chains overwhelmingly use. `None` (no fetch command in the evidence)
-/// keeps fletch's own agent.
+/// such chains overwhelmingly use. What a page loads is fetched as a browser.
+/// `None` (no fetch command in the evidence) keeps fletch's own agent.
 pub(super) fn client_user_agent(reference: &Reference) -> Option<&'static str> {
     if reference.kind != RefKind::UrlFetch {
         return None;
     }
     if is_redirect_destination(reference) {
         return Some(CURL_USER_AGENT);
+    }
+    if is_browser_reference(reference) {
+        return Some(BROWSER_USER_AGENT);
     }
     command_tokens(&reference.evidence).find_map(|token| match token {
         CommandToken::Word(word) => match fetch_client(word)? {
@@ -760,6 +816,30 @@ pub(super) struct AsClient<'a> {
     pub(super) net: &'a dyn Fetch,
     pub(super) agents: HashMap<String, &'static str>,
     pub(super) http_fallback: HashSet<String>,
+    /// The URLs Cloudflare answered with its malware warning.
+    pub(super) malware_blocked: Mutex<HashSet<String>>,
+    /// What the page loading these references sends as `Referer`, on requests
+    /// made as a browser (see [`page_referer`]).
+    pub(super) referer: Option<String>,
+}
+
+impl AsClient<'_> {
+    /// `request` sent with `agent` as its User-Agent, and as a browser with the
+    /// page's `Referer`.
+    fn send_as(&self, request: &Request<'_>, agent: &str) -> Result<Fetched, FetchError> {
+        let page = self
+            .referer
+            .as_deref()
+            .filter(|_| matches!(agent, BROWSER_USER_AGENT | OLDER_BROWSER_USER_AGENT));
+        let headers = [("User-Agent", agent), ("Referer", page.unwrap_or_default())];
+        let mut dressed = *request;
+        dressed.headers = if page.is_some() {
+            &headers
+        } else {
+            &headers[..1]
+        };
+        self.net.send(&dressed)
+    }
 }
 
 /// Whether `reference` was synthesized from a protocol-less fetch command
@@ -779,15 +859,36 @@ impl Fetch for AsClient<'_> {
         let plain =
             request.method == Method::Get && request.headers.is_empty() && !request.any_status;
         let send_one = |req: &Request<'_>| match self.agents.get(request.url) {
-            Some(&agent) if plain => {
-                let headers = [("User-Agent", agent)];
-                let mut dressed = *req;
-                dressed.headers = &headers;
-                self.net.send(&dressed)
-            }
+            Some(&agent) if plain => self.send_as(req, agent),
             _ => self.net.send(req),
         };
         let result = send_one(request);
+        let as_browser = plain && self.agents.get(request.url) == Some(&BROWSER_USER_AGENT);
+        if as_browser && matches!(result, Err(FetchError::Status(403))) {
+            // The refusal's body says why, and a plain send discards it.
+            let mut again = *request;
+            again.any_status = true;
+            again.spool = None;
+            again.max_bytes = Some(WARNING_MAX_BYTES);
+            if self
+                .send_as(&again, BROWSER_USER_AGENT)
+                .is_ok_and(|page| page.status == 403 && is_malware_warning(&page.bytes))
+            {
+                tracing::warn!(url = ?request.url, "Cloudflare blocks this URL as malware");
+                self.malware_blocked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(request.url.to_owned());
+                return result;
+            }
+        }
+        if as_browser && matches!(result, Err(FetchError::Status(400..=428 | 430..=499))) {
+            let older = self.send_as(request, OLDER_BROWSER_USER_AGENT);
+            if older.is_ok() {
+                tracing::info!(url = ?request.url, "served only to an older iOS");
+                return older;
+            }
+        }
         if plain
             && matches!(result, Err(FetchError::Transport(_)))
             && self.http_fallback.contains(request.url)

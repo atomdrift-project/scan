@@ -343,6 +343,12 @@ const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
     "objectives/execution/automation/prompt-agent::chat-template-download-and-run",
     "objectives/exfiltration/llm::chat-template-secret-exfil",
     "objectives/exfiltration/llm::chat-template-conversation-url",
+    // A page that loads a script or frame whose own CDN blocks it as malware.
+    "objectives/execution/staging/script::page-loads-malware-blocked-script",
+    // An invisible frame that, on iOS, tells its server the OS version: the
+    // exploit kit's chain selection. Requires the frame, its hiding and the
+    // version-bearing URL within one script, and skips app-scheme frames.
+    "objectives/supply-chain/hidden-payload/remote-loader/page-script::ios-version-keyed-concealed-frame",
 ];
 const REVIEWED_HOSTILE_MIN_CONFIDENCE: f32 = 0.98;
 

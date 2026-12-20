@@ -419,7 +419,8 @@ pub struct GlobalArgs {
     /// follows nothing, `1` fetches only what the scanned files reference, `2`
     /// also follows what those payloads reference (a dependency's
     /// dependencies, a downloaded script's next stage), and so on. Default: 1
-    /// for a scan, 2 for a service that answers for other hosts (`serve`).
+    /// for a scan, 2 for a service that answers for other hosts (`serve`), and
+    /// 4 for a web page or script scanned by its URL.
     #[arg(long = "follow-depth", global = true, value_name = "N")]
     pub follow_depth: Option<u8>,
 }
@@ -560,6 +561,9 @@ impl GlobalArgs {
         } else {
             crate::fetch::DEFAULT_FETCH_DEPTH
         });
+        policy.page_depth = self
+            .follow_depth
+            .unwrap_or(crate::fetch::DEFAULT_PAGE_FETCH_DEPTH);
         policy.max_dep_age_days = max_dep_age_days;
         policy.host_platform_only = !scans_for_other_hosts;
         policy

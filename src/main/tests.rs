@@ -255,8 +255,14 @@ fn follow_depth_counts_levels_and_zero_follows_nothing() -> Result<()> {
         let flag = format!("--follow-depth={depth}");
         let followed = policy(&["scan", "--follow=all", &flag, "/tmp/a"])?;
         assert_eq!(followed.depth, depth);
+        assert_eq!(followed.page_depth, depth, "an explicit depth wins");
         assert!(followed.enabled(), "{flag}");
     }
+    let unset = policy(&["scan", "/tmp/a"])?;
+    assert_eq!(
+        (unset.depth, unset.page_depth),
+        (1, scan::fetch::DEFAULT_PAGE_FETCH_DEPTH)
+    );
     let none = policy(&["scan", "--follow=all", "--follow-depth=0", "/tmp/a"])?;
     assert!(!none.enabled(), "depth 0 follows nothing");
     Ok(())

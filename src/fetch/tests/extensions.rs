@@ -61,7 +61,12 @@ fn unavailable_hard_extension_metric_is_attributed_from_mixed_manifest() {
         record.source_sha256 = Some(sha.clone());
         record.locator = unavailable.to_string();
         record.outcome = Outcome::Unresolved(fletch::fetch::Unresolved::NoRelease);
-        attribute_reference_outcomes(&mut report, &[record], &BTreeMap::new());
+        attribute_reference_outcomes(
+            &mut report,
+            &[record],
+            &BTreeMap::new(),
+            &std::collections::HashSet::new(),
+        );
         let metrics = report.files[0].filefacts_metrics.as_ref().unwrap();
         assert_eq!(
             metrics["references.unresolved_extension_count"],
@@ -89,7 +94,12 @@ fn malformed_extension_registry_response_is_not_an_unavailable_dependency() {
     record.locator = "pkg:vscode/example/required".to_string();
     record.outcome = serde_json::from_value(serde_json::json!({"unresolved": "invalid_response"}))
         .expect("requires fletch with invalid-response support");
-    attribute_reference_outcomes(&mut report, &[record], &BTreeMap::new());
+    attribute_reference_outcomes(
+        &mut report,
+        &[record],
+        &BTreeMap::new(),
+        &std::collections::HashSet::new(),
+    );
     let metrics = report.files[0].filefacts_metrics.as_ref().unwrap();
     assert_eq!(
         metrics["references.unresolved_required_extension_count"],
@@ -111,7 +121,12 @@ fn unavailable_extension_listed_as_both_hard_dependency_and_pack_is_required() {
     let mut record = fetched_record();
     record.locator = "pkg:vscode/example/shared".to_string();
     record.outcome = Outcome::Unresolved(fletch::fetch::Unresolved::NoRelease);
-    attribute_reference_outcomes(&mut report, &[record], &BTreeMap::new());
+    attribute_reference_outcomes(
+        &mut report,
+        &[record],
+        &BTreeMap::new(),
+        &std::collections::HashSet::new(),
+    );
     let metrics = report.files[0].filefacts_metrics.as_ref().unwrap();
     assert_eq!(
         metrics["references.unresolved_required_extension_count"],
@@ -173,7 +188,12 @@ fn unavailable_vsix_urls_require_explicit_absence_and_source_offset() {
         records.push(r);
     }
     let mut report: AnalysisReport = serde_json::from_value(json).unwrap();
-    attribute_reference_outcomes(&mut report, &records, &BTreeMap::new());
+    attribute_reference_outcomes(
+        &mut report,
+        &records,
+        &BTreeMap::new(),
+        &std::collections::HashSet::new(),
+    );
     assert_eq!(
         report.files[0].filefacts_metrics.as_ref().unwrap()["references.unavailable_vsix_url_count"],
         2.0

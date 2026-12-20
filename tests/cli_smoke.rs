@@ -790,6 +790,16 @@ fn reviewed_model_template_traits_block_alone() {
             true,
         ),
         (
+            "objectives/execution/staging/script",
+            "page-loads-malware-blocked-script",
+            true,
+        ),
+        (
+            "objectives/supply-chain/hidden-payload/remote-loader/page-script",
+            "ios-version-keyed-concealed-frame",
+            true,
+        ),
+        (
             "objectives/execution/automation/prompt-agent",
             "chat-template-ordered-command",
             false,

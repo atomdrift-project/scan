@@ -797,7 +797,7 @@ fn unavailable_commands_are_typed_and_attributed_to_the_declaring_file() {
     let mut other_file = records[0].clone();
     other_file.source_sha256 = Some("b".repeat(64));
     records.push(other_file);
-    attribute_reference_outcomes(&mut report, &records, &BTreeMap::new());
+    attribute_reference_outcomes(&mut report, &records, &BTreeMap::new(), &HashSet::new());
     let metrics = report.files[0].filefacts_metrics.as_ref().expect("metrics");
     assert_eq!(metrics["references.unavailable_command_count"], 2.0);
 }

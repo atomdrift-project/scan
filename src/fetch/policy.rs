@@ -20,6 +20,10 @@ pub const DEFAULT_FETCH_DEPTH: u8 = 1;
 /// dependency's own dependencies and a downloaded script's next stage.
 pub const DEFAULT_SERVICE_FETCH_DEPTH: u8 = 2;
 
+/// Default [`FetchPolicy::page_depth`]. An injected page reaches its exploit
+/// through a loader, a landing page and a router, one level each.
+pub const DEFAULT_PAGE_FETCH_DEPTH: u8 = 4;
+
 /// Default age ceiling for fetching a declared dependency, in days. A version
 /// older than this has had a long window for community discovery, so only its
 /// registry metadata is looked up (a PURL lookup) and the expensive
@@ -82,6 +86,11 @@ pub const DEFAULT_MAX_FILE_FETCHES: usize = 32;
 /// scanned file. Cache hits don't count, so a warm re-run is never throttled.
 pub const DEFAULT_MAX_URL_FETCHES: usize = 4;
 
+/// The same ceiling when the scanned file is itself a web page. Opening a page
+/// loads every script and frame it names, so a handful of the site's own
+/// scripts must not use up what an injected loader's stages need.
+const PAGE_MAX_URL_FETCHES: usize = 16;
+
 /// Default ceiling on total bytes fetched on behalf of a single scanned file.
 pub(super) const DEFAULT_MAX_FILE_SIZE: u64 = 2 * GIB;
 
@@ -143,6 +152,9 @@ pub struct FetchPolicy {
     /// artifact, `2` also follows references found *inside* those payloads (a
     /// dependency's dependencies, a downloaded script's stage-2), and so on.
     pub depth: u8,
+    /// [`Self::depth`] when the scanned artifact is a web page or script
+    /// fetched from a URL, where one visit runs every level at once.
+    pub page_depth: u8,
     /// Skip fetching a declared dependency older than this many days, judged by
     /// the registry's publish date (looked up cheaply before the artifact is
     /// pulled). `0` disables the gate. Applies to declared dependencies only —
@@ -186,6 +198,7 @@ impl Default for FetchPolicy {
             deps: false,
             ci: false,
             depth: DEFAULT_FETCH_DEPTH,
+            page_depth: DEFAULT_PAGE_FETCH_DEPTH,
             max_dep_age_days: DEFAULT_MAX_DEP_AGE_DAYS,
             max_file_fetches: DEFAULT_MAX_FILE_FETCHES,
             max_url_fetches: DEFAULT_MAX_URL_FETCHES,
@@ -197,6 +210,17 @@ impl Default for FetchPolicy {
 }
 
 impl FetchPolicy {
+    /// This policy for a web page or script that was itself fetched from a URL.
+    /// A URL budget of zero stays off.
+    #[must_use]
+    pub(super) const fn for_page(mut self) -> Self {
+        self.depth = self.page_depth;
+        if self.max_url_fetches > 0 && self.max_url_fetches < PAGE_MAX_URL_FETCHES {
+            self.max_url_fetches = PAGE_MAX_URL_FETCHES;
+        }
+        self
+    }
+
     /// True when at least one kind is selected and at least one level may be
     /// followed — the master switch. A depth of `0` follows nothing.
     #[must_use]

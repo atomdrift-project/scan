@@ -1,6 +1,7 @@
 //! Fetching one artifact, and what its registry says about it: lookups,
 //! the lookup memo, and the registry record grafted beside a package.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
 use cleave::{AnalysisOptions, AnalysisReport};
@@ -18,6 +19,7 @@ use super::merge::{Graft, apply_package_composites, merge_registry, payload_name
 use super::render::{
     delivered_bytes, failure_detail, fetch_rows, fetch_target, gone_status, label, live,
 };
+use super::urls::{AsClient, BROWSER_USER_AGENT};
 use super::{Resources, SECS_PER_DAY, artifact_client, locator, shared_resources};
 
 /// The artifact could not be retrieved: the registry refused it, the locator
@@ -163,7 +165,24 @@ pub fn fetch_one(
     let net =
         artifact_client(&res.cache).map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
     let reference = Reference::new(locator, kind, "cli", "");
-    let rec = fetch_one_record(&reference, net, &res.cache);
+    let mut rec = fetch_one_record(&reference, net, &res.cache);
+    // A kit answers only the device it targets, so a URL that refuses the
+    // scanner is asked once more as a browser would.
+    if let RefLocator::Url(url) = &reference.locator
+        && matches!(
+            rec.outcome,
+            Outcome::Failed(FetchError::Status(400..=428 | 430..=499))
+        )
+    {
+        let browser = AsClient {
+            net,
+            agents: HashMap::from([(url.clone(), BROWSER_USER_AGENT)]),
+            http_fallback: HashSet::new(),
+            malware_blocked: Mutex::default(),
+            referer: None,
+        };
+        rec = fetch_one_record(&reference, &browser, &res.cache);
+    }
     if progress {
         eprintln!(
             "\n  {}  {}",

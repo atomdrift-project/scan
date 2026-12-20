@@ -960,9 +960,236 @@ fn protocolless_https_falls_back_to_http_on_transport_error() {
         net: &HttpOnly,
         agents: std::collections::HashMap::new(),
         http_fallback: std::collections::HashSet::from(["https://203.0.113.5:8080/a".to_owned()]),
+        malware_blocked: std::sync::Mutex::default(),
+        referer: None,
     };
     let req = fletch::fetch::Request::get("https://203.0.113.5:8080/a");
     let got = fletch::fetch::Fetch::send(&client, &req).expect("http fallback succeeds");
     assert_eq!(got.final_url, "http://203.0.113.5:8080/a");
     assert_eq!(got.bytes.as_slice(), b"MZpayload");
+}
+
+/// Serves a watering-hole page's chain: the loader frames a landing page, the
+/// landing page loads a router, the router the exploit. Only an iPhone gets an
+/// answer, and one script is blocked by the kit's own CDN.
+struct WateringHole(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl fletch::fetch::Fetch for WateringHole {
+    fn send(
+        &self,
+        request: &fletch::fetch::Request<'_>,
+    ) -> Result<fletch::fetch::Fetched, FetchError> {
+        self.0.lock().unwrap().push(request.url.to_owned());
+        let iphone = request
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "User-Agent" && value.contains("iPhone"));
+        let (status, body): (u16, &str) = match request.url {
+            _ if !iphone => (404, ""),
+            "https://kit.test/js/m.js" => (
+                200,
+                "var f = document.createElement('iframe'); f.src = 'https://kit.test/js/group.html'; document.body.appendChild(f);",
+            ),
+            "https://kit.test/js/group.html" => (
+                200,
+                "<!doctype html><html><head><script>var s = document.createElement('script'); s.src = 'router.js'; document.head.appendChild(s);</script></head></html>",
+            ),
+            "https://kit.test/js/router.js" => (
+                200,
+                "function load(src) { var s = document.createElement('script'); s.src = src; document.head.appendChild(s); } load('stage.js'); load('blocked.js');",
+            ),
+            "https://kit.test/js/stage.js" => (200, "var stage = 1;"),
+            "https://kit.test/js/blocked.js" => (
+                403,
+                "<title>Suspected Malware | Cloudflare</title><form action=\"/cdn-cgi/phish-bypass\">",
+            ),
+            _ => (404, ""),
+        };
+        if status != 200 && !request.any_status {
+            return Err(FetchError::Status(status));
+        }
+        Ok(fletch::fetch::Fetched {
+            status,
+            final_url: request.url.to_owned(),
+            bytes: body.as_bytes().to_vec(),
+            headers: Vec::new(),
+            redirects: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn a_page_is_followed_as_an_iphone_to_its_last_stage() {
+    let sha = "4".repeat(64);
+    let mut report = report_of(&serde_json::json!([{
+        "id": 0, "path": "index.html", "depth": 0, "file_type": "html",
+        "sha256": sha, "size": 64u64
+    }]));
+    let requested = std::sync::Arc::default();
+    let resources: &'static Resources = Box::leak(Box::new(Resources {
+        net: Box::new(WateringHole(std::sync::Arc::clone(&requested))),
+        cache: super::offline::cache(),
+    }));
+    let policy = FetchPolicy::parse_follow("references").unwrap().for_page();
+    let mut loader = url_ref("https://kit.test/js/m.js");
+    loader.source = "browser.html-script".into();
+    loader.evidence = "https://kit.test/js/m.js".into();
+    let mut session = FetchSession::new(&report, &[], resources, Follow::quiet(policy), None);
+    session.ran_in(vec![sha.clone()], "https://victim.test/");
+    session.run(&mut report, vec![(sha, vec![loader])]);
+    let outcome = session.finish(&mut report);
+
+    let requested = requested.lock().unwrap().clone();
+    for stage in ["m.js", "group.html", "router.js", "stage.js"] {
+        let url = format!("https://kit.test/js/{stage}");
+        assert!(requested.contains(&url), "{url} not in {requested:?}");
+    }
+    assert!(outcome.records.iter().any(|record| {
+        record.locator == "https://kit.test/js/blocked.js"
+            && matches!(record.outcome, Outcome::Failed(FetchError::Status(403)))
+    }));
+    let blocked: Vec<_> = report
+        .files
+        .iter()
+        .filter_map(|file| file.filefacts_metrics.as_ref())
+        .filter_map(|metrics| metrics.get("references.malware_blocked_script_count"))
+        .filter(|count| **count > 0.0)
+        .collect();
+    assert_eq!(blocked, [&1.0], "the router loads one blocked script");
+}
+
+#[test]
+fn an_ordinary_refusal_is_not_a_malware_block() {
+    let client = AsClient {
+        net: &super::offline::Failing(FetchError::Status(403)),
+        agents: HashMap::from([("https://site.test/a.js".to_owned(), BROWSER_USER_AGENT)]),
+        http_fallback: HashSet::new(),
+        malware_blocked: std::sync::Mutex::default(),
+        referer: None,
+    };
+    let request = fletch::fetch::Request::get("https://site.test/a.js");
+    assert!(matches!(
+        fletch::fetch::Fetch::send(&client, &request),
+        Err(FetchError::Status(403))
+    ));
+    assert!(client.malware_blocked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn off_site_scripts_are_fetched_before_the_sites_own() {
+    let report = report_of(&serde_json::json!([]));
+    let resources: &'static Resources = Box::leak(Box::new(Resources {
+        net: Box::new(super::offline::Offline),
+        cache: super::offline::cache(),
+    }));
+    let policy = FetchPolicy::parse_follow("references").unwrap();
+    let session = FetchSession::new(&report, &[], resources, Follow::quiet(policy), None);
+    let script = |url: &str, evidence: &str| {
+        let mut reference = url_ref(url);
+        reference.source = "browser.html-script".into();
+        reference.evidence = evidence.into();
+        session.url_fetch_priority(&reference)
+    };
+    assert!(
+        script("https://kit.test/m.js", "https://kit.test/m.js")
+            < script("https://victim.test/site.js", "/site.js")
+    );
+}
+
+/// Records each request's headers and answers 200 only to `serves`.
+struct Gatekeeper {
+    serves: fn(&[(String, String)]) -> bool,
+    seen: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+}
+
+impl fletch::fetch::Fetch for Gatekeeper {
+    fn send(
+        &self,
+        request: &fletch::fetch::Request<'_>,
+    ) -> Result<fletch::fetch::Fetched, FetchError> {
+        let headers: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let ok = (self.serves)(&headers);
+        self.seen.lock().unwrap().push(headers);
+        if ok {
+            Ok(fletch::fetch::Fetched {
+                bytes: b"stage".to_vec(),
+                final_url: request.url.to_owned(),
+                status: 200,
+                headers: Vec::new(),
+                redirects: Vec::new(),
+            })
+        } else {
+            Err(FetchError::Status(404))
+        }
+    }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn a_pages_loads_carry_its_origin_as_referer() {
+    let net = Gatekeeper {
+        serves: |h| header(h, "Referer") == Some("https://victim.test/"),
+        seen: std::sync::Mutex::default(),
+    };
+    let client = AsClient {
+        net: &net,
+        agents: HashMap::from([
+            ("https://kit.test/m.js".to_owned(), BROWSER_USER_AGENT),
+            (
+                "https://kit.test/run.sh".to_owned(),
+                crate::fetch::urls::CURL_USER_AGENT,
+            ),
+        ]),
+        http_fallback: HashSet::new(),
+        malware_blocked: std::sync::Mutex::default(),
+        referer: crate::fetch::urls::page_referer("https://victim.test/en/offers?id=3"),
+    };
+    let get = |url| fletch::fetch::Fetch::send(&client, &fletch::fetch::Request::get(url));
+    assert!(get("https://kit.test/m.js").is_ok());
+    assert!(
+        get("https://kit.test/run.sh").is_err(),
+        "curl sends no Referer"
+    );
+    let seen = net.seen.lock().unwrap();
+    assert_eq!(header(&seen[1], "Referer"), None);
+}
+
+#[test]
+fn a_refused_page_load_is_asked_again_as_an_older_iphone() {
+    let net = Gatekeeper {
+        serves: |h| header(h, "User-Agent").is_some_and(|ua| ua.contains("OS 16_6")),
+        seen: std::sync::Mutex::default(),
+    };
+    let client = AsClient {
+        net: &net,
+        agents: HashMap::from([("https://kit.test/s.js".to_owned(), BROWSER_USER_AGENT)]),
+        http_fallback: HashSet::new(),
+        malware_blocked: std::sync::Mutex::default(),
+        referer: None,
+    };
+    let got = fletch::fetch::Fetch::send(
+        &client,
+        &fletch::fetch::Request::get("https://kit.test/s.js"),
+    );
+    assert_eq!(got.expect("older iOS is served").bytes, b"stage");
+    assert_eq!(net.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn page_referer_is_the_origin() {
+    assert_eq!(
+        crate::fetch::urls::page_referer("https://a.test:8443/x/y?q#f").as_deref(),
+        Some("https://a.test:8443/")
+    );
+    assert_eq!(crate::fetch::urls::page_referer("data:text/html,x"), None);
 }

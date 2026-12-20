@@ -39,8 +39,8 @@ use super::imports::{
 };
 use super::merge::{
     Analyzed, Captured, Graft, Payloads, apply_package_composites, corpus_hit_record,
-    merge_payload, merge_registry, payload_key, payload_name, prepare_dependency_report_with,
-    registry_findings_for_reference, sub_findings,
+    document_shas, fetched_url, merge_payload, merge_registry, payload_key, payload_name,
+    prepare_dependency_report_with, registry_findings_for_reference, sub_findings,
 };
 use super::policy::{FetchPolicy, Platform, host_platform, off_host_platform};
 use super::registry::{mark_peer_candidate, registry_node};
@@ -49,8 +49,9 @@ use super::render::{
 };
 use super::urls::{
     AsClient, MAX_REDIRECT_HOPS, client_user_agent, has_unexpanded_url_placeholder,
-    is_browser_script_reference, is_download_to_file_url, is_eval_pipeline_url,
-    is_redirect_destination, looks_like_dropper_download_url, looks_like_raw_text_payload_url,
+    is_browser_reference, is_browser_script_reference, is_download_to_file_url,
+    is_eval_pipeline_url, is_redirect_destination, looks_like_dropper_download_url,
+    looks_like_raw_text_payload_url, page_referer, resolve_relative_browser_scripts,
     supports_http_fallback, valid_discovered_url_host,
 };
 use super::{
@@ -60,7 +61,7 @@ use super::{
 };
 
 fn is_explicit_url_fetch(reference: &Reference) -> bool {
-    is_browser_script_reference(reference)
+    is_browser_reference(reference)
         || (reference.kind == RefKind::UrlFetch && reference.source == "ast-fetch-call")
 }
 
@@ -170,6 +171,11 @@ pub(super) struct FetchSession {
     /// behind the redirect keeps its full `policy.depth`. Keyed by the payload
     /// content sha that `merge_payload` groups next-hop references under.
     redirect_credit: HashMap<String, u8>,
+    /// The URL of the page each fetched document or script runs in, by sha: the
+    /// base of any script element it builds.
+    pages: HashMap<String, String>,
+    /// The URLs Cloudflare answered with its malware warning.
+    malware_blocked: HashSet<String>,
     /// Image URLs whose declaring file shows a stego loader: exempt from the
     /// page-asset extension filter. Hop 0 only — later hops hunt payload bytes
     /// before any analysis, so there are no findings to vouch for one.
@@ -281,6 +287,8 @@ impl FetchSession {
             newest: HashMap::new(),
             pinned: HashSet::new(),
             redirect_credit: HashMap::new(),
+            pages: HashMap::new(),
+            malware_blocked: HashSet::new(),
             carriers: image_carrier_urls(report, worklist),
             high_intent_sources: high_intent_source_shas(report),
             manifests: report
@@ -294,6 +302,12 @@ impl FetchSession {
             registry_outcomes: BTreeMap::new(),
             local_coverage: HashMap::new(),
         }
+    }
+
+    /// Note that the documents `shas` run in the page at `url`.
+    pub(super) fn ran_in(&mut self, shas: Vec<String>, url: &str) {
+        self.pages
+            .extend(shas.into_iter().map(|sha| (sha, url.to_owned())));
     }
 
     fn stopped(&mut self) -> bool {
@@ -671,7 +685,7 @@ impl FetchSession {
     /// Relative priority among `UrlFetch` references so explicit downloader
     /// edges and redirect continuations claim `max_url_fetches` slots before
     /// incidental bare string URLs.
-    fn url_fetch_priority(&self, r: &Reference) -> u8 {
+    pub(super) fn url_fetch_priority(&self, r: &Reference) -> u8 {
         if r.kind != RefKind::UrlFetch {
             return 0;
         }
@@ -679,6 +693,10 @@ impl FetchSession {
             0
         } else if is_eval_pipeline_url(r) || is_download_to_file_url(r) {
             1
+        } else if is_browser_reference(r) && *locator(r) != r.evidence {
+            // Resolved from a relative URL: the site's own script. One loaded
+            // from elsewhere is likelier to have been injected.
+            3
         } else if is_explicit_url_fetch(r) || self.carriers.contains(locator(r)) {
             2
         } else {
@@ -1064,6 +1082,11 @@ impl FetchSession {
                 .filter(|r| supports_http_fallback(r))
                 .map(|r| locator(r).to_owned())
                 .collect(),
+            malware_blocked: std::sync::Mutex::default(),
+            referer: self
+                .pages
+                .get(source_sha)
+                .and_then(|page| page_referer(page)),
         });
         let (url_fetches, net): (UrlFetches, &dyn fletch::fetch::Fetch) = match &as_client {
             Some(client) => (UrlFetches::Include, client),
@@ -1104,6 +1127,14 @@ impl FetchSession {
             remaining_bytes = remaining_bytes.saturating_sub(chunk_spent.bytes);
             records.extend(chunk_records);
             rest = tail;
+        }
+        if let Some(client) = as_client {
+            self.malware_blocked.extend(
+                client
+                    .malware_blocked
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
         }
         for record in &mut records {
             if matches!(record.outcome, Outcome::BudgetExceeded) {
@@ -1528,6 +1559,13 @@ impl FetchSession {
             .copied()
             .unwrap_or(0)
             .saturating_add(u8::from(is_redirect_destination(&l.reference)));
+        let mut documents = payload
+            .sub
+            .as_ref()
+            .map_or_else(Vec::new, |sub| document_shas(&sub.files));
+        if !documents.contains(&payload.content_sha) {
+            documents.push(payload.content_sha.clone());
+        }
         if credit > 0 {
             self.redirect_credit
                 .insert(payload.content_sha.clone(), credit.min(MAX_REDIRECT_HOPS));
@@ -1600,6 +1638,23 @@ impl FetchSession {
         }
         let mut discovered = merge_payload(report, &mut self.graft, &l.record, payload);
         discovered.extend(member_hunted);
+        if l.reference.kind == RefKind::UrlFetch
+            && let Some(own) = fetched_url(&l.record)
+        {
+            // A script runs in the page that loads it; anything else is one.
+            let page = if is_browser_script_reference(&l.reference) {
+                self.pages.get(source_sha).map_or(own, String::as_str)
+            } else {
+                own
+            }
+            .to_owned();
+            for (sha, refs) in &mut discovered {
+                if documents.contains(sha) {
+                    resolve_relative_browser_scripts(refs, own, Some(&page));
+                }
+            }
+            self.ran_in(documents, &page);
+        }
         inherit_dependency_context(&l.reference, &mut discovered);
         next.extend(discovered);
     }
@@ -1608,7 +1663,12 @@ impl FetchSession {
     /// that declared references, what became of them.
     pub(super) fn finish(mut self, report: &mut AnalysisReport) -> FetchOutcome {
         self.out.shown = self.reporter.finish();
-        attribute_reference_outcomes(report, &self.out.records, &self.registry_outcomes);
+        attribute_reference_outcomes(
+            report,
+            &self.out.records,
+            &self.registry_outcomes,
+            &self.malware_blocked,
+        );
         self.out
     }
 }
@@ -1739,6 +1799,7 @@ pub(super) fn attribute_reference_outcomes(
     report: &mut AnalysisReport,
     records: &[FetchRecord],
     registry_outcomes: &BTreeMap<String, RegistryTally>,
+    malware_blocked: &HashSet<String>,
 ) {
     let by_source = tally_by_source(records);
     let mut touched = BTreeMap::new();
@@ -1773,8 +1834,18 @@ pub(super) fn attribute_reference_outcomes(
                 })
             })
             .collect();
+        let blocked: Vec<_> = records
+            .iter()
+            .filter(|rec| {
+                malware_blocked.contains(&rec.locator)
+                    && rec.source_sha256.as_deref() == Some(file.sha256.as_str())
+            })
+            .filter_map(|rec| rec.source_offset)
+            .map(|offset| filefacts::Span::new(offset, 1))
+            .collect();
         let metrics = file.filefacts_metrics.get_or_insert_with(Default::default);
         write_reference_metrics(metrics, fetched, registry);
+        metrics.insert(MALWARE_BLOCKED_COUNT.to_string(), blocked.len() as f64);
         metrics.insert(
             "references.unavailable_browser_script_count".to_string(),
             browser_failures.len() as f64,
@@ -1784,9 +1855,13 @@ pub(super) fn attribute_reference_outcomes(
             hard_unresolved as f64,
         );
         // The pass below covers every file with this sha at once.
-        let spans: &mut Vec<_> = touched.entry(file.sha256.clone()).or_default();
-        if spans.is_empty() {
-            *spans = browser_failures;
+        let (failures, blocks): &mut (Vec<_>, Vec<_>) =
+            touched.entry(file.sha256.clone()).or_default();
+        if failures.is_empty() {
+            *failures = browser_failures;
+        }
+        if blocks.is_empty() {
+            *blocks = blocked;
         }
     }
 
@@ -1795,7 +1870,7 @@ pub(super) fn attribute_reference_outcomes(
     // read `references.*` get their pass.
     let sources: Vec<_> = touched
         .into_iter()
-        .map(|(sha, browser_failures)| {
+        .map(|(sha, (browser_failures, blocked))| {
             let mut spans = by_source
                 .get(sha.as_str())
                 .map(|t| {
@@ -1815,6 +1890,7 @@ pub(super) fn attribute_reference_outcomes(
                 "references.unavailable_browser_script_count".to_string(),
                 browser_failures,
             );
+            spans.insert(MALWARE_BLOCKED_COUNT.to_string(), blocked);
             (sha, spans)
         })
         .collect();
@@ -1835,6 +1911,9 @@ pub(super) fn attribute_reference_outcomes(
         ),
     }
 }
+
+/// How many scripts and frames a file loads that Cloudflare blocks as malware.
+const MALWARE_BLOCKED_COUNT: &str = "references.malware_blocked_script_count";
 
 /// What became of the references one file declared, as its fetch records say.
 #[derive(Default)]

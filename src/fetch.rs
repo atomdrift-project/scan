@@ -36,6 +36,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use cleave::AnalysisReport;
+use filefacts::FileType;
 use fletch::fetch::{BlobCache, Coverage, Fetch, FetchRecord, HttpFetch, Outcome};
 use fletch::{RefLocator, Reference, find};
 
@@ -56,7 +57,7 @@ pub use self::merge::fetched_url;
 pub use self::policy::{
     DEFAULT_FETCH_DEPTH, DEFAULT_MAX_DEP_AGE_DAYS, DEFAULT_MAX_FILE_FETCHES,
     DEFAULT_MAX_TOTAL_FETCHES, DEFAULT_MAX_TOTAL_SIZE, DEFAULT_MAX_URL_FETCHES,
-    DEFAULT_SERVICE_FETCH_DEPTH, FetchPolicy, WORKER_MAX_DEP_AGE_DAYS,
+    DEFAULT_PAGE_FETCH_DEPTH, DEFAULT_SERVICE_FETCH_DEPTH, FetchPolicy, WORKER_MAX_DEP_AGE_DAYS,
     default_service_follow_policy,
 };
 pub use self::registry::{
@@ -461,12 +462,22 @@ pub(crate) fn orchestrate(
     root_path: &Path,
     root_bytes: Option<&[u8]>,
     root_url: Option<&str>,
-    follow: Follow<'_>,
+    mut follow: Follow<'_>,
 ) -> FetchOutcome {
-    let policy = follow.policy;
-    if !policy.enabled() {
+    if !follow.policy.enabled() {
         return FetchOutcome::default();
     }
+    if root_url.is_some()
+        && report.files.first().is_some_and(|root| {
+            matches!(
+                report_file_type(&root.file_type),
+                FileType::Html | FileType::JavaScript
+            )
+        })
+    {
+        follow.policy = follow.policy.for_page();
+    }
+    let policy = follow.policy;
     // Hop 0's work-list: declared references from every file in the report plus
     // fletch's imperative discovery over the root sample's bytes. Each later hop
     // works from the references found *inside* the previous hop's payloads.
@@ -480,18 +491,20 @@ pub(crate) fn orchestrate(
         Ok(res) => res,
         Err(why) => return unavailable(&worklist, policy, &why),
     };
-    if let Some(base) = root_url
-        && let Some(root) = report.files.first()
-    {
+    let root_documents = root_url.map_or_else(Vec::new, |_| merge::document_shas(&report.files));
+    if let Some(base) = root_url {
         for (sha, refs) in &mut worklist {
-            if *sha == root.sha256 {
-                urls::resolve_relative_browser_scripts(refs, base);
+            if root_documents.contains(sha) {
+                urls::resolve_relative_browser_scripts(refs, base, Some(base));
             }
         }
     }
     attribute_undeclared_npm_imports(report, &worklist);
     let precheck = crate::corpus_precheck::armed();
     let mut session = FetchSession::new(report, &worklist, res, follow, precheck);
+    if let Some(page) = root_url {
+        session.ran_in(root_documents, page);
+    }
     session.run(report, worklist);
     session.finish(report)
 }
