@@ -526,6 +526,35 @@ fn member_features_match_training_fixture() -> Result<()> {
 }
 
 #[test]
+fn individual_scoring_reuses_included_members_and_parses_gaps() {
+    let files: Vec<cleave::types::CompactFile> = (0..5)
+        .map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "same", "sha": "same", "type": "go", "size": 1,
+                "depth": id, "risk": id, "formula": format!("F{id}"),
+                "traits": [{"id": format!("test/example::item-{id}"), "conf": 1.0, "crit": 4}]
+            }))
+            .expect("compact file")
+        })
+        .collect();
+    let needs = RawNeeds::all();
+    let parent = ParsedReport::from_compact_files(&[&files[0], &files[1], &files[3]], needs);
+    let original = parent.summaries[2].raw_findings.as_ptr();
+    let inputs = parent.into_member_inputs(files.iter().skip(1));
+    assert_eq!(inputs.len(), 4);
+    for input in inputs {
+        let expected = ParsedReport::from_compact_file(input.file, needs);
+        let actual = input.parse(needs);
+        if actual.summaries[0].id == Some(3) {
+            assert_eq!(actual.summaries[0].raw_findings.as_ptr(), original);
+        }
+        assert_eq!(actual.summaries, expected.summaries);
+        assert_eq!(actual.sample_score, expected.sample_score);
+        assert_eq!(actual.formula_str, expected.formula_str);
+    }
+}
+
+#[test]
 fn trait_depth_is_per_route_for_shared_report() {
     let file: cleave::types::CompactFile = serde_json::from_value(serde_json::json!({
         "id": 0, "sha": "fixture", "path": "fixture", "type": "go", "size": 1,

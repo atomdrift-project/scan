@@ -35,7 +35,7 @@ use super::{
     now_rfc3339, ranked_findings,
 };
 use crate::explain::ShapImportance;
-use crate::features::{ExtractContext, ParsedReport, RawNeeds};
+use crate::features::{ParsedReport, RawNeeds};
 use crate::interpret::Interpretation;
 use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRoute};
 
@@ -897,14 +897,12 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // Every embedded file (depth > 0) is scored on its own and may elevate the
     // parent. A count cap here would make the result depend on archive ordering
     // and permit a hostile tail member to evade elevation.
-    let entries: Vec<&CompactFile> = embedded_entries(compact).collect();
     let mut members = MemberEvals::new();
     for ef in score_embedded_files(
-        &entries,
-        compact.files.first().map_or("", |f| f.sha.as_str()),
+        compact,
         label,
         needs,
-        ctx,
+        parsed,
         model,
         req.cancellation.map(Arc::as_ref),
     )? {
@@ -1271,13 +1269,11 @@ fn classify_dependency(
     };
 
     // Every member elevates the dependency as it would in a first-hand scan.
-    let entries: Vec<&CompactFile> = embedded_entries(report).collect();
     let members: MemberEvals = score_embedded_files(
-        &entries,
-        report.files.first().map_or("", |f| f.sha.as_str()),
+        report,
         label,
         needs,
-        ctx,
+        parsed,
         model,
         cancellation.map(Arc::as_ref),
     )?
@@ -1399,21 +1395,23 @@ fn embedded_entries(report: &CompactReport) -> impl Iterator<Item = &CompactFile
 /// # Errors
 /// The analysis was cancelled; the partial table is discarded.
 fn score_embedded_files(
-    entries: &[&CompactFile],
-    root_sha: &str,
+    report: &CompactReport,
     label: &str,
     needs: RawNeeds,
-    ctx: &ExtractContext,
+    parent: ParsedReport,
     model: &Model,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<EmbeddedFile>> {
     use rayon::prelude::*;
     let is_cancelled = || cancelled.is_some_and(|c| c.load(Ordering::Relaxed));
+    let root_sha = report.files.first().map_or("", |f| f.sha.as_str());
     let table = ScoreTable::open(root_sha, model, needs);
     let scored_anew = AtomicBool::new(false);
-    let (scored, remembered): (Vec<EmbeddedFile>, Vec<_>) = entries
-        .par_iter()
-        .filter_map(|&ef| {
+    let (scored, remembered): (Vec<EmbeddedFile>, Vec<_>) = parent
+        .into_member_inputs(embedded_entries(report))
+        .into_par_iter()
+        .filter_map(|input| {
+            let ef = input.file;
             if is_cancelled() {
                 return None;
             }
@@ -1422,8 +1420,8 @@ fn score_embedded_files(
             let (entry, (mut decision, model_scores, skipped_models)) = match known {
                 Some((stored, reading)) => (key.map(|k| (k, stored.clone())), reading),
                 None => {
-                    let parsed = ParsedReport::from_compact_file(ef, needs);
-                    let mut features = ctx.extract_from_parsed(&parsed);
+                    let parsed = input.parse(needs);
+                    let mut features = model.ctx().extract_from_parsed(&parsed);
                     model.spec().standardize(&mut features);
                     match model.predict_for_report_detailed(&ef.file_type, &features, &parsed) {
                         Ok(reading) => {

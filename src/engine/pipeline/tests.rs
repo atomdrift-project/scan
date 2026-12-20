@@ -80,7 +80,6 @@ fn security_held_dependency_at_high_index_elevates_parent() {
         return;
     };
     let model = Model::load(&dir, None, None).expect("load model bundle");
-    let ctx = ExtractContext::new(model.spec());
 
     // Mirrors the observed Polymarket topology: async-mutex-lock's hostile
     // registry sidecar was node 347, well beyond the former 100-node cap.
@@ -119,14 +118,19 @@ fn security_held_dependency_at_high_index_elevates_parent() {
         serde_json::from_value(serde_json::json!({"v": "8", "files": files}))
             .expect("compact parent report");
 
-    let entries: Vec<&cleave::types::CompactFile> = embedded_entries(&report).collect();
     let needs = model.raw_needs(report.files.iter().map(|f| f.file_type.as_str()));
-    let evals: MemberEvals =
-        score_embedded_files(&entries, "", "parent.tgz", needs, &ctx, &model, None)
-            .expect("not cancelled")
-            .into_iter()
-            .map(|member| (member.id, member))
-            .collect();
+    let evals: MemberEvals = score_embedded_files(
+        &report,
+        "parent.tgz",
+        needs,
+        ParsedReport::from_compact_report(&report, needs, None),
+        &model,
+        None,
+    )
+    .expect("not cancelled")
+    .into_iter()
+    .map(|member| (member.id, member))
+    .collect();
 
     assert_eq!(evals.len(), usize::try_from(tail_id).unwrap());
     let tail = evals
@@ -177,13 +181,19 @@ fn cancellation_is_an_error_not_a_clean_member_table() {
         return;
     };
     let model = Model::load(&dir, None, None).expect("load model bundle");
-    let ctx = ExtractContext::new(model.spec());
     let report: CompactReport = serde_json::from_str(&dep_report(3, "")).unwrap();
-    let entries: Vec<&CompactFile> = embedded_entries(&report).collect();
     let needs = model.raw_needs(report.files.iter().map(|f| f.file_type.as_str()));
     let cancelled = AtomicBool::new(true);
     assert!(
-        score_embedded_files(&entries, "", "d.tgz", needs, &ctx, &model, Some(&cancelled)).is_err()
+        score_embedded_files(
+            &report,
+            "d.tgz",
+            needs,
+            ParsedReport::from_compact_report(&report, needs, None),
+            &model,
+            Some(&cancelled)
+        )
+        .is_err()
     );
 }
 
@@ -196,15 +206,21 @@ fn unchanged_members_reuse_their_scores_and_changed_ones_do_not() {
         return;
     };
     let model = Model::load(&dir, None, None).expect("load model bundle");
-    let ctx = ExtractContext::new(model.spec());
     let hostile = r#"[{"id":"objectives/command-and-control/backdoor/rat::beacon","crit":5,"conf":0.95,"desc":"Beacons to a controller"}]"#;
     let mut report: CompactReport = serde_json::from_str(&dep_report(4, hostile)).unwrap();
     let root_sha = "5c".repeat(32);
+    report.files[0].sha.clone_from(&root_sha);
     let needs = model.raw_needs(report.files.iter().map(|f| f.file_type.as_str()));
     let score = |report: &CompactReport| {
-        let entries: Vec<&CompactFile> = embedded_entries(report).collect();
-        score_embedded_files(&entries, &root_sha, "d.tgz", needs, &ctx, &model, None)
-            .expect("not cancelled")
+        score_embedded_files(
+            report,
+            "d.tgz",
+            needs,
+            ParsedReport::from_compact_report(report, needs, None),
+            &model,
+            None,
+        )
+        .expect("not cancelled")
     };
 
     let first = score(&report);

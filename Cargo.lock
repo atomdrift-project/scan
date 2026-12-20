@@ -1767,7 +1767,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "filefacts"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#111545d2261261aed1b5a14fb1cfc27b9239c25e"
+source = "git+https://github.com/atomdrift-project/filefacts.git#ca9f7960757bc4e4f653e0698dfbd34bda3f12c5"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -1886,7 +1886,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#ffff5cbc0fbe9b5cace55e3f1bf475cbfb68631f"
+source = "git+https://github.com/atomdrift-project/fletch.git#c9c56acf4ece6deeec0d2223613eacdd7e3ddab5"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -4689,9 +4689,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -5355,7 +5355,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-clojure"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/filefacts.git#111545d2261261aed1b5a14fb1cfc27b9239c25e"
+source = "git+https://github.com/atomdrift-project/filefacts.git#ca9f7960757bc4e4f653e0698dfbd34bda3f12c5"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5627,7 +5627,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.0.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#3a320b5f66f81d29236125fbc4aca1a915b867fe"
+source = "git+https://github.com/atomdrift-project/unpack.git#d8f29eeeae5f6af84d038bf426d15c8cd9d4a35f"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",

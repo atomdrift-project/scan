@@ -443,7 +443,7 @@ pub(super) type MetricMap = HashMap<String, HashMap<String, f64>>;
 pub(super) fn merge_metric_summaries(summaries: &[FileSummary]) -> MetricMap {
     let mut merged: MetricMap = HashMap::new();
     for s in summaries {
-        for (group, fields) in &s.metrics {
+        for (group, fields) in s.metrics.iter() {
             let group_map = merged.entry(group.clone()).or_default();
             for (fname, &val) in fields {
                 let e = group_map.entry(fname.clone()).or_insert(f64::NEG_INFINITY);

@@ -86,8 +86,8 @@ pub(super) struct FileSummary {
     pub(super) has_facts: bool,
     pub(super) content_is_empty: bool,
     pub(super) overall_entropy: f64,
-    pub(super) metrics: HashMap<String, HashMap<String, f64>>,
-    pub(super) findings: FindingSummary,
+    pub(super) metrics: Arc<MetricMap>,
+    pub(super) findings: Arc<FindingSummary>,
     pub(super) risk: FileRiskStats,
     /// Import tokens (`name` and `lib!name`) for the logic-gap features.
     pub(super) imports: HashSet<String>,
@@ -171,8 +171,8 @@ pub struct ParsedReport {
     /// This parse rebuilt at other trait-path depths, built on first use.
     pub(super) depth_variants: Mutex<HashMap<usize, Arc<ParsedReport>>>,
     pub(super) summaries: Vec<FileSummary>,
-    pub(super) combined: FindingSummary,
-    pub(super) merged_metrics: MetricMap,
+    pub(super) combined: Arc<FindingSummary>,
+    pub(super) merged_metrics: Arc<MetricMap>,
     pub(super) formula_str: String,
     pub(super) elements_str: String,
     pub(super) sample_score: i64,
@@ -181,6 +181,26 @@ pub struct ParsedReport {
     /// Distinct ATT&CK technique and MBC behavior codes, sorted.
     pub(super) attack_codes: Vec<String>,
     pub(super) mbc_codes: Vec<String>,
+}
+
+/// The parent pass may omit a fixture or fetched payload. Keep every member
+/// for individual scoring, deferring any missing summary until a cache miss.
+pub(crate) struct MemberInput<'a> {
+    pub(crate) file: &'a cleave::types::CompactFile,
+    summary: Option<FileSummary>,
+}
+
+impl MemberInput<'_> {
+    pub(crate) fn parse(self, needs: RawNeeds) -> ParsedReport {
+        let file = self.file;
+        let summary = self
+            .summary
+            .unwrap_or_else(|| FileSummary::from_compact(file, needs));
+        ParsedReport::from_summaries(
+            vec![summary],
+            Some((file.formula.as_deref().unwrap_or(""), file.risk)),
+        )
+    }
 }
 
 impl ParsedReport {
@@ -212,7 +232,7 @@ impl ParsedReport {
     fn rebuild_at_trait_path_depth(&self, depth: usize) -> Self {
         let mut summaries = self.summaries.clone();
         for file in &mut summaries {
-            file.findings = summarize_findings_at_depth(&file.raw_findings, depth);
+            file.findings = Arc::new(summarize_findings_at_depth(&file.raw_findings, depth));
             file.risk.suspicious_category_breadth = file.findings.suspicious_category_breadth;
             file.risk.hostile_category_breadth = file.findings.hostile_category_breadth;
         }
@@ -248,10 +268,31 @@ impl ParsedReport {
     pub fn from_compact_file(file: &cleave::types::CompactFile, needs: RawNeeds) -> Self {
         // Placement depth belongs to the enclosing archive. When grading this
         // member alone, its own metadata must match its training database row.
-        Self::from_summaries(
-            vec![FileSummary::from_compact(file, needs)],
-            Some((file.formula.as_deref().unwrap_or(""), file.risk)),
-        )
+        MemberInput {
+            file,
+            summary: None,
+        }
+        .parse(needs)
+    }
+
+    /// Consume the parent after its last prediction. The parent summaries are
+    /// an ordered subsequence of the report, even after parallel extraction.
+    /// Match by node ID, since identical bytes can occur at several locations.
+    pub(crate) fn into_member_inputs<'a>(
+        self,
+        members: impl Iterator<Item = &'a cleave::types::CompactFile>,
+    ) -> Vec<MemberInput<'a>> {
+        let mut summaries = self
+            .summaries
+            .into_iter()
+            .filter(|s| s.depth > 0)
+            .peekable();
+        members
+            .map(|file| MemberInput {
+                file,
+                summary: summaries.next_if(|s| s.id == Some(file.id)),
+            })
+            .collect()
     }
 
     /// Featurize compact files as one report (an archive and its members), with
@@ -298,8 +339,15 @@ impl ParsedReport {
             },
         );
 
-        let combined = summarize_report_summaries(&summaries);
-        let merged_metrics = merge_metric_summaries(&summaries);
+        // Every member is also a one-file report. Its ID sets are already
+        // deduplicated and each metric is its own maximum.
+        let (combined, merged_metrics) = match summaries.as_slice() {
+            [file] => (Arc::clone(&file.findings), Arc::clone(&file.metrics)),
+            _ => (
+                Arc::new(summarize_report_summaries(&summaries)),
+                Arc::new(merge_metric_summaries(&summaries)),
+            ),
+        };
         let crit_tokens = crit_category_tokens(&combined);
         let mut attack_codes: HashSet<&str> = HashSet::new();
         let mut mbc_codes: HashSet<&str> = HashSet::new();
@@ -530,8 +578,8 @@ impl FileSummary {
             content_is_empty: file.size == 0
                 && file.sha == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             overall_entropy,
-            metrics,
-            findings,
+            metrics: Arc::new(metrics),
+            findings: Arc::new(findings),
             risk,
             imports,
             kv_tokens: if needs.kv {
@@ -812,4 +860,37 @@ fn summarize_report_summaries(summaries: &[FileSummary]) -> FindingSummary {
         combined.hostile_category_breadth,
     ) = category_breadth(&combined.sample_paths);
     combined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_file_matches_full_aggregation_at_each_depth() {
+        let file = serde_json::from_value(serde_json::json!({
+            "id": 1, "sha": "fixture", "path": "fixture", "type": "go", "size": 1,
+            "facts": {"metrics": {"binary": {"overall_entropy": 5.2}}},
+            "traits": [
+                {"id": "a/b/c/d::x", "crit": 5, "conf": 0.95},
+                {"id": "a/b/c/d::x", "crit": 4, "conf": 0.8},
+                {"id": "a/b/e::y", "crit": 4, "conf": 0.1},
+                {"id": "third_party/yara::z", "crit": 5, "conf": 0.9}
+            ]
+        }))
+        .expect("compact fixture");
+        let report = ParsedReport::from_compact_file(&file, RawNeeds::all());
+        let deep = report.at_trait_path_depth(4);
+        for parsed in [&report, &deep] {
+            assert!(!parsed.merged_metrics.is_empty());
+            assert_eq!(
+                *parsed.combined,
+                summarize_report_summaries(&parsed.summaries)
+            );
+            assert_eq!(
+                *parsed.merged_metrics,
+                merge_metric_summaries(&parsed.summaries)
+            );
+        }
+    }
 }

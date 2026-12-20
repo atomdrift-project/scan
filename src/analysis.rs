@@ -145,7 +145,10 @@ fn on_lane(
     let mut opts = analysis.options();
     analysis.mark("whale:lane");
     let lane = whale_lane_for(len, analysis.background)?;
-    let pool = lane.as_ref().and_then(|lane| lane.pool.as_ref());
+    let pool = lane
+        .as_ref()
+        .and_then(|lane| lane.pool.as_ref())
+        .or_else(|| background_pool(len, analysis.background));
     opts.dedicated_pool = pool.is_some();
     analysis.mark("cleave:analyze");
     let run = move || analyze(&opts);
@@ -154,6 +157,35 @@ fn on_lane(
         None => run(),
     }
     .with_context(|| format!("{ANALYSIS_CONTEXT}{}", analysis.label))
+}
+
+/// Queue workers run many jobs on blocking threads. A multi-GiB scan
+/// can spend minutes running serially behind those jobs. Give such inputs
+/// a bounded pool of their own, shared across the process. Never take a
+/// server slot or refuse queue work when the pool is busy.
+fn background_pool(bytes: u64, background: bool) -> Option<&'static rayon::ThreadPool> {
+    if !background || bytes < 1 << 30 {
+        return None;
+    }
+    let cfg = whale_config();
+    if cfg.physical < 32 || rayon::current_num_threads() < 16 {
+        return None;
+    }
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cfg.threads)
+            .stack_size(crate::RAYON_STACK_MB * 1024 * 1024)
+            .thread_name(|i| format!("rayon-large-{i}"))
+            .start_handler(|_| {
+                crate::thread_dump::register_self();
+                crate::thread_priority::demote_current_thread();
+            })
+            .build()
+            .map_err(|e| tracing::warn!(error = %e, "large queue jobs will share the global pool"))
+            .ok()
+    })
+    .as_ref()
 }
 
 /// Shared tail: honor a late cancellation, then classify and build the result.
@@ -767,6 +799,24 @@ mod request_phase_tests {
 
 #[cfg(test)]
 mod whale_pool_tests {
+    #[test]
+    fn only_large_queue_jobs_share_the_extra_pool() {
+        let gib = 1 << 30;
+        assert!(super::background_pool(gib, false).is_none());
+        assert!(super::background_pool(gib - 1, true).is_none());
+        let pool = super::background_pool(gib, true);
+        if super::whale_config().physical < 32 || rayon::current_num_threads() < 16 {
+            assert!(pool.is_none());
+        } else {
+            let pool = pool.expect("large queue pool");
+            assert_eq!(pool.current_num_threads(), super::whale_config().threads);
+            assert!(std::ptr::eq(
+                pool,
+                super::background_pool(2 * gib, true).expect("same pool")
+            ));
+        }
+    }
+
     /// Per-whale pools scale with the host: a quarter of the cores, floor
     /// two, ceiling sixteen — the global pool keeps every core regardless.
     #[test]
