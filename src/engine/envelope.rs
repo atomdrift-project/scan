@@ -2,6 +2,7 @@
 
 use cleave::types::{CompactReport, CompactTrait};
 
+use super::hopper::url_package;
 use super::{FindingCounts, FloorDecision, PendingLlm, Reason, UploadDoc};
 use crate::hopper::ReviewLabel;
 use crate::interpret::Interpretation;
@@ -235,7 +236,9 @@ pub struct DepResult {
     pub sha256: String,
     /// The reference locator (PURL/URL) the bytes were fetched from.
     pub locator: String,
-    /// The URL the locator resolved to — drives the stored filename/type sniff.
+    /// The URL the bytes are credited to
+    /// ([`FetchRecord::source_url`](fletch::fetch::FetchRecord::source_url)) —
+    /// drives the stored filename/type sniff.
     pub url: String,
     /// Size of the dependency's bytes, recorded in the provenance sidecar.
     pub size: u64,
@@ -262,6 +265,17 @@ pub struct DepResult {
     /// standalone report. `None` without a verdict, or when the scan was not
     /// classified for upload.
     pub upload: Option<UploadDoc>,
+}
+
+impl DepResult {
+    /// The package the bytes are stored under in hopper: the one they were
+    /// fetched as, else the one published at their URL.
+    pub(crate) fn package(&self) -> Option<String> {
+        if self.locator.starts_with("pkg:") {
+            return Some(self.locator.clone());
+        }
+        url_package(&self.locator).or_else(|| url_package(&self.url))
+    }
 }
 
 /// A representative cleave finding surfaced alongside a classification.

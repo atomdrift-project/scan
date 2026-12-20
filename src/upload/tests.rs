@@ -698,6 +698,35 @@ fn dep_artifact_loads_bytes_lazily_and_is_backfillable() {
     );
 }
 
+/// A dependency fetched by URL has no PURL to be stored under, so the release
+/// that published it names it. An ordinary URL names nothing.
+#[test]
+fn dep_artifact_fetched_by_url_is_named_by_its_release() {
+    let sidecar = |locator: &str, url: &str| -> serde_json::Value {
+        let dep = crate::engine::DepResult {
+            sha256: "c".repeat(64),
+            locator: locator.to_string(),
+            url: url.to_string(),
+            size: 99,
+            provenance: None,
+            verdict: None,
+            members: crate::engine::MemberEvals::new(),
+            upload: None,
+        };
+        let art = dep_artifact(&dep, "scan+test", "2026-06-28T00:00:00Z").expect("sidecar builds");
+        serde_json::from_slice(&art.sidecar).unwrap()
+    };
+    let release = sidecar(
+        "https://github.com/o/r/releases/latest/download/tool",
+        "https://github.com/o/r/releases/download/v1.2.3/tool",
+    );
+    assert_eq!(release["package"]["purl"], "pkg:github/o/r@v1.2.3");
+    assert_eq!(release["artifact"]["filename"], "tool");
+
+    let plain = sidecar("https://example.com/tool", "https://example.com/tool");
+    assert!(plain.get("package").is_none());
+}
+
 /// Durable staging is budgeted: a claim past the cap is refused, and a claim
 /// not handed to a job is returned when dropped. Uses an isolated counter so
 /// concurrent upload tests cannot race with the budget assertions.

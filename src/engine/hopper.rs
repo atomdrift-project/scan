@@ -225,7 +225,20 @@ pub(super) fn artifact_purl(root_fetch: Option<&FetchRecord>) -> Option<String> 
     if let Some(purl) = fetched_purl(root_fetch) {
         return Some(purl.to_string());
     }
-    fletch::purl::url_to_purl(&root_fetch?.locator)
+    let rec = root_fetch?;
+    // A PURL that got here names its own download, so it claims no package.
+    if rec.locator.starts_with("pkg:") {
+        return None;
+    }
+    url_package(&rec.locator).or_else(|| url_package(rec.source_url()?))
+}
+
+/// The package published at `url`: a registry's, or the GitHub release an
+/// asset belongs to.
+pub(crate) fn url_package(url: &str) -> Option<String> {
+    fletch::purl::Purl::from_url(url)
+        .or_else(|| fletch::purl::Purl::from_release_url(url))
+        .map(|purl| purl.to_string())
 }
 
 /// The scanned file itself, offered to hopper so a `--upload` run can store a
@@ -275,7 +288,7 @@ pub fn collect_upload_artifacts_with_source_url(
     let purl = artifact_purl(root_fetch).filter(|purl| !purl.is_empty());
     let (root_name, bytes, url) = match root_fetch {
         Some(rec) => {
-            let url = crate::fetch::fetched_url(rec).unwrap_or_default();
+            let url = rec.source_url().unwrap_or_default();
             (
                 artifact_filename(url, &rec.locator),
                 ArtifactBytes::Cached {
@@ -442,12 +455,17 @@ const MAX_ARTIFACT_FILENAME: usize = 128;
 
 /// A filename for an uploaded artifact: the last path segment of the fetch URL
 /// (query/fragment stripped), falling back to the locator's tail with PURL
-/// punctuation flattened. hopper uses it for the stored filename and type sniff.
+/// punctuation flattened. A GitHub source archive ends in a bare ref (`main`),
+/// so its repository names it. hopper uses it for the stored filename and type
+/// sniff.
 ///
 /// Both inputs are hostile. A redirect chooses `url`'s final segment, and a
 /// locator can come from references discovered inside the sample, so the result
 /// is [sanitized](sanitize_artifact_filename) before it leaves this process.
 pub(crate) fn artifact_filename(url: &str, locator: &str) -> String {
+    if let Some(name) = source_archive_name(url) {
+        return sanitize_artifact_filename(&name);
+    }
     // Split on the Windows separator too: a consumer that resolves `a\..\..\b`
     // as a path must not be handed one.
     let from_url = url
@@ -466,6 +484,23 @@ pub(crate) fn artifact_filename(url: &str, locator: &str) -> String {
         ),
     };
     sanitize_artifact_filename(&raw)
+}
+
+/// `owner-repo-ref.ext` for a GitHub source archive
+/// (`codeload.github.com/{owner}/{repo}/{tar.gz|zip}/{ref}`), the name forager
+/// gives the same file.
+fn source_archive_name(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://codeload.github.com/")?;
+    let mut segments = path.split(['?', '#']).next()?.splitn(4, '/');
+    let (owner, repo) = (segments.next()?, segments.next()?);
+    let kind = segments.next().filter(|k| matches!(*k, "tar.gz" | "zip"))?;
+    let reference = segments.next()?;
+    let reference = reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/tags/"))
+        .unwrap_or(reference)
+        .replace('/', "-");
+    (!reference.is_empty()).then(|| format!("{owner}-{repo}-{reference}.{kind}"))
 }
 
 /// Reduce an untrusted path segment to a name that is inert everywhere it
@@ -820,6 +855,31 @@ mod tests {
         assert!(sidecar.get("package").is_none());
     }
 
+    /// A release asset is served from a signed link that expires within the
+    /// hour and names the file by a UUID. hopper is told the release instead.
+    #[test]
+    fn github_release_root_is_credited_to_its_release() {
+        let asked =
+            "https://github.com/xalgord/xalgorix/releases/latest/download/xalgorix-linux-amd64";
+        let tagged =
+            "https://github.com/xalgorix/xalgorix/releases/download/v4.6.239/xalgorix-linux-amd64";
+        let mut rec = fetch_record(asked, asked);
+        rec.redirects = vec![asked.to_string(), tagged.to_string()];
+        rec.final_url = Some(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1180642359/a0e99ebe-6675-4a33-8552-f9e0e978af7b?sp=r&sig=x%3D&jwt=y".to_string(),
+        );
+        let arts =
+            collect_upload_artifacts(Path::new(asked), "bb22", 7, "scan+test", None, Some(&rec));
+        let art = &arts[0];
+        assert_eq!(art.filename, "xalgorix-linux-amd64");
+        let sidecar: serde_json::Value = serde_json::from_slice(&art.sidecar).unwrap();
+        assert_eq!(sidecar["fetch"]["url"], tagged);
+        assert_eq!(
+            sidecar["package"]["purl"],
+            "pkg:github/xalgorix/xalgorix@v4.6.239"
+        );
+    }
+
     #[test]
     fn fetched_url_root_has_no_package_slot() {
         let rec = fetch_record(
@@ -872,6 +932,21 @@ mod tests {
             // Leading dash reads as a flag; leading dot hides the file.
             ("https://e.com/-rf", "rf"),
             ("https://e.com/.ssh", "ssh"),
+            // A source archive is named by its repository and ref.
+            (
+                "https://codeload.github.com/o/agent-skills/zip/refs/heads/main",
+                "o-agent-skills-main.zip",
+            ),
+            (
+                "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.5",
+                "o-r-v1.0.5.tar.gz",
+            ),
+            (
+                "https://codeload.github.com/o/r/tar.gz/HEAD",
+                "o-r-HEAD.tar.gz",
+            ),
+            // One with no ref is named by its locator, like any URL ending in `/`.
+            ("https://codeload.github.com/o/r/zip/refs/heads/", "x-1"),
             // Ordinary names are untouched.
             ("https://e.com/lodash-4.17.21.tgz", "lodash-4.17.21.tgz"),
             ("https://e.com/x_1+2~3.tar.gz", "x_1+2~3.tar.gz"),

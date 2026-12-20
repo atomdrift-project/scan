@@ -334,6 +334,9 @@ pub fn encode_result_body(
 struct PreparedDependency {
     sha256: String,
     locator: String,
+    /// [`DepResult::package`](crate::engine::DepResult::package).
+    #[serde(default)]
+    purl: Option<String>,
     artifact: Option<UploadArtifact>,
     result: Option<EncodedResult>,
 }
@@ -366,6 +369,7 @@ fn prepare_dependencies(
                 .and(dep.upload.as_ref())
                 .and_then(|doc| prepare_result(doc, &dep.sha256, None, &stamp, tally));
             PreparedDependency {
+                purl: dep.package(),
                 sha256: dep.sha256,
                 locator: dep.locator,
                 artifact,
@@ -1060,12 +1064,9 @@ impl Hopper {
                 );
                 continue;
             };
-            // A dependency's locator is a PURL or a URL; only the former belongs
-            // under a `purl` field, so a URL-sourced dependency logs by digest.
-            let purl = dep.locator.starts_with("pkg:").then_some(dep.locator);
             publish(Renewal {
                 sha256: dep.sha256,
-                purl,
+                purl: dep.purl,
                 body,
             });
         }
@@ -1452,6 +1453,7 @@ fn dep_artifact(
     now: &str,
 ) -> Option<UploadArtifact> {
     let filename = crate::engine::artifact_filename(&dep.url, &dep.locator);
+    let purl = dep.package();
     let upload = crate::provenance::Upload {
         filename: &filename,
         sha256: &dep.sha256,
@@ -1459,10 +1461,7 @@ fn dep_artifact(
         collector,
         at: now,
         url: &dep.url,
-        purl: dep
-            .locator
-            .starts_with("pkg:")
-            .then_some(dep.locator.as_str()),
+        purl: purl.as_deref(),
     };
     let sidecar = match &dep.provenance {
         Some(provenance) => upload.sidecar_from_provenance(provenance),

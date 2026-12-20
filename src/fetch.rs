@@ -371,7 +371,8 @@ pub fn check_blob_cache() -> anyhow::Result<()> {
 pub struct FetchedDependency {
     /// The reference locator (PURL or URL) the bytes were fetched from.
     pub locator: String,
-    /// The URL the locator resolved to — drives the stored filename/type sniff.
+    /// The URL the bytes are credited to ([`FetchRecord::source_url`]) — drives
+    /// the stored filename/type sniff.
     pub url: String,
     /// SHA-256 of the fetched bytes — the dependency's identity in hopper.
     pub content_sha: String,

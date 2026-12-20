@@ -2,34 +2,42 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.1.0 (unreleased)
+## 3.1.0 (2026-12-20)
 
 ### Security
 
-- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the fixed decoder caps every block.
+- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the new decoder enforces limits.
 
 ### Features
 
 - Perl finally gets real data-flow tracing, following `%ENV` reads, string interpolation, file handles and loops into dangerous calls.
-- Perl hiding C or Python inside `Inline`, HTML::Mason or Template Toolkit is now analyzed in its own language.
-- CPAN distributions are recognized even with missing or ancient metadata, and `META.json` dependencies are now listed.
+- Package install hooks that reach a suspicious script, even through imports, are now flagged.
+- GitHub Actions steps that run a suspicious script with secrets in the environment are now flagged.
 - Binary analysis now recovers constant arguments at library calls, so `setsockopt` abuse is no longer anonymous.
 - A human reviewer's description now leads the card and the JSON `reason`, outranking whatever the local model imagined.
+- `GET /healthz` says whether the server is ready without needing a token; the peer address check still applies.
 
 ### Fixes
 
 - Typosquatted npm dependency names are reported again; symbol rules with only an `is:` check never matched anything.
-- Typosquat checks now compare against the 1,000 most used npm and `PyPI` packages, up from under 100.
+- Typosquat checks now compare against the 1,000 most used npm and PyPI packages, up from under 100.
 - Inline interpreter code is now extracted when other options precede `-e`, or when it spans several lines.
+- Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
+- Nuitka and PyInstaller bundles that fail to unpack are reported as partly analyzed; calling them complete was a lie.
 - Duplicate payloads fetched by several packages could stall a scan for 180 seconds; idle waiters now give up quickly.
+- Perl hiding C or Python inside `Inline`, HTML::Mason or Template Toolkit is now analyzed in its own language.
+- CPAN distributions are recognized even with missing or ancient metadata, and `META.json` dependencies are now listed.
+- GitHub release assets are now credited to their tagged release, not a signed link that dies within the hour.
+- GitHub source archives are now uploaded under their repository and ref, not a bare `main`.
 
 ### Optimizations
 
 - The `tract` ONNX runtime is gone, replaced by a small native tree evaluator and dozens fewer dependencies to trust.
 - Directory scans build raw-content regex sets on demand, saving 360 MB that was never read.
 - Model feature names are stored once instead of copied per route, saving about 9 MB for each.
-- Comment-ignoring and sibling `AST` queries now start only where they can match, instead of walking the entire tree.
+- Comment-ignoring and sibling AST queries now start only where they can match, not at every node.
 - The heaviest archive members are analyzed first, so one large file no longer holds up the end of a scan.
+- Queue jobs over 1 GiB get their own thread pool on machines with 32 or more cores.
 
 ## 3.0.0 (2026-12-16)
 

@@ -327,7 +327,7 @@ impl Captured {
         let sub = analyzed.sub.as_ref()?;
         Some(Self {
             locator: rec.locator.clone(),
-            url: fetched_url(rec).unwrap_or_default().to_owned(),
+            url: rec.source_url().unwrap_or_default().to_owned(),
             content_sha: analyzed.content_sha.clone(),
             size: rec.size.unwrap_or(0),
             report: cleave::types::compact::compact_from_files(
@@ -688,18 +688,20 @@ pub(super) fn prepare_dependency_report_with(
     graft(sub, &payload.content_sha, &artifact, registry, opts);
 }
 
-/// The URL a fetch's bytes came from: where the redirects ended, else where
-/// the locator resolved. `None` when it never reached one.
+/// The URL that served a fetch's bytes: where the redirects ended, else where
+/// the locator resolved. `None` when it never reached one. Relative references
+/// resolve against it; to name or credit the bytes, use
+/// [`FetchRecord::source_url`].
 #[must_use]
 pub fn fetched_url(rec: &FetchRecord) -> Option<&str> {
     rec.final_url.as_deref().or(rec.resolved_url.as_deref())
 }
 
-/// A filename for a fetched payload: the final URL's basename, else the
+/// A filename for a fetched payload: its source URL's basename, else the
 /// content hash. Drives cleave's extension-based type detection, so the query
 /// and fragment go first: a `/` inside them is the server's, not the path's.
 pub(super) fn payload_name(rec: &FetchRecord) -> String {
-    fetched_url(rec)
+    rec.source_url()
         .and_then(|url| url.split(['?', '#']).next())
         .and_then(|path| path.rsplit('/').next())
         .filter(|s| !s.is_empty())
