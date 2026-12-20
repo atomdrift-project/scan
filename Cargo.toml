@@ -267,6 +267,8 @@ test = false
 # Forks of upstream crates, pinned by commit. [patch] applies only in the
 # root crate, so cleave and filefacts repeat this block for their own builds.
 [patch.crates-io]
+# Avoid allocating placeholder objects for undefined YARA-X lookups.
+yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Visits only mapped code points when case-folding Unicode classes (faster
 # compilation of large `(?i)` trait regexes).
 regex-syntax = { git = "https://github.com/tstromberg/regex" }

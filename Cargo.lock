@@ -6551,8 +6551,7 @@ source = "git+https://github.com/atomdrift-project/cleave.git#0c7abe4c61f2c2b79e
 [[package]]
 name = "yara-x"
 version = "1.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d30e5eb248d64f2aa48286bfdcfeca2510d090c57ee9a874c80165cbce9289a6"
+source = "git+https://github.com/tstromberg/yara-x?branch=perf#f6eca0bccd9718e2ada320895181a920e14d135f"
 dependencies = [
  "annotate-snippets",
  "anyhow",
@@ -6621,8 +6620,7 @@ dependencies = [
 [[package]]
 name = "yara-x-macros"
 version = "1.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2bbe5ddd052a7ce3e7a0bac5a1c9a3c8beaa04ba9baeedba6386fc2e54a4306"
+source = "git+https://github.com/tstromberg/yara-x?branch=perf#f6eca0bccd9718e2ada320895181a920e14d135f"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -6633,8 +6631,7 @@ dependencies = [
 [[package]]
 name = "yara-x-parser"
 version = "1.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39705c70c5ceb95672f2da41666d6b47bce5b774ac93f67aa105ce6ac3ca2ce7"
+source = "git+https://github.com/tstromberg/yara-x?branch=perf#f6eca0bccd9718e2ada320895181a920e14d135f"
 dependencies = [
  "ascii_tree",
  "bitflags",
@@ -6651,8 +6648,7 @@ dependencies = [
 [[package]]
 name = "yara-x-proto"
 version = "1.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb3e53608859a8588428efb9f1d5a61a29c8aa793470cbc0b9a3caedc5ace05"
+source = "git+https://github.com/tstromberg/yara-x?branch=perf#f6eca0bccd9718e2ada320895181a920e14d135f"
 dependencies = [
  "base64 0.23.1",
  "chrono",
