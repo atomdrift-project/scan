@@ -7,6 +7,8 @@ __pycache__/
 *.py[cod]
 # PGO profiles and counters (host-generated, ~100 MB): make pgo-train
 /build/pgo/
+# Local melange/apko OCI build state, signing keys, and cached rule bundles
+/build/oci/
 # Side target dirs from build experiments (CARGO_TARGET_DIR=target-*)
 /target-*/
 

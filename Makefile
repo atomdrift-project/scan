@@ -327,3 +327,6 @@ $(OUT_DIR):
 
 # Benchmark and profiling targets; they need a corpus of your own.
 include scripts/bench.mk
+
+# OCI container image targets (melange + apko).
+include packaging/oci/oci.mk

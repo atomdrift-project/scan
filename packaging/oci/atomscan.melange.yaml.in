@@ -1,0 +1,65 @@
+package:
+  name: atomscan
+  version: "@VERSION@"
+  epoch: 0
+  description: ML-powered malware classification using cleave static analysis
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - 7zip
+      - innoextract
+      - upx
+  resources:
+    cpu: 4
+    memory: 8Gi
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    packages:
+      - build-base
+      - busybox
+      - ca-certificates-bundle
+      - cargo-auditable
+      - clang
+      - cmake
+      - git
+      - perl
+      - pkgconf
+      - @RUST_PKG@
+
+pipeline:
+  - name: Build atomscan
+    runs: |
+      set -eu
+      # Cargo's own git CLI follows the Wolfi CA bundle and proxy settings
+      # when fetching git dependencies pinned in Cargo.lock.
+      export CARGO_NET_GIT_FETCH_WITH_CLI=true
+      cargo auditable build --profile release-lto --locked --bin atomscan
+      cargo tree --locked --edges normal --format '{p} {f}' > /tmp/runtime-features
+      if grep tikv-jemalloc /tmp/runtime-features | grep -q profiling; then
+        echo "unexpected jemalloc profiling in release build" >&2
+        exit 1
+      fi
+      ./target/release-lto/atomscan --version
+      ./target/release-lto/atomscan --help >/dev/null
+      install -Dm755 target/release-lto/atomscan "${{targets.destdir}}/usr/bin/atomscan"
+      install -Dm644 LICENSE "${{targets.destdir}}/usr/share/licenses/atomscan/LICENSE"
+
+  - uses: strip
+
+test:
+  pipeline:
+    - name: Verify atomscan binary and unpacker tools
+      runs: |
+        set -eu
+        atomscan --version
+        atomscan --help >/dev/null
+        command -v upx >/dev/null
+        command -v innoextract >/dev/null
+        command -v 7z >/dev/null || command -v 7zz >/dev/null

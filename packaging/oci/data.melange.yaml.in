@@ -1,0 +1,24 @@
+package:
+  name: @PKG_NAME@
+  version: "@PKG_VERSION@"
+  epoch: 0
+  description: "@PKG_DESC@"
+  copyright:
+    - license: @PKG_LICENSE@
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  - name: Install staged data
+    runs: |
+      set -eu
+      cp -a rootfs/. "${{targets.destdir}}/"
+      find "${{targets.destdir}}" -type d -exec chmod 0755 {} +
+      find "${{targets.destdir}}" -type f -exec chmod 0644 {} +
