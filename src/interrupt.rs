@@ -118,6 +118,7 @@ fn interrupted() {
 
 /// A Ctrl-C the results browser read as a key (raw mode delivers it as one,
 /// not as a signal): handled exactly as the signal would be.
+#[cfg(unix)]
 pub(crate) fn interrupt_from_terminal() {
     interrupted();
 }
