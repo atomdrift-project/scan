@@ -934,3 +934,49 @@ traits:
     };
     assert_eq!(full("0", 0), full("1000", 1));
 }
+
+/// `--no-update` with a paid feed (`SCAN_FEED=zero-day`) must not require
+/// `SCAN_TOKEN` when that feed's rules are already installed (as in a pre-baked
+/// container image), and must still fail cleanly when they are not installed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn paid_feed_with_no_update_uses_installed_rules_without_token() {
+    let f = Fixture::new();
+    let sample = f.root.path().join("clean.sh");
+    fs::write(&sample, "#!/bin/sh\necho ok\n").unwrap();
+
+    let run_zdf = |expected: i32| {
+        let mut cmd = f.command(&["--follow=none", "path", sample.to_str().unwrap()]);
+        // Remove CLEAVE_TRAITS_DIR so cleave resolves the named feed's own
+        // installed directory, and leave SCAN_TOKEN unset.
+        cmd.env_remove("CLEAVE_TRAITS_DIR")
+            .env("SCAN_FEED", "zero-day");
+        f.run(&mut cmd, expected, Duration::from_secs(60))
+    };
+
+    // Without installed rules, `--no-update` still refuses cleanly with the
+    // subscription prompt instead of proceeding without rules.
+    let missing = run_zdf(1);
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("requires a subscription") || stderr.contains("SCAN_TOKEN"),
+        "expected subscription error when rules are missing: {stderr}"
+    );
+
+    // Install rules into the zero-day feed directory; `--no-update` now scans
+    // with no `SCAN_TOKEN` (matching `serve --no-update` and `--offline`).
+    let data_root = f.root.path().join(if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        "data"
+    });
+    let zdf_dir = data_root.join("atomdrift/cleave/rules-zero-day");
+    fs::create_dir_all(zdf_dir.join("metadata")).unwrap();
+    fs::write(
+        zdf_dir.join("metadata/smoke.yaml"),
+        "traits:\n  - id: smoke-noop\n    desc: Smoke fixture\n    crit: inert\n    conf: 0.5\n    if: {type: text, exact: never-matches-smoke-xyz}\n",
+    )
+    .unwrap();
+
+    run_zdf(0);
+}

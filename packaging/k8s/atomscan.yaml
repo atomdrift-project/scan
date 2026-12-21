@@ -1,26 +1,5 @@
-# Production-ready Kubernetes manifest for Atomdrift Scan (`atomscan serve`).
-# Focused on simplicity, reliability, and efficiency: works unmodified on
-# Minikube and scales directly to multi-node production clusters.
-#
-# Prerequisites — create the bearer-token Secret before applying (never commit
-# a real token into this manifest, or `kubectl apply` would overwrite it):
-#   kubectl create namespace atomscan --dry-run=client -o yaml | kubectl apply -f -
-#   kubectl -n atomscan create secret generic atomscan-auth \
-#     --from-literal=token="$(openssl rand -hex 32)" \
-#     --dry-run=client -o yaml | kubectl apply -f -
-#
-# Deploy:
-#   kubectl apply -f packaging/k8s/atomscan.yaml
-#   kubectl -n atomscan rollout status deployment/atomscan
-#
-# Production hardening:
-#   1. Pin an immutable image tag or digest (e.g. oci.atomdrift.org/scan:3.1.0-YYYYMMDD@sha256:...).
-#      For the 15-minute zero-day feed, switch the image to oci.atomdrift.org/scanz:latest
-#      and add an imagePullSecret created with your Atomdrift Zero-Day token.
-#   2. Manage `atomscan-auth` via ExternalSecrets / SealedSecrets.
-#   3. Scope the NetworkPolicy `ingress.from` selectors to your caller namespaces/pods,
-#      and add `--follow=none` + an egress policy if running air-gapped.
-#   4. Terminate TLS at your Ingress, Gateway, or service mesh (`atomscan serve` is HTTP).
+# Create the atomscan-auth Secret before deploying atomscan serve.
+# See ../../docs/kubernetes.md for setup, verification, and production settings.
 ---
 apiVersion: v1
 kind: Namespace

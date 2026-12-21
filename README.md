@@ -94,7 +94,8 @@ Start at the [documentation index](docs/README.md).
 
 - [Getting started](docs/getting-started.md) — install, first scan, common
   commands
-- [Containerized execution](docs/containers.md) - how to run in Kubernetes, Cloud Run, or other containerized environments
+- [Docker and Podman](docs/containers.md), [Kubernetes](docs/kubernetes.md),
+  and [Cloud Run](docs/cloud-run.md)
 - [Understanding results](docs/results.md) — what a verdict means, and what to
   do when a file is flagged
 - [Scanning packages and dependencies](docs/packages.md) — `purl`, `url` and

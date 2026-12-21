@@ -958,8 +958,15 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
         );
     } else if command.is_scan() {
         // A paid feed named with `--feed` needs a token before the refresh
-        // below would ask for one mid-download; asked here, once.
-        cleave::rule_update::sign_in()?;
+        // below would ask for one mid-download; asked here, once. When
+        // `--no-update` runs against rules that are already installed (e.g., a
+        // pre-baked container image), nothing downloads rules so no sign-in is
+        // needed.
+        if global.refresh() != scan::cli::Refresh::Skip
+            || cleave::traits_repo::try_resolve().is_err()
+        {
+            cleave::rule_update::sign_in()?;
+        }
         scan::auto_update::refresh_if_stale(
             global.refresh(),
             global.mode,
