@@ -16,19 +16,21 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 - Binary analysis now recovers constant arguments at library calls, so `setsockopt` abuse is no longer anonymous.
 - A human reviewer's description now leads the card and the JSON `reason`, outranking whatever the local model imagined.
 - `GET /healthz` says whether the server is ready without needing a token; the peer address check still applies.
+- Web pages scanned by URL are followed four levels deep, including frames and scripts fetched by XHR.
+- Pages that load a script Cloudflare blocks as malware, or hide an iOS-version-keyed frame, are now hostile.
 
 ### Fixes
 
-- Typosquatted npm dependency names are reported again; symbol rules with only an `is:` check never matched anything.
-- Typosquat checks now compare against the 1,000 most used npm and PyPI packages, up from under 100.
+- Typosquat checks match again, and now know the 1,000 most used npm and PyPI packages, not under 100.
 - Inline interpreter code is now extracted when other options precede `-e`, or when it spans several lines.
-- Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
-- Nuitka and PyInstaller bundles that fail to unpack are reported as partly analyzed; calling them complete was a lie.
+- Nuitka 4 programs are now unpacked, and bundles that fail to unpack are reported as partly analyzed.
+- Linux initrds are unpacked past their first archive, so the compressed main initramfs is no longer skipped.
 - Duplicate payloads fetched by several packages could stall a scan for 180 seconds; idle waiters now give up quickly.
 - Perl hiding C or Python inside `Inline`, HTML::Mason or Template Toolkit is now analyzed in its own language.
 - CPAN distributions are recognized even with missing or ancient metadata, and `META.json` dependencies are now listed.
-- GitHub release assets are now credited to their tagged release, not a signed link that dies within the hour.
-- GitHub source archives are now uploaded under their repository and ref, not a bare `main`.
+- GitHub release assets and source archives are uploaded under their release or repository, not an expiring link.
+- URLs that refuse the scanner are fetched once more as a browser; exploit kits answer only their targets.
+- Hostility percentages now follow exact Bayes: 80% at the hostile cutoff, 11% at the suspicious ceiling.
 
 ### Optimizations
 
@@ -38,6 +40,7 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 - Comment-ignoring and sibling AST queries now start only where they can match, not at every node.
 - The heaviest archive members are analyzed first, so one large file no longer holds up the end of a scan.
 - Queue jobs over 1 GiB get their own thread pool on machines with 32 or more cores.
+- Archive-heavy folder scans give each archive its own worker lane, so one no longer waits behind another.
 
 ## 3.0.0 (2026-12-16)
 
