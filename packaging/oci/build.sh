@@ -273,7 +273,7 @@ unset SCAN_TOKEN
 MODELS_SRC="$DATA_DIR/xdg-data/atomdrift/scan/models/azoth"
 BLOOM_SRC="$DATA_DIR/xdg-data/atomdrift/scan/bloom"
 NSRL_SRC="$DATA_DIR/xdg-data/atomdrift/scan/nsrl-modern"
-TRAITS_SRC="$DATA_DIR/xdg-data/cleave/traits/$FEED"
+TRAITS_SRC="$DATA_DIR/xdg-data/atomdrift/cleave/rules-$FEED"
 
 [ -f "$MODELS_SRC/.scan-models.toml" ] || die "models not installed at $MODELS_SRC"
 [ -f "$BLOOM_SRC/bloom.toml" ] || die "bloom filters not installed at $BLOOM_SRC"
@@ -408,7 +408,7 @@ traits_stage="$WORK_TMP/stage-traits-$FEED"
 if [ ! -f "$STAMP_DIR/${traits_pkg}.stamp" ] \
     || [ "$(cat "$STAMP_DIR/${traits_pkg}.stamp" 2>/dev/null || true)" != "$traits_stamp" ] \
     || ! apks_present "$traits_pkg"; then
-    copy_bundle_dir "$TRAITS_SRC" "$traits_stage/rootfs/var/lib/atomdrift/cleave/traits/$FEED"
+    copy_bundle_dir "$TRAITS_SRC" "$traits_stage/rootfs/var/lib/atomdrift/atomdrift/cleave/rules-$FEED"
     stamp_dir_in_pkg="$traits_stage/rootfs/var/cache/atomdrift/atomdrift/scan"
     mkdir -p "$stamp_dir_in_pkg"
     printf 'checked_unix = %s\n' "$(date +%s)" >"$stamp_dir_in_pkg/rules-update-${FEED}-${VERSION}.toml"
@@ -472,7 +472,12 @@ def check_layer_tar(fileobj, label, seen_bins):
     with tarfile.open(fileobj=fileobj, mode="r:*") as tf:
         for m in tf.getmembers():
             name = m.name.lstrip("./")
-            if "/.tok/" in f"/{name}" or name.startswith(".tok/") or name.endswith("/.tok"):
+            if (
+                "/.tok/" in f"/{name}"
+                or name.startswith(".tok/")
+                or name.endswith("/.tok")
+                or pathlib.PurePosixPath(name).name == "isotope13-api.json"
+            ):
                 raise SystemExit(f"FAIL: credential path found in {label}: {m.name}")
             if name.startswith("usr/bin/") or name.startswith("bin/"):
                 seen_bins.add(pathlib.PurePosixPath(name).name)
