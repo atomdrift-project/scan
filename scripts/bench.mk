@@ -129,7 +129,7 @@ PROFILE_DATASET ?= 200MB
 PROFILE_PATH    ?= $(BENCHMARK_ROOT)/$(PROFILE_DATASET)
 
 bench-build: $(OUT_DIR) ## Build the benchmark binary (profiling profile: release + debug symbols)
-	$(CARGO) build --profile profiling --bin $(BINARY)
+	$(call pgo_compile,profiling,--bin $(BINARY))
 	cp $(CARGO_TARGET)/profiling/$(BINARY) $(OUT_DIR)/$(BINARY).bench
 	@if [ "$$(uname)" = "Darwin" ]; then codesign -s - -f $(OUT_DIR)/$(BINARY).bench; fi
 	@echo "✓ Benchmark binary: $(OUT_DIR)/$(BINARY).bench"

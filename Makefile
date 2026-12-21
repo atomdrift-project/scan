@@ -98,7 +98,7 @@ check-cargo:
 	}
 
 # --- Profile-guided optimization ---------------------------------------------
-# Optimized builds (`release`, `release-lto`) can be profile-guided, and are
+# Optimized builds (`release`, `release-lto`, `bench-build`) can be profile-guided, and are
 # not by default: training scans a malware corpus, which a plain
 # `make release` or `make install` must never fetch or run on its own. With
 # PGO=1 the first optimized build trains a profile (`pgo-train`) and every
@@ -127,14 +127,14 @@ PGO ?= 0
 PGO_DIR ?= build/pgo
 TRAITS_TESTDATA ?= $(firstword $(wildcard ../traits/testdata $(PGO_DIR)/traits/testdata))
 PGO_TRAIN_PATHS ?= $(TRAITS_TESTDATA) tests
-# The cargo profile `pgo-train` instruments (`release` or `release-lto`);
+# The cargo profile `pgo-train` instruments (release, release-lto or profiling);
 # the optimized targets pass their own.
 PGO_PROFILE ?= release
 PGO_PROFDATA = $(PGO_DIR)/$(BINARY)-$(PGO_PROFILE).profdata
 
-# $(call pgo_build,<cargo profile>): with PGO=1, train when the profile is
-# missing; then build (with the profile when there is one) and install the
-# binary in $(OUT_DIR). The checks run in the shell, not in make's
+# $(call pgo_compile,<cargo profile>,<build flags>): with PGO=1, train when
+# the profile is missing, then build with that profile when available.
+# The checks run in the shell, not in make's
 # $(wildcard): a profile written by the training sub-make during this same run
 # would be invisible to make's directory cache. The sub-make stays on a recipe
 # line of its own: make runs a line that mentions $(MAKE) even under `-n`, so
@@ -143,7 +143,7 @@ PGO_PROFDATA = $(PGO_DIR)/$(BINARY)-$(PGO_PROFILE).profdata
 # makes cargo ignore the target rustflags in .cargo/config.toml. rustc and the
 # instrumented binary take native paths, so on Windows the MSYS form from
 # `pwd` goes through `cygpath -m`.
-define pgo_build
+define pgo_compile
 	@if [ "$(PGO)" != 0 ] && [ ! -f "$(PGO_DIR)/$(BINARY)-$(1).profdata" ]; then \
 	  $(MAKE) --no-print-directory pgo-train PGO_PROFILE=$(1) \
 	    || echo "$(1): PGO training failed (see above); building without PGO" >&2; \
@@ -157,7 +157,11 @@ define pgo_build
 	else \
 	  echo "$(1): building without PGO"; \
 	fi; \
-	$(CARGO) build --locked --profile $(1)
+	$(CARGO) build --profile $(1) $(2)
+endef
+
+define pgo_build
+	$(call pgo_compile,$(1),--locked)
 	cp $(CARGO_TARGET)/$(1)/$(BINARY) $(OUT_DIR)/$(BINARY).new && mv -f $(OUT_DIR)/$(BINARY).new $(OUT_DIR)/$(BINARY)
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		codesign --force --sign - $(OUT_DIR)/$(BINARY); \

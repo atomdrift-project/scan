@@ -8,7 +8,7 @@
 #
 # usage: scripts/pgo-train.sh -p PROFILE -o PROFDATA [-t TARGET] PATH...
 #
-#   -p PROFILE   cargo profile to instrument (`release` or `release-lto`). The
+#   -p PROFILE   cargo profile to instrument (release, release-lto or profiling). The
 #                optimized build the profile is applied to must use the same
 #                one: a thin-LTO profile applied to a fat-LTO build measured
 #                slower than no profile at all.
