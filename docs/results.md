@@ -51,6 +51,8 @@ atomscan ~/Downloads --tui
 The top of the screen lists each flagged file as it is found; below it is the
 selected file's card, exactly as the normal output prints it.
 
+<img src="media/tui.png" alt="The --tui results browser: a list of flagged files above the selected file's card" width="760">
+
 | Key | Action |
 | --- | --- |
 | `↑` `↓` (or `k` `j`) | Select a file |
