@@ -1,0 +1,22 @@
+minimumLimaVersion: "2.0.0"
+base:
+  - template:docker-rootful
+vmType: vz
+mountType: virtiofs
+memory: 8GiB
+provision:
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      # Apple Silicon uses Lima's Rosetta integration. Intel needs ARM emulation.
+      if [ "$(uname -m)" = x86_64 ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+        apt-get update
+        # Ubuntu 24.04 ships static emulators separately. Newer releases
+        # provide them through the binfmt package's dependencies.
+        if apt-cache show qemu-user-static 2>/dev/null | grep -qx 'Package: qemu-user-static'; then
+          apt-get install -y qemu-user-static
+        else
+          apt-get install -y qemu-user-binfmt
+        fi
+      fi

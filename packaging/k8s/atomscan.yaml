@@ -1,19 +1,26 @@
-# Sample Kubernetes manifest for Atomdrift Scan HTTP server (`atomscan serve`).
-# Works out-of-the-box on Minikube and scales cleanly to production clusters.
+# Production-ready Kubernetes manifest for Atomdrift Scan (`atomscan serve`).
+# Focused on simplicity, reliability, and efficiency: works unmodified on
+# Minikube and scales directly to multi-node production clusters.
 #
-# Quick start:
+# Prerequisites — create the bearer-token Secret before applying (never commit
+# a real token into this manifest, or `kubectl apply` would overwrite it):
+#   kubectl create namespace atomscan --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n atomscan create secret generic atomscan-auth \
+#     --from-literal=token="$(openssl rand -hex 32)" \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# Deploy:
 #   kubectl apply -f packaging/k8s/atomscan.yaml
 #   kubectl -n atomscan rollout status deployment/atomscan
-#   kubectl -n atomscan port-forward svc/atomscan 49999:49999
 #
-# Production:
-#   1. Replace the placeholder Secret below with a real random token (>=16 bytes,
-#      RFC 6750 token68 alphabet) via ExternalSecrets / SealedSecrets or:
-#        kubectl -n atomscan create secret generic atomscan-auth \
-#          --from-literal=token="$(openssl rand -base64 32 | tr -d '=')" \
-#          --dry-run=client -o yaml | kubectl apply -f -
-#   2. Pin an immutable image tag or digest (e.g. docker.io/atomdrift/scan:3.1.0-YYYYMMDD).
-#   3. Tighten the NetworkPolicy ingress selectors to the namespaces/pods that call atomscan.
+# Production hardening:
+#   1. Pin an immutable image tag or digest (e.g. oci.atomdrift.org/scan:3.1.0-YYYYMMDD@sha256:...).
+#      For the 15-minute zero-day feed, switch the image to oci.atomdrift.org/scanz:latest
+#      and add an imagePullSecret created with your Atomdrift Zero-Day token.
+#   2. Manage `atomscan-auth` via ExternalSecrets / SealedSecrets.
+#   3. Scope the NetworkPolicy `ingress.from` selectors to your caller namespaces/pods,
+#      and add `--follow=none` + an egress policy if running air-gapped.
+#   4. Terminate TLS at your Ingress, Gateway, or service mesh (`atomscan serve` is HTTP).
 ---
 apiVersion: v1
 kind: Namespace
@@ -21,18 +28,20 @@ metadata:
   name: atomscan
   labels:
     app.kubernetes.io/name: atomscan
+    app.kubernetes.io/part-of: atomscan
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
 ---
 apiVersion: v1
-kind: Secret
+kind: ServiceAccount
 metadata:
-  name: atomscan-auth
+  name: atomscan
   namespace: atomscan
   labels:
     app.kubernetes.io/name: atomscan
-type: Opaque
-stringData:
-  # CHANGE IN PRODUCTION: must be >=16 bytes from the RFC 6750 token68 alphabet.
-  token: "dev-minikube-replace-this-token-in-prod"
+    app.kubernetes.io/component: server
+automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -41,8 +50,10 @@ metadata:
   namespace: atomscan
   labels:
     app.kubernetes.io/name: atomscan
+    app.kubernetes.io/component: server
 spec:
-  replicas: 1
+  replicas: 2
+  revisionHistoryLimit: 3
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -51,36 +62,58 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: atomscan
+      app.kubernetes.io/component: server
   template:
     metadata:
       labels:
         app.kubernetes.io/name: atomscan
+        app.kubernetes.io/component: server
     spec:
+      serviceAccountName: atomscan
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
+      # Covers: 5s preStop EndpointSlice drain + 30s HTTP connection drain +
+      # 30s background task drain + 5s Tokio runtime shutdown grace.
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: atomscan
+              app.kubernetes.io/component: server
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: atomscan
+              app.kubernetes.io/component: server
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: atomscan
-          image: docker.io/atomdrift/scan:latest
+          image: oci.atomdrift.org/scan:latest
           imagePullPolicy: IfNotPresent
           args:
             - serve
             - --bind=0.0.0.0:49999
-            # Covers kubelet node-IP /healthz probes and in-cluster ClusterIP
-            # traffic across Minikube, GKE, EKS, AKS, and k3s while refusing
-            # unexpected public peers.
-            - --allow-cidr=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7
+            # Covers kubelet node-IP /healthz probes (including GKE Dataplane V2
+            # link-local 169.254.0.0/16) and in-cluster pod/service traffic
+            # across Minikube, GKE, EKS, AKS, and k3s while refusing unexpected peers.
+            - --allow-cidr=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,fc00::/7
             - --token-file=/etc/atomscan/token
-            # Serve directly from the pre-baked rules/models/bloom/NSRL in the
-            # image so the root filesystem stays read-only. Roll new images to
-            # pick up refreshed rules, or remove --no-update with a writable
-            # /var/lib/atomdrift volume to refresh on pod restart.
+            # Size HTTP analysis slots to ~3x limits.cpu so large host nodes do
+            # not over-admit concurrent requests into a cgroup-capped pod.
+            - --workers=6
+            # Serve directly from the pre-baked rules/models/bloom/NSRL layers
+            # on the read-only rootfs. Roll a new image to pick up fresh rules.
             - --no-update
           ports:
             - name: http
@@ -89,6 +122,14 @@ spec:
           env:
             - name: RUST_LOG
               value: "scan=info,cleave=warn"
+            # Pin the Rayon thread pool to the container's cgroup CPU limit
+            # instead of the host node's core count to avoid CFS throttling.
+            - name: CLEAVE_RAYON_THREADS
+              valueFrom:
+                resourceFieldRef:
+                  containerName: atomscan
+                  resource: limits.cpu
+                  divisor: "1"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -98,15 +139,25 @@ spec:
           resources:
             requests:
               cpu: "500m"
-              memory: "2Gi"
+              memory: "1536Mi"
+              ephemeral-storage: "512Mi"
             limits:
-              cpu: "4"
-              memory: "4Gi"
+              cpu: "2"
+              memory: "3Gi"
+              ephemeral-storage: "5Gi"
+          lifecycle:
+            # Give kube-proxy / Ingress controllers time to remove this pod
+            # from Endpoints before SIGTERM stops accepting connections.
+            # Native Kubelet sleep works on distroless images (Kubernetes >=1.30).
+            preStop:
+              sleep:
+                seconds: 5
           startupProbe:
             httpGet:
               path: /healthz
               port: http
-            periodSeconds: 5
+            periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 60
           readinessProbe:
             httpGet:
@@ -114,12 +165,14 @@ spec:
               port: http
             periodSeconds: 10
             timeoutSeconds: 3
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
             periodSeconds: 15
             timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
             - name: auth
               mountPath: /etc/atomscan
@@ -133,12 +186,17 @@ spec:
           secret:
             secretName: atomscan-auth
             defaultMode: 0400
+            items:
+              - key: token
+                path: token
+        # Disk-backed emptyDirs so archive extraction and caches do not eat
+        # into the container's cgroup memory limit.
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
         - name: cache
           emptyDir:
-            sizeLimit: 2Gi
+            sizeLimit: 4Gi
 ---
 apiVersion: v1
 kind: Service
@@ -147,15 +205,33 @@ metadata:
   namespace: atomscan
   labels:
     app.kubernetes.io/name: atomscan
+    app.kubernetes.io/component: server
 spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/name: atomscan
+    app.kubernetes.io/component: server
   ports:
     - name: http
       port: 49999
       targetPort: http
       protocol: TCP
+      appProtocol: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: atomscan
+  namespace: atomscan
+  labels:
+    app.kubernetes.io/name: atomscan
+    app.kubernetes.io/component: server
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: atomscan
+      app.kubernetes.io/component: server
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -164,10 +240,12 @@ metadata:
   namespace: atomscan
   labels:
     app.kubernetes.io/name: atomscan
+    app.kubernetes.io/component: server
 spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: atomscan
+      app.kubernetes.io/component: server
   policyTypes:
     - Ingress
   ingress:

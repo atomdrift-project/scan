@@ -18,6 +18,8 @@ love to hear from you! 🙏
   Vet a package and everything it pulls in before it reaches your build.
 - [CI and automation](INTEGRATION.md)\
   Gate a pipeline on the exit code, and choose a sensitivity level.
+- [Containers: Docker, Podman, Kubernetes, and Cloud Run](containers.md)\
+  Run the official image on Docker, Podman, Minikube, GKE, Cloud Run, or build your own.
 - [Privacy and network behavior](privacy.md)\
   What leaves your machine, why, and how to switch each part off.
 - [How it works](how-it-works.md)\
