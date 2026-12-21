@@ -192,6 +192,12 @@ with open(path, "rb") as fh:
     if b"DEBUG binary" in fh.read():
         raise SystemExit(f"{path}: refusing debug binary (compiled with debug_assertions)")
 PY
+    if command -v readelf >/dev/null 2>&1; then
+        if readelf -d "$bin" 2>/dev/null | grep -Fq "libbz2.so.1.0"; then
+            echo "oci-build: rejecting $bin (links Arch-specific libbz2.so.1.0, unavailable in Wolfi)" >&2
+            return 1
+        fi
+    fi
     if [ "$HOST_OS" = Linux ] && [ "$want_arch" = "$WOLFI_HOST_ARCH" ] && [ -x "$bin" ]; then
         bin_ver=$("$bin" --version 2>/dev/null || true)
         case "$bin_ver" in
@@ -209,7 +215,7 @@ PY
 fetch_release_bin() {
     arch=$1
     triple="${arch}-unknown-linux-gnu"
-    asset="atomscan-${triple}.tar.gz"
+    asset="atomscan-${VERSION}-${triple}.tar.gz"
     rel_dir="$CACHE_DIR/releases/v${VERSION}"
     cached_bin="$rel_dir/${arch}/atomscan"
     if [ -x "$cached_bin" ] && verify_release_elf "$cached_bin" "$arch" >/dev/null 2>&1; then
@@ -260,8 +266,8 @@ fetch_release_bin() {
 
 # Resolve a verified prebuilt release binary for <arch>:
 #   1. Explicit OCI_BIN_X86_64 / OCI_BIN_AARCH64 (fails loudly if invalid/debug)
-#   2. Local host-arch release build (out/atomscan, target/release-lto, target/release)
-#   3. Verified official GitHub Release tarball for v$VERSION
+#   2. Verified official GitHub Release tarball for v$VERSION (PGO+LTO, Wolfi-compatible)
+#   3. Local host-arch release build (out/atomscan, target/release-lto, target/release)
 resolve_prebuilt_bin() {
     arch=$1
     explicit=""
@@ -275,6 +281,9 @@ resolve_prebuilt_bin() {
         printf '%s' "$explicit"
         return 0
     fi
+    if fetch_release_bin "$arch"; then
+        return 0
+    fi
     if [ "$HOST_OS" = Linux ] && [ "$arch" = "$WOLFI_HOST_ARCH" ]; then
         for cand in "$REPO_ROOT/out/atomscan" "$REPO_ROOT/target/release-lto/atomscan" "$REPO_ROOT/target/release/atomscan"; do
             if [ -x "$cand" ] && verify_release_elf "$cand" "$arch" 2>/dev/null; then
@@ -283,7 +292,7 @@ resolve_prebuilt_bin() {
             fi
         done
     fi
-    fetch_release_bin "$arch"
+    return 1
 }
 
 # --- 1. Build atomscan binary APK (only when binary/source/spec changed) -----
