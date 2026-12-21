@@ -18,8 +18,6 @@ love to hear from you! 🙏
   Vet a package and everything it pulls in before it reaches your build.
 - [CI and automation](INTEGRATION.md)\
   Gate a pipeline on the exit code, and choose a sensitivity level.
-- [Containers: Docker, Podman, Kubernetes, and Cloud Run](containers.md)\
-  Run the official image on Docker, Podman, Minikube, GKE, Cloud Run, or build your own.
 - [Privacy and network behavior](privacy.md)\
   What leaves your machine, why, and how to switch each part off.
 - [How it works](how-it-works.md)\
@@ -28,6 +26,12 @@ love to hear from you! 🙏
   Add a second opinion from a local or hosted model.
 - [FAQ](FAQ.md)\
   Short answers, including what to do when it flags a tool you trust.
+
+## Containers
+
+- [Docker and Podman](containers.md) — scan a directory, run the API, or build an image
+- [Kubernetes](kubernetes.md) — deploy on any cluster, with examples for Minikube, GKE, and EKS
+- [Cloud Run](cloud-run.md) — serve the API over HTTPS and scale to zero
 
 ## Reference
 
