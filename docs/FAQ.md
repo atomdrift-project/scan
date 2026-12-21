@@ -1,173 +1,105 @@
 # Frequently asked questions
 
-Short answers, each with a link to the long one.
-
 ## General
-
-### What is Atomdrift Scan?
-
-An ML-based malware scanner, designed to detect 0-day attacks against
-the software supply-chain. Point it at a file, archive, package, URL, or
-running process and it tells you whether it is benign, suspicious, or
-hostile. See [Getting started](getting-started.md).
-
-### How is it different from an antivirus?
-
-Rather than waiting for someone to report a sample and publish its signature
-or hash, Atomdrift Scan locally judges never-before-seen code by what it does.
-[How it works](how-it-works.md) explains the pipeline.
 
 ### Does it replace my antivirus?
 
-No. atomscan reports what it finds; it does not watch your system, quarantine
-files, or remove them. Use it as one layer. See [the limits](how-it-works.md#limits).
+Nope. Point atomscan at a file, package, URL, or process and it'll tell you
+what looks fishy. It doesn't watch your machine, quarantine files, or delete anything.
+
+### How does it spot brand-new malware?
+
+A file can be brand new and still pull some very old tricks. We look at
+[what the code can do](how-it-works.md), even if we've never seen that file.
 
 ### What does it cost?
 
-Nothing. The scanner and rules are open-source (Apache 2.0).
+The scanner and rules are free and open source (Apache 2.0).
 
 ### How often do the rules update?
 
-Every 8 days.
+We publish open-source rules every 8 days and sponsor updates every 2 days.
+The [Zero-Day Feed](https://console.atomdrift.com/) gets updates as soon as
+they pass QA. Run `atomscan rules update` to grab the latest for your feed.
 
-If that's too slow, we offer two options:
+### Where does it run?
 
-- Project sponsors get rule updates every 2 days.
-- Zero-Day Feed customers get rule updates every 15 minutes.
-
-To get started, sign up at https://console.atomdrift.com/
-
-### Which platforms does it run on?
-
-We publish release binaries for Linux, macOS, Windows, FreeBSD, and illumos.
-The [README](../README.md#coverage) lists the architectures. We aim to run anywhere - patches welcome!
+We ship binaries for Linux, macOS, Windows, FreeBSD, and illumos.
+[Install it](getting-started.md#install) or [use a container](containers.md).
 
 ### Do I need a GPU or an LLM?
 
-No. The models run on a CPU. There is optional local LLM support via `--llm` if you want an additional review by one.
+Your CPU will do just fine. [LLM support](LLM.md) is optional.
 
 ## Verdicts
 
-### Is a benign verdict proof that a file is safe?
-
-No, it just means we didn't detect anything. In this life, there are no guarantees.
-
 ### It flagged a tool I trust. Why?
 
-Who knows! If you know the SHA256 checksum for the file, you can file an appeal by clicking the Rescan button on [Atomdrift OpenHash](https://sha256.is/). Fresh re-interpretations are generally published within 15 minutes of submission.
+Security tools and malware have a lot in common. Both might scan a network
+or poke around in another process. [Check what triggered the finding](results.md).
 
-The most likely false-positives are other tools that implement security scanners. Them's just the rules.
+Think we got it wrong? Look up the file's SHA-256 on
+[Atomdrift OpenHash](https://sha256.is/) and click **Rescan**.
+You can also [report a false positive or a miss](https://github.com/atomdrift-project/scan/issues/new).
 
-### Can I suppress or allow-list a finding?
+### Can I suppress a finding?
 
-Not yet!
+Not yet. For a file you've verified, [make an exception in CI](results.md#when-a-file-is-flagged)
+for that exact SHA-256.
+
+### Does benign mean safe?
+
+No. It means we didn't flag it. [Here's what we can miss](how-it-works.md#limits).
 
 ### What does the percentage mean?
 
-How far the model leans toward hostile. It is scaled for display, so don't
-treat it as a probability. See [Understanding results](results.md#the-percentage).
+How strongly the model leans toward hostile. [Read a sample result](results.md#the-percentage).
 
 ## Privacy
 
-### Are my files uploaded?
-
-No.
-
-### Does it need a network connection?
-
-No, but it does use ony by default for the following:
-
-- Downloading new rules
-- Checking the [Atomdrift OpenHash](https://sha256.is/) threat-feed for any details relating to a SHA256 or PURL.
-
-If you want to operate strictly airgapped, use `--offline`.
-
 ### Does it run the files it scans?
 
-Fuck no.
+Hell no.
 
-### What does `--llm` send?
+### Does it upload my files?
 
-If you use the optional LLM grader, it sends notable excerpts to the LLM for it's opinion. For example:
+By default, no. [OpenHash](privacy.md#atomdrift-openhash) looks up hashes
+and public package names. [Optional services](privacy.md#optional-services)
+can receive code excerpts or entire files.
 
-```
-== PRIMARY lithium.sparc64 ==
-lithium.sparc64 elf 2.0MB 848
-// os/env — 139820 LD_PRELOAD environment variable
-139820: LD_PRELOAD= LD_AUDIT= LD_PRELOAD LD_AUDIT
-139860- LD_DEBUG
+### Can I scan offline?
 
-// process/debug — 139890 Unix debugger and tracing-tool name lexicon
-// process/debug — 139908 References Frida server or agent
-// anti-analysis/tool-detect — 1398e0 Frida dynamic-instrumentation ref
-139890: gdb lldb strace ltrace rr  radare2 r2  rizin
-1398d0: ghidra ida frida valgrind /libfrida frida-ag
-139910: ent frida-gadget frida-server lldb-server liblldb
-139950- lib
-
-// communications/ip — 139987 IPv4-shaped binary text; may be version
-// fs/path — 1399d0 Hidden path prefix in /tmp
-139987:  31.59.220.93 LITHIUM_HOST LITHIUM_PORT host ./lithi
-1399c7: um.conf /tmp/.lithium.conf /etc/lithium.conf /var/ru
-139a07- n/.lithium.conf
-
-// fs/path — 139a18 Native binary references transient staging path
-// fs/path — 139a40 Hidden file in /var/tmp
-// fs/proc — 139a70 Process executable path template via /proc
-// fs/proc — 139a80 Procfs process stat path template
-139a18: /dev/shm/.lithium.conf /tmp/.lithium /var/tmp/.lithium
-139a58: lithium LITHIUM_TAG /proc/%d/exe /proc/%d/stat /proc
-139a98-  (deleted) /tmp /dev/shm /var/run
-```
-
-This allows atomdrift get 
+Yes. [Download the rules and models first](privacy.md#scanning-offline),
+then run `atomscan --offline ./project`.
 
 ## Operation
 
-### How large is the rules download?
-
-As of December 2026, roughly 1GiB. We'd like to make it smaller in the future.
-
-### Why install 7-Zip, upx, and innoextract?
-
-These are strictly optional, but it helps fills in a couple of file extraction gaps. For most people, there's no need to do this.
-
 ### Why was the scan so fast?
 
-Files that match the known-good filters are skipped. Use `--mode slow` if you
-want every file scanned in full.
+We skip files we already know are good. Try [`--mode slow`](how-it-works.md#scan-modes)
+to scan them too.
 
-### Can it open an encrypted archive?
+### Do I need 7-Zip, UPX, or innoextract?
 
-Yes, if it has the password. It tries the common ones on its own; give it
-more with `--zip-password`.
+They're optional. They help unpack disk images, packed executables, and
+Windows installers. For APFS images, use [upstream 7-Zip](https://7-zip.org/).
+
+### Can it open encrypted archives?
+
+It tries common passwords. Add more with [`--zip-password`](packages.md#encrypted-archives).
 
 ### Can it scan a running system?
 
-`atomscan ps` scans the executables of running processes, and `atomscan sys`
-adds the common persistence and staging locations. Both are experimental.
+`atomscan ps` scans running executables. `atomscan sys` also checks common
+persistence and staging locations. Both are experimental.
 
 ### How do I use it in CI?
 
-Gate on the exit code. [CI and automation](INTEGRATION.md) shows how.
+Run `atomscan .` and [check the exit code](INTEGRATION.md#gate-on-the-exit-code).
 
 ## Project
 
-### Where do I get help?
-
-Open up an issue in this repository.
-
-For commercial support, see [Support](https://atomdrift.org/support/).
-
-### How do I report a security vulnerability?
-
-See [SECURITY.md](../.github/SECURITY.md). TL;DR: open an issue.
-
-### Where are the rules?!?!?!
-
-In the [traits](https://github.com/atomdrift-project/traits) repository. 
-
-### How do I contribute?
-
-Contributions are welcome; [CONTRIBUTING.md](../.github/CONTRIBUTING.md) covers the
-toolchain, `make lint`, and `make test`.
+- [Where are the rules?](https://github.com/atomdrift-project/traits)
+- [How do I contribute?](../.github/CONTRIBUTING.md)
+- [How do I report a security vulnerability?](../.github/SECURITY.md)
+- [Open an issue](https://github.com/atomdrift-project/scan/issues/new) or [get commercial support](https://atomdrift.org/support/).

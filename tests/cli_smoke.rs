@@ -684,6 +684,27 @@ fn offline_refuses_what_needs_the_network() {
     assert!(stderr.contains("cannot be used with"), "{stderr}");
 }
 
+/// A compiled-only install can pass directory discovery but need a download
+/// when the first file actually loads the rules.
+#[test]
+fn offline_refuses_to_download_incompatible_rules() {
+    let fixture = Fixture::new();
+    fs::write(fixture.traits.join("rules.compiled"), b"unreadable").unwrap();
+    fs::write(fixture.root.path().join("answer.js"), "export default 42;").unwrap();
+    let mut cmd = fixture.command(&["--offline", "-f", "json", "answer.js"]);
+    cmd.env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+    let output = fixture.run(&mut cmd, 1, Duration::from_secs(60));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("offline mode requires compatible rules"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("atomscan rules update"), "{stderr}");
+}
+
 /// `--feed` takes `auto` or a feed by its name; the old `oss-delayed`
 /// spelling is not one.
 #[test]

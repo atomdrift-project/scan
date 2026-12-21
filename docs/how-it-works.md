@@ -1,90 +1,41 @@
 # How it works
 
-How does Atomdrift Scan judge code nobody has reported yet? It looks at what
-the code does, instead of waiting for its hash to appear on a list.
+How do you spot malware nobody's seen before? Start with what the code can do.
+
+Take [our one-line shell script](getting-started.md#see-a-detection). Bash is
+pretty handy. So are TCP sockets. Hook an interactive shell's input and output
+up to a remote socket, though, and you've got a reverse shell.
 
 ## The pipeline
 
-1. **Known files.** atomscan checks the file's SHA-256 against filters of
-   known-good and known-bad files. Known-good is skipped, known-bad is
-   flagged, and everything else goes on.
-2. **Extraction.** [stng](https://github.com/atomdrift-project/stng) extracts
-   content, even if obfuscated.
-   [cleave](https://github.com/atomdrift-project/cleave) unpacks containers
-   and works out what the code is capable of: opening a socket, reading
-   credentials, installing persistence.
-3. **Features.** The report is converted into a feature vector, standardized
-   across file types.
-4. **Models.** Model ensembles (the
-   [azoth](https://github.com/atomdrift-project/azoth) model bundle) score
-   the sample.
-5. **Sensitivity.** Your
-   [sensitivity level](INTEGRATION.md#choose-a-sensitivity-level), or a
-   false-positive-rate level set with `--fpr`, turns that score into benign,
-   suspicious, or hostile.
+1. **Check the SHA-256.** Local filters recognize known files. [OpenHash](privacy.md#atomdrift-openhash) may already have a verdict.
+2. **Unpack the file.** [cleave](https://github.com/atomdrift-project/cleave) opens archives and uses [stng](https://github.com/atomdrift-project/stng) to extract strings, even obfuscated ones.
+3. **Identify behaviors.** [Rules](https://github.com/atomdrift-project/traits) pick out clues like the shell and socket above. We call these building blocks *atoms*.
+4. **Score the combination.** Our [LightGBM models](https://github.com/atomdrift-project/azoth) weigh those behaviors together. Your [sensitivity setting](INTEGRATION.md#choose-a-sensitivity-level) determines what gets flagged.
 
-Three optional steps can change the answer:
-
-- [Atomdrift OpenHash](privacy.md#atomdrift-openhash) answers for files it has
-  already judged.
-- [`--follow`](packages.md#following-references) analyzes what the artifact
-  refers to, and folds those verdicts in.
-- [`--llm`](INTEGRATION.md#a-second-opinion---llm) asks a language model for a
-  second opinion.
+A perfectly ordinary installer can download a nasty surprise. When you scan
+a local project, atomscan [follows dependencies and downloads](packages.md#following-references)
+one step by default and folds what it finds into the verdict. You can also ask an
+[LLM for a second opinion](LLM.md).
 
 ## Scan modes
 
-Use `--mode` to trade thoroughness for speed:
-
-- `fast`: step 1 only. Anything in neither filter is left unscanned.
-- `balanced`: the default. Step 1, then a full scan of everything unknown.
-- `slow`: no filters; every file is scanned in full.
+| `--mode` | What gets scanned |
+| --- | --- |
+| `balanced` (default) | Skip known-good files, flag known-bad ones, and investigate the rest. |
+| `fast` | Check local filters only. Unknown files stay unanalyzed. |
+| `slow` | Skip the filters and scan every file. |
 
 ## Reproducibility
 
-For a given rules version, a verdict is deterministic. To reproduce one
-later:
-
-- record the output of `atomscan version` alongside the result
-- run with `--local`, so no outside answer takes part
-- run with `--follow=none`, or keep the fetched dependencies fixed
-
-JSON reports carry timestamps, so two reports of the same verdict are not
-byte-for-byte identical.
+Keep the file, the output of `atomscan version`, and your command line.
+To compare two runs, use the same rules, models, and sensitivity.
+[`--offline`](privacy.md#scanning-offline) keeps changing registry contents,
+remote verdicts, and LLM responses out of the comparison.
 
 ## Limits
 
-Use Atomdrift Scan as one layer, not the only one:
-
-- **It does not run code.** Behavior that only exists at run time (a payload
-  fetched later, logic that waits for the right environment) is visible only
-  as far as the code gives it away.
-- **It cannot read what it cannot unpack.** An unsupported packer, or an
-  encrypted archive it has no password for, hides its contents.
-- **It judges intent, not flaws.** It will not tell you about known
-  vulnerabilities.
-- **It reports; it does not protect.** There is no on-access scanning,
-  quarantine, or removal.
-- **False-positive rates are targets.** They are measured on benign files
-  in calibration. Even `--fpr 0` aims for 0.5 false positives per 100 million
-  benign files, not none.
-- **Rules have an age.** The `oss` feed trails the newest rules by up to
-  eight days.
-- **Exit code `4` means a degraded scan.** Fewer rules ran than exist, so a
-  clean result from that scan proves nothing.
-
-A new technique can slip past every rule and model. When one does, we want to
-know: see [It flagged a tool I trust](FAQ.md#it-flagged-a-tool-i-trust-why).
-
-## One sample, start to finish
-
-> **To be written**
->
-> - A single real sample traced through each stage, with the intermediate
->   output of each: extracted strings, findings, score, false-positive-rate
->   level, verdict.
-> - The pipeline diagram (`docs/media/diagram.png`), redrawn to match these steps.
-
-## Accuracy
-
-See [how it compares](https://atomdrift.org/compare/) with other scanners.
+- **We never run the code.** A payload generated at runtime may stay hidden.
+- **We can only inspect what we can unpack.** An unknown packer or a [missing password](packages.md#encrypted-archives) can hide files.
+- **We look for malicious behavior.** A benign dependency can still have vulnerabilities.
+- **We miss things.** See [how we compare](https://atomdrift.org/compare/) or [report a miss](FAQ.md#it-flagged-a-tool-i-trust-why).

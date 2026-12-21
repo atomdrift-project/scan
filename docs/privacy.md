@@ -1,73 +1,44 @@
 # Privacy and network behavior
 
-atomscan never sends telemetry, files contents, paths, or names. It does reach out to the Internet for four reasons, and each has an off switch.
+We don't collect telemetry. By default, atomscan can ask about a file by
+its SHA-256 without uploading the file. Here's what goes over the wire.
 
-## What Atomdrift Scan uses the Internet for, by default
+| Connection | What the other end sees | Turn it off |
+| --- | --- | --- |
+| Rule, model, and filter updates | Requests for new bundles when yours are over a day old | `--no-update` after installation |
+| Release check | A daily check for a newer atomscan | `SCAN_NO_UPDATE_CHECK=1` |
+| [OpenHash](#atomdrift-openhash) | SHA-256 digests and public package names | `--local` |
+| [Dependencies and downloads](packages.md#following-references) | Registries and hosts see requests for packages and URLs found in the code | `--follow=none` |
 
-- **rule updates**: refreshes rules, models, and filters when they are over
-  24 hours old. Says nothing about your files. Disable with `--no-update`.
-- **release check**: once a day, to say a newer atomscan exists. Says nothing
-  about your files. Disable with `SCAN_NO_UPDATE_CHECK=1`.
-- **following discovered references**: fetches the dependencies and URLs a
-  scanned artifact names, so a benign package cannot hide a compromised
-  payload behind a download. The registry or host sees a request for that
-  package or URL. Set `--follow=none` to analyze only the requested artifact.
-- **Atomdrift OpenHash lookups**: asks `api.atomdrift.org` whether a file or
-  package has already been judged, to skip repeating the work. Sends SHA-256
-  digests and public package names. Disable with `--local`
-
-If you want to disable all connectivity, use `--local`.
+**`--local` disables OpenHash and hopper.** Updates, downloads, and configured
+LLMs can still use the network. For no network access, use `--offline`.
 
 ## Atomdrift OpenHash
 
-OpenHash is our open threat-feed aggregation site. Think of it like an open-source version of VirusTotal. To reduce system overhead and improve accuracy, 
-Atomdrift Scan will consult OpenHash for these scenarios:
+We check digests for local files of 1 MiB or more that our filters don't
+already know are good, flagged files of any size, and fetched artifacts.
+For public registries we can also look up the package URL (PURL).
 
-- the SHA-256 of each local file of 1 MiB or more
-- the SHA-256 of each any hostile or suspsicious file
-- the SHA-256 of each downloaded dependency 
-- the PURL of each package on a mainstream public registry
+These lookups omit file contents, paths, filenames, and download URLs.
+They go to `api.atomdrift.org` or, for paid feeds, `api.atomdrift.com` over HTTPS.
 
-No account is needed and nothing identifying is sent: never a path, a file
-name, a URL, or a file's contents. We don't even record your IP address.
+## Optional services
 
-This feature can be disabled by using the `--local` flag, which is admittedly slower and a little less accurate.
+- With [`--llm`](LLM.md) or `SCAN_LLM`, your chosen endpoint receives findings
+  and code excerpts. Preview the message with `atomscan -f interpret FILE`.
+- With [`--hopper`](https://github.com/atomdrift-project/hopper) or `SCAN_HOPPER`,
+  atomscan can upload results and the files themselves. Set `SCAN_NO_UPLOAD=1`
+  to keep CLI lookups without uploads.
 
-## Optional LLM support
+Check your [environment variables](env_vars.md) if you didn't set these on the command line.
 
-If `--llm` is provided, Atomdrift Scan will send excerpts of code and findings to that OpenAI-compatible endpoint. By default that is (`http://localhost:8000/v1` - your own machine). The LLM feature may be useful if you've disabled API connectivity using `--local`.
+## Scanning offline
 
-To preview what it would send, use: `atomscan -f interpret FILE`
+Run `atomscan rules update` while connected, then `atomscan --offline ./project`.
+Offline scans skip remote lookups, updates, downloads, and LLMs.
+If your build can't load the installed rules, update them while online.
 
-## Airgap Execution
-
-TODO(t): Streamline this process.
-
-The easy answer is to use `atomscan --offline`, but the complication is that you need to download the rules first! Your best bet is to use atomscan first on a machine or VM with Internet connectivity, copy the rules files to the new machine; and the use `atomscan --offline <path>`. We use XDG-compliant paths, for example:
-
-* macOS: `~/Library/Application\ Support/atomdrift/`
-* UNIX: `~/.local/share/atomdrift`
-
-Alternatively, you can checkout a copy of:
-
-* https://github.com/atomdrift-project/traits - heuristics rules
-* https://github.com/atomdrift-project/azoth - ML models
-
-And then set these environment variables:
-
-* `CLEAVE_TRAITS_DIR=/path/to/traits`
-* `SCAN_MODELS_DIR=/path/to/azoth`.
-
-## Stored credentials
-
-atomscan reads these, if they exist:
-
-- `~/.tok/llm`: bearer token for an `--llm` endpoint
-- `~/.tok/openrouter`: OpenRouter key, for `--llm openrouter`
-
-`SCAN_LLM_KEY` and `SCAN_TOKEN` supply credentials from the environment
-instead; see [Environment variables](env_vars.md).
-
-## Hosts and ports
-
-* `api.atomdrift.org:443` - API requests, including rules downloads
+For an air-gapped machine, transfer a [container image](containers.md#scan-the-current-directory)
+with the rules and models built in, or copy the `cleave` and `scan` directories
+from a matching installation. Look under `~/Library/Application Support/atomdrift/`
+on macOS or `~/.local/share/atomdrift/` on Linux.

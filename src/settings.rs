@@ -52,9 +52,15 @@ static SETTLED: OnceLock<Settings> = OnceLock::new();
 /// When the settings are already settled.
 pub fn configure(settings: Settings) -> Result<()> {
     let total = settings.fetch_total;
+    let offline = settings.offline;
     SETTLED
         .set(settings)
         .map_err(|_rejected| anyhow::anyhow!("process settings are already settled"))?;
+    if offline {
+        // Loading incompatible compiled rules can trigger a download even
+        // when Scan skipped its own startup refresh.
+        cleave::rule_update::disable_downloads();
+    }
     if let Some(total) = total {
         crate::fetch::set_total_budget(total.fetches, total.bytes);
     }
