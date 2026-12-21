@@ -20,6 +20,7 @@ OCI_ZERODAY_TAR := $(OCI_OUT_DIR)/atomscan-zero-day.oci.tar
 OCI_LOCAL_TAR   := $(OCI_OUT_DIR)/atomscan-oss-host.tar
 
 OCI_TEMPLATES   := packaging/oci/atomscan.melange.yaml.in \
+                   packaging/oci/atomscan-prebuilt.melange.yaml.in \
                    packaging/oci/data.melange.yaml.in \
                    packaging/oci/apko.yaml.in \
                    packaging/oci/build.sh

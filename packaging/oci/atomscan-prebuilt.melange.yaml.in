@@ -1,0 +1,42 @@
+package:
+  name: atomscan
+  version: "@VERSION@"
+  epoch: 0
+  description: ML-powered malware classification using cleave static analysis
+  copyright:
+    - license: Apache-2.0
+  dependencies:
+    runtime:
+      - ca-certificates-bundle
+      - 7zip
+      - innoextract
+      - upx
+
+environment:
+  contents:
+    repositories:
+      - https://packages.wolfi.dev/os
+    keyring:
+      - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+    packages:
+      - busybox
+
+pipeline:
+  - name: Install prebuilt release atomscan
+    runs: |
+      set -eu
+      install -Dm755 "bin/${{build.arch}}/atomscan" "${{targets.destdir}}/usr/bin/atomscan"
+      install -Dm644 LICENSE "${{targets.destdir}}/usr/share/licenses/atomscan/LICENSE"
+
+  - uses: strip
+
+test:
+  pipeline:
+    - name: Verify atomscan binary and unpacker tools
+      runs: |
+        set -eu
+        atomscan --version
+        atomscan --help >/dev/null
+        command -v upx >/dev/null
+        command -v innoextract >/dev/null
+        command -v 7z >/dev/null || command -v 7zz >/dev/null

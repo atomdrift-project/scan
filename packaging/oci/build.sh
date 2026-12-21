@@ -52,6 +52,9 @@ OCI_BUILD_DIR=${OCI_BUILD_DIR:-$REPO_ROOT/build/oci}
 case "$OCI_BUILD_DIR" in /*) ;; *) OCI_BUILD_DIR="$REPO_ROOT/$OCI_BUILD_DIR" ;; esac
 OCI_SIGNING_KEY=${OCI_SIGNING_KEY:-$OCI_BUILD_DIR/melange.rsa}
 OCI_RUST_PKG=${OCI_RUST_PKG:-rust}
+OCI_FROM_SOURCE=${OCI_FROM_SOURCE:-0}
+OCI_FETCH_RELEASE=${OCI_FETCH_RELEASE:-1}
+OCI_RELEASE_BASE_URL=${OCI_RELEASE_BASE_URL:-https://github.com/atomdrift-project/scan/releases/download}
 
 HOST_OS=$(uname -s)
 HOST_ARCH=$(uname -m)
@@ -165,51 +168,222 @@ if [ ! -f "$OCI_SIGNING_KEY" ] || [ ! -f "${OCI_SIGNING_KEY}.pub" ]; then
     melange keygen "$OCI_SIGNING_KEY"
 fi
 
-# --- 1. Build atomscan binary APK (only when source/spec changed) ------------
-git_head=$(git rev-parse HEAD 2>/dev/null || echo nogit)
-git_dirty=$(git status --porcelain 2>/dev/null | sha256_stdin)
-lock_sha=$(sha256_file Cargo.lock)
-spec_sha=$(sha256_file "$SCRIPT_DIR/atomscan.melange.yaml.in")
-atomscan_stamp=$(printf 'ver=%s\nrust=%s\narchs=%s\nhead=%s\ndirty=%s\nlock=%s\nspec=%s\n' \
-    "$VERSION" "$OCI_RUST_PKG" "$ARCHS" "$git_head" "$git_dirty" "$lock_sha" "$spec_sha" | sha256_stdin)
+# Verify a candidate Linux ELF binary matches <arch>, is a release build
+# (no #[cfg(debug_assertions)] marker), and (on host arch) reports $VERSION.
+verify_release_elf() {
+    bin=$1
+    want_arch=$2
+    [ -f "$bin" ] && [ -r "$bin" ] || return 1
+    python3 - "$bin" "$want_arch" <<'PY' || return 1
+import struct, sys
 
-if [ ! -f "$STAMP_DIR/atomscan.stamp" ] \
-    || [ "$(cat "$STAMP_DIR/atomscan.stamp" 2>/dev/null || true)" != "$atomscan_stamp" ] \
-    || ! apks_present atomscan; then
-    log "Building atomscan $VERSION APK ($ARCHS) via melange ($RUNNER)"
-    src_stage="$WORK_TMP/atomscan-src"
-    mkdir -p "$src_stage"
-    if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
-        git ls-files -z --cached --others --exclude-standard >"$WORK_TMP/src-files"
-        tar --null -T "$WORK_TMP/src-files" -cf - | tar -C "$src_stage" -xf -
-    else
-        git archive --format=tar HEAD | tar -C "$src_stage" -xf -
+path, want = sys.argv[1], sys.argv[2]
+expected = {"x86_64": 62, "aarch64": 183}
+if want not in expected:
+    raise SystemExit(f"unsupported arch {want}")
+with open(path, "rb") as fh:
+    hdr = fh.read(20)
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
+        raise SystemExit(f"{path}: not a 64-bit little-endian Linux ELF binary")
+    e_machine = struct.unpack_from("<H", hdr, 18)[0]
+    if e_machine != expected[want]:
+        raise SystemExit(f"{path}: ELF e_machine={e_machine}, expected {expected[want]} ({want})")
+    fh.seek(0)
+    if b"DEBUG binary" in fh.read():
+        raise SystemExit(f"{path}: refusing debug binary (compiled with debug_assertions)")
+PY
+    if [ "$HOST_OS" = Linux ] && [ "$want_arch" = "$WOLFI_HOST_ARCH" ] && [ -x "$bin" ]; then
+        bin_ver=$("$bin" --version 2>/dev/null || true)
+        case "$bin_ver" in
+            *"$VERSION"*) ;;
+            *)
+                echo "oci-build: rejecting $bin (version '$bin_ver' != '$VERSION')" >&2
+                return 1
+                ;;
+        esac
     fi
+    return 0
+}
 
-    atomscan_yaml="$GEN_DIR/atomscan.melange.yaml"
-    sed \
-        -e "s|@VERSION@|$VERSION|g" \
-        -e "s|@RUST_PKG@|$OCI_RUST_PKG|g" \
-        "$SCRIPT_DIR/atomscan.melange.yaml.in" >"$atomscan_yaml"
+# Fetch and SHA-256 verify the official v$VERSION Linux release binary for <arch>.
+fetch_release_bin() {
+    arch=$1
+    triple="${arch}-unknown-linux-gnu"
+    asset="atomscan-${triple}.tar.gz"
+    rel_dir="$CACHE_DIR/releases/v${VERSION}"
+    cached_bin="$rel_dir/${arch}/atomscan"
+    if [ -x "$cached_bin" ] && verify_release_elf "$cached_bin" "$arch" >/dev/null 2>&1; then
+        printf '%s' "$cached_bin"
+        return 0
+    fi
+    [ "$OCI_FETCH_RELEASE" = 1 ] || return 1
+    command -v curl >/dev/null 2>&1 || return 1
 
-    prune_pkg_apks atomscan
-    melange build "$atomscan_yaml" \
-        --arch "$ARCHS" \
-        --runner "$RUNNER" \
-        --source-dir "$src_stage" \
-        --out-dir "$PKG_DIR" \
-        --apk-cache-dir "$CACHE_DIR/apk" \
-        --cache-dir "$CACHE_DIR/melange" \
-        --signing-key "$OCI_SIGNING_KEY"
-    printf '%s\n' "$atomscan_stamp" >"$STAMP_DIR/atomscan.stamp"
+    mkdir -p "$rel_dir/$arch"
+    sums_file="$rel_dir/SHA256SUMS"
+    if [ ! -s "$sums_file" ]; then
+        curl -fsSL "$OCI_RELEASE_BASE_URL/v${VERSION}/SHA256SUMS" -o "${sums_file}.tmp" 2>/dev/null \
+            || { rm -f "${sums_file}.tmp"; return 1; }
+        mv -f "${sums_file}.tmp" "$sums_file"
+    fi
+    want_sha=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$sums_file")
+    [ -n "$want_sha" ] || return 1
+
+    tarball="$rel_dir/$asset"
+    if [ ! -f "$tarball" ] || [ "$(sha256_file "$tarball")" != "$want_sha" ]; then
+        log "Fetching official v${VERSION} release binary ($asset)" >&2
+        curl -fsSL "$OCI_RELEASE_BASE_URL/v${VERSION}/${asset}" -o "${tarball}.tmp" 2>/dev/null \
+            || { rm -f "${tarball}.tmp"; return 1; }
+        got_sha=$(sha256_file "${tarball}.tmp")
+        if [ "$got_sha" != "$want_sha" ]; then
+            rm -f "${tarball}.tmp"
+            die "SHA256 mismatch for $asset (got $got_sha, expected $want_sha)"
+        fi
+        mv -f "${tarball}.tmp" "$tarball"
+    fi
+    ext_dir="$WORK_TMP/rel-$arch"
+    mkdir -p "$ext_dir"
+    tar -xzf "$tarball" -C "$ext_dir"
+    found_bin=""
+    for cand in "$ext_dir/atomscan" "$ext_dir"/*/atomscan; do
+        if [ -f "$cand" ]; then
+            found_bin=$cand
+            break
+        fi
+    done
+    [ -n "$found_bin" ] || return 1
+    chmod 0755 "$found_bin"
+    verify_release_elf "$found_bin" "$arch" || return 1
+    cp "$found_bin" "${cached_bin}.tmp" && mv -f "${cached_bin}.tmp" "$cached_bin"
+    printf '%s' "$cached_bin"
+}
+
+# Resolve a verified prebuilt release binary for <arch>:
+#   1. Explicit OCI_BIN_X86_64 / OCI_BIN_AARCH64 (fails loudly if invalid/debug)
+#   2. Local host-arch release build (out/atomscan, target/release-lto, target/release)
+#   3. Verified official GitHub Release tarball for v$VERSION
+resolve_prebuilt_bin() {
+    arch=$1
+    explicit=""
+    case "$arch" in
+        x86_64)  explicit=${OCI_BIN_X86_64:-} ;;
+        aarch64) explicit=${OCI_BIN_AARCH64:-} ;;
+    esac
+    if [ -n "$explicit" ]; then
+        verify_release_elf "$explicit" "$arch" \
+            || die "explicit binary for $arch ($explicit) failed release/ELF/version verification"
+        printf '%s' "$explicit"
+        return 0
+    fi
+    if [ "$HOST_OS" = Linux ] && [ "$arch" = "$WOLFI_HOST_ARCH" ]; then
+        for cand in "$REPO_ROOT/out/atomscan" "$REPO_ROOT/target/release-lto/atomscan" "$REPO_ROOT/target/release/atomscan"; do
+            if [ -x "$cand" ] && verify_release_elf "$cand" "$arch" 2>/dev/null; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        done
+    fi
+    fetch_release_bin "$arch"
+}
+
+# --- 1. Build atomscan binary APK (only when binary/source/spec changed) -----
+prebuilt_ok=0
+prebuilt_stage="$WORK_TMP/atomscan-prebuilt"
+prebuilt_hashes=""
+if [ "$OCI_FROM_SOURCE" != 1 ]; then
+    prebuilt_ok=1
+    old_ifs=$IFS
+    IFS=,
+    for arch in $ARCHS; do
+        if resolved=$(resolve_prebuilt_bin "$arch"); then
+            mkdir -p "$prebuilt_stage/bin/$arch"
+            cp "$resolved" "$prebuilt_stage/bin/$arch/atomscan"
+            chmod 0755 "$prebuilt_stage/bin/$arch/atomscan"
+            prebuilt_hashes="${prebuilt_hashes}${arch}=$(sha256_file "$resolved")
+"
+            log "Using verified release binary for $arch: $resolved"
+        else
+            prebuilt_ok=0
+            break
+        fi
+    done
+    IFS=$old_ifs
+fi
+
+if [ "$prebuilt_ok" -eq 1 ]; then
+    cp "$REPO_ROOT/LICENSE" "$prebuilt_stage/LICENSE"
+    spec_sha=$(sha256_file "$SCRIPT_DIR/atomscan-prebuilt.melange.yaml.in")
+    atomscan_stamp=$(printf 'mode=prebuilt\nver=%s\narchs=%s\nspec=%s\n%s' \
+        "$VERSION" "$ARCHS" "$spec_sha" "$prebuilt_hashes" | sha256_stdin)
+    if [ ! -f "$STAMP_DIR/atomscan.stamp" ] \
+        || [ "$(cat "$STAMP_DIR/atomscan.stamp" 2>/dev/null || true)" != "$atomscan_stamp" ] \
+        || ! apks_present atomscan; then
+        log "Packaging prebuilt release atomscan $VERSION APK ($ARCHS) via melange ($RUNNER)"
+        atomscan_yaml="$GEN_DIR/atomscan.melange.yaml"
+        sed "s|@VERSION@|$VERSION|g" "$SCRIPT_DIR/atomscan-prebuilt.melange.yaml.in" >"$atomscan_yaml"
+        prune_pkg_apks atomscan
+        melange build "$atomscan_yaml" \
+            --arch "$ARCHS" \
+            --runner "$RUNNER" \
+            --source-dir "$prebuilt_stage" \
+            --out-dir "$PKG_DIR" \
+            --apk-cache-dir "$CACHE_DIR/apk" \
+            --cache-dir "$CACHE_DIR/melange" \
+            --signing-key "$OCI_SIGNING_KEY"
+        printf '%s\n' "$atomscan_stamp" >"$STAMP_DIR/atomscan.stamp"
+    else
+        log "Reusing cached atomscan $VERSION APK ($ARCHS)"
+    fi
 else
-    log "Reusing cached atomscan $VERSION APK ($ARCHS)"
+    git_head=$(git rev-parse HEAD 2>/dev/null || echo nogit)
+    git_dirty=$(git status --porcelain 2>/dev/null | sha256_stdin)
+    lock_sha=$(sha256_file Cargo.lock)
+    spec_sha=$(sha256_file "$SCRIPT_DIR/atomscan.melange.yaml.in")
+    atomscan_stamp=$(printf 'mode=source\nver=%s\nrust=%s\narchs=%s\nhead=%s\ndirty=%s\nlock=%s\nspec=%s\n' \
+        "$VERSION" "$OCI_RUST_PKG" "$ARCHS" "$git_head" "$git_dirty" "$lock_sha" "$spec_sha" | sha256_stdin)
+
+    if [ ! -f "$STAMP_DIR/atomscan.stamp" ] \
+        || [ "$(cat "$STAMP_DIR/atomscan.stamp" 2>/dev/null || true)" != "$atomscan_stamp" ] \
+        || ! apks_present atomscan; then
+        log "Building atomscan $VERSION APK from source ($ARCHS) via melange ($RUNNER)"
+        src_stage="$WORK_TMP/atomscan-src"
+        mkdir -p "$src_stage"
+        if [ -n "$(git status --porcelain 2>/dev/null || true)" ]; then
+            git ls-files -z --cached --others --exclude-standard >"$WORK_TMP/src-files"
+            tar --null -T "$WORK_TMP/src-files" -cf - | tar -C "$src_stage" -xf -
+        else
+            git archive --format=tar HEAD | tar -C "$src_stage" -xf -
+        fi
+
+        atomscan_yaml="$GEN_DIR/atomscan.melange.yaml"
+        sed \
+            -e "s|@VERSION@|$VERSION|g" \
+            -e "s|@RUST_PKG@|$OCI_RUST_PKG|g" \
+            "$SCRIPT_DIR/atomscan.melange.yaml.in" >"$atomscan_yaml"
+
+        prune_pkg_apks atomscan
+        melange build "$atomscan_yaml" \
+            --arch "$ARCHS" \
+            --runner "$RUNNER" \
+            --source-dir "$src_stage" \
+            --out-dir "$PKG_DIR" \
+            --apk-cache-dir "$CACHE_DIR/apk" \
+            --cache-dir "$CACHE_DIR/melange" \
+            --signing-key "$OCI_SIGNING_KEY"
+        printf '%s\n' "$atomscan_stamp" >"$STAMP_DIR/atomscan.stamp"
+    else
+        log "Reusing cached atomscan $VERSION APK ($ARCHS)"
+    fi
 fi
 
 # --- 2. Resolve host atomscan binary matching $VERSION to stage data ---------
 HOST_ATOMSCAN=""
 if [ -n "${OCI_ATOMSCAN_BIN:-}" ]; then
     HOST_ATOMSCAN=$OCI_ATOMSCAN_BIN
+elif [ "$prebuilt_ok" -eq 1 ] && [ "$HOST_OS" = Linux ] && [ -x "$prebuilt_stage/bin/$WOLFI_HOST_ARCH/atomscan" ]; then
+    if "$prebuilt_stage/bin/$WOLFI_HOST_ARCH/atomscan" --version >/dev/null 2>&1; then
+        HOST_ATOMSCAN="$prebuilt_stage/bin/$WOLFI_HOST_ARCH/atomscan"
+    fi
 elif [ "$HOST_OS" = Linux ]; then
     # Prefer the exact binary just built inside the host-arch APK when host glibc supports it.
     for apk in "$PKG_DIR/$WOLFI_HOST_ARCH/atomscan-${VERSION}-"*.apk; do
@@ -425,7 +599,8 @@ build_data_apk \
 apko_yaml="$GEN_DIR/apko-${FEED}.yaml"
 sed "s|@FEED@|$FEED|g" "$SCRIPT_DIR/apko.yaml.in" >"$apko_yaml"
 
-mkdir -p "$(dirname "$OUT")"
+sbom_dir="$OCI_BUILD_DIR/sbom/$FEED"
+mkdir -p "$(dirname "$OUT")" "$sbom_dir"
 
 if [ "$MODE" = multi ]; then
     layout=${LAYOUT_DIR:-$OCI_BUILD_DIR/layout/$FEED}
@@ -437,6 +612,7 @@ if [ "$MODE" = multi ]; then
         --repository-append "$PKG_DIR" \
         --keyring-append "${OCI_SIGNING_KEY}.pub" \
         --cache-dir "$CACHE_DIR/apko" \
+        --sbom-path "$sbom_dir" \
         --annotations "org.opencontainers.image.version:$VERSION"
     log "Archiving OCI layout -> $OUT"
     tar -cf "${OUT}.new" -C "$layout" .
@@ -449,6 +625,7 @@ else
         --repository-append "$PKG_DIR" \
         --keyring-append "${OCI_SIGNING_KEY}.pub" \
         --cache-dir "$CACHE_DIR/apko" \
+        --sbom-path "$sbom_dir" \
         --annotations "org.opencontainers.image.version:$VERSION"
     mv -f "${OUT}.new" "$OUT"
     verify_target=$OUT
