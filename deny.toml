@@ -54,6 +54,7 @@ allow-git = [
     "https://github.com/tstromberg/rust-fs-squashfs",
     "https://github.com/tstromberg/tree-sitter",
     "https://github.com/tstromberg/tree-sitter-bash",
+    "https://github.com/tstromberg/yara-x",
 ]
 
 [sources.allow-org]
