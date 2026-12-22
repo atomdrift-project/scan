@@ -141,7 +141,6 @@ fn address_problem(endpoint: &str) -> Option<&'static str> {
         Ok(IpAddr::V6(ip)) if ip.is_unspecified() || ip.is_multicast() => {
             Some("names an IP address no server can have")
         }
-        Ok(_) => None,
         Err(_)
             if !host
                 .chars()
@@ -150,7 +149,7 @@ fn address_problem(endpoint: &str) -> Option<&'static str> {
             Some("has a host name with unexpected characters (an unexpanded variable?)")
         }
         Err(_) if is_placeholder(host) => Some("names a placeholder host"),
-        Err(_) => None,
+        _ => None,
     }
 }
 
