@@ -99,8 +99,8 @@ kctl create namespace atomscan --dry-run=client -o yaml | kctl apply -f -
 kctl -n atomscan create secret generic atomscan-auth \
     --from-literal="token=$TOKEN" \
     --dry-run=client -o yaml | kctl apply -f -
-kctl apply -f "$MANIFEST"
-kctl -n atomscan set image deployment/atomscan "atomscan=$IMAGE_REF"
+sed "s|image: oci.atomdrift.org/scan:latest|image: $IMAGE_REF|" "$MANIFEST" >"$WORK_TMP/manifest.yaml"
+kctl apply -f "$WORK_TMP/manifest.yaml"
 
 log "Waiting for Deployment rollout (2/2 replicas ready)"
 kctl -n atomscan rollout status deployment/atomscan --timeout=180s
