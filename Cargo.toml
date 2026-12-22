@@ -209,6 +209,8 @@ debug = "line-tables-only"
 
 # Unoptimized dependencies overflow ld64's 16 MiB compact-unwind limit and make
 # fixture tests slow. The per-package entries below override this glob.
+# Dependency settings match cleave, filefacts, stng and scan, so sccache can
+# reuse one repo's compiled dependencies in the others. Change them together.
 [profile.dev.package."*"]
 opt-level = 1
 
@@ -242,6 +244,8 @@ opt-level = 2
 opt-level = 3
 
 [profile.dev.package.serde-saphyr]
+opt-level = 3
+[profile.dev.package.tree-sitter]
 opt-level = 3
 
 [lints]
