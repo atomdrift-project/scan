@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -16,6 +17,9 @@ pub struct Settings {
     /// A ceiling on everything one execution fetches; `None` is unlimited, as
     /// a server's is: each of its jobs is bounded on its own.
     pub fetch_total: Option<FetchTotal>,
+    /// How long a followed reference's server may stay silent; `None` is
+    /// [`crate::fetch::DEFAULT_REFERENCE_TIMEOUT`].
+    pub reference_timeout: Option<Duration>,
     /// Where scan's caches live instead of the platform cache directory.
     pub cache_dir: Option<PathBuf>,
     /// The terminal theme; `None` is dark.

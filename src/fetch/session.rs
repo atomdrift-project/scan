@@ -213,6 +213,8 @@ pub(super) const FETCH_TIMEOUT: &str = "fetch timeout";
 const INVALID_URL: &str = "invalid or local URL host";
 /// [`FetchSession::fetch_skip_reason`] for a URL still holding a `${VAR}`.
 const URL_TEMPLATE: &str = "unexpanded URL template";
+/// [`FetchSession::fetch_skip_reason`] for a URL no code of the file uses.
+const COMMENT_URL: &str = "URL only in a comment";
 /// [`FetchSession::fetch_skip_reason`] for a host reserved never to resolve
 /// (see [`hosts::Placeholder::Reserved`]).
 const PLACEHOLDER_URL: &str = "placeholder URL";
@@ -657,6 +659,13 @@ impl FetchSession {
         }
         if has_unexpanded_url_placeholder(raw) {
             return Some(URL_TEMPLATE);
+        }
+        // A file that downloads and runs things may read its own comments for
+        // the address, so there a comment is no reason to skip one.
+        if r.source == fletch::find::COMMENT_SOURCE
+            && !self.high_intent_sources.contains(source_sha)
+        {
+            return Some(COMMENT_URL);
         }
         match hosts::placeholder(&url) {
             Some(hosts::Placeholder::Reserved) => return Some(PLACEHOLDER_URL),

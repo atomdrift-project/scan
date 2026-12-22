@@ -19,10 +19,20 @@
 //!
 //! The path the file is shown under is no part of that name. A file is its
 //! bytes: a copy kept under another name is the same scan, printed under its
-//! own name (see [`Replay::shown_as`]). Only a scan whose output spells the
-//! name outside the fields that hold the path, as the text formats do before
-//! every member, is named by its path as well, and answers for that path
-//! alone.
+//! own name (see [`Replay::shown_as`]). A scan whose output spells the name
+//! outside the fields that hold the path, as the text formats do before every
+//! member, cannot be: for a copy it is a miss, and the copy's own scan then
+//! takes its place.
+//!
+//! Side effect: the cache is based on the SHA-256 of the content, so a file
+//! scanned in two locations gets the first scan's verdict in both. This
+//! affects rules that exclude or downgrade by file name, which are not asked
+//! again for the second location. Such rules are discouraged, though
+//! sometimes necessary.
+//!
+//! So a file has one entry, and looking for it is one `open`: each file is
+//! looked up once, before anything is analyzed. Whether a copy was scanned
+//! since is known without asking the disk (see [`Replay::find_new`]).
 //!
 //! One input is outside that key: which releases the file's references
 //! resolve to. A registry can answer differently a minute later, so a scan
@@ -36,7 +46,7 @@
 //! cut short by a deadline or built on a fetch that failed by accident.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -67,6 +77,9 @@ const ENV_PREFIXES: [&str; 5] = ["SCAN_", "CLEAVE_", "ATOMDRIFT_", "FLETCH_", "S
 /// same header nine times analyzes it once. Such a run reads nothing an
 /// earlier one left, and what it keeps here ends with it.
 static THIS_RUN: LazyLock<Mutex<HashMap<String, Replay>>> = LazyLock::new(Mutex::default);
+
+/// The [`key`]s of the replays this run has kept, wherever it keeps them.
+static NEW: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// How a file came to be scanned, which decides what its scan prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,25 +194,38 @@ impl Replay {
     }
 
     /// The replay of an earlier scan of the bytes `sha256` as `role` under
-    /// `config`, as it is shown for `label`, if one is kept and has not
-    /// expired: a scan of the same bytes under any name when its output can
-    /// be shown under another, else the scan under this very name.
+    /// `config`, as it is shown for `label`, if one is kept, has not expired,
+    /// and can be shown under that name.
     pub(super) fn find(sha256: &str, label: &str, role: Role, config: &ScanConfig) -> Option<Self> {
-        let kept = |named: Option<&str>| {
-            Self::kept(AnalysisCache::shared(), &key(sha256, named, role, config))
-                .filter(|replay| {
-                    let fresh = replay.fresh(now_secs());
-                    tracing::debug!(path = label, shown_as = %replay.label, sha256, ?role, at = replay.at, fresh, "scan replay found");
-                    fresh
-                })
-        };
-        kept(None)
-            .and_then(|replay| replay.shown_as(label, config.format()))
-            .or_else(|| kept(Some(label)))
-            .map(|replay| Self {
-                sha256: sha256.to_string(),
-                ..replay
-            })
+        Self::find_under(&key(sha256, role, config), sha256, label, config)
+    }
+
+    /// [`Self::find`], for a replay this run has kept since it began: what an
+    /// earlier one left was looked for then, and is not looked for again.
+    pub(super) fn find_new(
+        sha256: &str,
+        label: &str,
+        role: Role,
+        config: &ScanConfig,
+    ) -> Option<Self> {
+        let key = key(sha256, role, config);
+        let new = NEW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key);
+        new.then(|| Self::find_under(&key, sha256, label, config))
+            .flatten()
+    }
+
+    fn find_under(key: &str, sha256: &str, label: &str, config: &ScanConfig) -> Option<Self> {
+        let replay = Self::kept(AnalysisCache::shared(), key)?;
+        let fresh = replay.fresh(now_secs());
+        tracing::debug!(path = label, shown_as = %replay.label, sha256, at = replay.at, fresh, "scan replay found");
+        let replay = replay.shown_as(label, config.format()).filter(|_| fresh)?;
+        Some(Self {
+            sha256: sha256.to_string(),
+            ..replay
+        })
     }
 
     /// This replay as it is shown for the same bytes at `label`: itself for
@@ -270,18 +296,14 @@ impl Replay {
             .is_some_and(|age| !self.expires || age <= RESOLUTION_TTL.as_secs())
     }
 
-    /// Keep this replay for the next scan of the same bytes as `role`:
-    /// under any name when its output can be shown under another, else
-    /// under the name it was shown as.
+    /// Keep this replay for the next scan of the same bytes as `role`, in
+    /// place of any kept before it.
     pub(super) fn store(&self, role: Role, config: &ScanConfig) {
-        let named = self
-            .mentions(config.format())
-            .is_none()
-            .then_some(self.label.as_str());
-        self.keep(
-            AnalysisCache::shared(),
-            &key(&self.sha256, named, role, config),
-        );
+        let key = key(&self.sha256, role, config);
+        self.keep(AnalysisCache::shared(), &key);
+        NEW.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
     }
 
     /// Keep this replay under `key`: in `cache`, or by this run when it
@@ -370,7 +392,7 @@ fn spelled(text: &str, format: OutputFormat) -> Cow<'_, str> {
 /// rows, and every variable the stack reads ([`ENV_PREFIXES`]).
 ///
 /// Asked once. Each answer is a system call or a copy of the environment,
-/// and a walk makes a key or two for every file: a hundred thousand files
+/// and a walk makes a key for every file: a hundred thousand files
 /// hashed on every core spent seven seconds asking the terminal its width.
 /// A terminal resized under a scan keeps the width the scan began with.
 static SURROUNDINGS: LazyLock<[u8; 32]> = LazyLock::new(|| {
@@ -400,14 +422,11 @@ static SURROUNDINGS: LazyLock<[u8; 32]> = LazyLock::new(|| {
 });
 
 /// The cache key for a scan of the bytes `sha256` as `role` under `config`:
-/// the hash, and a digest of every other input to the output. `named` is the
-/// path of a scan that answers for that path alone.
-fn key(sha256: &str, named: Option<&str>, role: Role, config: &ScanConfig) -> String {
+/// the hash, and a digest of every other input to the output but the path.
+fn key(sha256: &str, role: Role, config: &ScanConfig) -> String {
     let mut digest = Sha256::new();
     for part in [
         config.fingerprint(),
-        // A path cannot hold a NUL, so no path reads as "no path".
-        named.map_or_else(|| "\0".to_string(), str::to_string),
         format!(
             "{role:?}|{}|{:?}|{}",
             crate::remote::asking(),
@@ -718,41 +737,51 @@ mod tests {
         assert!(kept.shown_as("/dl/a\u{202e}gmd.exe", Terminal).is_none());
     }
 
-    /// A scan bound to its path is kept beside the scan of the same bytes
-    /// that any name can use, and each path finds its own.
+    /// The same bytes have one entry. Output that cannot be shown under
+    /// another name is a miss for a copy, never the first file's output, and
+    /// the copy's own scan takes its place.
     #[test]
-    fn a_scan_bound_to_its_path_is_kept_for_that_path_alone() {
+    fn the_last_scan_of_the_same_bytes_is_the_one_kept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = ScanConfig::new(dir.path(), OutputFormat::Tiny, None).expect("config");
-        let paths: Vec<PathBuf> = ["one.sh", "two.sh"]
-            .iter()
-            .map(|name| dir.path().join(name))
-            .collect();
-        for path in &paths {
-            std::fs::write(path, b"echo the same bytes").expect("write");
-        }
-        let sha256 = crate::digest::sha256_file(&paths[0]).expect("hash");
-        let tiny = |path: &Path| {
-            let name = path.file_name().and_then(|n| n.to_str()).expect("name");
-            format!("{name}\tshell\n  {name}##base64\n")
+        let sha256 = "f1".repeat(32);
+        let tiny = |name: &str| format!("{name}\tshell\n  {name}##base64\n");
+        let find = |name: &str| {
+            Replay::find(&sha256, name, Role::Found, &config).and_then(|replay| replay.output)
         };
-        let find = |path: &Path| {
-            Replay::find(&sha256, &path.display().to_string(), Role::Found, &config)
-                .and_then(|replay| replay.output)
-        };
-        let keep = |path: &Path| {
+        let keep = |name: &str| {
             Replay {
                 sha256: sha256.clone(),
-                ..shown(&path.display().to_string(), "", Some(&tiny(path)))
+                ..shown(name, "", Some(&tiny(name)))
             }
             .store(Role::Found, &config);
         };
-        keep(&paths[0]);
-        assert_eq!(find(&paths[0]), Some(tiny(&paths[0])));
-        assert_eq!(find(&paths[1]), None, "spelled before every member");
-        keep(&paths[1]);
-        assert_eq!(find(&paths[0]), Some(tiny(&paths[0])), "still its own");
-        assert_eq!(find(&paths[1]), Some(tiny(&paths[1])));
+        keep("one.sh");
+        assert_eq!(find("one.sh"), Some(tiny("one.sh")));
+        assert_eq!(find("two.sh"), None, "spelled before every member");
+        keep("two.sh");
+        assert_eq!(find("two.sh"), Some(tiny("two.sh")));
+        assert_eq!(find("one.sh"), None, "replaced");
+    }
+
+    /// Once a scan is under way only what it kept itself is looked for: an
+    /// entry an earlier run left is not read, even where there is one.
+    #[test]
+    fn a_scan_under_way_looks_only_for_what_it_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ScanConfig::new(dir.path(), OutputFormat::Json, None).expect("config");
+        let sha256 = "f2".repeat(32);
+        let kept = Replay {
+            sha256: sha256.clone(),
+            ..shown("a.sh", "", None)
+        };
+        let new = || Replay::find_new(&sha256, "b.sh", Role::Found, &config).is_some();
+
+        kept.keep(AnalysisCache::shared(), &key(&sha256, Role::Found, &config));
+        assert!(Replay::find(&sha256, "b.sh", Role::Found, &config).is_some());
+        assert!(!new(), "an earlier run's");
+        kept.store(Role::Found, &config);
+        assert!(new());
     }
 
     /// OpenHash's answer for a file is kept like a local scan: the next scan of
@@ -859,16 +888,14 @@ mod tests {
         let plain = || ScanConfig::new("models", OutputFormat::Terminal, None).expect("config");
         let config = plain().with_zip_passwords(vec!["hunter2-not-in-the-key".to_string()]);
         let sha256 = "cd".repeat(32);
-        let name = key(&sha256, Some("a/label"), Role::Alone, &config);
+        let name = key(&sha256, Role::Alone, &config);
         let (hash, rest) = name.split_once('-').expect("hash, then digest");
         assert_eq!(hash, sha256);
         let digest = rest.strip_suffix(".replay").expect("suffix");
         assert_eq!(digest.len(), 16);
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(name, key(&sha256, Some("a/label"), Role::Alone, &plain()));
-        assert_ne!(name, key(&sha256, Some("b/label"), Role::Alone, &config));
-        assert_ne!(name, key(&sha256, None, Role::Alone, &config));
-        assert_ne!(name, key(&sha256, Some("a/label"), Role::Found, &config));
+        assert_ne!(name, key(&sha256, Role::Alone, &plain()));
+        assert_ne!(name, key(&sha256, Role::Found, &config));
     }
 
     /// A replay stored before a field existed is a miss, not a replay with

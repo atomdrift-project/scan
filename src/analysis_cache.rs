@@ -45,9 +45,9 @@ struct StoreRef<'a> {
 
 /// Prefix of every namespace directory, ahead of [`ruleset_version`]. Bumped
 /// when reference discovery changes what a cached next-hop list means, which
-/// the trait set alone does not capture: v4 requires Python import candidates
-/// to pass namespace verification.
-const NAMESPACE_PREFIX: &str = "dependency-v4-";
+/// the trait set alone does not capture: v5 marks the URLs only a comment
+/// names.
+const NAMESPACE_PREFIX: &str = "dependency-v5-";
 
 /// The namespace a lookup service's answers are kept in
 /// ([`AnalysisCache::answers`]): named by no ruleset version.

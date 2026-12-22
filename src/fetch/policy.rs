@@ -95,6 +95,13 @@ pub(super) const DEFAULT_MAX_FILE_SIZE: u64 = 2 * GIB;
 /// that a wedged one still returns a verdict. `0` disables the cap.
 pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default longest wait for a followed reference's server to connect, to begin
+/// its response, or to send the next part of it. A server that is there
+/// answers well within this; one that does not holds an analysis thread for
+/// as long as it is waited on. [`crate::settings::Settings::reference_timeout`]
+/// sets another.
+pub const DEFAULT_REFERENCE_TIMEOUT: Duration = Duration::from_millis(1500);
+
 /// Default ceiling on *live* fetches across one whole execution. Lifted in
 /// long-lived server modes, where each job is bounded by the per-file caps
 /// instead.

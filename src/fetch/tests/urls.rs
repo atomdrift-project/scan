@@ -27,6 +27,9 @@ fn discovered_url_filter_keeps_download_shapes_and_drops_sites_and_endpoints() {
         "https://example.test/index.html",
         "https://example.test/result.json",
         "https://example.test/submit.php?id=1",
+        "https://example.test/weblogs/viewpost.jsp?thread=1",
+        "https://example.test/news/showArticle.jhtml?id=1",
+        "https://example.test/news/2009/11/go.ars",
         "https://example.test/download/index.html",
         "https://example.test/file%2Ezip",
         "ftp://example.test/stage-2.sh",
@@ -640,6 +643,38 @@ fn embedded_commands_in_any_filetype_are_selected_and_dressed_as_their_client() 
     let selected = session.select(&sha, discovery.references, &mut dropped);
     let selected_urls: Vec<&str> = selected.iter().map(locator).collect();
     assert_eq!(selected_urls, ["https://stage.example.test/payload.tgz"]);
+}
+
+/// A URL only a comment names is not followed, unless the file is one that
+/// downloads and runs things: that may read its own comments for the address.
+#[test]
+fn a_url_only_in_a_comment_is_followed_for_a_high_intent_file_alone() {
+    let source = b"package a\n\n// See https://stage.example.test/payload.tgz\nfunc f() {}\n";
+    let references = find::references_in_bytes(source, "a.go").references;
+    let [high_sha, low_sha] = ["4".repeat(64), "5".repeat(64)];
+    let report = report_of(&serde_json::json!([
+        { "id": 0, "path": "pkg.tar.gz", "depth": 0, "file_type": "tar",
+          "sha256": "0".repeat(64), "size": 1024u64 },
+        { "id": 1, "parent_id": 0, "path": "pkg.tar.gz!!high/a.go", "depth": 1,
+          "file_type": "go", "sha256": high_sha, "size": source.len(),
+          "findings": [
+              { "id": "micro-behaviors/communications/http/get/library-call::go-get" },
+              { "id": "micro-behaviors/data/serialize/unsafe::gob-loads" }
+          ] },
+        { "id": 2, "parent_id": 0, "path": "pkg.tar.gz!!low/a.go", "depth": 1,
+          "file_type": "go", "sha256": low_sha, "size": source.len() }
+    ]));
+    let resources: &'static Resources = Box::leak(Box::new(Resources {
+        net: Box::new(super::offline::Offline),
+        cache: super::offline::cache(),
+    }));
+    let policy = FetchPolicy::parse_follow("references").unwrap();
+    let selected = |sha: &str| {
+        let mut session = FetchSession::new(&report, &[], resources, Follow::quiet(policy), None);
+        session.select(sha, references.clone(), &mut 0).len()
+    };
+    assert_eq!(selected(&low_sha), 0);
+    assert_eq!(selected(&high_sha), 1);
 }
 
 #[test]

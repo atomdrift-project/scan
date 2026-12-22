@@ -57,8 +57,8 @@ pub use self::merge::fetched_url;
 pub use self::policy::{
     DEFAULT_FETCH_DEPTH, DEFAULT_MAX_DEP_AGE_DAYS, DEFAULT_MAX_FILE_FETCHES,
     DEFAULT_MAX_TOTAL_FETCHES, DEFAULT_MAX_TOTAL_SIZE, DEFAULT_MAX_URL_FETCHES,
-    DEFAULT_PAGE_FETCH_DEPTH, DEFAULT_SERVICE_FETCH_DEPTH, FetchPolicy, WORKER_MAX_DEP_AGE_DAYS,
-    default_service_follow_policy,
+    DEFAULT_PAGE_FETCH_DEPTH, DEFAULT_REFERENCE_TIMEOUT, DEFAULT_SERVICE_FETCH_DEPTH, FetchPolicy,
+    WORKER_MAX_DEP_AGE_DAYS, default_service_follow_policy,
 };
 pub use self::registry::{
     Unretrievable, fetch_one, graft_root_registry, registry_document, registry_summary,
@@ -313,7 +313,13 @@ fn shared_resources() -> Result<&'static Resources, String> {
         return Ok(res);
     }
     let cache = open_blob_cache().map_err(|e| format!("blob cache unavailable: {e}"))?;
-    let net = http_client(&cache, fletch::fetch::DEFAULT_MAX_FETCH_BYTES)?;
+    let timeout = crate::settings::current()
+        .reference_timeout
+        .unwrap_or(DEFAULT_REFERENCE_TIMEOUT);
+    let net = HttpFetch::with_timeout(timeout)
+        .map_err(|e| format!("http client unavailable: {e:#}"))?
+        .pausing_when_offline()
+        .remembering_unanswered(cache.clone());
     Ok(RESOURCES.get_or_init(|| Resources {
         net: Box::new(net),
         cache,
@@ -326,26 +332,20 @@ fn shared_resources() -> Result<&'static Resources, String> {
 /// release can ship wheels past a gigabyte (PyTorch, TensorFlow).
 pub const MAX_ARTIFACT_BYTES: u64 = 2 << 30;
 
-/// The transport [`fetch_one`] downloads the judged artifact through: the
-/// shared one but for its ceiling, [`MAX_ARTIFACT_BYTES`], filling the same
-/// blob cache.
+/// The transport [`fetch_one`] downloads the judged artifact through, filling
+/// the same blob cache as the shared one: its ceiling is
+/// [`MAX_ARTIFACT_BYTES`], and it waits out a slow server for as long as
+/// fletch does by default, since without this one file there is no answer.
 fn artifact_client(cache: &BlobCache) -> Result<&'static HttpFetch, String> {
     static NET: OnceLock<HttpFetch> = OnceLock::new();
     if let Some(net) = NET.get() {
         return Ok(net);
     }
-    let net = http_client(cache, MAX_ARTIFACT_BYTES)?;
+    let net = HttpFetch::new()
+        .map_err(|e| format!("http client unavailable: {e:#}"))?
+        .with_max_bytes(MAX_ARTIFACT_BYTES)
+        .remembering_unanswered(cache.clone());
     Ok(NET.get_or_init(|| net))
-}
-
-/// An HTTP client abandoning any response past `max_bytes`, remembering in
-/// `cache` the download hosts that are gone, so one is asked once, not once
-/// a scan.
-fn http_client(cache: &BlobCache, max_bytes: u64) -> Result<HttpFetch, String> {
-    let net = HttpFetch::new().map_err(|e| format!("http client unavailable: {e:#}"))?;
-    Ok(net
-        .with_max_bytes(max_bytes)
-        .remembering_unanswered(cache.clone()))
 }
 
 /// Whether the blob cache every fetch reads its bytes back from can hold

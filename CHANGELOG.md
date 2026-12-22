@@ -30,6 +30,9 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 - When OpenHash cannot answer, JSON output now says why in a `warning` field.
 - `json-full` now analyzes uncached files locally, instead of stopping at a bare OpenHash verdict.
 - `serve` loads models and rules before opening its socket, so startup probes never hit an unready server.
+- Following references no longer stalls a scan on slow servers: they get 1.5 seconds, and three timeouts in a row pause it for a minute.
+- URLs found only in source comments, and links to server-rendered pages like `.jsp`, are no longer downloaded.
+- Each file is looked up in the scan cache once, by content alone, instead of up to four times.
 - Threads and server workers now obey container CPU limits, instead of sizing themselves to the host.
 - `--no-update` no longer demands a token for paid feeds whose rules are already installed.
 - `--offline` no longer downloads fallback rules; incompatible compiled rules now fail cleanly.

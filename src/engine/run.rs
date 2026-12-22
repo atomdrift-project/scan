@@ -373,7 +373,7 @@ fn scan_partitioned(
             return false;
         }
         let label = path.display().to_string();
-        let Some(replay) = Replay::find(sha, &label, role_of(named), session.config) else {
+        let Some(replay) = Replay::find_new(sha, &label, role_of(named), session.config) else {
             return false;
         };
         session.replay(path, &replay);
