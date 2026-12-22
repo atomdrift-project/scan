@@ -482,8 +482,8 @@ dependencies = [
 
 [[package]]
 name = "binform"
-version = "1.0.0"
-source = "git+https://github.com/atomdrift-project/binform.git#8db7c4cf3104db0b95e587479239866c0d6f45c2"
+version = "1.0.1"
+source = "git+https://github.com/atomdrift-project/binform.git#9b1142a5f14da8a582ef62fd19e207e760ebd084"
 dependencies = [
  "gimli 0.32.3",
  "iced-x86",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "burton"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/burton.git#989f770d2fd47a94333fda905f9c23a426531091"
+source = "git+https://github.com/atomdrift-project/burton.git#9880f55e103d238dfafec7d7cdaddfb01887b192"
 dependencies = [
  "serde",
  "sha2 0.11.3",
@@ -6778,9 +6778,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.10.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "aes 0.9.4",
  "bzip2 0.6.1",

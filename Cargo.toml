@@ -127,7 +127,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 # Only to silence the `log` facade (see above); never used to emit.
 log = "0.4"
 tar = "0.4.47"
-zip = { version = "9.10.0", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"], optional = true }
 flate2 = { version = "1", optional = true }
 gui-js = { package = "tree-sitter-javascript", version = "0.25", optional = true }
 tree-sitter = { version = "0.28", optional = true }

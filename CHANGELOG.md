@@ -4,29 +4,36 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 
 ## 3.2.0 (2026-12-22)
 
+### Security
+
+- A hopper or LLM endpoint could redirect private samples and prompts to another host; such redirects are now refused.
+- Many large uploads at once could exhaust `serve` memory; total upload bytes are now capped, and slow uploads cut off.
+
 ### Features
 
-- `--llm` now accepts claude, gemini, openai and openrouter with model, effort, per-provider keys and failover.
-- Multi-arch Wolfi OCI images bundle rules and models in separate layers for offline non-root scans via `make oci`.
-- A hardened Kubernetes manifest in `packaging/k8s/atomscan.yaml` runs restricted non-root pods with read-only filesystems, network policies and graceful drain.
-- Deployment guides now cover rootless Podman, Docker, Kubernetes clusters and scale-to-zero Cloud Run with IAM or bearer tokens.
-- Server mode reads `PORT`, SCAN_BIND and SCAN_ALLOW_CIDR from the environment, so cloud platforms stop needing wrapper scripts.
-- `SCAN_SERVER_TOKEN` configures server bearer auth from the environment, failing closed when empty instead of running open.
-- `--allow-cidr=private` matches RFC 1918, CGNAT, link-local and IPv6 ULA peers, and composes with explicit CIDRs.
-- Carve crontab jobs, systemd `Exec*` lines and desktop entries out as scripts, unwrapping inline interpreter calls.
-- Unpack Base64 compressed JavaScript payloads and report hidden Base64, hex or Base85 blobs in SVG and JSON.
+- `--llm` now accepts claude, gemini, openai and openrouter, with model, effort, per-provider keys and failover.
+- Scans now follow GitHub Actions references by default, as servers already did; use `--follow` to narrow that.
+- Multi-arch Wolfi container images bundle rules and models for offline, non-root scans; build them with `make oci`.
+- A hardened Kubernetes manifest runs restricted non-root pods with read-only filesystems, network policies and graceful drain.
+- Server mode reads its port, bind address and allowed networks from the environment, so cloud platforms need no wrapper scripts.
+- `SCAN_SERVER_TOKEN` sets server bearer auth from the environment, and an empty value refuses to start instead of running open.
+- `--allow-cidr=private` admits private, CGNAT, link-local and IPv6 ULA peers, and combines with explicit networks.
+- Servers now consult OpenHash for unknown and flagged files, as the command line does; `--local` turns that off.
+- Commands in crontabs, systemd units and desktop entries are now analyzed as scripts, including inline interpreter code.
+- Base64 compressed JavaScript is now unpacked, and encoded blobs hidden in SVG and JSON are reported.
 
 ### Fixes
 
-- Validate `SCAN_HOPPER` URLs at startup, refusing malformed addresses or embedded credentials without echoing secrets.
-- Report OpenHash outages in a JSON `warning` field and rename its verdict source from uplink to openhash.
-- `json-full` now analyzes files locally when uncached instead of stopping at a bare OpenHash verdict.
-- `serve` finishes loading models and rules before binding its socket, so TCP startup probes never hit an unready server.
-- Rayon threads and server workers now obey container cgroup CPU limits instead of sizing themselves to the host node.
-- `--no-update` no longer demands a token for paid feeds whose rules are already installed on disk.
-- `--offline` now disables fallback rule downloads; incompatible compiled rules fail cleanly instead of touching the network.
-- Rule recovery errors now suggest `atomscan rules update` instead of hardcoding cleave.
-- Keep multi-line UTF-16 strings in Windows binaries and trust Apple's older 2011 Code Signing CA.
+- Breaking: JSON output now names the verdict source `openhash`, not uplink; update anything that parses it.
+- Breaking: `--local` only turns off OpenHash; a hopper you configured still receives results.
+- Malformed or unreachable hopper addresses now stop a scan before it starts, without echoing any secrets.
+- When OpenHash cannot answer, JSON output now says why in a `warning` field.
+- `json-full` now analyzes uncached files locally, instead of stopping at a bare OpenHash verdict.
+- `serve` loads models and rules before opening its socket, so startup probes never hit an unready server.
+- Threads and server workers now obey container CPU limits, instead of sizing themselves to the host.
+- `--no-update` no longer demands a token for paid feeds whose rules are already installed.
+- `--offline` no longer downloads fallback rules; incompatible compiled rules now fail cleanly.
+- Multi-line UTF-16 strings in Windows binaries are kept, and Apple's older 2011 signing CA is trusted.
 
 ## 3.1.0 (2026-12-20)
 
