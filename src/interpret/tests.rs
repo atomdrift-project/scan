@@ -897,7 +897,7 @@ fn timeouts_have_a_floor_for_hosted_routes_and_high_effort() {
 /// The breaker's state machine, with the clock under test control.
 #[test]
 fn breaker_opens_after_consecutive_transport_failures_and_probes_once() {
-    let b = Breakers::new(Duration::from_millis(50));
+    let b = Breakers::new(Duration::from_secs(3600));
     let ep = "http://primary/v1";
     // Below the trip count it keeps sending.
     for _ in 0..(BREAKER_TRIP_AFTER - 1) {
@@ -915,13 +915,13 @@ fn breaker_opens_after_consecutive_transport_failures_and_probes_once() {
     assert_eq!(b.admit(ep), Admit::Skip);
     assert_eq!(b.admit(ep), Admit::Skip);
     // After the cooldown exactly one caller probes; the rest keep skipping.
-    std::thread::sleep(Duration::from_millis(60));
+    b.expire(ep);
     assert_eq!(b.admit(ep), Admit::Probe);
     assert_eq!(b.admit(ep), Admit::Skip, "one probe at a time");
     // A failed probe re-arms the cooldown rather than reopening a new one.
     assert!(!b.failed(ep));
     assert_eq!(b.admit(ep), Admit::Skip);
-    std::thread::sleep(Duration::from_millis(60));
+    b.expire(ep);
     assert_eq!(b.admit(ep), Admit::Probe);
     // A successful probe closes it.
     assert!(b.answered(ep), "closing an open breaker is reported");
@@ -953,7 +953,7 @@ fn an_open_breaker_skips_the_dead_primary_until_the_cooldown() {
         .timeout(Duration::from_secs(5))
         .build()
         .expect("client");
-    let breakers = Breakers::new(Duration::from_millis(200));
+    let breakers = Breakers::new(Duration::from_secs(3600));
     let primary = "http://127.0.0.1:1/v1";
     for i in 0..BREAKER_TRIP_AFTER as usize {
         let (_, model) =
@@ -987,7 +987,7 @@ fn an_open_breaker_skips_the_dead_primary_until_the_cooldown() {
         "an open breaker sends nothing to the primary"
     );
     // Past the cooldown one call probes the primary (and fails again).
-    std::thread::sleep(Duration::from_millis(250));
+    breakers.expire(primary);
     chat_raw_with(&breakers, &cfg, &client, "s", "u", 8, 0).expect("fallback answers");
     let probed = breakers
         .inner
@@ -1610,19 +1610,16 @@ fn sanitize_leaves_source_rows_verbatim() {
 fn an_overloaded_endpoint_is_probed_again_sooner() {
     let mut b = Breakers::new(Duration::from_secs(60));
     assert_eq!(b.overload_cooldown, Duration::from_secs(10));
-    b.overload_cooldown = Duration::from_millis(50);
+    // Over as soon as it starts, so which cooldown applies shows at once.
+    b.overload_cooldown = Duration::ZERO;
     for _ in 0..BREAKER_TRIP_AFTER {
         b.overloaded("http://busy/v1");
         b.failed("http://down/v1");
     }
-    assert_eq!(b.admit("http://busy/v1"), Admit::Skip);
-    assert_eq!(b.admit("http://down/v1"), Admit::Skip);
-    std::thread::sleep(Duration::from_millis(60));
     assert_eq!(b.admit("http://busy/v1"), Admit::Probe);
     assert_eq!(b.admit("http://down/v1"), Admit::Skip);
     // The probe meets an outage this time: the long cooldown applies.
     b.failed("http://busy/v1");
-    std::thread::sleep(Duration::from_millis(60));
     assert_eq!(b.admit("http://busy/v1"), Admit::Skip);
 }
 
@@ -1655,14 +1652,13 @@ fn a_shedding_endpoint_trips_with_the_overload_cooldown() {
             ..Default::default()
         };
         let mut breakers = Breakers::new(Duration::from_secs(60));
-        breakers.overload_cooldown = Duration::from_millis(50);
+        // Over as soon as it starts, so which cooldown applies shows at once.
+        breakers.overload_cooldown = Duration::ZERO;
         for _ in 0..tries {
             let (_, model) =
                 chat_raw_with(&breakers, &cfg, &client, "s", "u", 8, 0).expect("fallback answers");
             assert_eq!(model, "fallback-model", "{status}");
         }
-        assert_eq!(breakers.admit(&primary), Admit::Skip, "{status}");
-        std::thread::sleep(Duration::from_millis(60));
         let expected = if busy { Admit::Probe } else { Admit::Skip };
         assert_eq!(breakers.admit(&primary), expected, "{status}");
     }

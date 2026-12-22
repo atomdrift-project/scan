@@ -200,6 +200,17 @@ impl Breakers {
         })
     }
 
+    /// End an open breaker's current cooldown now, so tests need not sleep
+    /// through one. The next trip or failed probe starts a full one.
+    #[cfg(test)]
+    pub(super) fn expire(&self, endpoint: &str) {
+        self.with_state(endpoint, |st| {
+            if let Some(open) = &mut st.open {
+                open.cooldown = Duration::ZERO;
+            }
+        });
+    }
+
     /// The endpoint answered. Any HTTP response counts, a refusal included: a
     /// 4xx is the model's problem, not the transport's, and it proves the host
     /// is there. Returns whether this closed an open breaker.

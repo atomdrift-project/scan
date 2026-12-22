@@ -41,6 +41,7 @@ use fletch::fetch::{BlobCache, Coverage, Fetch, FetchRecord, HttpFetch, Outcome}
 use fletch::{RefLocator, Reference, find};
 
 mod age_gate;
+mod browser_cache;
 mod budget;
 mod discover;
 mod imports;
@@ -465,6 +466,14 @@ pub(crate) fn orchestrate(
     mut follow: Follow<'_>,
 ) -> FetchOutcome {
     if !follow.policy.enabled() {
+        return FetchOutcome::default();
+    }
+    // A root held in memory was downloaded for this scan, not read from a cache.
+    if root_bytes.is_none() && browser_cache::is_entry(root_path) {
+        tracing::debug!(
+            path = %root_path.display(),
+            "browser cache entry: its references are downloads already made; none followed"
+        );
         return FetchOutcome::default();
     }
     if root_url.is_some()

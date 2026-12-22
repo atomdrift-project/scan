@@ -128,6 +128,9 @@ fn build_listed(
         traits: None,
     })
     .expect("a report with files yields a document");
+    // Without installed traits a document is dated by the clock; pin it, so
+    // two documents built a second apart still compare equal.
+    doc.committed = Some(1_795_420_800);
     doc.attach_reports(report);
     doc
 }
