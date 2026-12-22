@@ -1,5 +1,6 @@
 //! What a v1 request names, and what is known about it: this host's verdict
-//! index, then the bloom filters, then the corpus.
+//! index, then the bloom filters, then the corpus, then Atomdrift OpenHash in a
+//! process that asks it ([`crate::remote::resolve`]).
 //!
 //! Every server that answers `/v1/lookup` resolves its request through here:
 //! `atomscan serve` and the production workers built on this crate. The rules
@@ -13,9 +14,10 @@ use std::sync::Arc;
 
 use axum::http::{HeaderValue, StatusCode};
 
-use super::decision::{FprSelection, V1Decision};
-use crate::hopper::Record;
+use super::decision::{FprSelection, Severity, V1Decision};
+use crate::hopper::{Record, ReviewLabel};
 use crate::lookup::{Index, Verdict, pick_verdict};
+use crate::model::Level;
 
 /// How many artifacts one request may name.
 ///
@@ -336,6 +338,8 @@ pub enum Source {
     Replica,
     /// The corpus's primary.
     Primary,
+    /// Atomdrift OpenHash.
+    OpenHash,
     /// An analysis run for this request.
     Analysis,
 }
@@ -351,6 +355,7 @@ impl Source {
             Self::Bloom => "scan:bloom",
             Self::Replica => "scan:replica",
             Self::Primary => "scan:primary",
+            Self::OpenHash => "scan:openhash",
             Self::Analysis => "scan:analysis",
         }
     }
@@ -449,7 +454,9 @@ impl Ask {
     ) -> (Answer, Source) {
         match self {
             Self::One(key) => {
-                let (decided, source) = decide(corpus.map(Arc::as_ref), &key, budget, fresh).await;
+                let mut rows = [decide(corpus.map(Arc::as_ref), &key, budget, fresh).await];
+                consult(std::slice::from_ref(&key), &mut rows, budget).await;
+                let [(decided, source)] = rows;
                 (
                     Answer::One(Box::new(decided.asked_about(key.asked()))),
                     source,
@@ -460,7 +467,8 @@ impl Ask {
                     .iter()
                     .map(|key| key.asked().map(str::to_owned))
                     .collect();
-                let decided = decide_many(corpus, keys, budget, fresh).await;
+                let mut decided = decide_many(corpus, keys.clone(), budget, fresh).await;
+                consult(&keys, &mut decided, budget).await;
                 let source = decided
                     .iter()
                     .map(|&(_, source)| source)
@@ -577,6 +585,142 @@ async fn decide_many<C: Corpus>(
     out
 }
 
+/// The digest OpenHash is asked for about an answer already `held`, as an
+/// analysis asks after grading: only a review can move a verdict that was
+/// measured, and only one that is flagged, or that a review settled before,
+/// is worth asking about. A review the corpus holds is the operator's own, and
+/// stands.
+fn worth_reviewing((held, source): &(V1Decision, Source)) -> Option<&str> {
+    let ours = matches!(source, Source::Replica | Source::Primary) && held.label.is_some();
+    let flagged = held.severity != Some(Severity::Benign) || held.label.is_some();
+    held.sha256.as_deref().filter(|_| flagged && !ours)
+}
+
+/// Put what OpenHash holds for `key`, an answer about the bytes `sha`, in place
+/// of `held`, or beside it: a measured verdict keeps its evidence and takes
+/// only a review's ruling. Anything less, a filter's or a feed's word or
+/// nothing at all, gives way unless it is the graver and no review says
+/// otherwise.
+fn weigh(
+    held: &mut (V1Decision, Source),
+    key: &Key,
+    sha: &str,
+    verdict: crate::corpus_precheck::Verdict,
+    budget: FprSelection,
+) {
+    let review = verdict.reviewed.filter(|l| *l != ReviewLabel::Unknown);
+    if held.0.is_verdict() {
+        if let Some(label) = review {
+            held.0 = held.0.clone().reviewed(label, verdict.reason);
+        }
+        return;
+    }
+    if let Some(answer) = V1Decision::openhash(sha, key.purl(), &verdict, budget)
+        && (review.is_some() || !held.0.outranks(&answer))
+    {
+        *held = (answer.with_url(key.url()), Source::OpenHash);
+    }
+}
+
+/// Ask OpenHash about whatever `rows`, the answers to `keys`, leave open: one
+/// request for the digests and one for the packages. Does nothing in a process
+/// that does not ask it. A URL is never sent.
+async fn consult(keys: &[Key], rows: &mut [(V1Decision, Source)], budget: FprSelection) {
+    if !crate::remote::asking() {
+        return;
+    }
+    let batch = rows.len() > 1;
+    let (mut shas, mut purls) = (Vec::new(), Vec::new());
+    // What each row asks by: its digest, or failing that its package.
+    let asked: Vec<Option<String>> = keys
+        .iter()
+        .zip(&*rows)
+        .map(|(key, row)| {
+            let (held, source) = row;
+            let (by, name) = if held.is_verdict() {
+                (&mut shas, worth_reviewing(row)?)
+            } else if held.label.is_some()
+                // A blessed row of a batch is answered already: see
+                // `answer_unheld`.
+                || (batch && *source == Source::Bloom && held.fires_at == Level::Clean)
+            {
+                return None;
+            } else if let Some(sha) = key.sha() {
+                (&mut shas, sha)
+            } else {
+                (&mut purls, key.purl()?)
+            };
+            by.push(name.to_owned());
+            Some(name.to_owned())
+        })
+        .collect();
+    if shas.is_empty() && purls.is_empty() {
+        return;
+    }
+    let looked_up = tokio::task::spawn_blocking(move || crate::remote::lookup(&shas, &purls)).await;
+    let (by_sha, by_purl) = match looked_up {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(%error, "an OpenHash lookup panicked");
+            return;
+        }
+    };
+    for ((key, row), name) in keys.iter().zip(rows).zip(asked) {
+        let Some(name) = name else { continue };
+        if let Some(verdict) = by_sha.get(&name) {
+            weigh(row, key, &name, verdict.clone(), budget);
+        } else if let Some((sha, verdict)) = by_purl.get(&name) {
+            weigh(row, key, sha, verdict.clone(), budget);
+        } else {
+            row.0.warning = crate::remote::warning(&name);
+        }
+    }
+}
+
+/// [`consult`] for an artifact about to be analyzed, under the CLI's rule for
+/// one it was told to scan: only an answer that may stand in for an analysis
+/// here spares one. `size` is that of bytes in hand; small ones are quicker to
+/// analyze than to ask about.
+pub(super) async fn stand_in(
+    held: (V1Decision, Source),
+    key: &Key,
+    size: Option<u64>,
+    budget: FprSelection,
+) -> (V1Decision, Source) {
+    let mut rows = [held];
+    if rows[0].0.is_verdict() {
+        consult(std::slice::from_ref(key), &mut rows, budget).await;
+        let [held] = rows;
+        return held;
+    }
+    let [mut held] = rows;
+    let convicted = matches!(held.0.fires_at, Level::At(_));
+    if !crate::remote::asking()
+        || held.0.label.is_some()
+        || size.is_some_and(|size| !crate::remote::worth_asking(size, 0, convicted))
+    {
+        return held;
+    }
+    let (sha, purl) = (key.sha().map(str::to_owned), key.purl().map(str::to_owned));
+    let found = tokio::task::spawn_blocking(move || match (sha, purl) {
+        (Some(sha), _) => crate::remote::known_sha(&sha).map(|verdict| (sha, verdict)),
+        (None, Some(purl)) => crate::remote::known_purl(&purl),
+        (None, None) => None,
+    })
+    .await;
+    match found {
+        Ok(Some((sha, verdict))) => weigh(&mut held, key, &sha, verdict, budget),
+        Ok(None) => {
+            held.0.warning = key
+                .sha()
+                .or_else(|| key.purl())
+                .and_then(crate::remote::warning);
+        }
+        Err(error) => tracing::error!(%error, "an OpenHash lookup panicked"),
+    }
+    held
+}
+
 /// The decision for an artifact this host's index does not hold: the
 /// filters, then the corpus. `batch` when it is one row of many.
 async fn decide_unheld<C: Corpus>(
@@ -690,6 +834,7 @@ async fn answer_unheld<C: Corpus>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::decision::Decision;
     use super::*;
 
     /// Provenance URLs name the server that sent the bytes, a raw socket
@@ -711,6 +856,146 @@ mod tests {
         ] {
             assert!(!valid_upload_source_url(bad), "{bad} accepted");
         }
+    }
+
+    fn openhash(fires_at: Level, review: Option<ReviewLabel>) -> crate::corpus_precheck::Verdict {
+        crate::corpus_precheck::Verdict {
+            fires_at,
+            reviewed: review,
+            engine_version: Some("3.0.0".into()),
+            reason: Some("OpenHash's account".into()),
+            ..Default::default()
+        }
+    }
+
+    /// `held` after OpenHash answered `verdict` about it.
+    fn weighed(
+        held: (V1Decision, Source),
+        verdict: crate::corpus_precheck::Verdict,
+    ) -> (V1Decision, Source) {
+        let sha = "a".repeat(64);
+        let key = Key::parse(Some(&sha), None, None).expect("a digest");
+        let mut held = held;
+        weigh(&mut held, &key, &sha, verdict, FprSelection::Exact(25));
+        held
+    }
+
+    /// A verdict measured here at `fires_at`, on which `rules` hostile rules
+    /// fired.
+    fn measured(fires_at: Level, rules: usize) -> (V1Decision, Source) {
+        let record = Record {
+            sha256: Some("a".repeat(64)),
+            fires_at,
+            engine_version: Some("3.0.0".into()),
+            findings: (0..rules)
+                .map(|n| crate::hopper::Finding {
+                    id: format!("objectives/test::{n}"),
+                    crit: 5,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        (V1Decision::corpus(&record, None, None, 25), Source::Index)
+    }
+
+    /// What nobody here can answer, OpenHash's answer fills, and says so.
+    #[test]
+    fn openhash_answers_what_nothing_here_does() {
+        for held in [
+            V1Decision::unanalyzed(None, None),
+            V1Decision::unavailable(None, None),
+        ] {
+            let (decided, source) = weighed((held, Source::None), openhash(Level::At(3), None));
+            assert_eq!(decided.decision, Decision::Block);
+            assert_eq!(decided.fires_at, Level::At(3));
+            assert_eq!(decided.source, Some("openhash"));
+            assert_eq!(decided.path, None);
+            assert_eq!(source, Source::OpenHash);
+        }
+    }
+
+    /// A filter's blessing gives way to a measurement, but its warning is
+    /// lifted only by a review.
+    #[test]
+    fn a_filters_word_yields_only_to_something_graver_or_reviewed() {
+        let claim = |fires_at| {
+            let mut held = V1Decision::unanalyzed(None, None);
+            (held.decision, held.severity) = match fires_at {
+                Level::Clean => (Decision::Allow, Some(Severity::Benign)),
+                _ => (Decision::Block, Some(Severity::Hostile)),
+            };
+            held.fires_at = fires_at;
+            (held, Source::Bloom)
+        };
+        let (decided, _) = weighed(claim(Level::Clean), openhash(Level::At(3), None));
+        assert_eq!(decided.decision, Decision::Block);
+        let (decided, source) = weighed(claim(Level::At(10)), openhash(Level::Clean, None));
+        assert_eq!(decided.decision, Decision::Block);
+        assert_eq!(source, Source::Bloom);
+        let (decided, _) = weighed(
+            claim(Level::At(10)),
+            openhash(Level::Clean, Some(ReviewLabel::Good)),
+        );
+        assert_eq!(decided.decision, Decision::Allow);
+    }
+
+    /// A verdict measured here moves only for a person's review, keeps its
+    /// own evidence, and is not cleared outright past two hostile rules.
+    #[test]
+    fn only_a_review_moves_a_measured_verdict() {
+        let (decided, source) = weighed(measured(Level::At(3), 1), openhash(Level::Clean, None));
+        assert_eq!((decided.decision, source), (Decision::Block, Source::Index));
+        assert_eq!(decided.label, None);
+
+        let good = || openhash(Level::Clean, Some(ReviewLabel::Good));
+        let (cleared, _) = weighed(measured(Level::At(3), 1), good());
+        assert_eq!(cleared.decision, Decision::Allow);
+        assert_eq!(cleared.severity, Some(Severity::Benign));
+        assert_eq!(cleared.fires_at, Level::Clean);
+        assert_eq!(cleared.label, Some(ReviewLabel::Good));
+        assert_eq!(cleared.reason.as_deref(), Some("OpenHash's account"));
+        assert_eq!(cleared.findings.len(), 1);
+
+        let (contested, _) = weighed(measured(Level::At(3), 2), good());
+        assert_eq!(contested.severity, Some(Severity::Suspicious));
+
+        let bad = openhash(Level::At(0), Some(ReviewLabel::Bad));
+        let (convicted, _) = weighed(measured(Level::At(100), 0), bad);
+        assert_eq!(convicted.decision, Decision::Block);
+        let dual = openhash(Level::At(3), Some(ReviewLabel::DualUse));
+        let (dual, _) = weighed(measured(Level::At(3), 1), dual);
+        assert_eq!(dual.decision, Decision::Allow);
+        assert_eq!(dual.severity, Some(Severity::DualUse));
+    }
+
+    /// OpenHash hears of a verdict held here only when it is flagged or was
+    /// reviewed, as an analysis asks; the operator's own review is not put to
+    /// it.
+    #[test]
+    fn a_clean_or_locally_reviewed_verdict_is_not_asked_about() {
+        assert!(worth_reviewing(&measured(Level::At(3), 0)).is_some());
+        assert!(worth_reviewing(&measured(Level::Clean, 0)).is_none());
+        let (mut held, _) = measured(Level::At(3), 0);
+        held.label = Some(ReviewLabel::Bad);
+        assert!(worth_reviewing(&(held.clone(), Source::Index)).is_some());
+        assert!(worth_reviewing(&(held, Source::Primary)).is_none());
+    }
+
+    /// A process that never resolved OpenHash, as postdoc's does not, asks
+    /// nobody and keeps its answers.
+    #[tokio::test]
+    async fn a_process_that_does_not_ask_keeps_its_answers() {
+        let sha = "a".repeat(64);
+        let key = Key::parse(Some(&sha), None, None).expect("a digest");
+        let held = || (V1Decision::unanalyzed(Some(&sha), None), Source::None);
+        let budget = FprSelection::Exact(25);
+        let mut rows = [held()];
+        consult(std::slice::from_ref(&key), &mut rows, budget).await;
+        assert_eq!(rows[0].0.decision, Decision::Unanalyzed);
+        let (decided, source) = stand_in(held(), &key, Some(2 << 20), budget).await;
+        assert_eq!(decided.decision, Decision::Unanalyzed);
+        assert_eq!(source, Source::None);
     }
 
     /// A corpus that answers every question the same way, and counts them.

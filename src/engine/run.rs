@@ -253,7 +253,7 @@ fn replays_apply(
     registry_map.is_none() && config.hopper().is_none() && config.upload_hopper().is_none()
 }
 
-/// Files, each with its length and whether Uplink is asked about it, as
+/// Files, each with its length and whether OpenHash is asked about it, as
 /// those it is asked about and the rest: each largest first, files of one
 /// length in the order they came.
 fn largest_first(mut sized: Vec<(u64, bool, PathBuf)>) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -265,9 +265,9 @@ fn largest_first(mut sized: Vec<(u64, bool, PathBuf)>) -> (Vec<PathBuf>, Vec<Pat
     (paths(asked), paths(rest))
 }
 
-/// Threads that hash the files Uplink is asked about while the rest of a
+/// Threads that hash the files OpenHash is asked about while the rest of a
 /// walk is analyzed.
-const UPLINK_HASHERS: usize = 4;
+const OPENHASH_HASHERS: usize = 4;
 
 /// [`run_paths`] with a model already loaded.
 ///
@@ -301,9 +301,9 @@ fn run_paths_with(
         session.progress = Some(Progress::new(u32::try_from(total).unwrap_or(u32::MAX)));
     }
     // A file scanned the same way before prints what it printed then. Each
-    // batch of the rest keeps its own policy, so each is offered to Uplink
+    // batch of the rest keeps its own policy, so each is offered to OpenHash
     // alone.
-    // Uplink is asked only about what is left, by the digests replaying
+    // OpenHash is asked only about what is left, by the digests replaying
     // already took, and never about a walked file too large to analyze.
     let (mut named_shas, mut shas) = (HashMap::new(), HashMap::new());
     let files = session.replay_kept(targets.files, replays.files, &mut named_shas);
@@ -311,7 +311,7 @@ fn run_paths_with(
     let named = if alone { Role::Alone } else { Role::Named };
     let files = session.judge_remotely(files, &named_shas, 0, named);
     let limit = analysis_options(config).max_scan_file_size;
-    // Uplink takes seconds to answer for a tree's large files, and the rest
+    // OpenHash takes seconds to answer for a tree's large files, and the rest
     // of the tree does not wait for it: those are analyzed while it is asked,
     // and the large files it leaves follow. Asking then costs the scan no
     // time, and every file answered for is an analysis saved.
@@ -325,8 +325,8 @@ fn run_paths_with(
         let judge = || {
             let judge = || session.judge_remotely(asked.clone(), &shas, limit, Role::Found);
             match rayon::ThreadPoolBuilder::new()
-                .num_threads(UPLINK_HASHERS)
-                .thread_name(|i| format!("uplink-hash-{i}"))
+                .num_threads(OPENHASH_HASHERS)
+                .thread_name(|i| format!("openhash-hash-{i}"))
                 .build()
             {
                 Ok(hashers) => hashers.install(judge),
@@ -335,7 +335,7 @@ fn run_paths_with(
         };
         std::thread::scope(|scope| {
             let judged = std::thread::Builder::new()
-                .name("uplink-ask".into())
+                .name("openhash-ask".into())
                 .spawn_scoped(scope, judge);
             scan_partitioned(&session, &files, unasked, &shas, registry_map, alone)?;
             let left = joined(judged, judge);
@@ -590,11 +590,11 @@ pub(crate) fn run_bytes(fetched: Fetched<'_>, config: &ScanConfig) -> Result<Sca
     // to guard against. Directory paths still prefetch (they do fan out).
     let (model, shap) = load_model(config)?;
     let session = Session::start(config, &model, shap.as_ref());
-    // Atomdrift Uplink first, by digest. A registry document standing in
+    // Atomdrift OpenHash first, by digest. A registry document standing in
     // for an unfetchable package is never asked about — its bytes differ on
     // every fetch.
     if fallback_purl.is_none()
-        && crate::remote::asking()
+        && config.takes_remote_answers()
         && let Some((sha, verdict)) = crate::remote::known_bytes(&bytes)
     {
         session.record_remote(label, &sha, None, &verdict, None);
@@ -627,7 +627,7 @@ pub(crate) fn run_bytes(fetched: Fetched<'_>, config: &ScanConfig) -> Result<Sca
     session.finish()
 }
 
-/// Report one artifact Uplink judged with nothing fetched or analyzed here
+/// Report one artifact OpenHash judged with nothing fetched or analyzed here
 /// — a `scan purl` answered by its coordinate — as a one-artifact scan.
 ///
 /// # Errors
@@ -926,9 +926,9 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Part the walked `files` into those Uplink is asked about before they
+    /// Part the walked `files` into those OpenHash is asked about before they
     /// are analyzed ([`crate::remote::worth_asking`]) and the rest, each
-    /// largest first. A run that asks nobody keeps them all in the rest.
+    /// largest first. A run that takes no answers keeps them all in the rest.
     ///
     /// The largest files take longest, so they start first and the small
     /// ones fill the cores around them: left in the order of the walk, a
@@ -943,7 +943,7 @@ impl<'a> Session<'a> {
         limit: u64,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
         use rayon::prelude::*;
-        let asking = crate::remote::asking();
+        let asking = self.config.takes_remote_answers();
         let sized: Vec<(u64, bool, PathBuf)> = files
             .into_par_iter()
             .map(|path| {
@@ -960,9 +960,9 @@ impl<'a> Session<'a> {
         largest_first(sized)
     }
 
-    /// Hand files to Atomdrift Uplink, and return the ones left to analyze
-    /// here: it answers the files it already judges, and a run that does not
-    /// ask (`--local`) keeps them all. `shas` holds the digests
+    /// Hand files to Atomdrift OpenHash, and return the ones left to analyze
+    /// here: it answers the files it already judges, and a run that takes no
+    /// answers (`--local`, `json-full`) keeps them all. `shas` holds the digests
     /// already taken, `limit` (when not zero) the largest file asked about,
     /// and `role` what the files are to the scan, which an answer is kept
     /// under for the next one.
@@ -973,7 +973,7 @@ impl<'a> Session<'a> {
         limit: u64,
         role: Role,
     ) -> Vec<PathBuf> {
-        if !crate::remote::asking() {
+        if !self.config.takes_remote_answers() {
             return files;
         }
         // A walked file the bloom filters let the walk pass over is settled
@@ -981,13 +981,13 @@ impl<'a> Session<'a> {
         let passed_over = |sha: &str| role == Role::Found && walk_passes_over(self.config, sha);
         let mark = |sha: &str| bloom_mark(self.config, sha);
         let known_bad = |sha: &str| mark(sha).is_some_and(BloomMark::is_known_bad);
-        // Uplink's filters pass over what this machine's would: a walked
+        // OpenHash's filters pass over what this machine's would: a walked
         // file.
         let vouchable = role == Role::Found;
         let (answered, rest) =
             crate::remote::answer_known(files, shas, limit, passed_over, known_bad, vouchable);
         for (path, sha, verdict) in &answered {
-            // A known-bad file keeps its mark, and is shown, whatever Uplink's
+            // A known-bad file keeps its mark, and is shown, whatever OpenHash's
             // analysis says. Not against a review that cleared it: the ruling
             // is live, and the filters are a snapshot that has yet to learn it.
             self.advance();
@@ -998,7 +998,7 @@ impl<'a> Session<'a> {
         rest
     }
 
-    /// Account for one artifact Uplink judged, as [`Self::report`] does for
+    /// Account for one artifact OpenHash judged, as [`Self::report`] does for
     /// one analyzed here: graded at this run's level, tallied, and shown under
     /// the same rules.
     /// `kept` is the role a local file's answer is kept under for replay;
@@ -1017,7 +1017,7 @@ impl<'a> Session<'a> {
 
     /// [`Self::record_remote`] for an artifact already counted on the
     /// progress bar. `bloom_mark` is the file's mark, which a known-bad file
-    /// keeps: it is shown, and marked, whatever Uplink says.
+    /// keeps: it is shown, and marked, whatever OpenHash says.
     fn account_remote(
         &self,
         label: &str,
@@ -1054,7 +1054,6 @@ impl<'a> Session<'a> {
                     purl,
                     verdict,
                     class,
-                    budget,
                     bloom_mark,
                 };
                 crate::output::write_remote_verdict(&mut bytes, remote, self.config.format())?;
@@ -1154,14 +1153,14 @@ impl<'a> Session<'a> {
         // file. Severe static findings also admit a terminal result, even when
         // the model's verdict is benign: a hostile rule, or two suspicious
         // ones (one alone is outweighed); `--show` selects their severity. Not
-        // for a file Uplink's word leaves benign: a review or the known-good
+        // for a file OpenHash's word leaves benign: a review or the known-good
         // filters answered for those findings, where the model only failed to
         // weigh them. One it lowered there from hostile is shown regardless,
         // as the one line its card then is: the analysis here was overruled,
         // and that is worth seeing.
         let benign = class == Classification::Benign;
-        let uplink = result.uplink.as_ref();
-        let overruled = benign && uplink.is_some_and(|o| o.local == Classification::Hostile);
+        let openhash = result.openhash.as_ref();
+        let overruled = benign && openhash.is_some_and(|o| o.local == Classification::Hostile);
         let sidecar = if target.sidecar {
             let policy = SidecarPolicy::new(result.classification, result.has_severe_findings());
             tracing::debug!(
@@ -1215,8 +1214,10 @@ impl<'a> Session<'a> {
             });
         }
         // Kept only when nothing else is owed for this file (no upload), the
-        // scan is settled, and what was written is all of it.
-        let complete = self.uploader.is_none() && shown == written.is_some();
+        // scan is settled, what was written is all of it, and OpenHash was
+        // heard where it was asked: the next scan asks again.
+        let complete =
+            self.uploader.is_none() && shown == written.is_some() && result.warning.is_none();
         tracing::debug!(
             path = %target.origin.path.display(),
             kept = ?target.kept,

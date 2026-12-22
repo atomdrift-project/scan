@@ -8,12 +8,12 @@ Normal configuration is done via the command line (`atomscan --help`).
 
 | Variable | Flag |
 | --- | --- |
-| `SCAN_HOPPER` | `--hopper` |
+| `SCAN_HOPPER` | `--hopper`: `http://` or `https://` base URL(s), comma-separated. A value that cannot be a hopper address (no scheme, an unexpanded variable, a placeholder host) stops the run before it scans, as does a hopper that cannot be reached or refuses the token in `~/.tok/hopper`. `serve` checks only the spelling, so it can start while hopper is down. |
 | `SCAN_HOPPER_REPLICA` | `--hopper-replica` |
 | `SCAN_FOLLOW` | `--follow` |
 | `SCAN_REGISTRY_MAP` | `--registry-map` |
 | `SCAN_TOKEN` | An Atomdrift sign-in token, in place of `atomscan login`: how CI reaches the paid feeds and OpenHash with no saved sign-in. |
-| `SCAN_LOCAL` | `--local`: never ask Atomdrift OpenHash or report to hopper; `--llm` / `SCAN_LLM` and rule updates still run. |
+| `SCAN_LOCAL` | `--local`: never ask Atomdrift OpenHash, from a scan or `serve`; a configured hopper or LLM and rule updates still run. |
 | `SCAN_FEED` | `--feed`: the rule feed for this run (`auto`, the default, or `zero-day`, `supporter`, `oss`). |
 | `PORT` | Port for `serve` when `--bind` is not given (binds `0.0.0.0:$PORT`, e.g. Cloud Run). |
 | `SCAN_BIND` | `--bind`: listen address for `serve`, when `--bind` and `PORT` are not given. |
@@ -25,8 +25,8 @@ Normal configuration is done via the command line (`atomscan --help`).
 | Variable | Meaning |
 | --- | --- |
 | `SCAN_LLM` | Endpoint list, when `--llm` is not given. |
-| `SCAN_LLM_MODEL` | Model name, when `--llm-model` is not given. |
-| `SCAN_LLM_KEY` | Bearer token, in place of `~/.tok/llm`. |
+| `SCAN_LLM_MODEL` | Model name for `SCAN_LLM`, when `--llm-model` is not given and the endpoint names none itself. |
+| `SCAN_LLM_KEY` | Key for the first endpoint listed, whichever service it is, in place of its `~/.tok` file. It never goes to a different provider later in the list. |
 | `SCAN_LLM_CONCURRENCY` | LLM calls in flight per process. Default: physical cores, 4–16. |
 | `SCAN_LLM_BACKGROUND_CONCURRENCY` | Of those, how many work nobody waits on may hold. Default: a quarter, at least one. |
 | `SCAN_LLM_SYSTEM_PROMPT_FILE` | Replace the built-in grading prompt with this file. Cached verdicts key on the prompt, so an override never replays built-in ones. |

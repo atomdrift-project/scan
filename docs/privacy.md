@@ -10,8 +10,8 @@ its SHA-256 without uploading the file. Here's what goes over the wire.
 | [OpenHash](#atomdrift-openhash) | SHA-256 digests and public package names | `--local` |
 | [Dependencies and downloads](packages.md#following-references) | Registries and hosts see requests for packages and URLs found in the code | `--follow=none` |
 
-**`--local` disables OpenHash and hopper.** Updates, downloads, and configured
-LLMs can still use the network. For no network access, use `--offline`.
+**`--local` disables OpenHash.** Updates, downloads, and any LLM or hopper you
+configured can still use the network. For no network access, use `--offline`.
 
 ## Atomdrift OpenHash
 
@@ -21,6 +21,11 @@ For public registries we can also look up the package URL (PURL).
 
 These lookups omit file contents, paths, filenames, and download URLs.
 They go to `api.atomdrift.org` or, for paid feeds, `api.atomdrift.com` over HTTPS.
+
+`atomscan serve` asks about the files and packages its callers send under the
+same rules. `/v1/lookup` also asks about any SHA-256 or public package a caller
+looks up that the server can't answer itself. Start it with `--local` to turn
+this off.
 
 ## Optional services
 

@@ -28,7 +28,7 @@
 //! its sample when it answered (`ingested_at`), up to 30 days: a sample first
 //! seen minutes ago, when a supply-chain attack is likeliest still to be
 //! found out, is asked about again minutes later; one known for months, after
-//! a month. An answer that does not say is kept two hours from Uplink, and
+//! a month. An answer that does not say is kept two hours from OpenHash, and
 //! not at all from hopper.
 //!
 //! Armed whenever `--hopper` is: `configure` runs wherever an uploader is
@@ -36,33 +36,33 @@
 //! second setting to keep in sync. No `--hopper`, no precheck. Requests carry
 //! the process's hopper bearer token ([`crate::hopper::token`]).
 //!
-//! # Atomdrift Uplink
+//! # Atomdrift OpenHash
 //!
-//! A scan that asks Uplink (any but `--local`) arms a second precheck, against
-//! Uplink's API (`configure_uplink`): with the subscription token on a paid
+//! A scan that asks OpenHash (any but `--local`) arms a second precheck, against
+//! OpenHash's API (`configure_openhash`): with the subscription token on a paid
 //! plan, with no credential otherwise. The wire is the same `/v1/lookup`; what
 //! changes is whose judgment it is. Hopper is a corpus of other runs, so only
-//! the same analyzer's flag is ours, while an OK answer is anyone's. Uplink
+//! the same analyzer's flag is ours, while an OK answer is anyone's. OpenHash
 //! is the service the scan asked to judge for it, so an analyzed verdict
 //! stands whatever produced it, except a flag older than 90 days
 //! (`MAX_FLAG_AGE_DAYS`), which is analyzed again rather than trusted. How
-//! much an Uplink answer counts for against a local analysis is
+//! much an OpenHash answer counts for against a local analysis is
 //! [`crate::remote`]'s policy, not this module's.
 //!
 //! The two are armed side by side, so a run that files to a hopper can still
-//! ask Uplink. Fetching dependencies asks the hopper when there is one, whose
-//! same-analyzer reuse is lossless, and Uplink otherwise.
+//! ask OpenHash. Fetching dependencies asks the hopper when there is one, whose
+//! same-analyzer reuse is lossless, and OpenHash otherwise.
 //!
-//! Uplink not answering is never a scan's problem: local analysis is always a
-//! complete answer. An unreachable or failing service is not asked again for
-//! the rest of the run, and nothing is said of it. A spent quota (`429`) is
-//! said once, and Uplink is left alone until the `Retry-After` it gave has
+//! OpenHash not answering is never a scan's problem: local analysis is always a
+//! complete answer. An unreachable or failing service is left alone for five
+//! minutes at a time, and nothing is said of it. A spent quota (`429`) is
+//! said once, and OpenHash is left alone until the `Retry-After` it gave has
 //! passed, in this run and in later ones.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -81,8 +81,9 @@ static PURL_SKIPS: AtomicU64 = AtomicU64::new(0);
 const BREAKER_LIMIT: u32 = 5;
 const BREAKER_COOLDOWN_SECS: u64 = 300;
 
-/// The longest a `Retry-After` may hold Uplink lookups off: its quotas turn
-/// over on the clock hour, so nothing honest asks for longer.
+/// The longest a `Retry-After` may hold OpenHash lookups off. Its quotas turn
+/// over at midnight UTC, but one may be raised before that, so a spent one is
+/// tried again this often.
 const QUOTA_HOLD_MAX_SECS: u64 = 3600;
 
 /// Per-request ceiling on a lookup. It sits on the analysis path, so a slow
@@ -94,10 +95,10 @@ const PURL_BATCH: usize = 50;
 /// Lookups in flight at once ([`Precheck::ask`]).
 const LOOKUPS_AT_ONCE: usize = 8;
 
-/// How long an Uplink answer that does not say when its bytes were first
-/// received is given again before Uplink is asked again: as long as a saved
-/// result that rests on Uplink, so a repeat scan asks no more than it replays.
-const ANSWER_TTL_SECS: u64 = 2 * 3600;
+/// How long an OpenHash answer that does not say when its bytes were first
+/// received is given again before OpenHash is asked again: as long as a saved
+/// result that rests on OpenHash, so a repeat scan asks no more than it replays.
+pub(crate) const ANSWER_TTL_SECS: u64 = 2 * 3600;
 
 /// The longest an answer is given again, however long the service has known
 /// its sample (see [`Precheck::keep_secs`]).
@@ -120,15 +121,15 @@ impl Key {
     }
 }
 
-/// An Uplink answer kept on this machine: when it was given, and the item as
-/// Uplink sent it, or none when it had nothing for the key.
+/// An OpenHash answer kept on this machine: when it was given, and the item as
+/// OpenHash sent it, or none when it had nothing for the key.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Saved {
     at: u64,
     item: Option<Box<serde_json::value::RawValue>>,
 }
 
-/// Oldest an Uplink analysis that flags the bytes may be and still stand.
+/// Oldest an OpenHash analysis that flags the bytes may be and still stand.
 /// Rules move fast: an analysis made months ago judged with rules no build
 /// ships any more, and one of them flagging an Apple-signed framework is how
 /// this limit came about. Past it the bytes are analyzed here. A review, and
@@ -164,8 +165,8 @@ impl Breaker {
 
     /// Open the breaker until `until`, in Unix seconds, whatever the count:
     /// the backend said no, or is not there, and every ask before then would
-    /// hear the same. `u64::MAX` is the rest of the run. Returns whether this
-    /// call opened it, so the reason is said once.
+    /// hear the same. Returns whether this call opened it, so the reason is
+    /// said once.
     fn hold(&self, until: u64) -> bool {
         self.opened_at.store(
             until.saturating_sub(BREAKER_COOLDOWN_SECS),
@@ -202,6 +203,98 @@ impl Breaker {
     }
 }
 
+/// Why OpenHash left a key unanswered, in the words a response carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outage {
+    /// The daily quota is spent: this network address's when `anonymous`, else
+    /// the signed-in organization's.
+    Quota {
+        anonymous: bool,
+        /// When it turns over, in Unix seconds, when the refusal said.
+        resets: Option<u64>,
+    },
+    /// Any other status that is not an answer.
+    Status(reqwest::StatusCode),
+    /// No connection to it, TLS included, in the time allowed.
+    ConnectTimedOut,
+    /// Connected, but no answer in the time allowed.
+    TimedOut,
+    /// No connection to it, and what stopped it.
+    Unreachable(Arc<str>),
+    /// The connection failed under the request, and how.
+    Broken(Arc<str>),
+    /// It answered with something this build cannot read, and why.
+    Unreadable(Arc<str>),
+    /// It answered, but could not say anything of this key just now.
+    Unavailable,
+}
+
+impl Outage {
+    /// Why a request got no response. The cause is the error's own account
+    /// below its outermost layers, which name the URL, and so the artifact,
+    /// and say only that a client failed.
+    fn of(error: &reqwest::Error) -> Self {
+        use std::error::Error as _;
+        match (error.is_connect(), error.is_timeout()) {
+            (true, true) => Self::ConnectTimedOut,
+            (false, true) => Self::TimedOut,
+            (connect, false) => {
+                let outer = error.source();
+                let cause = outer
+                    .and_then(std::error::Error::source)
+                    .or(outer)
+                    .map_or_else(|| "unknown cause".into(), crate::hopper::error_chain)
+                    .into();
+                if connect {
+                    Self::Unreachable(cause)
+                } else {
+                    Self::Broken(cause)
+                }
+            }
+        }
+    }
+}
+
+/// `at`, in Unix seconds, on a clock in `zone`, with its offset, since an API
+/// caller may live in another: `2026-12-22 19:00 (UTC-05:00)`. To the nearest
+/// minute: a countdown in whole seconds lands a second either side of the
+/// midnight it counts to. `None` for a time no calendar holds.
+fn clock_time<Z>(at: u64, zone: &Z) -> Option<String>
+where
+    Z: chrono::TimeZone<Offset: std::fmt::Display>,
+{
+    let at = i64::try_from(at.saturating_add(30)).ok()?;
+    let at = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(zone);
+    Some(at.format("%Y-%m-%d %H:%M (UTC%:z)").to_string())
+}
+
+impl std::fmt::Display for Outage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::remote::{CONNECT_TIMEOUT, LOOKUP_TIMEOUT};
+        match self {
+            Self::Quota { anonymous, resets } => {
+                if *anonymous {
+                    f.write_str("anonymous ")?;
+                }
+                f.write_str("quota exceeded; ")?;
+                if let Some(at) = resets.and_then(|at| clock_time(at, &chrono::Local)) {
+                    write!(f, "wait until {at} or ")?;
+                }
+                write!(f, "upgrade your account at {}", cleave::feed::CONSOLE_COM)
+            }
+            Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::ConnectTimedOut => {
+                write!(f, "connection timed out after {CONNECT_TIMEOUT:?}")
+            }
+            Self::TimedOut => write!(f, "no response within {LOOKUP_TIMEOUT:?}"),
+            Self::Unreachable(cause) => write!(f, "connection failed: {cause}"),
+            Self::Broken(cause) => write!(f, "request failed: {cause}"),
+            Self::Unreadable(cause) => write!(f, "unreadable response: {cause}"),
+            Self::Unavailable => f.write_str("it had no answer for this artifact just now"),
+        }
+    }
+}
+
 /// The hopper this process asks, and how it weighs the answers.
 #[derive(Debug)]
 pub(crate) struct Precheck {
@@ -217,6 +310,12 @@ pub(crate) struct Precheck {
     /// Where answers are kept between runs, each for as long as
     /// [`Self::keep_secs`] says. `None` keeps nothing.
     answers: Option<&'static crate::analysis_cache::AnalysisCache>,
+    /// Why the breaker was last held open: what a key not asked meanwhile
+    /// went unanswered for.
+    outage: Mutex<Option<Outage>>,
+    /// The keys OpenHash was wanted for and has not answered since, and why.
+    /// Bounded and aged as [`crate::remote::remembered`]'s answers are.
+    unanswered: Mutex<Option<lru::LruCache<String, (Instant, Outage)>>>,
 }
 
 /// Who answers, which decides how it is authenticated and whose judgment an
@@ -226,42 +325,43 @@ enum Backend {
     /// The hopper this process submits to: a same-analyzer verdict, or an OK
     /// one from anyone, stands.
     Hopper,
-    /// Uplink's API, with a subscriber's token or with no credential. Its
+    /// OpenHash's API, with a subscriber's token or with no credential. Its
     /// analyzed verdicts are the answer.
-    Uplink(Option<cleave::feed::Token>),
+    OpenHash(Option<cleave::feed::Token>),
 }
 
-/// The armed prechecks: this process's hopper, and Atomdrift Uplink.
+/// The armed prechecks: this process's hopper, and Atomdrift OpenHash.
 ///
 /// Process-wide on purpose: every fetch path in the process consults them,
 /// and none of them is handed configuration. Written only by [`configure`]
-/// and [`configure_uplink`], which run at startup before any scan, each to its
-/// own slot. Read only through [`armed`], [`hopper`] and [`uplink`], which hand
+/// and [`configure_openhash`], which run at startup before any scan, each to its
+/// own slot. Read only through [`armed`], [`hopper`] and [`openhash`], which hand
 /// out a snapshot: a precheck in use is never mutated, only replaced.
 static HOPPER: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
-static UPLINK: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
+static OPENHASH: RwLock<Option<Arc<Precheck>>> = RwLock::new(None);
 
-/// Arm the precheck against Uplink's API, for a scan that asks it:
+/// Arm the precheck against OpenHash's API, for a scan that asks it:
 /// the subscribers' host with `token`, the open one without.
-pub(crate) fn configure_uplink(token: Option<cleave::feed::Token>) {
-    let precheck = Precheck::uplink(token);
+pub(crate) fn configure_openhash(token: Option<cleave::feed::Token>) {
+    let precheck = Precheck::openhash(token);
     let now = crate::civil::now_secs();
     if let Some(until) = precheck.remembered_quota_hold(now) {
-        precheck.breaker.hold(until);
+        let resets = precheck.remembered_quota_reset(now);
+        precheck.stop(until, precheck.quota_outage(resets, now));
         tracing::debug!(
             event = "remote.disabled",
             reason = "quota",
             until,
-            "Uplink's quota was spent by an earlier run; analyzing locally until it turns over"
+            "OpenHash's quota was spent by an earlier run; analyzing locally until it turns over"
         );
     }
     tracing::info!(
         event = "remote.armed",
         url = %precheck.lookup_url,
         tid = %precheck.tid(),
-        "Uplink lookups enabled"
+        "OpenHash lookups enabled"
     );
-    *UPLINK.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(precheck));
+    *OPENHASH.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(precheck));
 }
 
 /// Arm the precheck against the hopper this process already talks to. Called
@@ -287,10 +387,10 @@ pub(crate) fn configure(hopper_base_url: &str) {
 }
 
 /// The precheck fetching asks: this process's hopper when it has one, whose
-/// same-analyzer reuse costs no accuracy, and Uplink otherwise. `None` when
+/// same-analyzer reuse costs no accuracy, and OpenHash otherwise. `None` when
 /// neither is armed.
 pub(crate) fn armed() -> Option<Arc<Precheck>> {
-    hopper().or_else(uplink)
+    hopper().or_else(openhash)
 }
 
 /// The hopper this process files to and asks, when it has one.
@@ -301,9 +401,9 @@ pub(crate) fn hopper() -> Option<Arc<Precheck>> {
         .clone()
 }
 
-/// Uplink, when this run asks it.
-pub(crate) fn uplink() -> Option<Arc<Precheck>> {
-    UPLINK
+/// OpenHash, when this run asks it.
+pub(crate) fn openhash() -> Option<Arc<Precheck>> {
+    OPENHASH
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
@@ -355,7 +455,7 @@ pub struct Verdict {
 impl Verdict {
     /// Whether this is the known-good filters' word rather than an analysis:
     /// clean, with no engine that measured it and no review that ruled on it.
-    /// Uplink answers so for bytes its filters hold and nothing has analyzed,
+    /// OpenHash answers so for bytes its filters hold and nothing has analyzed,
     /// which is what this machine's own filters say of them after an update.
     pub(crate) fn vouches(&self) -> bool {
         self.fires_at == Level::Clean
@@ -480,44 +580,113 @@ impl Precheck {
             backend: Backend::Hopper,
             quota_file: None,
             answers: None,
+            outage: Mutex::default(),
+            unanswered: Mutex::default(),
         })
     }
 
-    /// A precheck against Uplink: the subscribers' host with `token`, the
+    /// A precheck against OpenHash: the subscribers' host with `token`, the
     /// open one without. The host follows the credential, so a token is sent
     /// to [`crate::remote::API_URL`] and nowhere else.
-    fn uplink(token: Option<cleave::feed::Token>) -> Self {
+    fn openhash(token: Option<cleave::feed::Token>) -> Self {
         // The two are counted apart: by organization, and by address.
         let (api, quota) = if token.is_some() {
-            (crate::remote::API_URL, "uplink-quota")
+            (crate::remote::API_URL, "openhash-quota")
         } else {
-            (crate::remote::OPEN_API_URL, "uplink-quota-anonymous")
+            (crate::remote::OPEN_API_URL, "openhash-quota-anonymous")
         };
         // Every lookup asks for answers in the shape this build reads, so a
-        // cache in front of Uplink does not serve one it stored earlier.
+        // cache in front of OpenHash does not serve one it stored earlier.
         let schema = crate::server::decision::SCHEMA;
         Self {
             base: api.to_owned(),
             lookup_url: format!("{api}/v1/lookup?min_schema={schema}"),
             breaker: Breaker::default(),
-            backend: Backend::Uplink(token),
+            backend: Backend::OpenHash(token),
             quota_file: crate::cache_dir().map(|dir| dir.join(quota)),
             answers: crate::analysis_cache::AnalysisCache::answers(),
+            outage: Mutex::default(),
+            unanswered: Mutex::default(),
         }
     }
 
-    /// When the quota an earlier run spent turns over, if that is still ahead
-    /// of `now`. Bounded like a fresh `Retry-After`, so a damaged or planted
-    /// file can cost an hour of lookups and no more.
-    fn remembered_quota_hold(&self, now: u64) -> Option<u64> {
-        let text = std::fs::read_to_string(self.quota_file.as_ref()?).ok()?;
-        let until: u64 = text.trim().parse().ok()?;
-        (until > now).then(|| until.min(now.saturating_add(QUOTA_HOLD_MAX_SECS)))
+    /// Hold the breaker open until `until` because of `outage`. Returns
+    /// whether this call opened it ([`Breaker::hold`]).
+    fn stop(&self, until: u64, outage: Outage) -> bool {
+        *self.outage.lock().unwrap_or_else(PoisonError::into_inner) = Some(outage);
+        self.breaker.hold(until)
     }
 
-    /// Whether this precheck asks Uplink rather than hopper.
-    pub(crate) fn is_uplink(&self) -> bool {
-        matches!(self.backend, Backend::Uplink(_))
+    /// Why nothing is asked while the breaker is open.
+    fn outage(&self) -> Outage {
+        self.outage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| Outage::Unreachable("lookups are paused".into()))
+    }
+
+    /// The outage a spent quota is, which `resets` then. A time more than a
+    /// day ahead of `now` is no daily quota's, and is not repeated.
+    fn quota_outage(&self, resets: Option<u64>, now: u64) -> Outage {
+        let latest = now.saturating_add(crate::civil::SECS_PER_DAY.unsigned_abs());
+        Outage::Quota {
+            anonymous: !matches!(self.backend, Backend::OpenHash(Some(_))),
+            resets: resets.filter(|&resets| resets <= latest),
+        }
+    }
+
+    /// Record that OpenHash left `keys` unanswered because of `outage`, or
+    /// with `None` that it has now answered them.
+    fn note<'a>(&self, keys: impl IntoIterator<Item = &'a String>, outage: Option<&Outage>) {
+        if !self.is_openhash() {
+            return;
+        }
+        let mut unanswered = self
+            .unanswered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in keys {
+            if let Some(outage) = outage {
+                unanswered
+                    .get_or_insert_with(|| lru::LruCache::new(crate::remote::ANSWERED_CAPACITY))
+                    .put(key.clone(), (Instant::now(), outage.clone()));
+            } else if let Some(unanswered) = unanswered.as_mut() {
+                unanswered.pop(key);
+            }
+        }
+        drop(unanswered);
+    }
+
+    /// Why OpenHash has not answered `key`, when it was wanted for it.
+    pub(crate) fn unanswered(&self, key: &str) -> Option<Outage> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()?
+            .get(key)
+            .filter(|(at, _)| at.elapsed() < crate::remote::ANSWERED_TTL)
+            .map(|(_, outage)| outage.clone())
+    }
+
+    /// When the quota an earlier run spent turns over, if that is still ahead
+    /// of `now`.
+    fn remembered_quota_reset(&self, now: u64) -> Option<u64> {
+        let text = std::fs::read_to_string(self.quota_file.as_ref()?).ok()?;
+        text.trim().parse().ok().filter(|&resets| resets > now)
+    }
+
+    /// How long to leave a quota an earlier run spent alone. Bounded like a
+    /// fresh `Retry-After`, so a damaged or planted file can cost an hour of
+    /// lookups and no more.
+    fn remembered_quota_hold(&self, now: u64) -> Option<u64> {
+        self.remembered_quota_reset(now)
+            .map(|resets| resets.min(now.saturating_add(QUOTA_HOLD_MAX_SECS)))
+    }
+
+    /// Whether this precheck asks OpenHash rather than hopper.
+    pub(crate) fn is_openhash(&self) -> bool {
+        matches!(self.backend, Backend::OpenHash(_))
     }
 
     /// Per-request ceiling: tight for a hopper on the operator's own network,
@@ -525,7 +694,7 @@ impl Precheck {
     fn timeout(&self) -> Duration {
         match self.backend {
             Backend::Hopper => LOOKUP_TIMEOUT,
-            Backend::Uplink(_) => crate::remote::LOOKUP_TIMEOUT,
+            Backend::OpenHash(_) => crate::remote::LOOKUP_TIMEOUT,
         }
     }
 
@@ -534,15 +703,15 @@ impl Precheck {
     fn tid(&self) -> String {
         match &self.backend {
             Backend::Hopper => String::new(),
-            Backend::Uplink(None) => "anonymous".to_string(),
-            Backend::Uplink(Some(token)) => token.fingerprint(),
+            Backend::OpenHash(None) => "anonymous".to_string(),
+            Backend::OpenHash(Some(token)) => token.fingerprint(),
         }
     }
 
     fn http(&self) -> Option<&'static reqwest::blocking::Client> {
         match self.backend {
             Backend::Hopper => crate::hopper::http(),
-            Backend::Uplink(_) => crate::remote::http(),
+            Backend::OpenHash(_) => crate::remote::http(),
         }
     }
 
@@ -556,7 +725,7 @@ impl Precheck {
             // An unwell hopper (5xx, 408, 429) answered nothing about the
             // artifact: it counts toward opening the breaker like a dropped
             // connection, so a failing corpus stops costing every file a
-            // round trip. Uplink reads its own statuses (`answered`).
+            // round trip. OpenHash reads its own statuses (`answered`).
             Ok(r)
                 if matches!(self.backend, Backend::Hopper)
                     && crate::retry::is_transient(r.status()) =>
@@ -578,17 +747,18 @@ impl Precheck {
                     Backend::Hopper => {
                         self.breaker.failed(crate::civil::now_secs(), what, &e);
                     }
-                    // Not there for one ask is not there for the run, and the
-                    // scan says nothing of it.
-                    Backend::Uplink(_) => {
-                        if self.breaker.hold(u64::MAX) {
+                    // Not there for one ask is not there for a while.
+                    Backend::OpenHash(_) => {
+                        let outage = Outage::of(&e);
+                        if self.stop(cooled_down(), outage.clone()) {
                             tracing::debug!(
                                 event = "remote.disabled",
                                 reason = "unreachable",
-                                error = %e,
+                                error = %outage,
                                 what,
-                                "Uplink did not answer; analyzing locally for the rest of the run"
+                                "OpenHash did not answer; analyzing locally for now"
                             );
+                            say(&outage);
                         }
                     }
                 }
@@ -603,15 +773,15 @@ impl Precheck {
     ) -> reqwest::blocking::RequestBuilder {
         match &self.backend {
             Backend::Hopper => crate::hopper::bearer(request, crate::hopper::token()),
-            Backend::Uplink(None) => request,
-            Backend::Uplink(Some(token)) => request.bearer_auth(token.secret()),
+            Backend::OpenHash(None) => request,
+            Backend::OpenHash(Some(token)) => request.bearer_auth(token.secret()),
         }
     }
 
     /// Read the acquisition coordinate stored for these exact bytes in Hopper.
     pub(crate) fn artifact_purl(&self, sha: &str) -> Option<fletch::purl::Purl> {
         let base = &self.base;
-        if self.is_uplink() || !self.breaker.allows(crate::civil::now_secs()) {
+        if self.is_openhash() || !self.breaker.allows(crate::civil::now_secs()) {
             return None;
         }
         let request = self
@@ -627,79 +797,76 @@ impl Precheck {
     }
 
     /// Whether to read this answer at all. Every non-200 means "analyze it".
-    /// From Uplink it also means "stop asking": a spent quota until the
+    /// From OpenHash it also means "stop asking": a spent quota until the
     /// `retry_after` seconds it named have passed, a refusal or a failing
-    /// service for the rest of the run, because every later lookup would hear
-    /// the same.
+    /// service for a cooldown, because the next lookup would hear the same.
     fn answered(&self, status: reqwest::StatusCode, retry_after: Option<u64>, what: &str) -> bool {
         if status == reqwest::StatusCode::OK {
             return true;
         }
-        if !self.is_uplink() {
+        if !self.is_openhash() {
             return false;
         }
-        let (status, tid) = (status.as_u16(), self.tid());
+        let (code, status, tid) = (status, status.as_u16(), self.tid());
         match status {
             429 => {
-                let until = crate::civil::now_secs().saturating_add(
+                let now = crate::civil::now_secs();
+                let resets = retry_after.map(|secs| now.saturating_add(secs));
+                let outage = self.quota_outage(resets, now);
+                let until = now.saturating_add(
                     retry_after
                         .unwrap_or(BREAKER_COOLDOWN_SECS)
                         .min(QUOTA_HOLD_MAX_SECS),
                 );
-                if self.breaker.hold(until) {
+                if self.stop(until, outage.clone()) {
                     tracing::info!(
                         event = "remote.disabled",
                         reason = "quota",
                         until,
+                        resets,
                         %tid,
                         what,
-                        "Uplink's quota is spent; analyzing locally until it turns over"
+                        "OpenHash's quota is spent; analyzing locally until it turns over"
                     );
-                    self.quota_spent(until);
+                    if let Some(resets) = resets {
+                        self.quota_spent(resets);
+                    }
+                    say(&outage);
                 }
             }
-            401 | 403 if self.breaker.hold(u64::MAX) => {
-                tracing::warn!(
+            401 | 403 if self.stop(cooled_down(), Outage::Status(code)) => {
+                tracing::info!(
                     event = "remote.disabled",
                     reason = "refused",
                     status,
                     %tid,
                     what,
-                    "Uplink refused the lookup; analyzing locally"
+                    "OpenHash refused the lookup; analyzing locally"
                 );
+                say(&Outage::Status(code));
             }
-            500..=599 if self.breaker.hold(u64::MAX) => {
+            500..=599 if self.stop(cooled_down(), Outage::Status(code)) => {
                 tracing::debug!(
                     event = "remote.disabled",
                     reason = "unavailable",
                     status,
                     what,
-                    "Uplink is failing; analyzing locally for the rest of the run"
+                    "OpenHash is failing; analyzing locally for now"
                 );
+                say(&Outage::Status(code));
             }
             _ => {}
         }
         false
     }
 
-    /// Remember that the quota is spent until `until`, and say so: once in
-    /// this process, and not again in a later run that reads the file.
-    fn quota_spent(&self, until: u64) {
+    /// Remember that the quota is spent until `resets`, for a later run.
+    fn quota_spent(&self, resets: u64) {
         if let Some(path) = &self.quota_file
-            && let Err(error) = std::fs::write(path, until.to_string())
+            && let Err(error) = std::fs::write(path, resets.to_string())
         {
-            tracing::debug!(path = %path.display(), %error, "cannot remember Uplink's quota hold");
+            tracing::debug!(path = %path.display(), %error, "cannot remember OpenHash's quota hold");
         }
-        static SAID: std::sync::Once = std::sync::Once::new();
-        let notice = match self.backend {
-            Backend::Uplink(Some(_)) => {
-                "* Uplink lookup quota exceeded; falling back to offline mode."
-            }
-            _ => {
-                "* Anonymous lookup quota exceeded; falling back to offline mode. For faster scans, sign in with 'atomscan login'."
-            }
-        };
-        SAID.call_once(|| crate::engine::print_above_bar(|| eprintln!("{notice}")));
     }
 
     /// The policy for this backend's answers. A pending record — bytes held,
@@ -710,7 +877,7 @@ impl Precheck {
         }
         match self.backend {
             Backend::Hopper => standing_of(rec, local_traits().as_deref(), lookup),
-            Backend::Uplink(_) => service_standing(rec, crate::civil::now_secs()),
+            Backend::OpenHash(_) => service_standing(rec, crate::civil::now_secs()),
         }
     }
 
@@ -819,13 +986,18 @@ impl Precheck {
                 "lookup answers reused from this machine"
             );
         }
-        let Some(http) = self.http().filter(|_| !rest.is_empty()) else {
+        self.note(out.iter().map(|(key, _)| key), None);
+        if rest.is_empty() {
+            return out;
+        }
+        let Some(http) = self.http() else {
+            self.note(&rest, Some(&Outage::Unreachable("no HTTP client".into())));
             return out;
         };
-        // Uplink answers a repeated `sha256` as a batch; hopper's lookup
+        // OpenHash answers a repeated `sha256` as a batch; hopper's lookup
         // reads only the first, so every further digest in a chunk would go
         // unanswered and be fetched and analyzed for nothing.
-        let batch = if by == Key::Sha256 && !self.is_uplink() {
+        let batch = if by == Key::Sha256 && !self.is_openhash() {
             1
         } else {
             PURL_BATCH
@@ -841,7 +1013,8 @@ impl Precheck {
                 // Re-checked per chunk: a trip here or on another thread stops
                 // the rest, which would only time out too.
                 if !self.breaker.allows(crate::civil::now_secs()) {
-                    break;
+                    self.note(*chunk, Some(&self.outage()));
+                    continue;
                 }
                 out.extend(self.ask_chunk(http, by, chunk, what));
             }
@@ -856,7 +1029,7 @@ impl Precheck {
             let spawned: Vec<_> = (1..askers)
                 .filter_map(|_| {
                     std::thread::Builder::new()
-                        .name("uplink-lookup".into())
+                        .name("openhash-lookup".into())
                         .spawn_scoped(scope, asker)
                         .ok()
                 })
@@ -891,6 +1064,7 @@ impl Precheck {
             .fold(lookup, |req, key| req.query(&[(by.param(), key.as_str())]));
         let started = std::time::Instant::now();
         let Some(resp) = self.send(request, what) else {
+            self.note(chunk, Some(&self.outage()));
             return Vec::new();
         };
         let status = resp.status();
@@ -901,19 +1075,34 @@ impl Precheck {
                 status = status.as_u16(),
                 "no answer"
             );
+            let outage = match status.as_u16() {
+                429 => self.outage(),
+                _ => Outage::Status(status),
+            };
+            self.note(chunk, Some(&outage));
             return Vec::new();
         }
         let body = match crate::body::blocking(resp, crate::body::LOOKUP_MAX) {
             Ok(body) => body,
             Err(e) => {
                 tracing::debug!(what, error = %e, "unreadable lookup answer");
+                self.note(chunk, Some(&Outage::Unreadable(format!("{e:#}").into())));
                 return Vec::new();
             }
         };
         let Some(answers) = self.answers_in(by, chunk, &body) else {
             tracing::debug!(what, "unreadable lookup answer");
+            self.note(
+                chunk,
+                Some(&Outage::Unreadable("not a lookup answer".into())),
+            );
             return Vec::new();
         };
+        let (heard, unheard): (Vec<_>, Vec<_>) = chunk
+            .iter()
+            .partition(|key| answers.iter().any(|(answered, _)| answered == *key));
+        self.note(heard, None);
+        self.note(unheard, Some(&Outage::Unavailable));
         let answered = answers.len();
         tracing::info!(
             event = "remote.lookup",
@@ -1015,7 +1204,7 @@ impl Precheck {
     /// sample first seen minutes ago may yet be found out, so its answer is
     /// asked for again minutes later; one known for months has had its
     /// chances. An answer that does not say when its bytes were first
-    /// received is kept for [`ANSWER_TTL_SECS`] from Uplink and not at all
+    /// received is kept for [`ANSWER_TTL_SECS`] from OpenHash and not at all
     /// from hopper, which also asks again about anything it did not know.
     fn keep_secs(&self, answer: Option<&Record>, at: u64) -> u64 {
         let known = answer
@@ -1024,7 +1213,7 @@ impl Precheck {
             .map(|first| at.saturating_sub(first));
         match known {
             Some(known) => known.min(MAX_ANSWER_TTL_SECS),
-            None if self.is_uplink() => ANSWER_TTL_SECS,
+            None if self.is_openhash() => ANSWER_TTL_SECS,
             None => 0,
         }
     }
@@ -1038,7 +1227,7 @@ impl Precheck {
             Key::Purl => key.to_owned(),
         };
         let digest = Sha256::digest(format!("{}\n{}={key}", self.lookup_url, by.param()));
-        format!("uplink-answer-{}", crate::digest::hex(&digest[..16]))
+        format!("openhash-answer-{}", crate::digest::hex(&digest[..16]))
     }
 }
 
@@ -1061,6 +1250,30 @@ fn answer_items(body: &[u8]) -> Option<Vec<&serde_json::value::RawValue>> {
     }
 }
 
+/// Tell a person at the terminal that OpenHash is not being asked, and why:
+/// the first time in this process, and not in a later run that remembers a
+/// spent quota.
+fn say(outage: &Outage) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let hint = match outage {
+            Outage::Quota {
+                anonymous: true, ..
+            } => " For faster scans, sign in with 'atomscan login'.",
+            _ => "",
+        };
+        crate::engine::print_above_bar(|| {
+            eprintln!("* OpenHash not consulted: {outage}. Analyzing locally.{hint}");
+        });
+    });
+}
+
+/// When a breaker opened now lets the next probe out, in Unix seconds. A
+/// server outlives an outage, so no failure turns lookups off for good.
+fn cooled_down() -> u64 {
+    crate::civil::now_secs().saturating_add(BREAKER_COOLDOWN_SECS)
+}
+
 /// The whole seconds a refusal asks the caller to wait, when it says.
 fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
     resp.headers()
@@ -1072,7 +1285,7 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
         .ok()
 }
 
-/// Uplink's policy, pure for the same reason as [`standing_of`]: an
+/// OpenHash's policy, pure for the same reason as [`standing_of`]: an
 /// analyzed verdict is adopted — the service's judgment is what a paid
 /// scan asked for — however old an OK one is, since the corpus behind it
 /// keeps it current. A flag older than [`MAX_FLAG_AGE_DAYS`] is analyzed
@@ -1108,7 +1321,7 @@ pub(crate) fn service_standing(rec: Record, now: u64) -> Standing {
         tracing::debug!(
             fires_at = ?verdict.fires_at,
             analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
-            "Uplink's analysis is past its age; analyzing here instead"
+            "OpenHash's analysis is past its age; analyzing here instead"
         );
         return Standing::Analyze;
     }
@@ -1548,16 +1761,18 @@ mod tests {
         ));
     }
 
-    fn uplink() -> Precheck {
+    fn openhash() -> Precheck {
         Precheck {
             base: "https://unused.invalid".into(),
             lookup_url: "https://unused.invalid/v1/lookup".into(),
             breaker: Breaker::default(),
-            backend: Backend::Uplink(Some(
+            backend: Backend::OpenHash(Some(
                 cleave::feed::Token::parse("i13_test_token").expect("a token"),
             )),
             quota_file: None,
             answers: None,
+            outage: Mutex::default(),
+            unanswered: Mutex::default(),
         }
     }
 
@@ -1573,8 +1788,8 @@ mod tests {
                 .build()
                 .expect("a request")
         };
-        let open = Precheck::uplink(None);
-        assert!(open.is_uplink());
+        let open = Precheck::openhash(None);
+        assert!(open.is_openhash());
         assert_eq!(open.tid(), "anonymous");
         let request = sent(&open);
         assert_eq!(
@@ -1590,7 +1805,7 @@ mod tests {
         assert!(request.headers().get(reqwest::header::COOKIE).is_none());
 
         let token = cleave::feed::Token::parse("i13_test_token").expect("a token");
-        let paid = Precheck::uplink(Some(token));
+        let paid = Precheck::openhash(Some(token));
         let request = sent(&paid);
         assert_eq!(
             request.url().as_str(),
@@ -1605,11 +1820,11 @@ mod tests {
         assert_ne!(paid.tid(), "anonymous");
     }
 
-    /// Uplink is the judge the scan asked for: an analyzed verdict
+    /// OpenHash is the judge the scan asked for: an analyzed verdict
     /// stands whatever produced it, an OK one at any age, but a flag past
     /// three months, an unanalyzed one, or one with no level is analyzed here.
     #[test]
-    fn uplink_adopts_analyzed_verdicts_but_not_stale_flags() {
+    fn openhash_adopts_analyzed_verdicts_but_not_stale_flags() {
         let now = parse_rfc3339_epoch("2026-10-22T00:00:00Z").unwrap();
         let rec = |status: &str, fires: Level, at: &str| Record {
             fires_at: fires,
@@ -1673,7 +1888,7 @@ mod tests {
             engine_version: Some("3.0.0".into()),
             ..rec("analyzed", fires, at)
         };
-        // An OK analysis stands however old: the corpus behind Uplink keeps
+        // An OK analysis stands however old: the corpus behind OpenHash keeps
         // its verdicts current.
         assert!(matches!(
             service_standing(measured(Level::Clean, stale), now),
@@ -1696,7 +1911,7 @@ mod tests {
     /// a verdict about other bytes can never stand in for a file.
     #[test]
     fn a_digest_answer_must_name_a_digest_that_was_asked() {
-        let precheck = uplink();
+        let precheck = openhash();
         let fresh = crate::engine::now_rfc3339();
         let (a, b, other) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
         let body = format!(
@@ -1723,7 +1938,7 @@ mod tests {
     /// does not know, so an outage is never remembered as ignorance.
     #[test]
     fn an_unavailable_answer_is_not_an_unknown_digest() {
-        let precheck = uplink();
+        let precheck = openhash();
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let body = format!(
             r#"[{{"status":"unavailable","sha256":"{a}","severity":"unknown","findings":[]}},
@@ -1737,8 +1952,7 @@ mod tests {
         assert!(precheck.standings(answers).is_empty());
     }
 
-    /// A held breaker lets nothing out before its time, one probe after it,
-    /// and nothing at all when held for the run.
+    /// A held breaker lets nothing out before its time, and one probe after it.
     #[test]
     fn a_held_breaker_stays_shut_until_its_time() {
         let t0 = 1_000_000;
@@ -1751,29 +1965,29 @@ mod tests {
         assert!(!breaker.allows(t0 + 600), "and only one");
         breaker.succeeded();
         assert!(breaker.allows(t0 + 601));
-
-        let breaker = Breaker::default();
-        assert!(breaker.hold(u64::MAX));
-        assert!(!breaker.allows(t0));
-        assert!(!breaker.allows(u64::MAX - 1), "held for the run");
     }
 
-    /// Uplink saying no, or failing, stops the asking for the rest of the
-    /// run; an answer that is merely not a verdict does not.
+    /// OpenHash saying no, or failing, stops the asking for a cooldown, so a
+    /// server asks again once an outage is over; an answer that is merely not
+    /// a verdict does not.
     #[test]
-    fn a_refusal_or_a_failure_from_uplink_stops_the_asking() {
-        let far = crate::civil::now_secs() + 100 * BREAKER_COOLDOWN_SECS;
+    fn a_refusal_or_a_failure_from_openhash_stops_the_asking() {
         for status in [401, 403, 500, 502, 503, 504] {
-            let precheck = uplink();
+            let precheck = openhash();
             let code = reqwest::StatusCode::from_u16(status).unwrap();
+            let now = crate::civil::now_secs();
             assert!(!precheck.answered(code, None, "test"));
             assert!(
-                !precheck.breaker.allows(far),
-                "{status} ends the asking for the run"
+                !precheck.breaker.allows(now + BREAKER_COOLDOWN_SECS - 1),
+                "{status} stops the asking"
+            );
+            assert!(
+                precheck.breaker.allows(now + BREAKER_COOLDOWN_SECS + 10),
+                "{status} is not forever"
             );
         }
         for status in [400, 404, 413] {
-            let precheck = uplink();
+            let precheck = openhash();
             let code = reqwest::StatusCode::from_u16(status).unwrap();
             assert!(!precheck.answered(code, None, "test"));
             assert!(
@@ -1781,7 +1995,7 @@ mod tests {
                 "{status} is one unanswered batch"
             );
         }
-        assert!(uplink().answered(reqwest::StatusCode::OK, None, "test"));
+        assert!(openhash().answered(reqwest::StatusCode::OK, None, "test"));
 
         // Hopper's refusals keep their old meaning: analyze, keep asking.
         let hopper = Precheck::new("http://unused").unwrap();
@@ -1807,7 +2021,7 @@ mod tests {
             ),
             (None, BREAKER_COOLDOWN_SECS - 10, BREAKER_COOLDOWN_SECS + 10),
         ] {
-            let precheck = uplink();
+            let precheck = openhash();
             let now = crate::civil::now_secs();
             assert!(!precheck.answered(too_many, retry_after, "test"));
             assert!(!precheck.breaker.allows(now), "{retry_after:?}");
@@ -1816,17 +2030,66 @@ mod tests {
         }
     }
 
+    /// A spent quota says when it turns over, however soon it is tried again:
+    /// the time its `Retry-After` counts down to, now and in a later run. One
+    /// more than a day off is no daily quota's, and is left out.
+    #[test]
+    fn a_spent_quota_says_when_it_turns_over() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let precheck = Precheck {
+            quota_file: Some(dir.path().join("quota")),
+            backend: Backend::OpenHash(None),
+            ..openhash()
+        };
+        // 2026-12-23T00:00:00Z, and a second either side of it.
+        let midnight = 1_797_984_000;
+        let day = crate::civil::SECS_PER_DAY.unsigned_abs();
+        let new_york = chrono::FixedOffset::west_opt(5 * 3600).expect("an offset");
+        for resets in [midnight - 1, midnight, midnight + 1] {
+            assert_eq!(
+                clock_time(resets, &new_york).as_deref(),
+                Some("2026-12-22 19:00 (UTC-05:00)")
+            );
+            assert_eq!(
+                clock_time(resets, &chrono::Utc).as_deref(),
+                Some("2026-12-23 00:00 (UTC+00:00)")
+            );
+        }
+        let here = clock_time(midnight, &chrono::Local).expect("a time");
+        assert_eq!(
+            precheck
+                .quota_outage(Some(midnight), midnight - day / 2)
+                .to_string(),
+            format!(
+                "anonymous quota exceeded; wait until {here} or \
+                 upgrade your account at https://console.atomdrift.com/"
+            )
+        );
+        let never = precheck.quota_outage(Some(midnight), midnight - 2 * day);
+        assert!(!never.to_string().contains("wait"), "{never}");
+
+        let hours = 7 * 3600;
+        let now = crate::civil::now_secs();
+        let too_many = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        assert!(!precheck.answered(too_many, Some(hours), "test"));
+        let resets = precheck.remembered_quota_reset(now).expect("remembered");
+        assert!((now + hours..=now + hours + 5).contains(&resets));
+        assert_eq!(precheck.outage(), precheck.quota_outage(Some(resets), now));
+        let hold = precheck.remembered_quota_hold(now).expect("held");
+        assert_eq!(hold, now + QUOTA_HOLD_MAX_SECS, "tried again sooner");
+    }
+
     /// The end of a spent quota outlives the run that spent it, so the next
     /// run does not ask only to be refused; a file that says more than a
     /// quota could, or nothing readable, is not believed.
     #[test]
     fn a_spent_quota_is_remembered_by_the_next_run() {
         let dir = tempfile::tempdir().expect("tmp");
-        let quota_file = dir.path().join("uplink-quota-anonymous");
+        let quota_file = dir.path().join("openhash-quota-anonymous");
         let fresh = || Precheck {
             quota_file: Some(quota_file.clone()),
-            backend: Backend::Uplink(None),
-            ..uplink()
+            backend: Backend::OpenHash(None),
+            ..openhash()
         };
         let now = crate::civil::now_secs();
         assert_eq!(fresh().remembered_quota_hold(now), None, "nothing spent");
@@ -1848,13 +2111,13 @@ mod tests {
         }
     }
 
-    /// Uplink is asked about a key once in two hours: its answer, or that it
+    /// OpenHash is asked about a key once in two hours: its answer, or that it
     /// had none, is kept and given again until then, and never from a clock
     /// that moved back. Answers are kept per service and per kind of key. A
     /// key nothing was kept for is asked, and one that cannot be answered is
     /// left out rather than called unknown.
     #[test]
-    fn uplink_answers_are_kept_for_two_hours() {
+    fn openhash_answers_are_kept_for_two_hours() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Box::leak(Box::new(crate::analysis_cache::AnalysisCache::at(
             dir.path().to_owned(),
@@ -1864,7 +2127,7 @@ mod tests {
             base: "https://127.0.0.1:1".into(),
             lookup_url: "https://127.0.0.1:1/v1/lookup".into(),
             answers: Some(store),
-            ..uplink()
+            ..openhash()
         };
         let (known, unknown, never) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
         let item = serde_json::value::RawValue::from_string(format!(
@@ -1899,7 +2162,7 @@ mod tests {
         let other = Precheck {
             lookup_url: "https://api.atomdrift.org/v1/lookup?min_schema=4".into(),
             answers: Some(store),
-            ..uplink()
+            ..openhash()
         };
         assert!(
             other.saved(Key::Sha256, &known, now).is_none(),
@@ -1987,26 +2250,83 @@ mod tests {
             );
         }
     }
-    /// An Uplink that cannot be reached costs one failed ask: nothing more
-    /// goes out for the rest of the run, and every artifact is analyzed here.
+    /// An OpenHash that cannot be reached costs one failed ask: nothing more
+    /// goes out for a cooldown, and every artifact is analyzed here.
     #[test]
-    fn an_unreachable_uplink_is_not_asked_again() {
+    fn an_unreachable_openhash_is_not_asked_again() {
         let precheck = Precheck {
             // Nothing listens on a reserved port of this machine.
             base: "https://127.0.0.1:1".into(),
             lookup_url: "https://127.0.0.1:1/v1/lookup".into(),
-            ..uplink()
+            ..openhash()
         };
         let sha = "a".repeat(64);
         assert!(matches!(precheck.standing(&sha), Standing::Analyze));
-        let far = crate::civil::now_secs() + 100 * BREAKER_COOLDOWN_SECS;
-        assert!(!precheck.breaker.allows(far), "held for the run");
+        assert!(
+            !precheck.breaker.allows(crate::civil::now_secs()),
+            "left alone"
+        );
         assert!(precheck.shas(std::slice::from_ref(&sha)).is_empty());
         assert!(
             precheck
                 .purls(&["pkg:npm/left-pad@1.3.0".to_string()])
                 .is_empty()
         );
+    }
+
+    /// A key OpenHash was wanted for keeps why it went unanswered until it is
+    /// answered, whether it was asked or left unasked while the breaker is
+    /// open. A key nobody asked about, or an answered one, has nothing to say.
+    #[test]
+    fn an_unanswered_key_says_why() {
+        let sha = "a".repeat(64);
+        let anonymous = || Precheck {
+            backend: Backend::OpenHash(None),
+            ..openhash()
+        };
+        for (precheck, status, why) in [
+            (
+                anonymous(),
+                429,
+                "anonymous quota exceeded; upgrade your account at https://console.atomdrift.com/",
+            ),
+            (
+                openhash(),
+                429,
+                "quota exceeded; upgrade your account at https://console.atomdrift.com/",
+            ),
+            (openhash(), 401, "HTTP 401 Unauthorized"),
+            (openhash(), 503, "HTTP 503 Service Unavailable"),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(!precheck.answered(status, None, "test"));
+            assert_eq!(precheck.unanswered(&sha), None, "not wanted yet");
+            assert!(precheck.shas(std::slice::from_ref(&sha)).is_empty());
+            let outage = precheck.unanswered(&sha).expect("unanswered");
+            assert_eq!(outage.to_string(), why);
+            assert_eq!(precheck.unanswered("pkg:npm/left-pad@1.3.0"), None);
+            precheck.note([&sha], None);
+            assert_eq!(precheck.unanswered(&sha), None, "answered since");
+        }
+
+        let unreachable = Precheck {
+            // Nothing listens on a reserved port of this machine.
+            lookup_url: "https://127.0.0.1:1/v1/lookup".into(),
+            ..openhash()
+        };
+        assert!(unreachable.shas(std::slice::from_ref(&sha)).is_empty());
+        let why = unreachable
+            .unanswered(&sha)
+            .expect("unanswered")
+            .to_string();
+        assert!(why.starts_with("connection failed: "), "{why}");
+        assert!(why.contains("onnection refused"), "{why}");
+        assert!(!why.contains(&sha), "names no artifact: {why}");
+
+        // Hopper is the operator's own, and is reported where it is asked.
+        let hopper = Precheck::new("http://127.0.0.1:1").expect("a hopper");
+        assert!(hopper.shas(std::slice::from_ref(&sha)).is_empty());
+        assert_eq!(hopper.unanswered(&sha), None);
     }
 
     #[test]

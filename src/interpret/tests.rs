@@ -2,11 +2,12 @@ use super::*;
 
 use super::breaker::{Admit, BREAKER_TRIP_AFTER, Breakers, InFlight, background_cap};
 use super::client::{
-    MAX_REASON_CHARS, attempt_timeout, chat_raw_with, param_billions, parse_grade_reason,
-    prompt_hash, status_hint,
+    MAX_REASON_CHARS, attempt_timeout, chat_raw_with, claude_model, param_billions,
+    parse_grade_reason, parse_reply, prompt_hash, request_body, status_hint,
 };
 use super::gate::{LLM_GATE_PREFIXES, LLM_GATE_STRONG_PREFIXES, leaf_matches, prefix_admits};
 use super::prompt::ANALYZER_DIRECTED;
+use super::provider::{Effort, split_effort};
 use crate::model::Level;
 
 mod blend;
@@ -375,28 +376,26 @@ fn param_billions_reads_size_tokens() {
 }
 
 #[test]
-fn llm_base_url_maps_named_targets() {
-    assert_eq!(llm_base_url("local"), DEFAULT_BASE_URL);
-    assert_eq!(llm_base_url("openrouter"), OPENROUTER_BASE_URL);
-    assert_eq!(
-        llm_base_url("https://example.test/v1"),
-        "https://example.test/v1"
-    );
-    // A trailing slash is not a second endpoint: it is trimmed here so no
-    // request or diagnostic ever names `https://example.test//models`.
-    assert_eq!(
-        llm_base_url("https://example.test/"),
-        "https://example.test"
-    );
-    assert_eq!(
-        llm_base_url("https://example.test/v1//"),
-        "https://example.test/v1"
-    );
-    assert!(is_openrouter_endpoint("openrouter"));
-    assert!(is_openrouter_endpoint(OPENROUTER_BASE_URL));
-    assert!(is_openrouter_endpoint("https://openrouter.ai/api/v1/"));
-    assert!(!is_openrouter_endpoint(DEFAULT_BASE_URL));
-    assert!(!is_openrouter_endpoint("http://10.9.8.149:8000/v1"));
+fn providers_are_told_apart_by_exact_host() {
+    for (url, provider) in [
+        ("https://api.anthropic.com/v1", Provider::Claude),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            Provider::Gemini,
+        ),
+        ("https://api.openai.com/v1", Provider::OpenAi),
+        (OPENROUTER_BASE_URL, Provider::OpenRouter),
+        (DEFAULT_BASE_URL, Provider::Compatible),
+        ("https://openrouter.ai.example/api/v1", Provider::Compatible),
+        (
+            "https://proxy.example/api.openai.com/v1",
+            Provider::Compatible,
+        ),
+        // A key is never sent in cleartext on a vendor's name alone.
+        ("http://api.openai.com/v1", Provider::Compatible),
+    ] {
+        assert_eq!(Provider::of(url), provider, "{url}");
+    }
 }
 
 #[test]
@@ -447,33 +446,166 @@ fn read_token_file_takes_first_nonempty_line() {
 }
 
 #[test]
-fn openrouter_token_path_is_under_dot_tok() {
-    let path = openrouter_token_path().expect("home");
+fn llm_targets_splits_and_resolves_each_name() {
+    let target = |url: &str, model: Option<&str>| LlmTarget {
+        base_url: url.to_owned(),
+        model: model.map(str::to_owned),
+    };
+    let targets = |raw| llm_targets(raw).expect(raw);
+    // Whitespace, stray separators and trailing slashes are the operator's,
+    // not the config's.
     assert_eq!(
-        path.file_name().and_then(|s| s.to_str()),
-        Some("openrouter")
+        targets(" local , , https://llm.example.com/v1// ,openrouter"),
+        [
+            target(DEFAULT_BASE_URL, None),
+            target("https://llm.example.com/v1", None),
+            target(OPENROUTER_BASE_URL, None),
+        ]
     );
+    // Only the first colon separates.
     assert_eq!(
-        path.parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str()),
-        Some(".tok")
+        targets("local:qwen3:8b@high"),
+        [target(DEFAULT_BASE_URL, Some("qwen3:8b@high"))]
     );
+    assert_eq!(targets("anthropic"), targets("claude"));
+    assert_eq!(targets("google"), targets("gemini"));
+    assert!(targets(" , ").is_empty());
 }
 
 #[test]
-fn llm_targets_splits_and_resolves_each_alias() {
-    assert_eq!(llm_targets("local"), vec![DEFAULT_BASE_URL]);
+fn an_at_sign_is_an_effort_only_when_it_names_one() {
+    assert_eq!(split_effort("opus@high"), ("opus", Some(Effort::High)));
+    assert_eq!(split_effort("@low"), ("", Some(Effort::Low)));
+    assert_eq!(split_effort("@cf/meta/llama"), ("@cf/meta/llama", None));
+    // A private server names its models as it likes.
+    assert!(check_model(Provider::Compatible, "@cf/meta/llama").is_ok());
+    assert!(check_model(Provider::OpenAi, "gpt-6-luna@hihg").is_err());
+}
+
+/// What each endpoint is sent: a field one of them rejects costs every grade.
+#[test]
+fn each_provider_gets_the_request_it_accepts() {
+    let body = |provider, model| {
+        serde_json::to_value(request_body(provider, model, "s", "u", 64, 2)).expect("serializes")
+    };
     assert_eq!(
-        llm_targets("https://llm.example.com/v1,openrouter"),
-        vec!["https://llm.example.com/v1", OPENROUTER_BASE_URL]
+        body(Provider::Claude, "claude-opus-5-6@high"),
+        serde_json::json!({
+            "model": "claude-opus-5-6",
+            "max_tokens": THINKING_MIN_TOKENS,
+            "system": "s",
+            "messages": [{"role": "user", "content": "u"}],
+            "output_config": {"effort": "high"},
+        })
     );
-    // Whitespace and stray separators are the operator's, not the config's.
+    // With no effort named, the vendor's model runs at its own default.
+    assert!(
+        body(Provider::Claude, "claude-haiku-5-5")
+            .get("output_config")
+            .is_none()
+    );
+    let messages = serde_json::json!([
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u"},
+    ]);
     assert_eq!(
-        llm_targets(" local , , openrouter "),
-        vec![DEFAULT_BASE_URL, OPENROUTER_BASE_URL]
+        body(Provider::OpenAi, "gpt-6-luna@low"),
+        serde_json::json!({
+            "model": "gpt-6-luna",
+            "messages": messages,
+            "max_completion_tokens": THINKING_MIN_TOKENS,
+            "stream": false,
+            "reasoning_effort": "low",
+        })
     );
-    assert!(llm_targets(" , ").is_empty());
+    assert_eq!(
+        body(Provider::Gemini, "gemini-3.5-flash-lite"),
+        serde_json::json!({
+            "model": "gemini-3.5-flash-lite",
+            "messages": messages,
+            "max_tokens": THINKING_MIN_TOKENS,
+            "stream": false,
+        })
+    );
+    // Everything else is sent what it always was.
+    assert_eq!(
+        body(Provider::Compatible, "m"),
+        serde_json::json!({
+            "model": "m",
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "priority": 2,
+        })
+    );
+    let routed = body(Provider::OpenRouter, "qwen/qwen3");
+    assert_eq!(routed["reasoning"], serde_json::json!({"enabled": false}));
+    assert_eq!(routed["max_tokens"], 64);
+    let auto = body(Provider::OpenRouter, OPENROUTER_DEFAULT_MODEL);
+    assert_eq!(auto["reasoning"], serde_json::json!({"effort": "low"}));
+    assert_eq!(auto["max_tokens"], OPENROUTER_AUTO_MIN_TOKENS);
+    let routed = body(Provider::OpenRouter, "qwen/qwen3@high");
+    assert_eq!(routed["reasoning"], serde_json::json!({"effort": "high"}));
+}
+
+#[test]
+fn a_claude_reply_is_its_text_without_the_thinking() {
+    let (text, stopped, usage) = parse_reply(
+        Provider::Claude,
+        r#"{"content":[{"type":"thinking","thinking":"hm","signature":"x"},
+            {"type":"text","text":"{\"grade\":\"benign\"}"}],
+            "stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":3}}"#,
+    )
+    .expect("decodes");
+    assert_eq!(text, r#"{"grade":"benign"}"#);
+    assert_eq!(stopped.as_deref(), Some("end_turn"));
+    let usage = usage.expect("usage");
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (7, 3));
+}
+
+#[test]
+fn claude_short_names_resolve() {
+    let listing = || {
+        Ok(serde_json::from_str(
+            r#"[{"id":"claude-opus-5-6","line":"opus"},{"id":"claude-haiku-5-5","line":"haiku"},
+                {"id":"claude-opus-5-5","line":"opus"}]"#,
+        )?)
+    };
+    let unasked = || -> anyhow::Result<_> { panic!("a versioned name needs no listing") };
+    let resolved = |name| claude_model(name, listing).expect(name);
+    assert_eq!(resolved("opus"), "claude-opus-5-6");
+    assert_eq!(resolved("claude-haiku"), "claude-haiku-5-5");
+    assert!(claude_model("gpt", listing).is_err());
+    for name in ["opus-5.5", "opus-5-5", "claude-opus-5-5"] {
+        assert_eq!(claude_model(name, unasked).expect(name), "claude-opus-5-5");
+    }
+}
+
+/// A refusal, or a budget spent thinking, answers 200 with no text. That is no
+/// grade, so the next endpoint gets the sample.
+#[test]
+fn an_empty_reply_falls_over_to_the_next_endpoint() {
+    let (mute, mute_h) = fake_llm(vec![(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}]}"#,
+    )]);
+    let (live, live_h) = fake_llm(vec![("200 OK", GRADE_BODY)]);
+    let cfg = InterpretConfig {
+        base_url: mute,
+        model: "mute".to_string(),
+        fallbacks: vec![LlmEndpoint {
+            base_url: live,
+            model: "live".to_string(),
+            api_key: None,
+        }],
+        ..Default::default()
+    };
+    let (_, _, model) = request(&cfg, "user", 0).expect("the fallback answers");
+    assert_eq!(model, "live");
+    mute_h.join().expect("primary thread");
+    live_h.join().expect("fallback thread");
 }
 
 #[test]
@@ -734,33 +866,32 @@ fn leaf_globs_match_a_run_of_characters() {
     assert!(leaf_matches("*", "anything"));
 }
 
-/// The origin gets the configured budget; a hosted route gets at least the
-/// OpenRouter floor when that budget is set below it. The default, and any
-/// longer budget, is kept, not shortened, by the floor.
+/// The origin gets the configured budget; a hosted route, and a model told to
+/// think hard, get at least their floor. A longer budget is kept.
 #[test]
-fn openrouter_attempts_get_the_floor_and_the_origin_gets_the_budget() {
-    let short = InterpretConfig {
-        timeout: Duration::from_secs(5),
-        ..Default::default()
+fn timeouts_have_a_floor_for_hosted_routes_and_high_effort() {
+    let timeout = |secs, base_url, model| {
+        let cfg = InterpretConfig {
+            timeout: Duration::from_secs(secs),
+            ..Default::default()
+        };
+        let at = Attempt {
+            base_url,
+            model,
+            api_key: None,
+        };
+        attempt_timeout(&cfg, at).as_secs()
     };
+    assert_eq!(timeout(5, DEFAULT_BASE_URL, "m"), 5);
+    assert_eq!(timeout(5, DEFAULT_BASE_URL, "m@medium"), 5);
     assert_eq!(
-        attempt_timeout(&short, "http://127.0.0.1:8000/v1"),
-        Duration::from_secs(5)
+        timeout(5, DEFAULT_BASE_URL, "m@high"),
+        HIGH_EFFORT_MIN_TIMEOUT_SECS
     );
-    assert_eq!(
-        attempt_timeout(&short, "https://openrouter.ai/api/v1"),
-        Duration::from_secs(OPENROUTER_MIN_TIMEOUT_SECS)
-    );
-    let default = InterpretConfig::default();
-    assert_eq!(
-        attempt_timeout(&default, "http://127.0.0.1:8000/v1"),
-        Duration::from_secs(DEFAULT_TIMEOUT_SECS)
-    );
-    assert_eq!(
-        attempt_timeout(&default, "https://openrouter.ai/api/v1"),
-        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        "a longer budget is never cut down to the floor"
-    );
+    for hosted in [OPENROUTER_BASE_URL, "https://api.anthropic.com/v1"] {
+        assert_eq!(timeout(5, hosted, "m"), HOSTED_MIN_TIMEOUT_SECS);
+        assert_eq!(timeout(60, hosted, "m"), 60);
+    }
 }
 
 /// The breaker's state machine, with the clock under test control.
@@ -1096,18 +1227,6 @@ fn debug_never_prints_a_token() {
     assert!(!shown.contains("sk-secret-primary"), "{shown}");
     assert!(!shown.contains("sk-secret-fallback"), "{shown}");
     assert!(shown.contains("api_key_configured: true"));
-}
-
-#[test]
-fn llm_token_path_is_under_dot_tok() {
-    let path = llm_token_path().expect("home");
-    assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("llm"));
-    assert_eq!(
-        path.parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str()),
-        Some(".tok")
-    );
 }
 
 #[test]

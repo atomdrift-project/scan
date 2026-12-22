@@ -53,7 +53,8 @@ Choose what to follow:
 - `all`: everything above
 - `none`: only the artifact you asked about
 
-A bare `--follow`, and the default, select `dependencies,references`.
+A bare `--follow`, and the default, select `all`. `atomscan serve` uses the
+same defaults.
 
 `--follow-depth N` sets how many steps to follow. The default is `1`: what
 the artifact refers to, and nothing those payloads refer to in turn. `2`
@@ -62,7 +63,7 @@ so raise it deliberately.
 
 ```bash
 atomscan --follow=none ./project              # this tree only
-atomscan --follow=all ./project               # include CI actions too
+atomscan --follow=dependencies ./project      # only declared dependencies
 atomscan --follow --follow-depth 2 ./project  # two steps deep
 ```
 

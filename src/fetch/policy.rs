@@ -14,10 +14,10 @@ use super::Coordinate;
 /// commands fetch — and none of what those reference in turn.
 pub const DEFAULT_FETCH_DEPTH: u8 = 1;
 
-/// Default fetch depth for a scanner that answers for other hosts (`serve`,
-/// and a service built on this crate). It populates a shared corpus rather than
-/// answering one question fast, so it also takes the level below: a
-/// dependency's own dependencies and a downloaded script's next stage.
+/// Default fetch depth for a service built on this crate to populate a shared
+/// corpus. It is not answering one question fast, so it also takes the level
+/// below: a dependency's own dependencies and a downloaded script's next
+/// stage. `atomscan serve` uses [`DEFAULT_FETCH_DEPTH`], as a scan does.
 pub const DEFAULT_SERVICE_FETCH_DEPTH: u8 = 2;
 
 /// Default [`FetchPolicy::page_depth`]. An injected page reaches its exploit
@@ -45,20 +45,13 @@ pub const DEFAULT_MAX_DEP_AGE_DAYS: u32 = 7;
 /// keep re-resolving.
 pub const WORKER_MAX_DEP_AGE_DAYS: u32 = 0;
 
-/// The follow selection a `serve` process uses when the operator named none:
-/// everything, CI actions included.
-///
-/// This is a cache-population role. It scans on behalf of everybody, and the
-/// corpus it fills is asked about artifacts nobody has looked at yet — so a
-/// category left unfollowed is one the corpus never learns about, for every
-/// consumer, until somebody notices and restarts the servers with a wider flag.
-/// The narrower interactive default exists to keep one person's scan fast,
-/// which is not what a service is for.
+/// The follow selection when the operator named none, for a scan and a server
+/// alike: everything, CI actions included. (`FetchPolicy::default` stays
+/// offline, for the library API.)
 ///
 /// Widest-by-default also settles which verdict wins. Hopper holds one verdict
-/// per artifact and the last writer takes the row, so servers that follow
-/// different amounts let a narrow answer overwrite a wide one. When
-/// every server follows everything, there is no narrower answer to lose to.
+/// per artifact and the last writer takes the row, so scanners that follow
+/// different kinds let a narrow answer overwrite a wide one.
 #[must_use]
 pub fn default_service_follow_policy() -> FetchPolicy {
     FetchPolicy {
@@ -144,8 +137,8 @@ pub struct FetchPolicy {
     /// Fetch third-party code declared in a **CI** context — GitHub Actions
     /// `uses:` steps. These are `Dependency`-kind references like any other, but
     /// they run only in CI and never reach an installed artifact, so they are
-    /// off by default (a routine `deps` fetch skips them) and enabled only when
-    /// auditing CI itself: `--follow=all`, `--follow=ci-actions`, or isomer `ci`.
+    /// their own selection: `--follow=all` (the default), `--follow=ci-actions`,
+    /// or isomer `ci`.
     pub ci: bool,
     /// How many levels of references to follow, alike for every kind: `0`
     /// follows nothing, `1` fetches the references found in the scanned

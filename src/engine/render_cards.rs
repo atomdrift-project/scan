@@ -130,19 +130,19 @@ pub(super) struct CardHead<'a> {
     pub(super) decision: &'a Decision,
     /// The artifact's own reading, before any member or dependency raised it.
     pub(super) own: Classification,
-    /// What a review ruled these bytes to be, when Uplink said one did.
+    /// What a review ruled these bytes to be, when OpenHash said one did.
     pub(super) review: Option<ReviewLabel>,
-    /// What Uplink's word did to the verdict: its mark stands in place of a
+    /// What OpenHash's word did to the verdict: its mark stands in place of a
     /// confidence.
     pub(super) settled: Option<Settled>,
     pub(super) interpretation: Option<&'a Interpretation>,
-    /// Uplink's reason, when no LLM interpretation was asked for, or when a
+    /// OpenHash's reason, when no LLM interpretation was asked for, or when a
     /// review stands behind it.
-    pub(super) uplink_reason: Option<&'a str>,
-    /// What Uplink holds for the things `citations` point at
+    pub(super) openhash_reason: Option<&'a str>,
+    /// What OpenHash holds for the things `citations` point at
     /// ([`crate::remote::referenced`]).
     pub(super) known: &'a HashMap<String, crate::corpus_precheck::Verdict>,
-    /// The outside evidence Uplink raised the verdict on, which no rule here
+    /// The outside evidence OpenHash raised the verdict on, which no rule here
     /// produces: what the artifact points at, and who cites it.
     pub(super) citations: &'a [crate::hopper::Finding],
     pub(super) sha256: &'a str,
@@ -153,13 +153,13 @@ pub(super) struct CardHead<'a> {
 }
 
 impl CardHead<'_> {
-    /// Whether Uplink's word leaves the artifact benign: a review or the
+    /// Whether OpenHash's word leaves the artifact benign: a review or the
     /// filters cleared it, or its juror lowered it there.
     pub(super) fn cleared(&self) -> bool {
         self.settled.is_some() && self.decision.class == Classification::Benign
     }
 
-    /// Whether Uplink lowered the analysis here to benign: the card is then
+    /// Whether OpenHash lowered the analysis here to benign: the card is then
     /// its heading, over a hostile rule if one fired.
     fn overruled(&self) -> bool {
         self.settled == Some(Settled::Lowered) && self.cleared()
@@ -167,13 +167,13 @@ impl CardHead<'_> {
 
     /// The sentence that explains the verdict, when one does. An
     /// interpretation that graded the artifact below its verdict, or
-    /// Uplink's account of an artifact whose verdict rests on what it points
+    /// OpenHash's account of an artifact whose verdict rests on what it points
     /// at, describes something other than why the card reads as it does, and
     /// the evidence leads instead.
     fn said(&self) -> Option<&str> {
         // A reviewed artifact reads as the review describes it.
         if self.review.is_some()
-            && let Some(reason) = self.uplink_reason
+            && let Some(reason) = self.openhash_reason
         {
             return Some(reason);
         }
@@ -187,7 +187,7 @@ impl CardHead<'_> {
                 (read >= self.decision.class).then_some(graded.interpretation.as_str())
             }
             Some(Interpretation::Failed(_)) => None,
-            None => self.uplink_reason.filter(|_| self.citations.is_empty()),
+            None => self.openhash_reason.filter(|_| self.citations.is_empty()),
         }
     }
 }
@@ -450,7 +450,7 @@ fn terminal_identity_summary(root: &FileAnalysis, label: &str) -> Option<String>
 }
 
 /// Format an artifact's claimed identity and signature status for a card's
-/// title line, shared by local analyses and Uplink verdicts alike.
+/// title line, shared by local analyses and OpenHash verdicts alike.
 ///
 /// Works even when `identity` is `None` (which cleave emits when a file has
 /// no claims and no signature) so formats expected to be signed still surface
@@ -1180,7 +1180,7 @@ fn facts_from_bytes(path: &Path, label: &str, bytes: &[u8]) -> (String, Option<S
     let ft_label = file_type.label();
     let identity = if bytes.len() <= LocalBytes::MAX_IDENTITY && may_carry_identity(file_type) {
         let mut id = parsed.identity().clone();
-        // Mirror cleave's PE FileDescription promotion so Uplink cards and
+        // Mirror cleave's PE FileDescription promotion so OpenHash cards and
         // local cards report the same title for the same PE.
         if id.title.is_none()
             && let Some(desc) = id
@@ -1252,7 +1252,7 @@ pub(super) fn terminal_card(
         card.notes.push("labelled malware".to_owned());
     }
 
-    // A verdict Uplink lowered to benign keeps only a hostile rule: the one
+    // A verdict OpenHash lowered to benign keeps only a hostile rule: the one
     // thing that still argues with the line above it.
     let overruled = head.overruled();
     let floor = if overruled {
@@ -1284,10 +1284,10 @@ pub(super) fn terminal_card(
             .collect();
     }
 
-    // What this run fetched leads; what Uplink cites follows, unless this
+    // What this run fetched leads; what OpenHash cites follows, unless this
     // run already shows it.
     // Only what no rule here produces is cited: nothing of it has a place.
-    // A member Uplink names only by its digest was unpacked here: its path
+    // A member OpenHash names only by its digest was unpacked here: its path
     // is in this analysis.
     let citations: Vec<crate::hopper::Finding> = head
         .citations
@@ -1345,15 +1345,15 @@ pub(super) fn terminal_card(
     card.nested.truncate(MAX_NESTED);
 
     let said = head.said();
-    // Uplink's sentence comes with no grade, so beside a rule shown here it
+    // OpenHash's sentence comes with no grade, so beside a rule shown here it
     // could as easily argue with the verdict as explain it: the rule leads.
-    // Where Uplink lowered the verdict, its sentence is why, and an
-    // interpretation made here is of the analysis Uplink overruled.
+    // Where OpenHash lowered the verdict, its sentence is why, and an
+    // interpretation made here is of the analysis OpenHash overruled.
     let ungraded = head.interpretation.is_none()
         && card.has_traits()
         && head.settled != Some(Settled::Lowered);
     let said = if overruled {
-        head.uplink_reason
+        head.openhash_reason
     } else {
         said.filter(|_| !ungraded)
     };
@@ -1743,7 +1743,7 @@ mod tests {
                 ]
             )]
         );
-        // A card Uplink lowered keeps only what still argues with it.
+        // A card OpenHash lowered keeps only what still argues with it.
         assert_eq!(
             shown(&report, Criticality::Hostile)[0].1,
             ["Archive dropper", "Remote terminal agent"]
@@ -2407,7 +2407,7 @@ mod tests {
             review: None,
             settled: None,
             interpretation: None,
-            uplink_reason: None,
+            openhash_reason: None,
             known: &NOTHING_KNOWN,
             citations: &[],
             sha256: "root",
@@ -2460,7 +2460,7 @@ mod tests {
         let decision = decided(Classification::Benign);
         let unreviewed = CardHead {
             interpretation: Some(&graded),
-            uplink_reason: Some("dropper fetching a second stage"),
+            openhash_reason: Some("dropper fetching a second stage"),
             ..head(&decision)
         };
         assert_eq!(unreviewed.said(), Some("legitimate vendor file"));
@@ -2470,14 +2470,14 @@ mod tests {
         };
         assert_eq!(reviewed.said(), Some("dropper fetching a second stage"));
         let undescribed = CardHead {
-            uplink_reason: None,
+            openhash_reason: None,
             ..reviewed
         };
         assert_eq!(undescribed.said(), Some("legitimate vendor file"));
     }
 
-    /// The whole local card for each way Uplink settles a file: the mark in
-    /// place of a confidence, Uplink's sentence, and only the rules that
+    /// The whole local card for each way OpenHash settles a file: the mark in
+    /// place of a confidence, OpenHash's sentence, and only the rules that
     /// bear on the verdict.
     #[test]
     fn a_reviewed_card_carries_its_mark_and_the_rules_that_bear_on_it() {
@@ -2498,7 +2498,7 @@ mod tests {
             let head = CardHead {
                 review: Some(review),
                 settled: Some(settled),
-                uplink_reason: Some("Remote administration tool"),
+                openhash_reason: Some("Remote administration tool"),
                 ..head(&decision)
             };
             card(report, &head, &MemberEvals::new())
@@ -2535,7 +2535,7 @@ mod tests {
             "\n  \u{25cf}  tool.py  Python\n     Benign \u{2713} \u{b7} Remote administration tool\n     root \u{b7} 10 B\n"
         );
 
-        // Lowered to benign: the heading, with Uplink's account of the file.
+        // Lowered to benign: the heading, with OpenHash's account of the file.
         let overruled = settled(
             &hints,
             Classification::Benign,
@@ -2651,16 +2651,16 @@ mod tests {
         );
     }
 
-    /// Uplink's sentence leads a card that shows no rule of its own. Beside
+    /// OpenHash's sentence leads a card that shows no rule of its own. Beside
     /// a rule it says nothing: it carries no grade, and a reading that the
     /// file is harmless must not explain a hostile verdict.
     #[test]
-    fn uplinks_sentence_leads_only_where_no_rule_does() {
+    fn the_openhash_sentence_leads_only_where_no_rule_does() {
         let decision = decided(Classification::Hostile);
         let said = |report: &cleave::AnalysisReport| {
             let head = CardHead {
                 bloom_mark: Some(BloomMark::KnownBad),
-                uplink_reason: Some("legitimate file watcher library"),
+                openhash_reason: Some("legitimate file watcher library"),
                 ..head(&decision)
             };
             card(report, &head, &MemberEvals::new())
@@ -2735,7 +2735,7 @@ mod tests {
         );
     }
 
-    /// What Uplink says an artifact depends on is a card of its own, one
+    /// What OpenHash says an artifact depends on is a card of its own, one
     /// level in, and the artifact's sentence names the relation, not the
     /// package a second time.
     #[test]
@@ -2753,7 +2753,7 @@ mod tests {
         }];
         let head = CardHead {
             settled: Some(Settled::Raised),
-            uplink_reason: Some("Dotfile manager"),
+            openhash_reason: Some("Dotfile manager"),
             citations: &citations,
             ..head(&decision)
         };
@@ -2774,7 +2774,7 @@ mod tests {
         );
     }
 
-    /// A member Uplink names only by its digest is named by the path this
+    /// A member OpenHash names only by its digest is named by the path this
     /// analysis unpacked it from.
     #[test]
     fn a_member_cited_by_digest_is_named_by_its_path() {

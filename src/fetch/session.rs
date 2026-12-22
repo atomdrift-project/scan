@@ -854,9 +854,9 @@ impl FetchSession {
             &records,
             self.now,
         );
-        // Hopper is ours; Uplink is told only public-registry coordinates.
+        // Hopper is ours; OpenHash is told only public-registry coordinates.
         // The rest are fetched and asked about by digest.
-        let candidates = if precheck.is_uplink() {
+        let candidates = if precheck.is_openhash() {
             let (public, withheld): (Vec<_>, Vec<_>) = candidates
                 .into_iter()
                 .partition(|(_, release)| crate::remote::public_purl(release));

@@ -8,10 +8,12 @@
 //! reach hopper through what is here.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use reqwest::StatusCode;
 
 /// The process's hopper token, and the file it was (or would have been)
@@ -82,6 +84,92 @@ pub fn endpoints(raw: &str) -> Vec<String> {
         .map(|url| url.trim().trim_end_matches('/').trim().to_string())
         .filter(|url| !url.is_empty())
         .collect()
+}
+
+/// Refuse an address list no hopper could be reached at: a bare `host:port`, a
+/// flag-like `1` or `true`, an unexpanded `$VARIABLE`, a pasted token. A blank
+/// list is valid: it says "no hopper".
+///
+/// Only the spelling is judged; nothing is contacted, since a hopper that is
+/// down is not a misconfiguration.
+///
+/// # Errors
+/// Says which address is wrong and why, without repeating it: a mistaken value
+/// may be a credential.
+pub fn check(raw: &str) -> anyhow::Result<()> {
+    for (i, endpoint) in endpoints(raw).iter().enumerate() {
+        if let Some(problem) = address_problem(endpoint) {
+            anyhow::bail!(
+                "address {} {problem}; expected a URL like http://hopper.lan:8081",
+                i + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Why `endpoint` cannot be a hopper's base URL, or `None` when it can.
+fn address_problem(endpoint: &str) -> Option<&'static str> {
+    // The URL parser forgives `http:host`, and reads `http://http://host` as
+    // a host named "http".
+    if endpoint.matches("://").count() != 1 {
+        return Some("is not a single http:// or https:// URL");
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return Some("is not a valid URL");
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Some("is not an http:// or https:// URL");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some("holds a credential, which belongs in ~/.tok/hopper");
+    }
+    // Request paths are appended to the address, so these would swallow them.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Some("has a query or fragment");
+    }
+    if url.port() == Some(0) {
+        return Some("has port 0");
+    }
+    let host = url.host_str().unwrap_or_default();
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>();
+    match ip {
+        // The parser reads `http://1` as 0.0.0.1.
+        Ok(IpAddr::V4(ip)) if ip.octets()[0] == 0 || ip.is_broadcast() || ip.is_multicast() => {
+            Some("names an IP address no server can have")
+        }
+        Ok(IpAddr::V6(ip)) if ip.is_unspecified() || ip.is_multicast() => {
+            Some("names an IP address no server can have")
+        }
+        Ok(_) => None,
+        Err(_)
+            if !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) =>
+        {
+            Some("has a host name with unexpected characters (an unexpanded variable?)")
+        }
+        Err(_) if is_placeholder(host) => Some("names a placeholder host"),
+        Err(_) => None,
+    }
+}
+
+/// Whether `host` is under a name reserved for documentation (RFC 2606), as a
+/// value copied from the `--help` text is.
+fn is_placeholder(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    [
+        "example.com",
+        "example.net",
+        "example.org",
+        "example",
+        "invalid",
+    ]
+    .iter()
+    .any(|name| {
+        host.strip_suffix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
 }
 
 /// Whether a credential sent to `url` crosses the network in cleartext: plain
@@ -241,6 +329,62 @@ fn probe_role(endpoint: &str) -> Role {
     }
 }
 
+/// How long [`probe`] retries a hopper that is down: enough for a dropped
+/// connection, short enough that a wrong address is refused promptly.
+const PROBE_RETRY_BUDGET: Duration = Duration::from_secs(3);
+
+/// Confirm that the primary in `raw` answers as a hopper and accepts this
+/// process's token, before work is spent on results it would refuse. Asks
+/// `GET /_/replica`, which needs the token and changes nothing. A blank list
+/// passes.
+///
+/// # Errors
+/// Says whether the address was unreachable, refused the token, or is not a
+/// hopper.
+pub fn probe(raw: &str) -> anyhow::Result<()> {
+    let Some(base) = primary(raw) else {
+        return Ok(());
+    };
+    probe_as(&base, token())
+}
+
+/// [`probe`] one address with `token`.
+fn probe_as(base: &str, token: Option<&str>) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        replica: bool,
+    }
+    let http = http().context("cannot build the hopper HTTP client")?;
+    let response = crate::retry::send("hopper probe", PROBE_RETRY_BUDGET, |_| {
+        let request = http
+            .get(format!("{base}/_/replica"))
+            .timeout(ROLE_PROBE_TIMEOUT);
+        bearer(request, token)
+    })
+    .map_err(|e| anyhow::anyhow!("cannot reach hopper at {base}: {}", error_chain(&e)))?;
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        let token = if token.is_some() {
+            "the token in ~/.tok/hopper"
+        } else {
+            "a request without a token (install one at ~/.tok/hopper)"
+        };
+        anyhow::bail!("hopper at {base} refused {token}: HTTP {status}");
+    }
+    anyhow::ensure!(
+        status.is_success(),
+        "hopper at {base} answered HTTP {status}"
+    );
+    let Status { replica } = crate::body::blocking_json(response, crate::body::LOOKUP_MAX)
+        .with_context(|| format!("{base} answered, but not as a hopper"))?;
+    if replica {
+        tracing::warn!(hopper = %base, "this hopper is a read-only replica; results cannot be filed to it");
+    } else {
+        tracing::info!(hopper = %base, "hopper reachable");
+    }
+    Ok(())
+}
+
 /// Point this process at `hopper_url`: report where the bearer token came
 /// from, and arm [`crate::corpus_precheck`] against the same hopper. Every
 /// entry point that reaches hopper calls this, so the hopper a process files
@@ -365,7 +509,7 @@ pub(crate) fn sha_for_purl(hopper_url: &str, purl: &str) -> Option<String> {
     }
 }
 
-/// One artifact as `/v1/lookup` reports it: hopper's corpus, and Uplink's
+/// One artifact as `/v1/lookup` reports it: hopper's corpus, and OpenHash's
 /// API, which speaks the same wire.
 ///
 /// Every field is optional because the corpus spans several eras of stored
@@ -382,7 +526,7 @@ pub struct Record {
     /// Whether the artifact was analyzed. Hopper's own answers carry none.
     #[serde(default)]
     pub status: Option<Status>,
-    /// Hopper's own word on the same question; Uplink's answers carry none.
+    /// Hopper's own word on the same question; OpenHash's answers carry none.
     #[serde(default)]
     pub state: Option<State>,
     /// The tightest false-positive budget at which it grades hostile.
@@ -616,7 +760,7 @@ impl ReviewLabel {
 
     /// The ruling behind one of the sentences a server put in `reason` before
     /// the wire carried `reviewed`. Remove once no answer older than that is
-    /// served: Uplink holds one for at most 72 hours.
+    /// served: OpenHash holds one for at most 72 hours.
     #[must_use]
     pub fn from_legacy_reason(reason: &str) -> Option<Self> {
         match reason.trim().trim_end_matches('.') {
@@ -847,6 +991,124 @@ mod tests {
         );
         assert!(endpoints("").is_empty());
         assert!(endpoints(" , , ").is_empty());
+    }
+
+    #[test]
+    fn check_accepts_reachable_addresses() {
+        for raw in [
+            "",
+            " , , ",
+            "http://hopper:8081/",
+            "http://my_hopper:8081",
+            "http://localhost:8081",
+            "http://127.0.0.1:8081",
+            "http://[::1]:8081",
+            "http://100.64.0.7:8081, https://hopper.atomdrift.org",
+            "https://proxy.lan/hopper",
+        ] {
+            assert!(check(raw).is_ok(), "{raw:?}: {:?}", check(raw));
+        }
+    }
+
+    #[test]
+    fn check_refuses_unlikely_addresses() {
+        for raw in [
+            "1",
+            "true",
+            "hopper.lan:8081",
+            "localhost:8081",
+            "/var/lib/hopper",
+            "http:hopper",
+            "http://",
+            "http://http://hopper",
+            "http://a http://b",
+            "postgres://hopper/db",
+            "http://user:pw@hopper",
+            "http://hopper?x=1",
+            "http://hopper/#x",
+            "http://hopper:0",
+            "http://hopper:99999",
+            "http://1",
+            "http://0.0.0.0:8081",
+            "http://[::]:8081",
+            "http://$HOPPER_HOST:8081",
+            "http://${HOPPER_HOST}",
+            "https://hopper.example.com",
+            "http://hopper:8081,nope",
+        ] {
+            assert!(check(raw).is_err(), "{raw:?} was accepted");
+        }
+    }
+
+    /// A token pasted in the address's place must not reach the terminal.
+    #[test]
+    fn check_does_not_repeat_the_value() {
+        for raw in ["s3cret", "http://user:s3cret@hopper"] {
+            let said = check(raw).expect_err("refused").to_string();
+            assert!(!said.contains("s3cret"), "{said}");
+        }
+    }
+
+    /// A one-request hopper on loopback; the thread returns the request head.
+    fn answering(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("read");
+                head.push(byte[0]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write");
+            String::from_utf8(head).expect("utf-8")
+        });
+        (base, served)
+    }
+
+    #[test]
+    fn probe_presents_the_token_and_accepts_a_hopper() {
+        let (base, served) = answering("200 OK", r#"{"replica":false,"lag_seconds":null}"#);
+        probe_as(&base, Some("s3cret")).expect("accepted");
+        let head = served.join().expect("served").to_ascii_lowercase();
+        assert!(head.starts_with("get /_/replica "), "{head}");
+        assert!(head.contains("authorization: bearer s3cret"), "{head}");
+    }
+
+    #[test]
+    fn probe_refuses_what_would_not_take_results() {
+        for (status, body, token, want) in [
+            (
+                "401 Unauthorized",
+                "{}",
+                Some("s3cret"),
+                "refused the token",
+            ),
+            ("401 Unauthorized", "{}", None, "without a token"),
+            ("404 Not Found", "", None, "404"),
+            (
+                "200 OK",
+                "<html>router login</html>",
+                None,
+                "not as a hopper",
+            ),
+        ] {
+            let (base, served) = answering(status, body);
+            let said = format!("{:#}", probe_as(&base, token).expect_err("refused"));
+            assert!(said.contains(want), "{said}");
+            assert!(!said.contains("s3cret"), "{said}");
+            served.join().expect("served");
+        }
     }
 
     /// One address is used as given, without asking; handing a caller the raw

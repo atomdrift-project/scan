@@ -3,7 +3,7 @@
 //! `classify_report` runs its stages in order, each reading what the last
 //! left: `prepare` (finalize, fetch and graft references, compact), `score`
 //! (the model on the root and every member) beside `grade_dependencies`,
-//! `interpret` (the LLM's second opinion, in [`super::llm`]), the Uplink juror
+//! `interpret` (the LLM's second opinion, in [`super::llm`]), the OpenHash juror
 //! ([`super::juror`]), `render`, and `store` (what the result and its upload
 //! keep). [`PhaseTimings`] times each.
 
@@ -159,8 +159,8 @@ pub(crate) struct PhaseTimings {
     pub features: Duration,
     /// The LLM round trip and blending its grade in.
     pub interpret: Duration,
-    /// The uplink second opinion on a flagged verdict.
-    pub uplink: Duration,
+    /// The openhash second opinion on a flagged verdict.
+    pub openhash: Duration,
     /// The terminal/tiny context render.
     pub render: Duration,
     /// Building the hopper body and the retained report.
@@ -178,7 +178,7 @@ impl PhaseTimings {
             ("fetch+graft", self.fetch),
             ("features+model", self.features),
             ("interpret", self.interpret),
-            ("uplink", self.uplink),
+            ("openhash", self.openhash),
             ("render", self.render),
             ("store", self.store),
         ]
@@ -229,7 +229,6 @@ pub(crate) fn classify_report(
 ) -> Result<ClassifiedReport> {
     let started = Instant::now();
     let cpu_lease = req.cpu_lease.take();
-    let needs = req.needs;
 
     let mut prepared = prepare(report, &req);
     if req.cancellation.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -280,7 +279,7 @@ pub(crate) fn classify_report(
     // The rules this analysis ran under, read once so the juror, the upload
     // and the stored report name the same ones.
     let installed = crate::corpus_precheck::installed_traits();
-    let uplink_started = Instant::now();
+    let openhash_started = Instant::now();
     let jury = jury(
         &prepared.compact,
         &decision,
@@ -296,8 +295,8 @@ pub(crate) fn classify_report(
         ..shown
     };
     let render_started = Instant::now();
-    let rendered_context = if needs.render_context {
-        // What each cited thing does is in Uplink's answer for that thing.
+    let rendered_context = if req.needs.render_context {
+        // What each cited thing does is in OpenHash's answer for that thing.
         let known = if jury.citations.is_empty() {
             HashMap::new()
         } else {
@@ -316,7 +315,7 @@ pub(crate) fn classify_report(
             settled: jury.settled,
             review,
             interpretation: llm.interpretation.as_ref(),
-            uplink_reason: jury.reason.as_deref(),
+            openhash_reason: jury.reason.as_deref(),
             known: &known,
             citations: &jury.citations,
             sha256: &sha256,
@@ -367,8 +366,8 @@ pub(crate) fn classify_report(
         finalize: prepared.fetch_started.duration_since(started),
         fetch: prepared.fetch_ended.duration_since(prepared.fetch_started),
         features: interpret_started.duration_since(prepared.fetch_ended),
-        interpret: uplink_started.duration_since(interpret_started),
-        uplink: render_started.duration_since(uplink_started),
+        interpret: openhash_started.duration_since(interpret_started),
+        openhash: render_started.duration_since(openhash_started),
         render: store_started.duration_since(render_started),
         store: ended.duration_since(store_started),
         total: ended.duration_since(started),
@@ -410,8 +409,9 @@ pub(crate) fn classify_report(
             interpret_ms: crate::duration_ms(llm.elapsed),
             dependency_results,
             bloom_mark: jury.bloom_mark,
-            uplink: jury.uplink,
-            uplink_reason: jury.reason,
+            openhash: jury.openhash,
+            openhash_reason: jury.reason,
+            warning: jury.warning,
             hopper_route: HopperRoute::Normal,
             model: scored.model,
             floor: scored.floor,
@@ -1535,7 +1535,7 @@ fn response_grade(
 ) -> Option<(Classification, u16)> {
     let shown = jury.shown;
     let assigned = jury.review.is_some()
-        || jury.uplink.as_ref().is_some_and(|o| o.moved_to.is_some())
+        || jury.openhash.as_ref().is_some_and(|o| o.moved_to.is_some())
         || *decision != scored.decision
         || scored.decision != scored.model
         || scored

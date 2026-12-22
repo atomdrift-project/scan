@@ -298,8 +298,9 @@ impl LlmInput {
             interpret_ms: 0,
             dependency_results: Vec::new(),
             bloom_mark: None,
-            uplink: None,
-            uplink_reason: None,
+            openhash: None,
+            openhash_reason: None,
+            warning: None,
             hopper_route: HopperRoute::Normal,
             model: upload.model_decision().unwrap_or(Decision {
                 class: classification,

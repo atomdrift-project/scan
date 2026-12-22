@@ -1,6 +1,6 @@
 use super::{
-    Cli, Commands, MaxRssPolicy, RulesAction, Run, default_cli_follow_policy, fetch_policy,
-    resolve_bind, resolve_hopper_value, with_default_subcommand,
+    Cli, Commands, MaxRssPolicy, RulesAction, Run, checked_hopper, fetch_policy, resolve_bind,
+    resolve_hopper_value, with_default_subcommand,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -83,7 +83,7 @@ fn a_closed_pipe_exits_as_sigpipe_would() {
 }
 
 #[test]
-fn follow_defaults_to_references_and_dependencies() -> Result<()> {
+fn follow_defaults_to_everything() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a"]))
         .context("parse should work")?;
     assert!(
@@ -91,12 +91,8 @@ fn follow_defaults_to_references_and_dependencies() -> Result<()> {
         "absence of --follow is resolved at startup"
     );
 
-    let policy = default_cli_follow_policy();
-    assert!(policy.urls && policy.packages && policy.deps);
-    assert!(
-        !policy.ci,
-        "CI actions never reach an installed artifact; auditing them is opt-in"
-    );
+    let policy = scan::fetch::default_service_follow_policy();
+    assert!(policy.urls && policy.packages && policy.deps && policy.ci);
     // A bare `--follow` must select exactly what an absent one resolves to.
     let bare = Cli::try_parse_from(with_default_subcommand(["scan", "--follow", "/tmp/a"]))
         .context("bare --follow should parse")?
@@ -115,55 +111,6 @@ fn follow_defaults_to_references_and_dependencies() -> Result<()> {
     assert_eq!(policy.max_url_fetches, scan::fetch::DEFAULT_MAX_URL_FETCHES);
     assert_eq!(policy.max_url_fetches, 4);
     Ok(())
-}
-
-/// A service follows everything it can reach, because the corpus it fills
-/// is asked about artifacts nobody has looked at yet: a category left
-/// unfollowed is one nobody ever learns about.
-#[test]
-fn serve_follows_everything_by_default() {
-    let service = scan::fetch::default_service_follow_policy();
-    assert!(
-        service.urls && service.packages && service.deps && service.ci,
-        "a cache-population role must follow every category"
-    );
-
-    // The interactive default stays narrow: CI actions never reach an
-    // installed artifact, so one person's scan should not pay for them.
-    let interactive = default_cli_follow_policy();
-    assert!(
-        !interactive.ci,
-        "the interactive default must not widen with the service one"
-    );
-    assert_ne!(
-        (
-            interactive.urls,
-            interactive.packages,
-            interactive.deps,
-            interactive.ci
-        ),
-        (service.urls, service.packages, service.deps, service.ci),
-        "the two defaults are deliberately different; if they converge, say so on purpose"
-    );
-}
-
-/// The roles that get the wide default are exactly the ones that scan on
-/// behalf of other hosts. Keeping the two in step is what stops a new
-/// service subcommand from quietly populating the corpus with a narrow
-/// verdict.
-#[test]
-fn the_wide_default_covers_every_service_role() {
-    let cli = Cli::try_parse_from(["scan", "serve"]).expect("serve should parse");
-    assert!(
-        run_of(cli.command).is_some_and(|c| c.is_daemon()),
-        "serve scans for other hosts and must take the wide follow default"
-    );
-    let interactive = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a"]))
-        .expect("path scan should parse");
-    assert!(
-        !run_of(interactive.command).is_some_and(|c| c.is_daemon()),
-        "an interactive path scan keeps the narrow default"
-    );
 }
 
 /// `--llm` takes an optional value, so clap leaves a following flag alone;
@@ -227,17 +174,20 @@ fn dependency_scope_follows_scanner_role() -> Result<()> {
         "serve scans on behalf of other hosts"
     );
     assert_eq!(
-        served.depth, 2,
-        "a scanner for other hosts follows one level further by default"
+        served.depth, interactive.depth,
+        "a server follows as far as a scan does"
     );
 
-    let shallow = Cli::try_parse_from(["scan", "--follow-depth=1", "serve"])
-        .context("an explicit depth should parse")?;
-    let shallow = fetch_policy(
-        &shallow.global,
-        &run_of(shallow.command).context("a command")?,
+    assert_eq!(
+        served.selection_bits(),
+        interactive.selection_bits(),
+        "a server follows the same kinds of reference a scan does"
     );
-    assert_eq!(shallow.depth, 1, "an explicit depth wins over the role");
+
+    let deep = Cli::try_parse_from(["scan", "--follow-depth=2", "serve"])
+        .context("an explicit depth should parse")?;
+    let deep = fetch_policy(&deep.global, &run_of(deep.command).context("a command")?);
+    assert_eq!(deep.depth, 2, "an explicit depth wins");
     Ok(())
 }
 
@@ -393,6 +343,16 @@ fn hopper_environment_fills_missing_scan_destination() {
         Some("http://flag:8081")
     );
     assert!(resolve_hopper_value(None, Some("  ".to_string())).is_none());
+}
+
+/// `ps` has no `--hopper` but files to `SCAN_HOPPER`; `version` uses neither.
+#[test]
+fn hopper_address_is_checked_for_the_commands_that_use_it() {
+    let bad = || Some("true".to_string());
+    assert!(checked_hopper(&Run::Ps, bad()).is_err());
+    assert!(checked_hopper(&Run::Ps, Some("http://hopper:8081".to_string())).is_ok());
+    assert!(checked_hopper(&Run::Ps, None).is_ok());
+    assert!(checked_hopper(&Run::Version, bad()).is_ok());
 }
 
 #[test]
@@ -623,8 +583,7 @@ fn concurrency_flags_reject_zero() {
 /// running the tests has set.
 fn llm_env(home: Option<&std::path::Path>) -> LlmEnv {
     LlmEnv {
-        llm_token_file: home.map(|h| h.join(".tok").join("llm")),
-        openrouter_token_file: home.map(|h| h.join(".tok").join("openrouter")),
+        token_dir: home.map(|h| h.join(".tok")),
         ..LlmEnv::default()
     }
 }
@@ -933,7 +892,179 @@ fn openrouter_key_falls_back_to_tok_file() -> Result<()> {
     Ok(())
 }
 
-/// `--local` turns off Atomdrift Uplink and hopper while still honoring both
+/// Resolve `args` to `(base_url, model, key)` for each endpoint of the chain.
+fn resolve_llm(args: &[&str], env: &LlmEnv) -> Result<Vec<(String, String, Option<String>)>> {
+    let argv = ["atomscan"].iter().chain(args).chain(&["/tmp/a"]).copied();
+    let cfg = Cli::try_parse_from(with_default_subcommand(argv))?
+        .global
+        .interpret_config_with(env)?
+        .context("the LLM pass is on")?;
+    Ok(std::iter::once((cfg.base_url, cfg.model, cfg.api_key))
+        .chain(
+            cfg.fallbacks
+                .into_iter()
+                .map(|e| (e.base_url, e.model, e.api_key)),
+        )
+        .collect())
+}
+
+fn models(resolved: Vec<(String, String, Option<String>)>) -> Vec<String> {
+    resolved.into_iter().map(|(_, model, _)| model).collect()
+}
+
+/// A home whose `.tok` holds a key for every hosted service.
+fn vendor_home() -> Result<tempfile::TempDir> {
+    let home = tempfile::tempdir()?;
+    let tok = home.path().join(".tok");
+    std::fs::create_dir(&tok)?;
+    for name in ["claude", "gemini", "openai", "openrouter"] {
+        std::fs::write(tok.join(name), format!("{name}-key\n"))?;
+    }
+    Ok(home)
+}
+
+#[test]
+fn vendor_names_need_only_a_key() -> Result<()> {
+    let home = vendor_home()?;
+    // Claude's default is its newest Haiku, which only Anthropic can name, so
+    // a version is given here to stay off the network.
+    let resolved = resolve_llm(
+        &["--llm=claude:haiku-5.5,gemini,openai,openrouter"],
+        &llm_env(Some(home.path())),
+    )?;
+    let expected = [
+        (
+            "https://api.anthropic.com/v1",
+            "claude-haiku-5-5",
+            "claude-key",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-flash-lite-latest",
+            "gemini-key",
+        ),
+        ("https://api.openai.com/v1", "gpt-6-luna", "openai-key"),
+        (
+            "https://openrouter.ai/api/v1",
+            "openrouter/auto",
+            "openrouter-key",
+        ),
+    ]
+    .map(|(url, model, key)| (url.to_owned(), model.to_owned(), Some(key.to_owned())));
+    assert_eq!(resolved, expected);
+    Ok(())
+}
+
+#[test]
+fn a_missing_vendor_key_says_where_to_put_one() {
+    let err = resolve_llm(&["--llm=claude"], &llm_env(None))
+        .expect_err("no key")
+        .to_string();
+    assert!(err.contains("Claude requires a key"), "{err}");
+    assert!(err.contains("SCAN_LLM_KEY or ~/.tok/claude"), "{err}");
+}
+
+/// `SCAN_LLM_KEY` is for the first endpoint's provider; every other link of
+/// the chain uses its own key or none.
+#[test]
+fn an_explicit_key_stays_with_the_first_provider() -> Result<()> {
+    let home = vendor_home()?;
+    let env = LlmEnv {
+        key: Some("explicit".into()),
+        ..llm_env(Some(home.path()))
+    };
+    let resolved = resolve_llm(&["--llm=claude:opus-5.6,openai"], &env)?;
+    assert_eq!(resolved[0].2.as_deref(), Some("explicit"));
+    assert_eq!(resolved[1].2.as_deref(), Some("openai-key"));
+    // A lookalike host is not the vendor, and does not get its key.
+    let resolved = resolve_llm(
+        &[
+            "--llm=https://api.anthropic.com.example/v1",
+            "--llm-model=m",
+        ],
+        &llm_env(Some(home.path())),
+    )?;
+    assert_eq!(resolved[0].2, None);
+    Ok(())
+}
+
+#[test]
+fn inline_models_and_efforts_resolve() -> Result<()> {
+    let home = vendor_home()?;
+    let env = llm_env(Some(home.path()));
+    for (target, model) in [
+        ("claude:opus-5.5", "claude-opus-5-5"),
+        ("claude:claude-opus-5-5@high", "claude-opus-5-5@high"),
+        ("openai@low", "gpt-6-luna@low"),
+        ("openrouter:qwen/qwen3:free", "qwen/qwen3:free"),
+    ] {
+        assert_eq!(
+            models(resolve_llm(&["--llm", target], &env)?),
+            [model],
+            "{target}"
+        );
+    }
+    // A base URL takes both through --llm-model.
+    assert_eq!(
+        models(resolve_llm(
+            &["--llm=http://host/v1", "--llm-model=qwen@high"],
+            &env
+        )?),
+        ["qwen@high"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_more_specific_model_wins() -> Result<()> {
+    let home = vendor_home()?;
+    let env = LlmEnv {
+        target: Some("claude:opus-5.6".into()),
+        model: Some("Qwen/Qwen3.8-27B".into()),
+        ..llm_env(Some(home.path()))
+    };
+    // Written into SCAN_LLM, it beats SCAN_LLM_MODEL; the flag beats both.
+    assert_eq!(models(resolve_llm(&[], &env)?), ["claude-opus-5-6"]);
+    assert_eq!(
+        models(resolve_llm(&["--llm-model=sonnet-5.6"], &env)?),
+        ["claude-sonnet-5-6"]
+    );
+    // A host's SCAN_LLM_MODEL is for its own server, not for a vendor picked
+    // on the command line.
+    assert_eq!(
+        models(resolve_llm(&["--llm=openai"], &env)?),
+        ["gpt-6-luna"]
+    );
+    assert_eq!(
+        models(resolve_llm(&["--llm=http://host/v1"], &env)?),
+        ["Qwen/Qwen3.8-27B"]
+    );
+    Ok(())
+}
+
+#[test]
+fn ambiguous_or_misspelled_llm_flags_are_refused() -> Result<()> {
+    let home = vendor_home()?;
+    let env = llm_env(Some(home.path()));
+    for (args, expected) in [
+        (&["--llm=cluade"][..], "unknown LLM \"cluade\""),
+        (&["--llm=localhost:8000/v1"], "base URL such as"),
+        (&["--llm=claude:"], "names no model"),
+        (&["--llm=claude:opus@5.5"], "as in opus-5.5"),
+        (&["--llm=openai@hihg"], "unknown effort \"hihg\""),
+        (&["--llm=claude:opus", "--llm-model=sonnet"], "not both"),
+        (
+            &["--llm=claude,openai", "--llm-model=opus"],
+            "name one for each",
+        ),
+    ] {
+        let err = resolve_llm(args, &env).expect_err("must be refused");
+        assert!(format!("{err:#}").contains(expected), "{args:?}: {err:#}");
+    }
+    Ok(())
+}
+
+/// `--local` turns off Atomdrift OpenHash while still honoring both
 /// `--llm` and `SCAN_LLM`; `--offline` disables the LLM unconditionally.
 #[test]
 fn local_honors_llm_flag_and_env() -> Result<()> {

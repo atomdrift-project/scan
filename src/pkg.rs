@@ -43,10 +43,10 @@ pub fn run_pkg(purl: &str, config: &ScanConfig) -> Result<ScanSummary> {
     let Some(purl) = fletch::purl::normalize(&prefixed) else {
         anyhow::bail!("not a package URL: {raw} (expected pkg:<type>/<name>[@version])");
     };
-    // Atomdrift Uplink first: a package it already judges is answered
+    // Atomdrift OpenHash first: a package it already judges is answered
     // without being fetched. Anything else goes through the fetch below,
     // whose bytes get a second chance by digest.
-    if crate::remote::asking()
+    if config.takes_remote_answers()
         && let Some((sha, verdict)) = crate::remote::known_purl(&purl)
     {
         return crate::engine::report_remote(config, &purl, &sha, Some(&purl), &verdict);

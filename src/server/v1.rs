@@ -17,10 +17,10 @@ use super::access::{RequestId, Subject, with_subject};
 use super::analyze::{self, Job, RequestFollow};
 use super::decision::{FprSelection, V1Decision};
 use super::error::ApiError;
-use super::flight::{Artifact, Attachment, FlightKey, Outcome};
+use super::flight::{Artifact, Attachment, FlightKey, Known, Outcome};
 use super::input::sanitize_upload_filename;
 use super::locate::{
-    Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, valid_http_url,
+    Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, stand_in, valid_http_url,
     valid_upload_source_url,
 };
 use crate::upload::Origin;
@@ -337,6 +337,7 @@ impl V1Analyze {
         let follow = RequestFollow {
             policy: v1_follow_policy(&q, state.config.fetch).map_err(|e| Box::new(e.response()))?,
             refresh: q.refresh,
+            force: q.force || q.fresh || q.refresh,
         };
         let url = match q.url.as_slice() {
             [] => None,
@@ -550,6 +551,22 @@ async fn read_body(
     Ok((buf.freeze(), crate::digest::hex(&digest.finalize())))
 }
 
+/// What is known of `key` before spending an analysis on it: what a lookup
+/// here holds, then what OpenHash holds that may stand in for one. A caller who
+/// asks for a `fresh` answer is not given OpenHash's, which may be a kept one.
+async fn known(
+    state: &AppState,
+    req: &V1Analyze,
+    key: &Key,
+    size: Option<u64>,
+) -> (V1Decision, Source) {
+    let held = decide(state.corpus.as_deref(), key, req.budget, req.q.fresh).await;
+    if req.q.fresh {
+        return held;
+    }
+    stand_in(held, key, size, req.budget).await
+}
+
 /// Analyze the bytes a caller sent, rather than a package they named.
 ///
 /// The digest is the identity, so two callers uploading the same artifact share
@@ -602,8 +619,7 @@ async fn analyze_bytes(
         && !req.q.refresh
         && let Ok(key) = Key::parse(Some(&sha), None, None)
     {
-        let (decided, source) =
-            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
+        let (decided, source) = known(state, req, &key, Some(bytes.len() as u64)).await;
         if decided.is_answerable() {
             tracing::info!(
                 id = request_id,
@@ -867,8 +883,7 @@ async fn analyze_url(state: &Arc<AppState>, req: &V1Analyze, url: String) -> Res
         && !req.q.refresh
         && let Ok(key) = Key::parse(None, None, Some(&url))
     {
-        let (decided, source) =
-            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
+        let (decided, source) = known(state, req, &key, None).await;
         let decided = decided.with_url(Some(&url));
         if decided.is_answerable() {
             tracing::info!(
@@ -886,11 +901,14 @@ async fn analyze_url(state: &Arc<AppState>, req: &V1Analyze, url: String) -> Res
     if let Err(refusal) = state.admit_request(request_id).await {
         return refused(req, &refusal);
     }
-    let attachment = state.flights.join(FlightKey::new(
-        Artifact::Url(url.clone()),
-        req.follow.policy.selection_bits(),
-        state.config.fetch.selection_bits(),
-    ));
+    let attachment = state.flights.join(
+        FlightKey::new(
+            Artifact::Url(url.clone()),
+            req.follow.policy.selection_bits(),
+            state.config.fetch.selection_bits(),
+        )
+        .forced(req.follow.force && crate::remote::asking()),
+    );
     if attachment.leads() {
         tracing::info!(id = request_id, url = %url, origin = req.origin.as_ref().map(Origin::as_str), "--> POST /v1/analyze");
         analyze::lead(
@@ -935,8 +953,7 @@ async fn analyze_purl(
         && !req.q.refresh
         && let Ok(key) = Key::parse(None, Some(&asked), None)
     {
-        let (decided, source) =
-            decide(state.corpus.as_deref(), &key, req.budget, req.q.fresh).await;
+        let (decided, source) = known(state, req, &key, None).await;
         let decided = decided.asked_about(Some(&asked));
         if decided.is_answerable() {
             tracing::info!(
@@ -960,11 +977,14 @@ async fn analyze_purl(
         return refused(req, &refusal);
     }
 
-    let attachment = state.flights.join(FlightKey::new(
-        Artifact::Purl(purl.clone()),
-        req.follow.policy.selection_bits(),
-        state.config.fetch.selection_bits(),
-    ));
+    let attachment = state.flights.join(
+        FlightKey::new(
+            Artifact::Purl(purl.clone()),
+            req.follow.policy.selection_bits(),
+            state.config.fetch.selection_bits(),
+        )
+        .forced(req.follow.force && crate::remote::asking()),
+    );
     if attachment.leads() {
         tracing::info!(id = request_id, purl = %purl, origin = req.origin.as_ref().map(Origin::as_str), "--> POST /v1/analyze");
         analyze::lead(
@@ -1086,7 +1106,7 @@ impl Named {
     /// for the same artifact. The verdict is stored under the normalized key;
     /// only the answer going back out is spelled the caller's way.
     fn decision(&self, result: &crate::engine::ScanResult, budget: FprSelection) -> V1Decision {
-        match self {
+        let mut decided = match self {
             Self::Purl { key, asked } => {
                 let verdict = crate::lookup::Verdict::from_scan(result, Some(key));
                 V1Decision::stored_with_policy(&verdict, Some(key), budget).asked_about(Some(asked))
@@ -1099,7 +1119,23 @@ impl Named {
                 let verdict = crate::lookup::Verdict::from_scan(result, None);
                 V1Decision::stored_with_policy(&verdict, None, budget).asked_about(None)
             }
-        }
+        };
+        decided.warning.clone_from(&result.warning);
+        decided
+    }
+
+    /// OpenHash's verdict on the bytes this artifact was fetched as.
+    fn known(&self, known: &Known, budget: FprSelection) -> V1Decision {
+        let purl = match self {
+            Self::Purl { asked, .. } => Some(asked.as_str()),
+            Self::Url(_) | Self::Upload { .. } => None,
+        };
+        let url = match self {
+            Self::Url(url) => Some(url.as_str()),
+            Self::Purl { .. } | Self::Upload { .. } => None,
+        };
+        V1Decision::openhash(&known.sha256, purl, &known.verdict, budget)
+            .map_or_else(|| self.unavailable(), |decided| decided.with_url(url))
     }
 
     /// No decision about this artifact, spelled as a decision would be.
@@ -1210,6 +1246,11 @@ fn outcome_response(
             );
             resp
         }
+        Outcome::Known(known) => answered(
+            named.known(known, framing.budget),
+            Source::OpenHash,
+            crate::duration_ms(framing.started.elapsed()),
+        ),
         // A refusal keeps its status: the caller's router uses it to send the
         // work somewhere that can take it, which a decision in a 200 body
         // cannot be made to do.
@@ -1345,6 +1386,10 @@ fn streamed(attachment: Attachment, named: Named, framing: V1Framing) -> Respons
                 } else {
                     named.decision(result, budget)
                 }
+            }
+            Outcome::Known(known) => {
+                tracing::info!(id = request_id, subject = %named.subject(), elapsed_ms = elapsed, "streamed request answered by OpenHash");
+                named.known(known, budget)
             }
             Outcome::Failed(refusal) if refusal.status == StatusCode::TOO_MANY_REQUESTS => {
                 // Refused after the stream began (a big whale found every slot

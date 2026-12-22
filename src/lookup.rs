@@ -106,8 +106,14 @@ pub struct Verdict {
     pub purl: Option<String>,
     /// The LLM's one-sentence account of the artifact, when `--llm` ran, in
     /// its own words whether or not the verdict followed it.
+    /// Where OpenHash was asked, its sentence instead for a file a person
+    /// reviewed, or one this machine's model said nothing of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// What a person's review ruled these bytes to be, when OpenHash said one
+    /// did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<crate::hopper::ReviewLabel>,
     /// Worst findings, most critical first, at most `MAX_STORED_HITS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Hit>,
@@ -135,6 +141,15 @@ impl Verdict {
             }
             Some(crate::interpret::Interpretation::Failed(_)) | None => None,
         };
+        let label = result.review();
+        // A review's account outranks this machine's model; otherwise the
+        // local interpretation leads and OpenHash's stands in for none.
+        let openhash = result.openhash_reason.clone();
+        let why = if label.is_some() {
+            openhash.or(why)
+        } else {
+            why.or(openhash)
+        };
         let fpr_policy = result.fpr_policy;
         Self {
             sha256: result.sha256.clone(),
@@ -152,6 +167,7 @@ impl Verdict {
             at: result.analyzed_at.clone(),
             purl: purl.map(str::to_owned),
             why,
+            label,
             hits: report.map(|report| report.hits(purl)).unwrap_or_default(),
             traits: report
                 .and_then(|report| report.traits_version())
@@ -784,6 +800,7 @@ mod tests {
             at: "2026-08-20T00:00:00Z".to_string(),
             purl: None,
             why: None,
+            label: None,
             traits: None,
             traits_at: None,
             hits: Vec::new(),
@@ -1223,6 +1240,7 @@ mod pick_verdict_tests {
             at: "2026-01-01T00:00:00Z".to_owned(),
             purl: None,
             why: None,
+            label: None,
             traits: None,
             traits_at: None,
             hits: Vec::new(),

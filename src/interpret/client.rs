@@ -11,10 +11,11 @@ use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 
 use super::breaker::{Admit, BREAKER_COOLDOWN, BREAKER_TRIP_AFTER, BREAKERS, Breakers};
+use super::provider::{Effort, split_effort};
 use super::{
-    Attempt, InterpretConfig, LLM_CONNECT_TIMEOUT, LlmCaller, LlmGrade, MAX_TOKENS,
-    OPENROUTER_AUTO_MIN_TOKENS, OPENROUTER_DEFAULT_MODEL, OPENROUTER_MIN_TIMEOUT_SECS,
-    is_openrouter_endpoint,
+    Attempt, HIGH_EFFORT_MIN_TIMEOUT_SECS, HOSTED_MIN_TIMEOUT_SECS, InterpretConfig,
+    LLM_CONNECT_TIMEOUT, LlmCaller, LlmGrade, MAX_TOKENS, OPENROUTER_AUTO_MIN_TOKENS,
+    OPENROUTER_DEFAULT_MODEL, Provider, THINKING_MIN_TOKENS,
 };
 use crate::output::strip_ansi;
 
@@ -22,13 +23,53 @@ use crate::output::strip_ansi;
 /// listing almost instantly, and a hung socket should not stall startup.
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The Claude API version whose request and reply shapes this module speaks.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+/// A request body, in the shape its endpoint takes.
 #[derive(Serialize)]
-struct ChatRequest<'a> {
+#[serde(untagged)]
+pub(super) enum Body<'a> {
+    Chat(ChatRequest<'a>),
+    Messages(MessagesRequest<'a>),
+}
+
+/// Anthropic's `POST {base}/messages`. Its OpenAI-compatible endpoint would
+/// save this type but ignores the effort asked for. Sampling fields are
+/// absent because the API no longer takes them.
+#[derive(Serialize)]
+pub(super) struct MessagesRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    system: &'a str,
+    messages: [ChatMessage<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: &'static str,
+}
+
+/// `POST {base}/chat/completions`, the OpenAI shape everyone else takes.
+#[derive(Serialize)]
+pub(super) struct ChatRequest<'a> {
     model: &'a str,
     messages: [ChatMessage<'a>; 2],
-    temperature: f32,
-    max_tokens: u32,
+    /// Omitted for the vendors' own APIs, whose thinking models reject or
+    /// advise against anything but the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// OpenAI's replacement for `max_tokens`, which its newer models reject.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     stream: bool,
+    /// The effort asked for, where the endpoint takes it in OpenAI's spelling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     /// Chat-template switch (vLLM and compatible servers) that turns off a
     /// reasoning model's thinking phase: without it the model spends the
     /// token budget thinking and returns a null `content`. Omitted for
@@ -78,8 +119,39 @@ struct ModelList {
 }
 
 #[derive(Deserialize)]
-struct ModelEntry {
+pub(super) struct ModelEntry {
     id: String,
+    /// The model line, such as `opus`. Only Anthropic says.
+    #[serde(default)]
+    line: Option<String>,
+}
+
+/// Anthropic's reply. Thinking arrives as blocks of another type, which are
+/// never read: a grade is the model's answer, not its deliberation.
+#[derive(Deserialize)]
+struct MessagesResponse {
+    #[serde(default)]
+    content: Vec<ContentBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    usage: Option<MessagesUsage>,
+}
+
+#[derive(Deserialize)]
+struct ContentBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct MessagesUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -93,16 +165,18 @@ struct ChatResponse {
 }
 
 #[derive(Deserialize, Default)]
-struct Usage {
+pub(super) struct Usage {
     #[serde(default)]
-    prompt_tokens: u64,
+    pub(super) prompt_tokens: u64,
     #[serde(default)]
-    completion_tokens: u64,
+    pub(super) completion_tokens: u64,
 }
 
 #[derive(Deserialize)]
 struct Choice {
     message: RespMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -124,10 +198,10 @@ struct GradeReason {
 /// A failed LLM call, classified by whether it implies the endpoint is unhealthy.
 #[derive(Debug)]
 pub(super) enum CallError {
-    /// Unreachable, or a 5xx other than 503 — the endpoint is down; counts
+    /// Unreachable, or any other 5xx — the endpoint is down; counts
     /// against its breaker.
     Transport(anyhow::Error),
-    /// 408, 429, 503, or a request that timed out after connecting — the
+    /// 408, 429, 503, 529, or a request that timed out after connecting — the
     /// endpoint is up but shedding load; counts against its breaker, which
     /// then probes it again sooner.
     Overloaded(anyhow::Error),
@@ -267,7 +341,7 @@ pub(super) fn chat_raw_with(
             )));
             continue;
         }
-        let timeout = attempt_timeout(cfg, at.base_url);
+        let timeout = attempt_timeout(cfg, *at);
         let e = match chat_once(client, *at, timeout, system, user, max_tokens, priority) {
             Ok(content) => {
                 if breakers.answered(at.base_url) {
@@ -336,16 +410,19 @@ pub(super) fn chat_raw_with(
     Err(err.unwrap_or_else(|| CallError::Transport(anyhow!("no LLM endpoint configured"))))
 }
 
-/// How long one attempt against `base_url` may take: the configured timeout
-/// for the local origin, and at least [`OPENROUTER_MIN_TIMEOUT_SECS`] for a
-/// hosted route that cannot answer on a short origin budget.
-pub(super) fn attempt_timeout(cfg: &InterpretConfig, base_url: &str) -> Duration {
-    if is_openrouter_endpoint(base_url) {
-        cfg.timeout
-            .max(Duration::from_secs(OPENROUTER_MIN_TIMEOUT_SECS))
+/// How long one attempt may take: the configured timeout, raised to
+/// [`HOSTED_MIN_TIMEOUT_SECS`] for a hosted route that cannot answer on a short
+/// origin budget, and to [`HIGH_EFFORT_MIN_TIMEOUT_SECS`] for a model told to
+/// think hard.
+pub(super) fn attempt_timeout(cfg: &InterpretConfig, at: Attempt<'_>) -> Duration {
+    let floor = if split_effort(at.model).1 >= Some(Effort::High) {
+        HIGH_EFFORT_MIN_TIMEOUT_SECS
+    } else if Provider::of(at.base_url) != Provider::Compatible {
+        HOSTED_MIN_TIMEOUT_SECS
     } else {
-        cfg.timeout
-    }
+        0
+    };
+    cfg.timeout.max(Duration::from_secs(floor))
 }
 
 /// POST a system+user prompt to one endpoint and return the model's reply text,
@@ -359,8 +436,13 @@ fn chat_once(
     max_tokens: u32,
     priority: u8,
 ) -> std::result::Result<String, CallError> {
-    let mut body = chat_request(at, system, user, max_tokens, priority);
-    let url = format!("{}/chat/completions", at.base_url.trim_end_matches('/'));
+    let provider = Provider::of(at.base_url);
+    let mut body = request_body(provider, at.model, system, user, max_tokens, priority);
+    let path = match body {
+        Body::Chat(_) => "chat/completions",
+        Body::Messages(_) => "messages",
+    };
+    let url = format!("{}/{path}", at.base_url.trim_end_matches('/'));
     let prompt_bytes = system.len() + user.len();
     tracing::debug!(
         model = %at.model,
@@ -371,7 +453,8 @@ fn chat_once(
         "LLM request"
     );
     let started = Instant::now();
-    let reply = post(client, at, &url, timeout, &mut body).and_then(|resp| decode(resp, &url));
+    let reply =
+        post(client, at, &url, timeout, &mut body).and_then(|resp| decode(provider, resp, &url));
     // One line per call at info, whatever the outcome: what was sent (size),
     // what came back (tokens), and how long it took. A slow percentile that
     // is "the LLM" is only actionable when the log says which calls were slow
@@ -400,17 +483,44 @@ fn chat_once(
     }
 }
 
-/// The request body for one endpoint: the prompt, plus whichever switches that
-/// endpoint takes to answer rather than think aloud, and the queue priority
-/// where it understands one.
-fn chat_request<'a>(
-    at: Attempt<'a>,
+/// The request body for one endpoint: the prompt, the effort asked for or else
+/// whichever switches that endpoint takes to answer rather than think aloud,
+/// and the queue priority where it understands one.
+pub(super) fn request_body<'a>(
+    provider: Provider,
+    model: &'a str,
     system: &'a str,
     user: &'a str,
     max_tokens: u32,
     priority: u8,
-) -> ChatRequest<'a> {
-    let openrouter = is_openrouter_endpoint(at.base_url);
+) -> Body<'a> {
+    let (model, effort) = split_effort(model);
+    let effort = effort.map(Effort::as_str);
+    let auto_routed = model == OPENROUTER_DEFAULT_MODEL;
+    // Never shrink a caller's larger request. A vendor's model thinks unless
+    // told otherwise, and any model does once given an effort. `auto`'s "low"
+    // below is only a hint some providers ignore, so it too gets room left to
+    // answer in.
+    let max_tokens = if provider.is_vendor() || effort.is_some() {
+        max_tokens.max(THINKING_MIN_TOKENS)
+    } else if auto_routed {
+        max_tokens.max(OPENROUTER_AUTO_MIN_TOKENS)
+    } else {
+        max_tokens
+    };
+    let user = ChatMessage {
+        role: "user",
+        content: user,
+    };
+    if provider == Provider::Claude {
+        return Body::Messages(MessagesRequest {
+            model,
+            max_tokens,
+            system,
+            messages: [user],
+            output_config: effort.map(|effort| OutputConfig { effort }),
+        });
+    }
     // A pinned model is one known to accept disabling reasoning outright, so
     // it gets `enabled: false`. `openrouter/auto` (the default when none is
     // pinned) routes each request to a model nobody can predict, and some
@@ -420,48 +530,54 @@ fn chat_request<'a>(
     // and (unlike sending no `reasoning` field at all) keeps the model from
     // spending the whole completion budget thinking and returning truncated
     // or empty `content`.
-    let auto_routed = at.model == OPENROUTER_DEFAULT_MODEL;
-    let reasoning = openrouter.then_some(if auto_routed {
+    let reasoning = (provider == Provider::OpenRouter).then(|| {
+        let effort = effort.or(auto_routed.then_some("low"));
         ReasoningParam {
-            enabled: None,
-            effort: Some("low"),
-        }
-    } else {
-        ReasoningParam {
-            enabled: Some(false),
-            effort: None,
+            enabled: effort.is_none().then_some(false),
+            effort,
         }
     });
-    // `effort: "low"` above is only a hint some providers ignore, so also
-    // widen the budget itself — never shrink a caller's larger request — so
-    // an auto-routed model that reasons anyway still has room left to answer.
-    let max_tokens = if auto_routed {
-        max_tokens.max(OPENROUTER_AUTO_MIN_TOKENS)
-    } else {
-        max_tokens
-    };
-    ChatRequest {
-        model: at.model,
+    let compatible = provider == Provider::Compatible;
+    let openai = provider == Provider::OpenAi;
+    Body::Chat(ChatRequest {
+        model,
         messages: [
             ChatMessage {
                 role: "system",
                 content: system,
             },
-            ChatMessage {
-                role: "user",
-                content: user,
-            },
+            user,
         ],
-        temperature: 0.0,
-        max_tokens,
+        temperature: (!provider.is_vendor()).then_some(0.0),
+        max_tokens: (!openai).then_some(max_tokens),
+        max_completion_tokens: openai.then_some(max_tokens),
         stream: false,
-        chat_template_kwargs: (!openrouter).then_some(ChatTemplateKwargs {
-            enable_thinking: false,
+        reasoning_effort: effort.filter(|_| reasoning.is_none()),
+        chat_template_kwargs: compatible.then_some(ChatTemplateKwargs {
+            enable_thinking: effort.is_some(),
         }),
         reasoning,
-        // OpenRouter does not know the field, and 0 is vLLM's default, so it
-        // is sent only when it says something to a server that reads it.
-        priority: (!openrouter && priority > 0).then_some(priority),
+        // The hosted services do not know the field, and 0 is vLLM's default,
+        // so it is sent only when it says something to a server that reads it.
+        priority: (compatible && priority > 0).then_some(priority),
+    })
+}
+
+/// Add what identifies us to an endpoint: the key, and for Claude the API
+/// version it requires.
+fn authorize(
+    req: reqwest::blocking::RequestBuilder,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    let req = if Provider::of(base_url) == Provider::Claude {
+        req.header("anthropic-version", ANTHROPIC_VERSION)
+    } else {
+        req
+    };
+    match api_key.filter(|k| !k.is_empty()) {
+        Some(key) => req.bearer_auth(key),
+        None => req,
     }
 }
 
@@ -473,21 +589,21 @@ fn post(
     at: Attempt<'_>,
     url: &str,
     timeout: Duration,
-    body: &mut ChatRequest<'_>,
+    body: &mut Body<'_>,
 ) -> std::result::Result<Response, Failure> {
-    let send = |body: &ChatRequest<'_>| {
+    let send = |body: &Body<'_>| {
         // Per request, not per client: the client is shared across the chain
         // and its own timeout is the origin's, which a hosted fallback outlives.
-        let mut req = client.post(url).json(body).timeout(timeout);
-        if let Some(key) = at.api_key.filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
-        crate::http_debug::send(req)
+        let req = client.post(url).json(body).timeout(timeout);
+        crate::http_debug::send(authorize(req, at.base_url, at.api_key))
             .with_context(|| format!("posting to {url}"))
             .map_err(transport)
     };
     let mut resp = send(body)?;
-    if body.priority.is_some() && resp.status() == StatusCode::BAD_REQUEST {
+    if resp.status() == StatusCode::BAD_REQUEST
+        && let Body::Chat(chat) = body
+        && chat.priority.is_some()
+    {
         // A vLLM not started with `--scheduling-policy priority` refuses any
         // non-zero priority outright. That is a deployment mismatch, not a
         // reason to give up on the sample — and certainly not one to fall
@@ -501,7 +617,7 @@ fn post(
             "LLM endpoint refused a request carrying a queue priority; \
              resending without it"
         );
-        body.priority = None;
+        chat.priority = None;
         resp = send(body)?;
     }
     let status = resp.status();
@@ -516,15 +632,16 @@ fn post(
         "LLM endpoint returned {status}: {:?}",
         body_snippet(raw.trim())
     );
-    // 408, 429 and 503 are the endpoint shedding load, and other 5xx it
-    // failing, so both count against its health; any other 4xx is our request
+    // 408, 429, 503 and Anthropic's 529 are the endpoint shedding load, and
+    // other 5xx it failing, so both count against its health; any other 4xx is our request
     // being wrong.
     let e = if matches!(
         status,
         StatusCode::REQUEST_TIMEOUT
             | StatusCode::TOO_MANY_REQUESTS
             | StatusCode::SERVICE_UNAVAILABLE
-    ) {
+    ) || status.as_u16() == 529
+    {
         CallError::Overloaded(e)
     } else if status.is_server_error() {
         CallError::Transport(e)
@@ -551,8 +668,13 @@ fn transport(e: anyhow::Error) -> Failure {
 }
 
 /// Read a success response and return the reply text with the endpoint's
-/// token accounting.
-fn decode(resp: Response, url: &str) -> std::result::Result<(String, Option<Usage>), Failure> {
+/// token accounting. A reply with no text in it — a refusal, or a budget spent
+/// thinking — is a failure, so the next endpoint is asked.
+fn decode(
+    provider: Provider,
+    resp: Response,
+    url: &str,
+) -> std::result::Result<(String, Option<Usage>), Failure> {
     let bad_reply = |e: anyhow::Error| (CallError::BadReply(e), "bad-reply".to_owned());
     let html_content_type = resp
         .headers()
@@ -577,20 +699,106 @@ fn decode(resp: Response, url: &str) -> std::result::Result<(String, Option<Usag
             body_snippet(&raw),
         )));
     }
-    let parsed: ChatResponse = serde_json::from_str(&raw).map_err(|e| {
+    let (content, stopped, usage) = parse_reply(provider, &raw).map_err(|e| {
         bad_reply(anyhow!(
             "decoding LLM response ({} bytes): {e}; body starts: {:?}",
             raw.len(),
             body_snippet(&raw),
         ))
     })?;
-    let content = parsed
+    if content.trim().is_empty() {
+        return Err(bad_reply(anyhow!(
+            "endpoint at {url} returned an empty reply (stopped: {})",
+            stopped.as_deref().unwrap_or("no reason given")
+        )));
+    }
+    Ok((content, usage))
+}
+
+/// The text of a reply body, why the model stopped, and what it cost.
+pub(super) fn parse_reply(
+    provider: Provider,
+    raw: &str,
+) -> serde_json::Result<(String, Option<String>, Option<Usage>)> {
+    if provider == Provider::Claude {
+        let reply: MessagesResponse = serde_json::from_str(raw)?;
+        let text = reply
+            .content
+            .into_iter()
+            .filter(|block| block.kind == "text")
+            .map(|block| block.text)
+            .collect();
+        let usage = reply.usage.map(|u| Usage {
+            prompt_tokens: u.input_tokens,
+            completion_tokens: u.output_tokens,
+        });
+        return Ok((text, reply.stop_reason, usage));
+    }
+    let reply: ChatResponse = serde_json::from_str(raw)?;
+    let (text, stopped) = reply
         .choices
         .into_iter()
         .next()
-        .and_then(|c| c.message.content)
+        .map(|c| (c.message.content.unwrap_or_default(), c.finish_reason))
         .unwrap_or_default();
-    Ok((content, parsed.usage))
+    Ok((text, stopped, reply.usage))
+}
+
+/// The model to ask `base_url` for, given the `MODEL[@EFFORT]` the operator
+/// named, if any.
+///
+/// With no name, a hosted service gets its [`Provider::default_model`] and any
+/// other server is asked what it serves. A Claude model may go by a short name
+/// (see [`claude_model`]), as its default does. An effort is carried through
+/// as given.
+///
+/// # Errors
+/// When the endpoint had to be asked and could not say.
+pub(crate) fn resolve_model(
+    base_url: &str,
+    api_key: Option<&str>,
+    named: Option<&str>,
+) -> Result<String> {
+    let provider = Provider::of(base_url);
+    let (name, effort) = split_effort(named.unwrap_or_default());
+    let name = match name {
+        "" => provider.default_model(),
+        name => Some(name),
+    };
+    let model = match name {
+        None => discover_model(base_url, api_key)?,
+        Some(name) if provider == Provider::Claude => {
+            claude_model(name, || list_models(base_url, api_key))?
+        }
+        Some(name) => name.to_owned(),
+    };
+    Ok(match effort {
+        Some(effort) => format!("{model}@{}", effort.as_str()),
+        None => model,
+    })
+}
+
+/// A Claude model's API name from a shorter one: `opus-5.5` is
+/// `claude-opus-5-5`, and a line with no version, `opus`, is its newest model.
+/// Resolving that here rather than from a built-in table keeps it current, and
+/// means the verdict and its cache key name the model that actually answered.
+pub(super) fn claude_model(
+    name: &str,
+    list: impl FnOnce() -> Result<Vec<ModelEntry>>,
+) -> Result<String> {
+    let id = name.replace('.', "-");
+    let short = id.strip_prefix("claude-").unwrap_or(&id);
+    if short.contains(|c: char| c.is_ascii_digit()) {
+        return Ok(format!("claude-{short}"));
+    }
+    // Newest first, by the API's own promise.
+    let model = list()?
+        .into_iter()
+        .find(|m| m.line.as_deref() == Some(short))
+        .map(|m| m.id)
+        .ok_or_else(|| anyhow!("no Claude model is called {name:?}"))?;
+    tracing::info!(model = %model, name, "selected LLM model");
+    Ok(model)
 }
 
 /// Discover the model to grade with by listing `{base}/models` (the standard
@@ -607,14 +815,34 @@ fn decode(resp: Response, url: &str) -> std::result::Result<(String, Option<Usag
 /// fixes (start the server, add a key or the missing `/v1`, pin `--llm-model`)
 /// and a caller cannot distinguish them from a bare `None`.
 pub fn discover_model(base_url: &str, api_key: Option<&str>) -> Result<String> {
-    let client = http_client()?;
-    let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let key = api_key.filter(|k| !k.is_empty());
-    let mut req = client.get(&url).timeout(MODEL_LIST_TIMEOUT);
-    if let Some(key) = key {
-        req = req.bearer_auth(key);
+    // Only replace on a strictly larger inferred size, so equal-size models keep
+    // the endpoint's listing order (first wins).
+    let mut best: Option<(f64, String)> = None;
+    for entry in list_models(base_url, api_key)? {
+        let size = param_billions(&entry.id).unwrap_or(-1.0);
+        if best.as_ref().is_none_or(|(b, _)| size > *b) {
+            best = Some((size, entry.id));
+        }
     }
-    let resp = crate::http_debug::send(req)
+    let chosen = best
+        .map(|(_, id)| id)
+        .ok_or_else(|| anyhow!("{base_url} listed no models"))?;
+    tracing::info!(model = %chosen, endpoint = %base_url, "selected LLM model");
+    Ok(chosen)
+}
+
+/// `GET {base}/models`, in the endpoint's order.
+fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<ModelEntry>> {
+    let client = http_client()?;
+    // Anthropic pages its listing, 20 to a page unless asked for more.
+    let query = match Provider::of(base_url) {
+        Provider::Claude => "?limit=1000",
+        _ => "",
+    };
+    let url = format!("{}/models{query}", base_url.trim_end_matches('/'));
+    let key = api_key.filter(|k| !k.is_empty());
+    let req = client.get(&url).timeout(MODEL_LIST_TIMEOUT);
+    let resp = crate::http_debug::send(authorize(req, base_url, key))
         .map_err(|e| anyhow!("GET {url} failed ({e}); is the endpoint running?"))?;
     let status = resp.status();
     if !status.is_success() {
@@ -627,20 +855,7 @@ pub fn discover_model(base_url: &str, api_key: Option<&str>) -> Result<String> {
         .map_err(anyhow::Error::from)
         .and_then(|raw| serde_json::from_str(&raw).map_err(anyhow::Error::from))
         .map_err(|e| anyhow!("GET {url} did not answer with an OpenAI model list ({e})"))?;
-    // Only replace on a strictly larger inferred size, so equal-size models keep
-    // the endpoint's listing order (first wins).
-    let mut best: Option<(f64, String)> = None;
-    for entry in list.data {
-        let size = param_billions(&entry.id).unwrap_or(-1.0);
-        if best.as_ref().is_none_or(|(b, _)| size > *b) {
-            best = Some((size, entry.id));
-        }
-    }
-    let chosen = best
-        .map(|(_, id)| id)
-        .ok_or_else(|| anyhow!("GET {url} listed no models"))?;
-    tracing::info!(model = %chosen, endpoint = %base_url, "selected LLM model");
-    Ok(chosen)
+    Ok(list.data)
 }
 
 /// The actionable half of a failed `{base}/models`: what an operator would have
@@ -654,10 +869,11 @@ pub(super) fn status_hint(status: reqwest::StatusCode, base_url: &str, keyed: bo
             format!(" — an OpenAI-compatible base URL usually ends in /v1; try --llm {base}/v1")
         }
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            let sources = Provider::of(base_url).key_sources();
             if keyed {
-                " — the endpoint rejected the key (SCAN_LLM_KEY or ~/.tok/llm)".to_string()
+                format!(" — the endpoint rejected the key ({sources})")
             } else {
-                " — the endpoint wants a key: SCAN_LLM_KEY or ~/.tok/llm".to_string()
+                format!(" — the endpoint wants a key: {sources}")
             }
         }
         _ => String::new(),

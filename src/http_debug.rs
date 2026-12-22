@@ -1,5 +1,5 @@
 //! `DEBUG_HTTP=1`: a console line for every HTTP exchange this process
-//! makes — Uplink and hopper lookups, uploads, LLM calls, rule and model
+//! makes — OpenHash and hopper lookups, uploads, LLM calls, rule and model
 //! downloads — naming the method and URL, the bytes each way, how long it
 //! took and the status it ended with. fletch logs its fetches under the same
 //! target, so one switch shows both.

@@ -29,13 +29,15 @@ To catch suspicious and dual-use files in CI, check `severity` or the
 | `likelihood` | Estimated likelihood of hostility from 0 to 1, when available |
 | `label` | A reviewer's ruling on these bytes (`good`, `bad`, `dual-use`), or `null` |
 | `reason` | A short explanation or error, when available |
+| `warning` | Present only when something the answer wanted was missing, such as `OpenHash not consulted: HTTP 503 Service Unavailable`. The decision still stands on everything else. |
 | `findings` | The strongest evidence, most severe first |
 | `engine_version`, `traits_version` | Scanner build and rules commit |
 | `ingested_at`, `analyzed_at`, `traits_at` | First seen, analyzed, and rules committed (RFC 3339) |
 | `schema` | Decision format version, currently `4` |
 
-The [server](SERVER_API.md) uses the same fields. The CLI adds `path` and,
-for results from local filters or OpenHash, `source` (`bloom` or `uplink`).
+The [server](SERVER_API.md) uses the same fields. Results from OpenHash add
+`source` (`openhash`). The CLI adds `path` and, for results from local filters,
+a `source` of `bloom`.
 `atomscan ps` also reports `pids` and whether the binary was `deleted`.
 
 ### Reading `fires_at`
@@ -69,13 +71,16 @@ Each analyzed artifact starts a new report. Read the lines in order.
 | Files | The artifact first, then archive members. Each has `sha256`, `size`, and `type`. |
 | Reports | Findings and facts. A file's `report` is the SHA-256 of its report line. |
 
-Read `verdict` for the outcome and `ml`, `floor`, `llm`, or `uplink` for the
+Read `verdict` for the outcome and `ml`, `floor`, `llm`, or `openhash` for the
 evidence behind it. `contents` lists archive members. By default, atomscan keeps
 up to 256 members for their findings, plus their parent containers.
+If OpenHash couldn't be reached, the artifact's line has a `warning` instead of `openhash`.
 `refs` lists dependencies, commands, and URLs. A `sha256` means atomscan fetched the reference.
 
-Changing sensitivity only regrades the compact decision. If a file has no
-local analysis, you'll get a single `decision` line even in `json-full` mode.
+Changing sensitivity only regrades the compact decision. `json-full` reuses a
+recent full result when it has one and otherwise analyzes the file, even if
+OpenHash already has a verdict. When you scan a directory, files that local filters
+recognize as good still get a single `decision` line. Use `--mode slow` to analyze those too.
 
 ## Render saved reports locally
 

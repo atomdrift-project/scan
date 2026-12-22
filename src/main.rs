@@ -245,23 +245,6 @@ struct Cli {
     command: Option<Commands>,
 }
 
-/// The binary's online default: everything the artifact itself reaches, but not
-/// CI — GitHub Actions run only on a runner and never land in an installed
-/// artifact, so auditing them is an explicit
-/// `--follow=ci-actions`/`--follow=all` opt-in.
-/// Keep `FetchPolicy::default` offline for the library API.
-///
-/// Must agree with the `default_missing_value` on `Cli::follow`, so a bare
-/// `--follow` and an absent one select the same targets.
-fn default_cli_follow_policy() -> scan::fetch::FetchPolicy {
-    scan::fetch::FetchPolicy {
-        urls: true,
-        packages: true,
-        deps: true,
-        ..scan::fetch::FetchPolicy::default()
-    }
-}
-
 /// Publish the known-good/known-bad filters process-wide, so
 /// `scan::fetch::age_gate` can skip a dependency whose coordinate is already
 /// vouched. This is deliberately separate from `ScanConfig::with_bloom`, which
@@ -435,6 +418,30 @@ fn resolve_hopper(hopper: Option<String>) -> Option<String> {
 
 fn resolve_hopper_value(hopper: Option<String>, env: Option<String>) -> Option<String> {
     hopper.or(env).filter(|url| !url.trim().is_empty())
+}
+
+/// The primary hopper address list `command` will use, or `None` when it uses
+/// none.
+///
+/// # Errors
+/// Refuses an address that cannot be a hopper's, primary or replica.
+fn checked_hopper(command: &Run, env: Option<String>) -> Result<Option<String>> {
+    let (hopper, replica) = match command {
+        Run::Path { hopper, .. } | Run::Url { hopper, .. } | Run::Purl { hopper, .. } => {
+            (hopper.hopper.clone(), None)
+        }
+        Run::Ps | Run::Sys => (None, None),
+        Run::Serve(args) => (args.hopper.clone(), args.hopper_replica.as_deref()),
+        Run::Rules { .. } | Run::Login | Run::Validate | Run::Version => return Ok(None),
+    };
+    let hopper = resolve_hopper_value(hopper, env);
+    if let Some(raw) = hopper.as_deref() {
+        scan::hopper::check(raw).context("invalid --hopper / SCAN_HOPPER")?;
+    }
+    if let Some(raw) = replica {
+        scan::hopper::check(raw).context("invalid --hopper-replica / SCAN_HOPPER_REPLICA")?;
+    }
+    Ok(hopper)
 }
 
 /// Every subcommand: `render`, which runs before the process is set up, and
@@ -905,6 +912,16 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
     configure_process(global, command)?;
     init_logging(global, command.is_daemon());
 
+    // Before any download or analysis: a scan whose results hopper would refuse
+    // is not worth starting. A server is only held to a well-formed address; it
+    // must come up while hopper is down. `--offline` uses no hopper.
+    if !global.offline
+        && let Some(hopper) = checked_hopper(command, scan::env::text(scan::env::SCAN_HOPPER))?
+        && command.is_scan()
+    {
+        scan::hopper::probe(&hopper).context("--hopper / SCAN_HOPPER is not usable")?;
+    }
+
     // Resolved after logging is up: with no hardcoded default, the model comes
     // from the endpoint's own listing, so which one was picked has to be
     // visible rather than swallowed by an uninitialized subscriber.
@@ -951,14 +968,14 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
     // `--no-update` disables it. Scanning commands only: the daemons refresh on
     // restart, and `version`/`rules` manage updates themselves.
     if command.is_scan() && global.offline {
-        // cleave installs a missing rules tree on first use; not here. Uplink
+        // cleave installs a missing rules tree on first use; not here. OpenHash
         // is never resolved, which leaves it off.
         cleave::traits_repo::try_resolve().context(
             "--offline needs rules already installed: run once without --offline to install them",
         )?;
         tracing::info!(
             event = "offline",
-            "no network: updates, Uplink, follows, hopper and the LLM are off"
+            "no network: updates, OpenHash, follows, hopper and the LLM are off"
         );
     } else if command.is_scan() {
         // A paid feed named with `--feed` needs a token before the refresh
@@ -980,18 +997,25 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
         // that needed a token has been asked for it by now, and one whose
         // token was refused has fallen back, possibly to open source, which
         // asks nothing. The payload formats render this machine's analysis,
-        // which a file Uplink answers never gets, so they never ask.
+        // which a file OpenHash answers never gets, so they never ask.
         let payload = matches!(
             global.format,
             scan::OutputFormat::Tiny | scan::OutputFormat::Interpret
         );
-        scan::remote::resolve(
-            global.local || payload,
-            cleave::feed::current().needs_token(),
-            cleave::traits_repo::try_resolve().ok().as_deref(),
-        )?;
+        resolve_openhash(global.local || payload)?;
     }
     Ok(interpret)
+}
+
+/// Decide whether this process asks Atomdrift OpenHash. Called once the rules
+/// are settled: which feed they came from, and whether they are a git
+/// checkout, is part of the answer.
+fn resolve_openhash(local: bool) -> Result<()> {
+    scan::remote::resolve(
+        local,
+        cleave::feed::current().needs_token(),
+        cleave::traits_repo::try_resolve().ok().as_deref(),
+    )
 }
 
 /// Settle the process's settings from its flags, and start the cache sweeper.
@@ -1097,25 +1121,25 @@ fn theme(global: &GlobalArgs, command: &Run) -> Option<scan::output::Theme> {
 
 /// The follow/fetch policy for `command`.
 ///
-/// When `--follow`/`SCAN_FOLLOW` is unset, an interactive scan follows what an
-/// installed artifact can reach (CI actions remain opt-in), while `serve`
-/// follows everything (see [`scan::fetch::default_service_follow_policy`]).
-/// An explicit selection is honored verbatim; the knobs always apply.
+/// A scan and `serve` follow the same references to the same depth: every
+/// kind, one level, unless `--follow`/`SCAN_FOLLOW` or `--follow-depth` say
+/// otherwise. `serve` answers for other hosts, so it alone also takes the
+/// native-binary dependencies of platforms other than this one.
 fn fetch_policy(global: &GlobalArgs, command: &Run) -> scan::fetch::FetchPolicy {
-    let daemon = command.is_daemon();
-    let default_follow = if daemon {
-        scan::fetch::default_service_follow_policy
-    } else {
-        default_cli_follow_policy
-    };
     if global.offline {
         return scan::fetch::FetchPolicy::default();
     }
-    global.fetch_policy(
-        global.follow.unwrap_or_else(default_follow),
+    let policy = global.fetch_policy(
+        global
+            .follow
+            .unwrap_or_else(scan::fetch::default_service_follow_policy),
         scan::fetch::DEFAULT_MAX_DEP_AGE_DAYS,
-        daemon,
-    )
+        false,
+    );
+    scan::fetch::FetchPolicy {
+        host_platform_only: !command.is_daemon(),
+        ..policy
+    }
 }
 
 /// The configuration every interactive scan runs with.
@@ -1130,12 +1154,8 @@ fn scan_config(
     let model_dir = scan::cli::resolve_model_dir(None)?;
     // The user selector grades the result, not the work used to get it.
     let level = scan::cli::operating_level(None, false, &model_dir);
-    // No hopper under `--offline` or `--local`, which send files nowhere,
-    // whatever `--hopper` or `SCAN_HOPPER` says.
-    let mut hopper = resolve_hopper(hopper).filter(|_| !global.offline);
-    if global.local && hopper.take().is_some() {
-        tracing::warn!("--local: not reporting to hopper");
-    }
+    // No hopper under `--offline`, whatever `--hopper` or `SCAN_HOPPER` says.
+    let hopper = resolve_hopper(hopper).filter(|_| !global.offline);
     scan::ScanConfig::new(model_dir, global.format, None)?
         .with_filter(global.display_filter())
         .with_extra(global.extra)
@@ -1298,6 +1318,7 @@ fn serve(
         },
     }
     .resolve()?;
+    resolve_openhash(global.local)?;
     if let Some(url) = config.hopper.as_deref() {
         tracing::info!(
             hopper = url,

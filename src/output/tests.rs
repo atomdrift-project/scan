@@ -67,9 +67,9 @@ fn bloom_mark_from_decision() {
     assert!(BloomMark::Conflicted.forces_terminal_display());
 }
 
-/// The card of a verdict Uplink answered for a file this run did not
+/// The card of a verdict OpenHash answered for a file this run did not
 /// analyze, as plain text.
-fn uplink_card(
+fn openhash_card(
     label: &str,
     sha256: &str,
     verdict: &crate::corpus_precheck::Verdict,
@@ -86,7 +86,6 @@ fn uplink_card(
             purl: None,
             verdict,
             class,
-            budget: 25,
             bloom_mark,
         },
         OutputFormat::Terminal,
@@ -95,11 +94,11 @@ fn uplink_card(
     String::from_utf8(out).expect("utf-8")
 }
 
-/// An Uplink verdict reads like a local result: the file, the verdict with
+/// An OpenHash verdict reads like a local result: the file, the verdict with
 /// the flag of the feeds that cite it, the digest. A file the known-malware
 /// list holds is labelled, exactly as a review labels one.
 #[test]
-fn uplink_verdict_renders_as_a_card() {
+fn openhash_verdict_renders_as_a_card() {
     let verdict = crate::corpus_precheck::Verdict {
         fires_at: Level::At(0),
         reason: None,
@@ -118,7 +117,7 @@ fn uplink_verdict_renders_as_a_card() {
     };
     let label = "/nonexistent/litellm-1.107.0-py3-none-any.whl";
     let card = |bloom_mark| {
-        uplink_card(
+        openhash_card(
             label,
             "2befe2a7",
             &verdict,
@@ -138,7 +137,7 @@ fn uplink_verdict_renders_as_a_card() {
     // An answer that counts the feeds shows the count.
     let mut counted = verdict.clone();
     counted.findings[0].feeds = Some(23);
-    let card = uplink_card(label, "2befe2a7", &counted, Classification::Hostile, None);
+    let card = openhash_card(label, "2befe2a7", &counted, Classification::Hostile, None);
     assert!(card.contains("\n     Hostile \u{2691}23\n"), "{card}");
 }
 
@@ -392,7 +391,7 @@ fn pids_line_lists_a_few_and_counts_the_rest() {
     assert!(many.ends_with("(deleted)"), "{many}");
 }
 
-/// A verdict Uplink settled carries its mark where a measured one carries
+/// A verdict OpenHash settled carries its mark where a measured one carries
 /// its confidence: confirmed, raised or lowered, whoever settled it, and a
 /// dual-use ruling under its own word.
 #[test]
@@ -435,12 +434,12 @@ fn a_settled_verdict_carries_its_mark_not_a_confidence() {
     );
 }
 
-/// An Uplink card for a reviewed file leads with the review's mark and the
+/// An OpenHash card for a reviewed file leads with the review's mark and the
 /// analysis's reason, and names each severe finding by its rule rather than
 /// its id: by the rule's description when the answer carries one. A hint is
 /// not evidence and stays off, whatever the review said.
 #[test]
-fn a_reviewed_uplink_card_shows_the_reason_and_its_findings() {
+fn a_reviewed_openhash_card_shows_the_reason_and_its_findings() {
     let finding = |id: &str, crit| crate::hopper::Finding {
         id: id.to_string(),
         crit,
@@ -465,7 +464,7 @@ fn a_reviewed_uplink_card_shows_the_reason_and_its_findings() {
             reviewed: Some(label),
             ..Default::default()
         };
-        uplink_card(
+        openhash_card(
             "/nonexistent/sing-box.zip",
             "3c6d5fbd",
             &verdict,
@@ -516,7 +515,7 @@ fn a_copy_points_at_the_first_card() {
         reviewed: Some(ReviewLabel::Bad),
         ..Default::default()
     };
-    let card = uplink_card(&label, sha, &verdict, Classification::Hostile, None);
+    let card = openhash_card(&label, sha, &verdict, Classification::Hostile, None);
     assert!(card.contains("Masked dispatch loader"), "{card}");
     let _plain = PlainOutput::new();
     let copy = copy_card(&card, sha, "first.sample").expect("the card has a hash line");
@@ -624,11 +623,11 @@ fn store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// An Uplink card for a file on disk reads its format, claimed identity, and
+/// An OpenHash card for a file on disk reads its format, claimed identity, and
 /// signature status straight from the bytes — including unsigned Mach-O,
 /// bare ELF, VSIX with publisher, and wheel with author and nested member.
 #[test]
-fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
+fn openhash_card_reads_filetype_identity_and_signature_from_local_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let base_verdict = crate::corpus_precheck::Verdict {
         fires_at: Level::At(0),
@@ -644,7 +643,7 @@ fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
     macho[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
     macho[12..16].copy_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
     std::fs::write(&macho_path, &macho).expect("write macho");
-    let card = uplink_card(
+    let card = openhash_card(
         macho_path.to_str().expect("utf-8"),
         "c3db495d",
         &base_verdict,
@@ -665,7 +664,7 @@ fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
     elf[5] = 2; // big-endian
     elf[6] = 1; // EV_CURRENT
     std::fs::write(&elf_path, &elf).expect("write elf");
-    let card = uplink_card(
+    let card = openhash_card(
         elf_path.to_str().expect("utf-8"),
         "8c66e661",
         &base_verdict,
@@ -692,7 +691,7 @@ fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
         store_zip(&[("extension.vsixmanifest", manifest)]),
     )
     .expect("write vsix");
-    let card = uplink_card(
+    let card = openhash_card(
         vsix_path.to_str().expect("utf-8"),
         "bbce1a8e",
         &base_verdict,
@@ -725,7 +724,7 @@ fn uplink_card_reads_filetype_identity_and_signature_from_local_file() {
         fires_at: Level::At(1),
         ..Default::default()
     });
-    let card = uplink_card(
+    let card = openhash_card(
         whl_path.to_str().expect("utf-8"),
         "cac002a6",
         &whl_verdict,

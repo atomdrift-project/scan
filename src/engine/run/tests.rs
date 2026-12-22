@@ -201,7 +201,7 @@ fn static_dependency_findings_survive_benign_verdict_display_filter() {
     assert!(findings_match_filter(hostile_only, &[], &members));
 }
 
-/// A walk's files start largest first, those Uplink is asked about apart
+/// A walk's files start largest first, those OpenHash is asked about apart
 /// from the rest, and files of one length keep the order of the walk.
 #[test]
 fn walked_files_start_largest_first() {
@@ -221,7 +221,7 @@ fn walked_files_start_largest_first() {
 
 /// A walked file the filters vouch for, this machine's own or NSRL's, is
 /// neither analyzed nor asked about, however lately it was written: both
-/// files here were written this instant, and are large enough that Uplink is
+/// files here were written this instant, and are large enough that OpenHash is
 /// asked about one nothing vouches for.
 #[test]
 fn a_known_good_file_is_neither_analyzed_nor_asked_about() {
@@ -255,7 +255,7 @@ fn a_known_good_file_is_neither_analyzed_nor_asked_about() {
     assert!(!(predicate.0)(&sha(&unknown), &unknown));
     assert_eq!(skipped.take(&unknown), None);
 
-    // Not asked about: no digest of theirs is among those Uplink is sent.
+    // Not asked about: no digest of theirs is among those OpenHash is sent.
     let asked = crate::remote::digests_to_ask(
         &[blessed, in_nsrl, unknown.clone()],
         &HashMap::new(),

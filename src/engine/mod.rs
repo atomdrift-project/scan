@@ -494,6 +494,13 @@ impl ScanConfig {
         self.sidecars
     }
 
+    /// Whether OpenHash's answer may stand in for analyzing a file here. Never
+    /// for the full result, which only an analysis, or a kept one, can give:
+    /// OpenHash is then asked for its second opinion alone.
+    pub(crate) fn takes_remote_answers(&self) -> bool {
+        crate::remote::asking() && self.format() != crate::OutputFormat::JsonFull
+    }
+
     /// The scan execution mode (defaults to [`crate::Mode::Slow`]).
     #[must_use]
     pub const fn mode(&self) -> crate::Mode {

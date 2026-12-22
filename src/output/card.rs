@@ -49,7 +49,7 @@ const DOT_WIDTH: usize = 3;
 /// Most things a card nests; the rest are counted.
 pub(crate) const MAX_NESTED: usize = 5;
 
-/// The mark a verdict Uplink lowered carries.
+/// The mark a verdict OpenHash lowered carries.
 const LOWERED: &str = "\u{2193}";
 
 /// The mark a labelled or confirmed verdict carries where a confidence would
@@ -232,7 +232,7 @@ impl Card {
     /// reads that place from the artifact when this machine holds it. A
     /// place nothing could be read from is named instead (`agent.go:53`).
     /// Nor does it say what a thing it points at does: `known` is what
-    /// Uplink holds for each, by the digest or package the finding names
+    /// OpenHash holds for each, by the digest or package the finding names
     /// ([`crate::remote::referenced`]).
     pub(crate) fn cite(
         &mut self,
@@ -365,7 +365,7 @@ impl Card {
 }
 
 /// The card of something hostile an artifact points at or holds, from the
-/// finding that names it and what Uplink holds for it in `known`: named by
+/// finding that names it and what OpenHash holds for it in `known`: named by
 /// its package, URL or digest (read out of the finding's sentence when no
 /// field carries one), at its level, and saying what it does in the words of
 /// its own analysis. An analysis that named nothing says so; with nothing
@@ -495,7 +495,7 @@ fn write_card(out: &mut String, card: &Card, margin: usize, width: usize) {
     }
 
     // One mark: the strongest reason the verdict stands. A label, then a
-    // verdict Uplink lowered, then threat feeds, then a raise or the
+    // verdict OpenHash lowered, then threat feeds, then a raise or the
     // confidence.
     let mark = match verdict.feeds {
         Some(_) if verdict.mark == CONFIRMED || verdict.mark == LOWERED => verdict.mark.clone(),
@@ -1194,7 +1194,7 @@ mod tests {
         );
 
         // A member a schema 2 answer names only in its sentence, which
-        // Uplink holds a verdict for: named by its digest, at that verdict's
+        // OpenHash holds a verdict for: named by its digest, at that verdict's
         // level, saying what its strongest rule found.
         let member = "05".repeat(32);
         let held = crate::corpus_precheck::Verdict {

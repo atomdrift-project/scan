@@ -22,6 +22,7 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         at: "2026-01-02T00:00:00Z".into(),
         purl: Some(purl.into()),
         why: None,
+        label: None,
         traits: None,
         traits_at: None,
         hits: Vec::new(),
@@ -121,6 +122,7 @@ async fn a_pending_analysis_streams_progress_before_its_decision() -> anyhow::Re
         follow: RequestFollow {
             policy: crate::fetch::FetchPolicy::default(),
             refresh: false,
+            force: false,
         },
         purl: Some((purl.into(), purl.into())),
         url: None,
@@ -195,6 +197,7 @@ async fn a_pending_full_result_streams_progress_then_its_body() -> anyhow::Resul
         follow: RequestFollow {
             policy: crate::fetch::FetchPolicy::default(),
             refresh: false,
+            force: false,
         },
         purl: Some((purl.into(), purl.into())),
         url: None,
@@ -487,6 +490,7 @@ fn every_decision_has_the_same_shape() {
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:npm/evil@1.0.0".into()),
         why: Some("Reverse shell in postinstall.".into()),
+        label: None,
         traits: None,
         traits_at: None,
         hits: vec![Hit {
@@ -632,6 +636,7 @@ fn traits_version_names_the_analyzer_or_is_null() {
         at: "2026-11-29T00:00:00Z".into(),
         purl: None,
         why: None,
+        label: None,
         traits: traits.map(str::to_owned),
         traits_at: None,
         hits: Vec::new(),
@@ -736,6 +741,7 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
         // What the index holds, which is always the normalized key.
         purl: Some(normalized.to_string()),
         why: None,
+        label: None,
         traits: None,
         traits_at: None,
         hits: Vec::new(),
@@ -798,6 +804,7 @@ fn only_the_strongest_few_findings_reach_the_wire() {
         at: "2026-08-01T00:00:00Z".into(),
         purl: Some("pkg:cargo/tokio@1.40.0".into()),
         why: None,
+        label: None,
         traits: None,
         traits_at: None,
         hits: (0..10)
@@ -975,6 +982,7 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
         at: "2026-10-29T00:00:00Z".into(),
         purl: None,
         why: None,
+        label: None,
         traits: None,
         traits_at: None,
         hits: Vec::new(),
@@ -1250,6 +1258,7 @@ fn a_decision_says_when_its_bytes_were_first_received() {
         at: "2026-11-02T10:00:00Z".into(),
         purl: None,
         why: None,
+        label: None,
         traits: None,
         traits_at: None,
         hits: Vec::new(),

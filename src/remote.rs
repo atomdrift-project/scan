@@ -1,12 +1,12 @@
-//! Atomdrift Uplink: the service a scan may ask before analyzing.
+//! Atomdrift OpenHash: the service a scan may ask before analyzing.
 //!
-//! A scan asks Uplink for verdicts it already holds and analyzes locally
+//! A scan asks OpenHash for verdicts it already holds and analyzes locally
 //! whatever it does not know. It never asks under `--local` (or `--offline`),
 //! the reproducible mode, nor when its rules are a git checkout: a rule
 //! author's edits are not in the service's verdicts. The asking goes through
 //! [`crate::corpus_precheck`] — the same batched `/v1/lookup` negotiation, the
 //! same circuit breaker, the same fail-open rule hopper lookups use — armed
-//! against Uplink.
+//! against OpenHash.
 //!
 //! A scan with no subscription asks `api.atomdrift.org` and sends no
 //! credential. A subscriber's scan asks `api.atomdrift.com`, the one host its
@@ -22,28 +22,31 @@
 //!   known-bad or sighted, that this run grades suspicious or hostile, or on
 //!   which a suspicious or hostile rule fired: every file whose card prints;
 //! - the SHA-256 of a fetched artifact;
+//! - for `atomscan serve`, the same of the files it is sent, and the SHA-256
+//!   a caller looks up;
 //! - a PURL only when `public_purl` says it names a package on a mainstream
 //!   public registry.
 //!
 //! Never a URL, a path or a file name, and never a file's contents.
 //!
 //! An answer asked for before analysis stands in for it under the same or
-//! newer rules (`adopts`), reported as a `"source": "uplink"` record. Any
+//! newer rules (`adopts`), reported as a `"source": "openhash"` record. Any
 //! other answer is a juror after floor, ML and the LLM (`weigh`), shown beside
-//! the local analysis. Uplink's known-good filters vouch as this machine's
+//! the local analysis. OpenHash's known-good filters vouch as this machine's
 //! own do: a walked file is passed over, and a named one is analyzed, with
 //! the vouch a juror that clears what the rules do not contest. A file this
-//! machine's own filters vouch for is neither analyzed nor asked about. An analysis of Uplink's lowers a verdict only under newer rules,
+//! machine's own filters vouch for is neither analyzed nor asked about. An analysis of OpenHash's lowers a verdict only under newer rules,
 //! or where nothing here names a reason for it: no suspicious or hostile rule
-//! fired, so the verdict is a model's number and Uplink's reading of the same
+//! fired, so the verdict is a model's number and OpenHash's reading of the same
 //! bytes is worth as much. A run that files to a hopper never lets an answer
-//! stand in, and uploads only its own verdict: hopper is where Uplink's
+//! stand in, and uploads only its own verdict: hopper is where OpenHash's
 //! answers come from.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -53,36 +56,49 @@ use crate::corpus_precheck::{InstalledTraits, Standing, Verdict};
 use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Level};
 
-/// Uplink's API for a subscriber. Fixed: an override would let any step of a
+/// OpenHash's API for a subscriber. Fixed: an override would let any step of a
 /// CI job send the subscription token, and every file it is shown, somewhere
 /// else.
 pub(crate) const API_URL: &str = "https://api.atomdrift.com";
 
-/// Uplink's API for everyone else: lookups, with no credential.
+/// OpenHash's API for everyone else: lookups, with no credential.
 pub(crate) const OPEN_API_URL: &str = "https://api.atomdrift.org";
 
 /// Connect budget: an unreachable API costs one of these per run, then the
 /// breaker opens.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Whole-request ceiling for a lookup.
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// Whether this run asks Uplink. Process-wide: [`resolve`] sets it once,
+/// Whether this run asks OpenHash. Process-wide: [`resolve`] sets it once,
 /// before any scan starts, and the scan paths read it through [`asking`]
 /// rather than being handed it.
 static ASKING: OnceLock<bool> = OnceLock::new();
 
-/// The verdicts Uplink answered with in this process, by digest, so a file
-/// asked about before analysis is not asked again after it.
-static ANSWERED: Mutex<Option<HashMap<String, Verdict>>> = Mutex::new(None);
+/// The verdicts OpenHash answered with in this process, by digest, so a file
+/// asked about before analysis is not asked again after it. Each is dropped
+/// [`ANSWERED_TTL`] after it was given, and the oldest past
+/// [`ANSWERED_CAPACITY`], since a server runs for months.
+static ANSWERED: Mutex<Option<lru::LruCache<String, (Instant, Verdict)>>> = Mutex::new(None);
 
-/// Whether a run asks Uplink: never under `--local`, nor when its rules are
+/// How many answers [`ANSWERED`] holds: more than a large scan is given.
+pub(crate) const ANSWERED_CAPACITY: NonZeroUsize = match NonZeroUsize::new(1 << 16) {
+    Some(n) => n,
+    None => NonZeroUsize::MIN,
+};
+
+/// How long an answer in [`ANSWERED`] is given again: as long as one kept on
+/// disk that does not date its sample.
+pub(crate) const ANSWERED_TTL: Duration =
+    Duration::from_secs(crate::corpus_precheck::ANSWER_TTL_SECS);
+
+/// Whether a run asks OpenHash: never under `--local`, nor when its rules are
 /// a git checkout (or a link to one). The service judged under published
 /// rules, so its verdicts would hide whatever the checkout changes.
 fn asks(local: bool, rules: Option<&Path>) -> bool {
     !local && !rules.is_some_and(|dir| dir.join(".git").exists())
 }
 
-/// Decide, once and before any scan starts, whether this run asks Uplink:
+/// Decide, once and before any scan starts, whether this run asks OpenHash:
 /// with the subscription token when it is on a paid plan (a paid rule feed
 /// in use), with no credential otherwise.
 ///
@@ -96,7 +112,7 @@ pub fn resolve(local: bool, paid: bool, rules: Option<&Path>) -> Result<()> {
         } else {
             None
         };
-        crate::corpus_precheck::configure_uplink(token);
+        crate::corpus_precheck::configure_openhash(token);
     }
     tracing::info!(
         event = "remote.mode",
@@ -111,18 +127,18 @@ pub fn resolve(local: bool, paid: bool, rules: Option<&Path>) -> Result<()> {
         tracing::warn!(
             kept = asking(),
             ignored = ask,
-            "Uplink resolved twice in one process; keeping the first"
+            "OpenHash resolved twice in one process; keeping the first"
         );
     }
     Ok(())
 }
 
-/// Whether this run asks Uplink; `false` until [`resolve`] runs.
+/// Whether this run asks OpenHash; `false` until [`resolve`] runs.
 pub(crate) fn asking() -> bool {
     ASKING.get().copied().unwrap_or(false)
 }
 
-/// What Uplink said of a file this run analyzed, and where its juror moved
+/// What OpenHash said of a file this run analyzed, and where its juror moved
 /// the local verdict, when it did ([`weigh`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Opinion {
@@ -133,9 +149,9 @@ pub(crate) struct Opinion {
 }
 
 impl Opinion {
-    /// What Uplink's word did to the verdict now `shown`: moved it from the
+    /// What OpenHash's word did to the verdict now `shown`: moved it from the
     /// local one, or, where a review or the filters' vouch says the same,
-    /// confirmed it. `None` when an analysis of Uplink's merely agrees: the
+    /// confirmed it. `None` when an analysis of OpenHash's merely agrees: the
     /// model's own confidence still stands.
     pub(crate) fn settled(&self, shown: Classification) -> Option<Settled> {
         match shown.cmp(&self.local) {
@@ -148,16 +164,16 @@ impl Opinion {
     }
 }
 
-/// How Uplink left a verdict, marked on a card's stamp where the model's
-/// confidence would stand: once Uplink has the last word, that number is no
+/// How OpenHash left a verdict, marked on a card's stamp where the model's
+/// confidence would stand: once OpenHash has the last word, that number is no
 /// longer the verdict's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Settled {
     /// A review or the known-good filters say what the analysis here said: ✓.
     Confirmed,
-    /// Uplink raised the verdict above the analysis here: ↑.
+    /// OpenHash raised the verdict above the analysis here: ↑.
     Raised,
-    /// Uplink lowered it: ↓.
+    /// OpenHash lowered it: ↓.
     Lowered,
 }
 
@@ -208,7 +224,7 @@ fn rules_of(verdict: &Verdict, ours: Option<&InstalledTraits>) -> Rules {
     if later { Rules::Newer } else { Rules::Other }
 }
 
-/// Whether Uplink's answer may stand in for analyzing a file here. Never in a
+/// Whether OpenHash's answer may stand in for analyzing a file here. Never in a
 /// run that files to a hopper, which owes it its own analysis, and only for an
 /// answer that explains itself. Then: a review, a person's ruling on the bytes,
 /// whatever rules it met; an answer reached under the same or newer rules; or,
@@ -275,7 +291,7 @@ pub(crate) fn reviewed_class(
     }
 }
 
-/// The class Uplink's answer gives a file nothing analyzed here: its level
+/// The class OpenHash's answer gives a file nothing analyzed here: its level
 /// graded at `level`, then settled by its review, when it has one, against
 /// the hostile rules the answer names. `None` for an answer with no level.
 pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Classification> {
@@ -311,10 +327,14 @@ pub(crate) fn adopted_class(verdict: &Verdict, level: Option<u16>) -> Option<Cla
 /// cleared the bytes has to answer to. An `intel/` finding is outside
 /// evidence, not a rule, and one rule named twice is one rule.
 pub(crate) fn hostile_rules(findings: &[crate::hopper::Finding]) -> usize {
+    distinct_hostile(findings.iter().map(|f| (f.id.as_str(), f.crit)))
+}
+
+/// [`hostile_rules`] over the `(id, criticality)` of findings of any shape.
+pub(crate) fn distinct_hostile<'a>(findings: impl Iterator<Item = (&'a str, u8)>) -> usize {
     let mut ids: Vec<&str> = findings
-        .iter()
-        .filter(|f| f.crit >= STRONG_INTEL_CRIT && !f.id.starts_with(INTEL_PREFIX))
-        .map(|f| f.id.as_str())
+        .filter(|(id, crit)| *crit >= STRONG_INTEL_CRIT && !id.starts_with(INTEL_PREFIX))
+        .map(|(id, _)| id)
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -344,12 +364,12 @@ pub(crate) fn settle(
     (class != local.0).then_some((class, level))
 }
 
-/// The local verdict `local` after the Uplink juror, or `None` when it stays.
+/// The local verdict `local` after the OpenHash juror, or `None` when it stays.
 /// A reviewed answer is not weighed but settled ([`settle`]), and so is the
 /// filters' vouch: a clearing with nobody's name on it, which the hostile
 /// rules that fired here contest as they contest a review's.
 ///
-/// First Uplink's rules verdict: the answer's level, when no outside evidence
+/// First OpenHash's rules verdict: the answer's level, when no outside evidence
 /// (an `intel/` finding: a threat-feed citation, or a hostile thing it points
 /// at or holds) folded into it. Under the same rules it adds nothing; under
 /// newer ones it stands, lower included; under any other it raises one step.
@@ -361,7 +381,7 @@ pub(crate) fn settle(
 /// is: a suspicious or hostile rule fired, or an LLM raised it. A verdict
 /// nothing names is the model's number alone, and a lower answer stands
 /// against it whatever rules it met: rules that fired nothing severe had
-/// nothing to add to Uplink's, so the two analyses differ only in how a model
+/// nothing to add to OpenHash's, so the two analyses differ only in how a model
 /// weighed hints, and a conviction no one can explain is the weaker reading.
 pub(crate) fn weigh(
     local: (Classification, Level),
@@ -455,32 +475,41 @@ const fn worse_level(a: Level, b: Level) -> Level {
     }
 }
 
-/// Remember that Uplink answered `sha` with `verdict`.
+/// Remember that OpenHash answered `sha` with `verdict`.
 fn remember(sha: &str, verdict: &Verdict) {
     ANSWERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(sha.to_owned(), verdict.clone());
+        .get_or_insert_with(|| lru::LruCache::new(ANSWERED_CAPACITY))
+        .put(sha.to_owned(), (Instant::now(), verdict.clone()));
 }
 
-/// What Uplink answered about `sha` earlier in this process. Asks nobody: a
+/// What OpenHash answered about `sha` earlier in this process. Asks nobody: a
 /// file this run neither flagged nor sent is judged only by what it already
 /// learned.
 pub(crate) fn remembered(sha: &str) -> Option<Verdict> {
     ANSWERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()?
+        .as_mut()?
         .get(sha)
-        .cloned()
+        .filter(|(at, _)| at.elapsed() < ANSWERED_TTL)
+        .map(|(_, verdict)| verdict.clone())
 }
 
-/// Uplink's verdict on a local file this run flagged (known-bad or sighted by
+/// What a response says when OpenHash was asked about `name`, a digest or a
+/// package as it was asked, and could not answer: `None` when it answered, or
+/// was not asked. The words are for people, and may be reworded.
+pub(crate) fn warning(name: &str) -> Option<String> {
+    let outage = crate::corpus_precheck::openhash()?.unanswered(name)?;
+    Some(format!("OpenHash not consulted: {outage}"))
+}
+
+/// OpenHash's verdict on a local file this run flagged (known-bad or sighted by
 /// the bloom filters, or graded suspicious or hostile), when asking and it holds one.
 /// Any size: a flagged file is worth the question.
 pub(crate) fn second_opinion(sha: &str) -> Option<Verdict> {
-    let precheck = crate::corpus_precheck::uplink()?;
+    let precheck = crate::corpus_precheck::openhash()?;
     if let Some(verdict) = remembered(sha) {
         return Some(verdict);
     }
@@ -492,7 +521,7 @@ pub(crate) fn second_opinion(sha: &str) -> Option<Verdict> {
     Some(verdict)
 }
 
-/// The process's client for Uplink: TLS only, and no redirects, so a
+/// The process's client for OpenHash: TLS only, and no redirects, so a
 /// request, and the token it may carry, reaches no host but the one named.
 pub(crate) fn http() -> Option<&'static reqwest::blocking::Client> {
     static HTTP: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
@@ -503,7 +532,7 @@ pub(crate) fn http() -> Option<&'static reqwest::blocking::Client> {
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(concat!("atomdrift-scan/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|e| tracing::error!(error = %e, "cannot build the Uplink HTTP client; remote analysis disabled"))
+            .map_err(|e| tracing::error!(error = %e, "cannot build the OpenHash HTTP client; remote analysis disabled"))
             .ok()
     })
     .as_ref()
@@ -588,7 +617,7 @@ fn explained(verdict: &Verdict) -> bool {
         || !verdict.findings.is_empty()
 }
 
-/// Whether a local file of `size` bytes is one Uplink is asked about before
+/// Whether a local file of `size` bytes is one OpenHash is asked about before
 /// it is analyzed: of at least [`crate::analysis::SMALL_JOB_MAX_BYTES`], where
 /// an answer saves more than asking costs, or one the bloom filters convict
 /// (`convicted`), never one shorter than
@@ -601,7 +630,7 @@ pub(crate) fn worth_asking(size: u64, limit: u64, convicted: bool) -> bool {
         && (size >= crate::analysis::SMALL_JOB_MAX_BYTES || convicted)
 }
 
-/// The digest Uplink is asked about for each of `paths`, in their order:
+/// The digest OpenHash is asked about for each of `paths`, in their order:
 /// `None` for a file that is not [`worth_asking`] about, that cannot be read,
 /// or that `passed_over` says this machine's filters already vouch for (by
 /// digest), which is asked about by nobody. A digest in `known` is used as
@@ -635,7 +664,7 @@ pub(crate) fn digests_to_ask(
         .collect()
 }
 
-/// The local files Uplink already judges, by path, and the files left to
+/// The local files OpenHash already judges, by path, and the files left to
 /// analyze here, in their original order.
 ///
 /// Only the files [`digests_to_ask`] names a digest for are asked about, and
@@ -653,7 +682,7 @@ pub(crate) fn answer_known(
     known_bad: impl Fn(&str) -> bool + Sync,
     vouchable: bool,
 ) -> (Vec<(PathBuf, String, Verdict)>, Vec<PathBuf>) {
-    let Some(precheck) = crate::corpus_precheck::uplink() else {
+    let Some(precheck) = crate::corpus_precheck::openhash() else {
         return (Vec::new(), paths);
     };
     let uploading = crate::corpus_precheck::hopper().is_some();
@@ -665,7 +694,7 @@ pub(crate) fn answer_known(
     if asked.is_empty() {
         return (Vec::new(), paths);
     }
-    // What Uplink answered a little while ago, known or not, it is not
+    // What OpenHash answered a little while ago, known or not, it is not
     // asked again (the precheck keeps its answers): a scan whose every file
     // is saved, judged or answered makes no request.
     let known = precheck.shas(&asked);
@@ -691,7 +720,7 @@ pub(crate) fn answer_known(
                     mine = ours.as_ref().map_or("", |ours| ours.commit.as_str()),
                     analyzed_at = verdict.analyzed_at.as_deref().unwrap_or_default(),
                     placed = placed(verdict),
-                    "Uplink's answer does not stand in; analyzing here and weighing it after"
+                    "OpenHash's answer does not stand in; analyzing here and weighing it after"
                 );
                 rest.push(path);
             }
@@ -702,18 +731,18 @@ pub(crate) fn answer_known(
     (answered, rest)
 }
 
-/// What Uplink holds for the artifacts the first `limit` references among
+/// What OpenHash holds for the artifacts the first `limit` references among
 /// `findings` point at, keyed by the digest or package each names: what a
 /// card nesting them says each one does. One request for the digests and one
 /// for the packages; nothing when this run asks nobody, and whatever could
-/// not be answered is simply absent. What is asked came from Uplink's own
+/// not be answered is simply absent. What is asked came from OpenHash's own
 /// answer, so asking tells it nothing new.
 pub(crate) fn referenced(
     findings: &[crate::hopper::Finding],
     limit: usize,
 ) -> HashMap<String, Verdict> {
     let mut out = HashMap::new();
-    let Some(precheck) = crate::corpus_precheck::uplink() else {
+    let Some(precheck) = crate::corpus_precheck::openhash() else {
         return out;
     };
     let references = findings
@@ -757,26 +786,65 @@ fn installed() -> Option<InstalledTraits> {
     crate::corpus_precheck::installed_traits()
 }
 
-/// The verdict Uplink holds for a fetched artifact's bytes, when asking.
+/// The verdict OpenHash holds for a fetched artifact's bytes, when asking.
 ///
 /// Never in a run that files to a hopper, which owes it its own analysis.
 pub(crate) fn known_bytes(bytes: &[u8]) -> Option<(String, Verdict)> {
+    if !asking() || crate::corpus_precheck::hopper().is_some() {
+        return None;
+    }
+    let sha = crate::digest::hex(&Sha256::digest(bytes));
+    known_sha(&sha).map(|verdict| (sha, verdict))
+}
+
+/// [`known_bytes`] for bytes already hashed.
+pub(crate) fn known_sha(sha: &str) -> Option<Verdict> {
     if crate::corpus_precheck::hopper().is_some() {
         return None;
     }
-    let precheck = crate::corpus_precheck::uplink()?;
-    let sha = crate::digest::hex(&Sha256::digest(bytes));
-    match precheck.standing(&sha) {
+    match crate::corpus_precheck::openhash()?.standing(sha) {
         Standing::Adopt(verdict)
             if adopts(&verdict, installed().as_ref(), false) && placed(&verdict) =>
         {
-            Some((sha, verdict))
+            Some(verdict)
         }
         _ => None,
     }
 }
 
-/// The verdict Uplink holds for a package coordinate, when asking, without
+/// What OpenHash holds for the digests and packages a lookup names, by the key
+/// asked, each package's answer with the digest it is about. Whatever its
+/// rules: a lookup reports what is known and analyzes nothing, so an answer
+/// here need not stand in for an analysis. A package that is not on a public
+/// registry is not sent.
+pub(crate) fn lookup(
+    shas: &[String],
+    purls: &[String],
+) -> (HashMap<String, Verdict>, HashMap<String, (String, Verdict)>) {
+    let Some(precheck) = crate::corpus_precheck::openhash() else {
+        return Default::default();
+    };
+    let public: Vec<String> = purls.iter().filter(|p| public_purl(p)).cloned().collect();
+    let by_sha = precheck
+        .shas(shas)
+        .into_iter()
+        .filter_map(|(sha, standing)| match standing {
+            Standing::Adopt(verdict) => Some((sha, verdict)),
+            _ => None,
+        })
+        .collect();
+    let by_purl = precheck
+        .purls(&public)
+        .into_iter()
+        .filter_map(|(purl, hit)| match hit.standing {
+            Standing::Adopt(verdict) => Some((purl, (hit.sha, verdict))),
+            _ => None,
+        })
+        .collect();
+    (by_sha, by_purl)
+}
+
+/// The verdict OpenHash holds for a package coordinate, when asking, without
 /// fetching it.
 ///
 /// Never in a run that files to a hopper, which owes it its own analysis.
@@ -784,7 +852,7 @@ pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
     if crate::corpus_precheck::hopper().is_some() {
         return None;
     }
-    let precheck = crate::corpus_precheck::uplink()?;
+    let precheck = crate::corpus_precheck::openhash()?;
     if !public_purl(purl) {
         tracing::debug!(
             event = "remote.withheld",
@@ -818,7 +886,7 @@ pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
 }
 
 #[cfg(test)]
-mod uplink_cases;
+mod openhash_cases;
 
 #[cfg(test)]
 mod tests {
@@ -869,7 +937,7 @@ mod tests {
         }
     }
 
-    /// A run asks Uplink unless it is `--local`, or its rules are a git
+    /// A run asks OpenHash unless it is `--local`, or its rules are a git
     /// checkout, a worktree, or a link to one: the service's verdicts know
     /// nothing of local rule edits.
     #[test]
@@ -1154,7 +1222,7 @@ mod tests {
     /// unnamed rules move one step; a strong citation moves two only near the
     /// cutoff; only newer rules lower.
     #[test]
-    fn the_uplink_juror_moves_within_its_bounds() {
+    fn the_openhash_juror_moves_within_its_bounds() {
         const L25: Option<u16> = Some(25);
         let near = crate::interpret::LevelContext {
             fired: Level::At(30),
@@ -1233,7 +1301,7 @@ mod tests {
         );
 
         // Other or unnamed rules: one step, to the weakest level of the class
-        // it reaches, or the worse level when it reaches Uplink's.
+        // it reaches, or the worse level when it reaches OpenHash's.
         for theirs in [Some("d16ff"), None] {
             assert_eq!(
                 weighed(benign, &answer(Level::At(0), theirs, &[]), near),
@@ -1351,7 +1419,7 @@ mod tests {
 
     /// A clean analysis under rules that are not newer leaves a verdict a
     /// rule or an LLM stands behind, and overturns one nothing names: there
-    /// the model's number is all this run has, against Uplink's reading of
+    /// the model's number is all this run has, against OpenHash's reading of
     /// the same bytes.
     #[test]
     fn a_clean_analysis_overturns_only_a_verdict_nothing_names() {
@@ -1388,11 +1456,11 @@ mod tests {
         assert_eq!(weigh(hostile, &cited, Some(&*OURS), 0, false, ml), None);
     }
 
-    /// The stamp's mark: an arrow wherever Uplink moved the verdict, whoever
+    /// The stamp's mark: an arrow wherever OpenHash moved the verdict, whoever
     /// moved it; a check only where a review or the filters say what the
     /// analysis here said; nothing for an analysis that merely agrees.
     #[test]
-    fn a_verdict_is_marked_by_what_uplink_did_to_it() {
+    fn a_verdict_is_marked_by_what_openhash_did_to_it() {
         use Classification::{Benign, Hostile, Suspicious};
         let opinion = |verdict: Verdict, local| Opinion {
             verdict,

@@ -84,9 +84,9 @@ We offer two ways to tune the scanner: a gzip-style sensitivity level (`-0` thro
 
 The default sensitivity level is 5, calibrated as of December 2026 to 1161 false positives per 100M files (0.001161%); though our goal is far fewer. For more info, see [Choose a sensitivity level](docs/INTEGRATION.md#choose-a-sensitivity-level) and [LEVELS.md](https://github.com/atomdrift-project/azoth/blob/main/LEVELS.md) for how the models are calibrated.
 
-### Optional local LLM (interpretation)
+### Optional LLM (interpretation)
 
-For an additional opinion, users can provide access to an LLM via the `--llm` flag, which adds interpretation of results, and edge-case steering.
+For an additional opinion, users can provide access to an LLM via the `--llm` flag, which adds interpretation of results, and edge-case steering. It can be a local server or, with your own API key, `--llm=claude`, `gemini`, `openai` or `openrouter`. See [LLM support](docs/LLM.md).
 
 ## Documentation
 

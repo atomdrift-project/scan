@@ -15,8 +15,8 @@ use crate::model::{Classification, Decision, Level, RouteScore, SkippedRoute};
 /// every scanned item is emitted as a `ScanResult`.
 #[derive(Debug, Clone)]
 pub struct ScanResult {
-    /// The verdict: the local analysis's, or where an Uplink juror or a
-    /// review moved it (`uplink`), where it was moved to.
+    /// The verdict: the local analysis's, or where an OpenHash juror or a
+    /// review moved it (`openhash`), where it was moved to.
     pub classification: Classification,
     /// Dependency attention counts retained even when the report is dropped.
     pub dependency_attention: super::DependencyAttention,
@@ -99,15 +99,19 @@ pub struct ScanResult {
     /// tiny` line. `None` for unremarkable files; a terminal-UI concern only, so
     /// it is never serialized into the JSON envelope.
     pub bloom_mark: Option<crate::output::BloomMark>,
-    /// What Atomdrift Uplink said of this flagged file, when it held a
+    /// What Atomdrift OpenHash said of this flagged file, when it held a
     /// verdict: reported in place of this result when it stands, and
-    /// otherwise shown beside it as the `uplink` juror of the full result.
-    /// Never uploaded: hopper is where Uplink's verdicts come from.
-    pub(crate) uplink: Option<crate::remote::Opinion>,
-    /// Uplink's reason for an older verdict on this flagged file, shown in
+    /// otherwise shown beside it as the `openhash` juror of the full result.
+    /// Never uploaded: hopper is where OpenHash's verdicts come from.
+    pub(crate) openhash: Option<crate::remote::Opinion>,
+    /// OpenHash's reason for an older verdict on this flagged file, shown in
     /// place of an LLM interpretation this run did not ask for. Not
     /// serialized; the JSON decision carries it as its `reason`.
-    pub uplink_reason: Option<String>,
+    pub openhash_reason: Option<String>,
+    /// What this result went without: why OpenHash, wanted for this file,
+    /// could not answer (`remote::warning`). Shown in JSON, never
+    /// uploaded.
+    pub warning: Option<String>,
     /// Where this result's verdict should land on hopper, when that differs
     /// from the ordinary "post under `sha256`" rule. Not serialized — like
     /// [`analysis_cached`](Self::analysis_cached), it describes how this
@@ -398,7 +402,7 @@ impl ScanResult {
     }
 
     /// The full result: the version 8 body as it is uploaded, but naming no
-    /// worker, and with Uplink's opinion as the `uplink` juror when it was
+    /// worker, and with OpenHash's opinion as the `openhash` juror when it was
     /// asked, naming the archive `members` asked for. `None` when the result
     /// was not classified for upload or its body cannot be written.
     #[must_use]
@@ -412,23 +416,30 @@ impl ScanResult {
             ms: None,
         };
         let llm = self.interpretation.as_ref();
-        doc.encode_shown(&self.sha256, llm, self.uplink.as_ref(), &stamp, members)
+        doc.encode_shown(
+            &self.sha256,
+            llm,
+            self.openhash.as_ref(),
+            self.warning.as_deref(),
+            &stamp,
+            members,
+        )
     }
 
-    /// What a review ruled this file to be, when Uplink reported one.
+    /// What a review ruled this file to be, when OpenHash reported one.
     pub(crate) fn review(&self) -> Option<ReviewLabel> {
-        self.uplink
+        self.openhash
             .as_ref()
             .and_then(|opinion| opinion.verdict.reviewed)
     }
 
-    /// Whether Uplink's word leaves the file benign: a review or the
+    /// Whether OpenHash's word leaves the file benign: a review or the
     /// known-good filters answered for its findings, where the model only
     /// failed to weigh them.
     pub(crate) fn cleared(&self) -> bool {
         self.classification == Classification::Benign
             && self
-                .uplink
+                .openhash
                 .as_ref()
                 .is_some_and(|opinion| opinion.settled(self.classification).is_some())
     }
@@ -529,21 +540,22 @@ pub(super) mod tests {
             pending_llm: None,
             dependency_results: Vec::new(),
             bloom_mark: None,
-            uplink: None,
-            uplink_reason: None,
+            openhash: None,
+            openhash_reason: None,
+            warning: None,
             hopper_route: HopperRoute::Normal,
             upload: None,
         }
     }
 
-    /// A benign file Uplink's word settled is cleared: what the footer and
-    /// the card filter take as answered for. One Uplink did not move, or
+    /// A benign file OpenHash's word settled is cleared: what the footer and
+    /// the card filter take as answered for. One OpenHash did not move, or
     /// left flagged, is not.
     #[test]
-    fn a_file_uplinks_word_leaves_benign_is_cleared() {
+    fn a_file_openhash_leaves_benign_is_cleared() {
         let mut result = base_result();
         assert!(!result.cleared(), "nobody was asked");
-        result.uplink = Some(crate::remote::Opinion {
+        result.openhash = Some(crate::remote::Opinion {
             verdict: crate::corpus_precheck::Verdict {
                 fires_at: Level::Clean,
                 ..Default::default()

@@ -54,6 +54,9 @@ pub(super) struct FlightKey {
     /// The request's follow selection, when it is not the server's own;
     /// `None` keeps requests under the server's policy together.
     pub(super) follow: Option<u8>,
+    /// Whether the artifact must be analyzed here, where another request
+    /// would take OpenHash's answer: the two do not share a run.
+    pub(super) forced: bool,
 }
 
 impl FlightKey {
@@ -63,7 +66,13 @@ impl FlightKey {
         Self {
             artifact,
             follow: (requested != configured).then_some(requested),
+            forced: false,
         }
+    }
+
+    /// This key for a request that `forced` its analysis.
+    pub(super) fn forced(self, forced: bool) -> Self {
+        Self { forced, ..self }
     }
 
     /// The package this analysis was requested by, when it was requested by
@@ -91,11 +100,21 @@ impl fmt::Display for FlightKey {
             Artifact::Purl(purl) => write!(f, "purl:{purl}")?,
             Artifact::Url(url) => write!(f, "url:{url}")?,
         }
-        match self.follow {
-            Some(follow) => write!(f, " follow:{follow:04b}"),
-            None => Ok(()),
+        if let Some(follow) = self.follow {
+            write!(f, " follow:{follow:04b}")?;
         }
+        if self.forced {
+            f.write_str(" forced")?;
+        }
+        Ok(())
     }
+}
+
+/// What OpenHash holds for bytes this server fetched and did not analyze.
+#[derive(Debug)]
+pub(super) struct Known {
+    pub(super) sha256: String,
+    pub(super) verdict: crate::corpus_precheck::Verdict,
 }
 
 /// The finished analysis, shared by every request attached to a flight.
@@ -103,6 +122,8 @@ impl fmt::Display for FlightKey {
 pub(super) enum Outcome {
     /// A completed report, which each waiter renders in its own route's shape.
     Report(Box<ScanResult>),
+    /// OpenHash's verdict on the bytes fetched, which stood in for a report.
+    Known(Box<Known>),
     /// Anything that ends in an error response. `anyhow::Error` is not `Clone`,
     /// so a failure, a timeout, or a panic is turned into its answer once by
     /// the leader, and each waiter renders it in its own route's shape.
@@ -318,8 +339,17 @@ mod tests {
     fn status_of(outcome: &Outcome) -> Option<StatusCode> {
         match outcome {
             Outcome::Failed(e) => Some(e.status),
-            Outcome::Report(_) => None,
+            Outcome::Report(_) | Outcome::Known(_) => None,
         }
+    }
+
+    /// A caller who insists on an analysis must not be handed the answer a
+    /// run that may take OpenHash's word came to.
+    #[test]
+    fn a_forced_request_does_not_join_an_unforced_run() {
+        let flights = Arc::new(Flights::default());
+        let _unforced = flights.join(key());
+        assert!(flights.join(key().forced(true)).leads());
     }
 
     #[test]
@@ -367,10 +397,12 @@ mod tests {
         let dependencies = flights.join(FlightKey {
             artifact: Artifact::Sha(sha.clone()),
             follow: Some(0b0100),
+            forced: false,
         });
         let none = flights.join(FlightKey {
             artifact: Artifact::Sha(sha),
             follow: Some(0),
+            forced: false,
         });
         assert!(dependencies.leads());
         assert!(none.leads());

@@ -21,8 +21,8 @@ use super::{Coordinate, Group, found, hex_len, locator, report_file_type};
 /// The files in a report whose references execute only in CI, never in an
 /// installed artifact — a GitHub Actions workflow or composite `action.yml`,
 /// and every layer decoded out of one. Its `uses:` actions and `run:` fetches
-/// are third-party code, but they run on the CI runner, so a routine
-/// dependency fetch skips them; `--follow=all`/`--follow=ci-actions` opts in.
+/// are third-party code, but they run on the CI runner, so they are
+/// followed only under `--follow=all` (the default) or `--follow=ci-actions`.
 ///
 /// A workflow's `run:` steps are analyzed as their own members
 /// (`ci.yml!!/jobs/build/steps/0/run`) and detected as shell, so the type
@@ -265,7 +265,7 @@ fn declared_references(report: &AnalysisReport, ci: CiRefs) -> Vec<Group> {
     for file in &report.files {
         // A GitHub Actions workflow is a CI-only context: its `uses:` actions
         // execute in CI, never in an installed artifact. Skip the whole member
-        // unless CI auditing was requested (`--follow=all`, `--follow=ci-actions`). The
+        // unless CI is followed (`--follow=all`, the default, or `--follow=ci-actions`). The
         // root of a single-file workflow scan is a member here like any other,
         // so this one gate covers it too.
         let in_ci = ci_files.contains(file);

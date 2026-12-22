@@ -193,7 +193,7 @@ pub(crate) fn immutable_coordinate(purl: &str, age_secs: Option<u64>) -> bool {
 /// deletion, though a young release can still gain *other* files.
 ///
 /// Only for a cache keyed by that exact file, such as a URL's alias. The
-/// corpus, the bloom filters and Uplink key a PURL by its release and drop
+/// corpus, the bloom filters and OpenHash key a PURL by its release and drop
 /// `file_name`, so there a young release must stay mutable: one file's verdict
 /// must not vouch for a different file added to it later.
 pub(crate) fn immutable_file(purl: &str) -> bool {
@@ -244,7 +244,7 @@ fn report_file_type(label: &str) -> filefacts::FileType {
 /// `environment_marker` qualifier. It says when the edge applies, not which
 /// package it reaches, and no registry, filter or corpus keys a package by
 /// it: left in, the same release is fetched once per condition and misses
-/// every known-good and Uplink lookup. It is dropped here, where every
+/// every known-good and OpenHash lookup. It is dropped here, where every
 /// reference enters.
 fn found(discovery: find::Discovery, source: &str) -> Vec<Reference> {
     if discovery.truncated {

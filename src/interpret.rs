@@ -22,10 +22,10 @@
 //! when the render is unreadable or contains text aimed at the grader rather than
 //! at a human reading the program (see `addresses_the_analyzer`).
 //!
-//! The wire is `{base}/chat/completions` at `temperature: 0`. The JSON reply
-//! shape is requested in the system prompt rather than through
-//! `response_format`, which local servers handle inconsistently, and validated
-//! after the fact.
+//! The wire is `{base}/chat/completions`, or Anthropic's `{base}/messages` for
+//! Claude (see [`Provider`]). The JSON reply shape is requested in the system
+//! prompt rather than through `response_format`, which local servers handle
+//! inconsistently, and validated after the fact.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -42,15 +42,19 @@ mod client;
 mod gate;
 pub(crate) mod payload;
 mod prompt;
+mod provider;
 
 pub use self::blend::{Failed, Graded, Interpretation, LevelContext, LlmGrade, MlVerdict};
 pub(crate) use self::client::cache_base;
+pub(crate) use self::client::resolve_model;
 pub use self::client::{chat, discover_model, grade_render};
 pub use self::gate::{
     Admitted, DEFAULT_LLM_MIN_PROB, FindingSeverity, LlmAdmission, admit, validate_gate_prefixes,
 };
 pub(crate) use self::prompt::redact_blocklist_entries;
 pub use self::prompt::sanitize_context;
+pub(crate) use self::provider::check_model;
+pub use self::provider::{LlmTarget, Provider, llm_targets};
 
 use self::blend::{Evidence, blended};
 use self::breaker::IN_FLIGHT;
@@ -60,9 +64,9 @@ use self::prompt::{addresses_the_analyzer, render_mostly_readable};
 /// Default OpenAI-compatible endpoint — a local server (override with `--llm`
 /// or `SCAN_LLM`).
 pub const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1";
-/// Named `--llm openrouter` / `SCAN_LLM=openrouter` target.
+/// OpenRouter's API, `--llm openrouter`.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
-/// Model OpenRouter resolves to when `--llm-model` names none: its own
+/// Model OpenRouter resolves to when none is named: its own
 /// auto-router, which picks a suitable model per request rather than a fixed
 /// one we would otherwise have to hardcode from its large, billed catalog.
 pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
@@ -78,16 +82,19 @@ pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
 /// without the LLM. A minute clears a queued request on a busy vLLM and a
 /// cold OpenRouter provider alike, so servers and interactive scans share it.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// Floor on the per-request timeout for an OpenRouter endpoint, in seconds.
+/// Floor on the per-request timeout for a hosted endpoint, in seconds.
 ///
 /// Guards a configured per-request timeout below the default. A self-hosted
-/// origin is one hop away; a hosted route is a different animal: the `auto`
-/// route picks a provider per call, cold providers take seconds to first
+/// origin is one hop away; a hosted route is a different animal: OpenRouter's
+/// `auto` picks a provider per call, cold providers take seconds to first
 /// token, and a long prompt takes a second or two warm and far longer cold.
 /// Cutting it at the origin's budget turns the fallback into a second
-/// near-certain failure. An attempt against OpenRouter therefore gets at least
-/// this long, whatever was asked.
-const OPENROUTER_MIN_TIMEOUT_SECS: u64 = 30;
+/// near-certain failure. An attempt against a hosted service therefore gets at
+/// least this long, whatever was asked.
+const HOSTED_MIN_TIMEOUT_SECS: u64 = 30;
+/// Floor on the per-request timeout when the operator asked for `@high` effort
+/// or more, in seconds: long thinking is what they asked to wait for.
+const HIGH_EFFORT_MIN_TIMEOUT_SECS: u64 = 180;
 /// How long to wait for a TCP+TLS connection to an LLM endpoint before failing
 /// over to the next one. This, not the request timeout, is the fast path past
 /// a dead or unreachable host: a connection either opens in a moment or nobody
@@ -130,6 +137,11 @@ const MAX_TOKENS: u32 = 64;
 /// already-larger caller-supplied budget.
 const OPENROUTER_AUTO_MIN_TOKENS: u32 = 512;
 
+/// Floor applied to the token budget of a model expected to think: thinking
+/// is charged to the same budget as the answer, so a small one buys an empty
+/// reply. A ceiling, not a target — a one-line grade stops long before it.
+const THINKING_MIN_TOKENS: u32 = 8192;
+
 /// System instruction for the live `--llm` query. The render's annotations
 /// reach the model recategorized (`# SEV LOC <category>`, see
 /// [`crate::engine`]), each framed as the analyzer's fallible interpretation
@@ -171,9 +183,10 @@ pub fn read_system_prompt(path: &Path) -> anyhow::Result<Arc<str>> {
 /// name that host answers to, and its bearer token.
 #[derive(Clone)]
 pub struct LlmEndpoint {
-    /// OpenAI-compatible base URL, e.g. `https://llm.example.com/v1`.
+    /// Base URL, e.g. `https://llm.example.com/v1`. Its host decides which
+    /// API is spoken; see [`Provider::of`].
     pub base_url: String,
-    /// Model name to put in the request body for this endpoint. Two hosts
+    /// `MODEL[@EFFORT]` to ask this endpoint for. Two hosts
     /// serving the same weights rarely spell them the same way (`Org/Model-27B`
     /// on one, `org/model-27b` on OpenRouter), so the name travels with the
     /// endpoint rather than across the list.
@@ -196,10 +209,10 @@ impl std::fmt::Debug for LlmEndpoint {
 /// only when `--llm` is set.
 #[derive(Clone)]
 pub struct InterpretConfig {
-    /// OpenAI-compatible base URL of the primary endpoint, e.g.
+    /// Base URL of the primary endpoint, e.g.
     /// `http://localhost:8000/v1`. Fall back to [`Self::fallbacks`] behind it.
     pub base_url: String,
-    /// Model name passed in the request body. There is no built-in default —
+    /// `MODEL[@EFFORT]` to ask for. There is no built-in default —
     /// pin one explicitly or take what [`discover_model`] reports the endpoint
     /// serves; guessing a name only turns a missing model into a confusing
     /// server-side 404.
@@ -250,39 +263,6 @@ impl std::fmt::Debug for InterpretConfig {
     }
 }
 
-/// Map `--llm` / `SCAN_LLM` to an OpenAI-compatible base URL. `local` is the
-/// loopback vLLM/Ollama default; `openrouter` is the public OpenRouter API;
-/// anything else is used as a base URL verbatim.
-#[must_use]
-pub fn llm_base_url(target: &str) -> String {
-    match target {
-        "local" => DEFAULT_BASE_URL.to_string(),
-        "openrouter" => OPENROUTER_BASE_URL.to_string(),
-        // Trailing slashes are dropped here so every message and request works
-        // from one spelling of the endpoint: `http://host/` and `http://host`
-        // must not read as two different targets, or a diagnostic ends up
-        // naming a `http://host//models` nobody asked for.
-        other => other.trim_end().trim_end_matches('/').to_string(),
-    }
-}
-
-/// Split `--llm` / `SCAN_LLM` into the endpoints to try, in preference order,
-/// resolving each through [`llm_base_url`].
-///
-/// One target is the ordinary case. Several — comma-separated, as `--hopper`'s
-/// list is (see [`crate::hopper::endpoints`]) — are a failover chain:
-/// `https://llm.example.com/v1,openrouter` grades on the self-hosted server and
-/// reaches for the billed public API only when it cannot. Order is preference,
-/// so put the endpoint you want to pay for last.
-#[must_use]
-pub fn llm_targets(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(llm_base_url)
-        .collect()
-}
-
 /// Split `--llm-model` / `SCAN_LLM_MODEL` into one model name per endpoint,
 /// positionally aligned with [`llm_targets`].
 ///
@@ -290,8 +270,9 @@ pub fn llm_targets(raw: &str) -> Vec<String> {
 /// what a one-endpoint config has always meant. A comma-separated list pairs
 /// with the targets in order, because the same weights are rarely named the
 /// same way twice (`Org/Model-27B` on a self-hosted server, `org/model-27b` on
-/// OpenRouter). A blank or missing slot means "ask that endpoint what it
-/// serves", which is the default for everything except OpenRouter.
+/// OpenRouter). A blank or missing slot means the endpoint's default: a hosted
+/// service's [`Provider::default_model`], or whatever the server says it
+/// serves.
 #[must_use]
 pub fn llm_models(raw: Option<&str>, endpoints: usize) -> Vec<Option<String>> {
     let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
@@ -311,40 +292,21 @@ pub fn llm_models(raw: Option<&str>, endpoints: usize) -> Vec<Option<String>> {
     slots
 }
 
-/// Whether this base URL (or the unresolved `openrouter` alias) is OpenRouter.
-///
-/// By host, exactly: the answer decides which key a request carries, so
-/// `https://openrouter.ai.example/` — or any URL merely containing the name —
-/// must not be handed the OpenRouter key.
+/// `$HOME/.tok`: where operator-supplied secrets are read from, one file per
+/// credential, named for what it unlocks (`llm`, `openrouter`, …). Keeping
+/// secrets in files rather than on the command line or in a service unit keeps
+/// them out of `ps` and out of world-readable configuration. `None` when there
+/// is no home directory.
 #[must_use]
-pub fn is_openrouter_endpoint(base_url: &str) -> bool {
-    base_url.trim_end_matches('/') == "openrouter"
-        || reqwest::Url::parse(base_url)
-            .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("openrouter.ai"))
+pub fn tok_dir() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".tok"))
 }
 
-/// `$HOME/.tok/<name>`: where an operator-supplied secret is read from, one
-/// file per credential, named for what it unlocks (`llm`, `openrouter`, …).
-/// Keeping secrets in files rather than on the command line or in a service
-/// unit keeps them out of `ps` and out of world-readable configuration. The
-/// first non-empty trimmed line of the file is the secret; see
-/// [`read_token_file`]. `None` when there is no home directory.
+/// The file in [`tok_dir`] called `name`. Its first non-empty trimmed line is
+/// the secret; see [`read_token_file`].
 #[must_use]
 pub fn tok_path(name: &str) -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".tok").join(name))
-}
-
-/// `$HOME/.tok/llm` — the bearer token for the endpoint `--llm` names, for an
-/// endpoint that requires authentication.
-#[must_use]
-pub fn llm_token_path() -> Option<PathBuf> {
-    tok_path("llm")
-}
-
-/// `$HOME/.tok/openrouter` — first non-empty trimmed line is the key.
-#[must_use]
-pub fn openrouter_token_path() -> Option<PathBuf> {
-    tok_path("openrouter")
+    Some(tok_dir()?.join(name))
 }
 
 /// First non-empty trimmed line of a token file.

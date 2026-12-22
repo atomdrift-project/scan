@@ -436,7 +436,7 @@ pub struct ModelResources {
 
 /// Files shorter than this say nothing: an empty `__init__.py`, a newline, a
 /// two-byte `{}`. Countless unrelated files share each such digest, so no
-/// hash reputation (bloom filters, intel feeds, Uplink) can speak for one,
+/// hash reputation (bloom filters, intel feeds, OpenHash) can speak for one,
 /// and a directory walk passes them over. Named on the command line, one is
 /// still analyzed, by its rules alone.
 pub(crate) const MIN_MEANINGFUL_BYTES: u64 = 8;

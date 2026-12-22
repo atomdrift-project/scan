@@ -86,7 +86,7 @@ impl Fixture {
             .env("CLEAVE_TRAITS_DIR", &self.traits)
             .env("CLEAVE_CACHE_DIR", self.root.path().join("cleave-cache"))
             .env("SCAN_NO_UPDATE_CHECK", "1")
-            // No test asks Atomdrift Uplink about anything.
+            // No test asks Atomdrift OpenHash about anything.
             .env("SCAN_LOCAL", "1")
             // fletch's startup cache sweep defaults to a 16 GiB free-space
             // floor; on a host or CI runner below that floor it would evict
@@ -733,7 +733,7 @@ fn a_named_feed_refuses_a_traits_override() {
     );
 }
 
-/// `--local` turns off Atomdrift Uplink and hopper while still respecting
+/// `--local` turns off Atomdrift OpenHash and hopper while still respecting
 /// `SCAN_LLM` (even off this machine).
 #[test]
 fn local_respects_scan_llm() {

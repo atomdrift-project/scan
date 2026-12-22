@@ -147,7 +147,7 @@ impl Replay {
         }
     }
 
-    /// The replay of Uplink's verdict on the bytes `sha256`, shown as `label`
+    /// The replay of OpenHash's verdict on the bytes `sha256`, shown as `label`
     /// as `response_class`, which wrote `output`. The service may change its mind, so
     /// it expires as a followed scan does.
     pub(super) fn remote(
@@ -755,15 +755,15 @@ mod tests {
         assert_eq!(find(&paths[1]), Some(tiny(&paths[1])));
     }
 
-    /// Uplink's answer for a file is kept like a local scan: the next scan of
+    /// OpenHash's answer for a file is kept like a local scan: the next scan of
     /// the same bytes replays it, under its own name, asking nobody, until it
     /// expires as a followed scan does.
     #[test]
-    fn an_uplink_answer_is_replayed_by_the_next_scan() {
+    fn an_openhash_answer_is_replayed_by_the_next_scan() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = ScanConfig::new(dir.path(), OutputFormat::Json, None).expect("config");
         let sha256 = "e".repeat(64);
-        let shown = |label: &str| format!("{{\"path\":\"{label}\",\"source\":\"uplink\"}}\n");
+        let shown = |label: &str| format!("{{\"path\":\"{label}\",\"source\":\"openhash\"}}\n");
         let first = dir.path().join("big.dmg").display().to_string();
         let copy = dir.path().join("big (1).dmg").display().to_string();
         Replay::remote(

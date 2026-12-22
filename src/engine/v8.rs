@@ -338,10 +338,11 @@ pub enum Juror {
     DriftHeuristic,
     /// isomer's interpreter of that difference.
     DriftLlm,
-    /// Atomdrift Uplink, when its juror moved scan's verdict. Only ever in a
-    /// document as it is shown: hopper is where Uplink's verdicts come from,
+    /// Atomdrift OpenHash, when its juror moved scan's verdict. Only ever in a
+    /// document as it is shown: hopper is where OpenHash's verdicts come from,
     /// so an upload carries scan's own verdict and never names it.
-    Uplink,
+    #[serde(rename = "openhash")]
+    OpenHash,
 }
 
 impl Juror {
@@ -356,7 +357,7 @@ impl Juror {
             Self::Llm => "llm",
             Self::DriftHeuristic => "drift_heuristic",
             Self::DriftLlm => "drift_llm",
-            Self::Uplink => "uplink",
+            Self::OpenHash => "openhash",
         }
     }
 }
@@ -889,27 +890,31 @@ impl UploadDoc {
         self.encode_with(sha256, opinions, stamp, Members::Kept)
     }
 
-    /// [`Self::encode`] as it is shown rather than uploaded: with `uplink`
-    /// as the artifact's Uplink juror, naming the `members` asked for: with
+    /// [`Self::encode`] as it is shown rather than uploaded: with `openhash`
+    /// as the artifact's OpenHash juror, naming the `members` asked for: with
     /// [`Members::All`], every one the document holds (`--all-members`). Never uploaded:
-    /// hopper is where Uplink's verdicts come from.
+    /// hopper is where OpenHash's verdicts come from.
     ///
-    /// When the Uplink juror moved the verdict, the artifact's verdict is shown
-    /// where it moved it, decided by Uplink; the upload keeps scan's own.
+    /// When the OpenHash juror moved the verdict, the artifact's verdict is shown
+    /// where it moved it, decided by OpenHash; the upload keeps scan's own.
+    /// `warning` is [`super::ScanResult::warning`], shown where the opinion
+    /// would have been.
     #[must_use]
     pub(crate) fn encode_shown(
         &self,
         sha256: &str,
         llm: Option<&Interpretation>,
-        uplink: Option<&crate::remote::Opinion>,
+        openhash: Option<&crate::remote::Opinion>,
+        warning: Option<&str>,
         stamp: &Stamp<'_>,
         members: Members,
     ) -> Option<Vec<u8>> {
-        let object = uplink.and_then(|opinion| uplink_object(opinion, self.level));
+        let object = openhash.and_then(|opinion| openhash_object(opinion, self.level));
         let opinions = Opinions {
             llm,
-            uplink: object.as_deref(),
-            moved: uplink.and_then(|opinion| opinion.moved_to),
+            openhash: object.as_deref(),
+            warning,
+            moved: openhash.and_then(|opinion| opinion.moved_to),
         };
         self.encode_with(sha256, opinions, stamp, members)
     }
@@ -987,7 +992,8 @@ impl UploadDoc {
                 Opinions::default()
             };
             let mut line = self.file_line(i, key, artifact, stamp.model, with_reports);
-            line.uplink = artifact.uplink.filter(|_| line.verdict.is_some());
+            line.openhash = artifact.openhash.filter(|_| line.verdict.is_some());
+            line.warning = artifact.warning;
             line.contents = self.contents(i, &at);
             if line.report.is_some()
                 && let Some(report) = &file.report
@@ -1099,7 +1105,8 @@ impl UploadDoc {
             llm: None,
             drift_heuristic: None,
             drift_llm: None,
-            uplink: None,
+            openhash: None,
+            warning: None,
             scanners: None,
             report: None,
             ident: file.ident.as_deref(),
@@ -1118,7 +1125,7 @@ impl UploadDoc {
                         level,
                         ..judged.verdict
                     },
-                    by: Juror::Uplink,
+                    by: Juror::OpenHash,
                     verdict_in: None,
                     ..judged.clone()
                 };
@@ -1156,7 +1163,7 @@ impl UploadDoc {
                     Juror::DriftLlm => line.drift_llm = Some(object),
                     #[cfg(feature = "local-gui-canary")]
                     Juror::PackageContext => {}
-                    Juror::Ml | Juror::Floor | Juror::Llm | Juror::Uplink => {}
+                    Juror::Ml | Juror::Floor | Juror::Llm | Juror::OpenHash => {}
                 }
             }
             line.scanners = (!self.scanners.is_empty()).then(|| {
@@ -1809,16 +1816,17 @@ fn floor_object(f: &FloorDecision, within: Option<&str>) -> Option<Box<RawValue>
 }
 
 /// The artifact's opinions from outside the document: the LLM's, and when it
-/// is shown, Uplink's and the verdict Uplink's juror moved it to.
+/// is shown, OpenHash's and the verdict OpenHash's juror moved it to.
 #[derive(Clone, Copy, Default)]
 struct Opinions<'a> {
     llm: Option<&'a Interpretation>,
-    uplink: Option<&'a RawValue>,
+    openhash: Option<&'a RawValue>,
+    warning: Option<&'a str>,
     moved: Option<(Classification, Level)>,
 }
 
 #[derive(Serialize)]
-struct UplinkObject<'a> {
+struct OpenHashObject<'a> {
     class: &'static str,
     fires_at: Level,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -1830,24 +1838,24 @@ struct UplinkObject<'a> {
     analyzed_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine: Option<&'a str>,
-    /// The rules Uplink's verdict was reached under, spelled as the header's
+    /// The rules OpenHash's verdict was reached under, spelled as the header's
     /// `scan.ruleset`: equal, and it is the verdict these rules would reach.
     #[serde(skip_serializing_if = "Option::is_none")]
     ruleset: Option<&'a str>,
-    /// Uplink's findings worth reporting, threat-feed citations among them, as
+    /// OpenHash's findings worth reporting, threat-feed citations among them, as
     /// a decision reports them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     findings: Vec<crate::server::decision::V1Finding>,
 }
 
-/// Uplink's opinion as the `uplink` juror, graded at the run's `level`, with
+/// OpenHash's opinion as the `openhash` juror, graded at the run's `level`, with
 /// what it rests on: when and under which rules it was reached, and its
 /// strongest findings. `None` for a verdict with no level.
-fn uplink_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option<Box<RawValue>> {
+fn openhash_object(opinion: &crate::remote::Opinion, level: Option<u16>) -> Option<Box<RawValue>> {
     let verdict = &opinion.verdict;
     let class = crate::remote::classification(verdict.fires_at, level)?;
     let reason = without_nul(verdict.reason.as_deref().unwrap_or_default());
-    fit(&reason, |reason| UplinkObject {
+    fit(&reason, |reason| OpenHashObject {
         class: class.as_str(),
         fires_at: verdict.fires_at,
         reason,
@@ -1949,9 +1957,13 @@ struct FileLine<'a> {
     drift_heuristic: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drift_llm: Option<&'a RawValue>,
-    /// Atomdrift Uplink's opinion: in shown output only, never uploaded.
+    /// Atomdrift OpenHash's opinion: in shown output only, never uploaded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    uplink: Option<&'a RawValue>,
+    openhash: Option<&'a RawValue>,
+    /// Why there is no such opinion, when OpenHash was wanted and could not
+    /// answer: in shown output only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scanners: Option<BTreeMap<Scanner, &'a RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]

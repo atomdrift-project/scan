@@ -13,7 +13,7 @@ use tokio::runtime::Handle;
 
 use super::corpus::Corpus;
 use super::error::ApiError;
-use super::flight::{Artifact, Flight, FlightKey, Outcome};
+use super::flight::{Artifact, Flight, FlightKey, Known, Outcome};
 use super::locate::{Reached, index_query};
 use super::{AnalysisOutcome, AnalysisPermit, AppState, InFlightRequest, RequestGuard};
 use crate::analysis::{Analysis, ModelResources, RequestPhase};
@@ -27,6 +27,23 @@ pub(super) struct RequestFollow {
     pub(super) policy: crate::fetch::FetchPolicy,
     /// Replace a stored verdict rather than keep the first (`refresh=1`).
     pub(super) refresh: bool,
+    /// Analyze here whatever OpenHash holds (`force=1`, `fresh=1`, `refresh=1`).
+    /// It is still asked for its opinion of a flagged result, as the CLI asks.
+    pub(super) force: bool,
+}
+
+/// What a flight's leader learned.
+enum Analyzed {
+    /// An analysis run here.
+    Report(Box<ScanResult>),
+    /// OpenHash's verdict on the bytes fetched, in place of one.
+    Known(Box<Known>),
+}
+
+impl From<ScanResult> for Analyzed {
+    fn from(result: ScanResult) -> Self {
+        Self::Report(Box::new(result))
+    }
 }
 
 /// Bytes a request uploaded, staged on disk and waiting to be analyzed.
@@ -192,7 +209,7 @@ impl Leader {
         let started = Instant::now();
 
         let slow_rule_ms = self.state.config.slow_rule_ms;
-        let policy = self.follow.policy;
+        let RequestFollow { policy, force, .. } = self.follow;
         let uploader = self.state.uploader.clone();
         let origin = self.origin.clone();
         let corpus = self.state.corpus.clone();
@@ -241,14 +258,16 @@ impl Leader {
                         .map_err(|e| anyhow::anyhow!("staging the upload: {e}"))?;
                     drop(bytes);
                     classify_upload(&upload, source_url.as_deref(), analysis, hopper)
+                        .map(Analyzed::from)
                 }
                 Job::Purl(purl) => classify_purl(
                     &purl,
+                    force,
                     analysis,
                     hopper,
                     corpus.as_deref().map(|corpus| (corpus, &runtime)),
                 ),
-                Job::Url(url) => classify_url(&url, analysis, hopper),
+                Job::Url(url) => classify_url(&url, force, analysis, hopper),
             }
         };
         let outcome = RequestGuard::new(&self.state, self.request_id, entry, permit)
@@ -265,7 +284,9 @@ impl Leader {
             &phase.timeline(),
             outcome,
         ) {
-            Ok(result) => self.file(result).await,
+            Ok(Analyzed::Report(result)) => self.file(result).await,
+            // OpenHash's answer, not an analysis of ours: nothing to file.
+            Ok(Analyzed::Known(known)) => Outcome::Known(known),
             Err(refusal) => Outcome::Failed(refusal),
         }
     }
@@ -351,10 +372,21 @@ fn record(
     key: &FlightKey,
     elapsed_ms: u64,
     phases: &crate::analysis::Timeline,
-    outcome: AnalysisOutcome,
-) -> Result<Box<ScanResult>, ApiError> {
+    outcome: AnalysisOutcome<Analyzed>,
+) -> Result<Analyzed, ApiError> {
     match outcome {
-        AnalysisOutcome::Ok(Ok(result)) => {
+        AnalysisOutcome::Ok(Ok(Analyzed::Known(known))) => {
+            tracing::info!(
+                id = request_id,
+                key = %key,
+                sha256 = %known.sha256,
+                elapsed_ms,
+                fires_at = ?known.verdict.fires_at,
+                "<-- 200 OK (fetched; answered by OpenHash)",
+            );
+            Ok(Analyzed::Known(known))
+        }
+        AnalysisOutcome::Ok(Ok(Analyzed::Report(result))) => {
             tracing::info!(
                 id = request_id,
                 key = %key,
@@ -382,7 +414,7 @@ fn record(
                 },
                 "<-- 200 OK",
             );
-            Ok(result)
+            Ok(Analyzed::Report(result))
         }
         AnalysisOutcome::Ok(Err(e)) => {
             let refusal = ApiError::from_analysis(&e);
@@ -514,6 +546,16 @@ fn classify_upload(
     Ok(result)
 }
 
+/// OpenHash's verdict on fetched `bytes`, when it may stand in for analyzing
+/// them and the caller did not `force` an analysis. Blocking.
+fn known(bytes: &[u8], force: bool) -> Option<Analyzed> {
+    if force {
+        return None;
+    }
+    let (sha256, verdict) = crate::remote::known_bytes(bytes)?;
+    Some(Analyzed::Known(Box::new(Known { sha256, verdict })))
+}
+
 /// Fetch the PURL's artifact (and its registry record), then classify. Scan
 /// looks up provenance itself; a caller does not supply it.
 ///
@@ -521,10 +563,11 @@ fn classify_upload(
 /// hopper what it holds, and this runs on a blocking thread.
 fn classify_purl(
     purl: &str,
+    force: bool,
     template: Analysis<'_>,
     hopper: Option<(&Uploader, Option<&Origin>)>,
     corpus: Option<(&Corpus, &Handle)>,
-) -> anyhow::Result<ScanResult> {
+) -> anyhow::Result<Analyzed> {
     use fletch::RefLocator;
 
     let phase = template.phase;
@@ -595,11 +638,14 @@ fn classify_purl(
             },
         )?;
         result.hopper_route = hopper_route;
-        return Ok(result);
+        return Ok(result.into());
     }
 
     mark("purl:payload");
     let (bytes, name, rec) = fetched?;
+    if let Some(known) = known(&bytes, force) {
+        return Ok(known);
+    }
     let result = crate::analysis::classify_bytes(
         bytes::Bytes::from(bytes),
         Analysis {
@@ -631,16 +677,17 @@ fn classify_purl(
             origin,
         );
     }
-    Ok(result)
+    Ok(result.into())
 }
 
 /// Fetch an exact URL verbatim and classify it. The result carries the SHA-256
 /// a caller uses to alias the URL to the canonical artifact.
 fn classify_url(
     url: &str,
+    force: bool,
     template: Analysis<'_>,
     hopper: Option<(&Uploader, Option<&Origin>)>,
-) -> anyhow::Result<ScanResult> {
+) -> anyhow::Result<Analyzed> {
     use fletch::RefLocator;
 
     if let Some(p) = template.phase {
@@ -650,6 +697,9 @@ fn classify_url(
     // `Display`, which drops the chain and with it the `Unretrievable` a URL
     // fetch failure has to be recognized by.
     let (bytes, name, rec) = crate::fetch::fetch_one(RefLocator::Url(url.to_owned()), false)?;
+    if let Some(known) = known(&bytes, force) {
+        return Ok(known);
+    }
     let result = crate::analysis::classify_bytes(
         bytes::Bytes::from(bytes),
         Analysis {
@@ -671,7 +721,7 @@ fn classify_url(
             origin,
         );
     }
-    Ok(result)
+    Ok(result.into())
 }
 
 /// Offer a registry-metadata fallback's provenance to hopper without ever

@@ -1,10 +1,10 @@
-//! Uplink answers captured from a real `atomscan ~/Downloads` run, taken
+//! OpenHash answers captured from a real `atomscan ~/Downloads` run, taken
 //! through the client's whole blend: standing as the lookup client judges
 //! it, whether it stands in for an analysis, graded at the default level and
 //! settled by its review, rendered as the terminal card, and answered as the
 //! server's `/v1` decision.
 //!
-//! The bodies under `testdata/uplink/` are the open API's answers verbatim,
+//! The bodies under `testdata/openhash/` are the open API's answers verbatim,
 //! fetched 2026-12-01. They are schema 1 and spell a review as a sentence,
 //! so each reviewed case is also run in the shape a schema 2 server sends for
 //! the same row: the review in `label`, the sentence gone. The two must blend
@@ -137,7 +137,10 @@ const CASES: &[Case] = &[
 ];
 
 fn fixture(name: &str) -> serde_json::Value {
-    let path = format!("{}/testdata/uplink/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/testdata/openhash/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
@@ -170,7 +173,6 @@ fn card(body: &serde_json::Value, verdict: &Verdict, class: Classification) -> S
             purl: body["purl"].as_str(),
             verdict,
             class,
-            budget: 25,
             bloom_mark: None,
         },
         OutputFormat::Terminal,
@@ -187,12 +189,11 @@ fn decision(
 ) -> serde_json::Value {
     let sha = body["sha256"].as_str().expect("a digest");
     serde_json::to_value(crate::server::decision::V1Decision::adopted(
-        "/Downloads/artifact.zip",
+        Some("/Downloads/artifact.zip"),
         sha,
         body["purl"].as_str(),
         verdict,
         class,
-        25,
     ))
     .expect("serializes")
 }
@@ -319,7 +320,7 @@ fn a_citation_is_the_verdicts_flag() {
     );
 }
 
-/// Uplink's known-good filters answer for bytes nothing analyzed: clean, with
+/// OpenHash's known-good filters answer for bytes nothing analyzed: clean, with
 /// no engine and no date. The answer is kept, never stands in on the rules'
 /// account (the caller decides whether this machine's own filters would pass
 /// the file over), and as a juror clears a model's verdict no rule backs.
@@ -343,9 +344,9 @@ fn a_known_good_vouch_is_kept_and_clears_a_model_only_verdict() {
     );
 }
 
-/// `file`, a 98.6 MB 7z of 14,760 members, as this run and Uplink each read
+/// `file`, a 98.6 MB 7z of 14,760 members, as this run and OpenHash each read
 /// it. Here the archive route's model fired at level 1 with no suspicious or
-/// hostile rule on any member; Uplink's analysis three days earlier, under
+/// hostile rule on any member; OpenHash's analysis three days earlier, under
 /// older rules, found nothing. The answer cannot stand in (older rules never
 /// clear a file unseen), and as a juror it overturns the verdict only because
 /// nothing here names a reason for it.

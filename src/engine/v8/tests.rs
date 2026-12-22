@@ -908,7 +908,7 @@ fn listed_members_get_lines_only_when_every_member_is_asked_for() {
     };
     let body = |every: bool| {
         let bytes = if every {
-            doc.encode_shown(&sha('a'), None, None, &stamp, Members::All)
+            doc.encode_shown(&sha('a'), None, None, None, &stamp, Members::All)
         } else {
             doc.encode(&sha('a'), None, &stamp)
         };
@@ -1010,7 +1010,7 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
         Juror::Llm,
         Juror::DriftHeuristic,
         Juror::DriftLlm,
-        Juror::Uplink,
+        Juror::OpenHash,
     ] {
         assert_eq!(serde_json::json!(juror), juror.as_str());
     }
@@ -1137,11 +1137,11 @@ fn the_gates_decision_rides_on_the_artifacts_verdict() {
     assert_eq!(lines(&old, None), ungated);
 }
 
-/// Uplink's opinion is the shown result's `uplink` juror, on the scanned
+/// OpenHash's opinion is the shown result's `openhash` juror, on the scanned
 /// artifact's line only, and never part of an upload: hopper is where
-/// Uplink's verdicts come from.
+/// OpenHash's verdicts come from.
 #[test]
-fn uplink_is_a_juror_in_shown_output_only() {
+fn openhash_is_a_juror_in_shown_output_only() {
     let doc = build_kept(&package(), &package_members(), &HashSet::from([2, 3]), &[]);
     let opinion = crate::remote::Opinion {
         verdict: crate::corpus_precheck::Verdict {
@@ -1172,11 +1172,11 @@ fn uplink_is_a_juror_in_shown_output_only() {
             .collect::<Vec<_>>()
     };
     let shown = parse(
-        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, Members::Kept)
+        doc.encode_shown(&sha('a'), None, Some(&opinion), None, &stamp, Members::Kept)
             .unwrap(),
     );
     assert_eq!(
-        shown[1]["uplink"],
+        shown[1]["openhash"],
         serde_json::json!({
             "class": "hostile",
             "fires_at": 25,
@@ -1185,17 +1185,17 @@ fn uplink_is_a_juror_in_shown_output_only() {
             "engine": "2.8.0-beta.2",
         })
     );
-    assert!(shown[2..].iter().all(|line| line.get("uplink").is_none()));
+    assert!(shown[2..].iter().all(|line| line.get("openhash").is_none()));
     let upload = parse(doc.encode(&sha('a'), None, &stamp).unwrap());
-    assert!(upload.iter().all(|line| line.get("uplink").is_none()));
+    assert!(upload.iter().all(|line| line.get("openhash").is_none()));
 }
 
-/// When the Uplink juror moved scan's verdict, the shown artifact verdict is
-/// where it moved it, decided by Uplink, beside the local analysis and with what Uplink's
-/// rests on. The upload is untouched: scan's own verdict and no Uplink juror,
-/// since hopper is where Uplink's answers come from.
+/// When the OpenHash juror moved scan's verdict, the shown artifact verdict is
+/// where it moved it, decided by OpenHash, beside the local analysis and with what OpenHash's
+/// rests on. The upload is untouched: scan's own verdict and no OpenHash juror,
+/// since hopper is where OpenHash's answers come from.
 #[test]
-fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
+fn a_standing_openhash_verdict_is_shown_but_never_uploaded() {
     let doc = build_kept(&package(), &package_members(), &HashSet::from([2, 3]), &[]);
     let finding = |id: &str| crate::hopper::Finding {
         id: id.into(),
@@ -1236,22 +1236,22 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
     let local = parse(doc.encode(&sha('a'), None, &stamp).unwrap());
     assert_ne!(
         local[1]["verdict"]["fires_at"], 7,
-        "precondition: Uplink disagrees"
+        "precondition: OpenHash disagrees"
     );
 
     let shown = parse(
-        doc.encode_shown(&sha('a'), None, Some(&opinion), &stamp, Members::Kept)
+        doc.encode_shown(&sha('a'), None, Some(&opinion), None, &stamp, Members::Kept)
             .unwrap(),
     );
     assert_eq!(shown[1]["verdict"]["class"], "hostile");
     assert_eq!(shown[1]["verdict"]["fires_at"], 7);
-    assert_eq!(shown[1]["verdict"]["by"], "uplink");
+    assert_eq!(shown[1]["verdict"]["by"], "openhash");
     assert_eq!(
         shown[1]["ml"], local[1]["ml"],
         "the local analysis is kept beside it"
     );
     assert_eq!(
-        shown[1]["uplink"],
+        shown[1]["openhash"],
         serde_json::json!({
             "class": "hostile",
             "fires_at": 7,
@@ -1268,12 +1268,21 @@ fn a_standing_uplink_verdict_is_shown_but_never_uploaded() {
     assert_eq!(
         shown[2..],
         local[2..],
-        "only the artifact's line speaks for Uplink"
+        "only the artifact's line speaks for OpenHash"
     );
 
     assert_eq!(
         parse(doc.encode(&sha('a'), None, &stamp).unwrap()),
         local,
-        "showing Uplink's verdict changed what is uploaded"
+        "showing OpenHash's verdict changed what is uploaded"
     );
+
+    // Where it could not be asked, the artifact's line says so instead.
+    let mut warned = parse(
+        doc.encode_shown(&sha('a'), None, None, Some("why"), &stamp, Members::Kept)
+            .unwrap(),
+    );
+    let said = warned[1].as_object_mut().unwrap().remove("warning");
+    assert_eq!(said, Some("why".into()));
+    assert_eq!(warned, local);
 }

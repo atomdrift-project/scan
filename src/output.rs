@@ -168,7 +168,7 @@ pub enum Theme {
 ///
 /// "Graphite & Vermilion": an editorial palette set in OKLCH. The verdicts
 /// come from the warm side of the wheel (vermilion, saffron) against a
-/// viridian, Uplink speaks in cerulean opposite them, and every neutral is
+/// viridian, OpenHash speaks in cerulean opposite them, and every neutral is
 /// graphite tinted toward the same warm hue, so the greys belong with the
 /// accents. The light theme is the same hues darkened to hold their
 /// contrast on white.
@@ -198,7 +198,7 @@ pub(crate) struct Palette {
     // The result card.
     /// A matched line of code, on its verdict's wash: the brightest ink.
     pub(crate) hit: Rgb,
-    /// What Uplink says of an artifact: its sentence.
+    /// What OpenHash says of an artifact: its sentence.
     pub(crate) voice: Rgb,
     /// What settled a verdict, or how sure it is: ✓ ↑ ↓ ⚑ or a percentage.
     pub(crate) mark: Rgb,
@@ -743,7 +743,7 @@ pub(crate) fn print_bloom_verdict(
     )
 }
 
-/// One artifact Atomdrift Uplink judged, as it is written.
+/// One artifact Atomdrift OpenHash judged, as it is written.
 #[derive(Clone, Copy)]
 pub(crate) struct Remote<'a> {
     /// The name it is shown under.
@@ -753,12 +753,11 @@ pub(crate) struct Remote<'a> {
     pub(crate) verdict: &'a crate::corpus_precheck::Verdict,
     /// The verdict graded at this run's level.
     pub(crate) class: Classification,
-    pub(crate) budget: u16,
     /// The file's bloom mark, which a known-bad file keeps.
     pub(crate) bloom_mark: Option<BloomMark>,
 }
 
-/// Write one artifact Atomdrift Uplink judged, in place of a local
+/// Write one artifact Atomdrift OpenHash judged, in place of a local
 /// result.
 ///
 /// Either JSON format gets a decision, as for an analysis, carrying what the
@@ -780,15 +779,13 @@ pub(crate) fn write_remote_verdict(
         purl,
         verdict,
         class,
-        budget,
         bloom_mark,
     } = remote;
     // Both JSON formats: a file with no analysis has no full result, only
     // its decision.
     if format.is_json() {
-        let decision = crate::server::decision::V1Decision::adopted(
-            label, sha256, purl, verdict, class, budget,
-        );
+        let decision =
+            crate::server::decision::V1Decision::adopted(Some(label), sha256, purl, verdict, class);
         serde_json::to_writer(&mut *out, &decision)?;
         return out.write_all(b"\n");
     }
@@ -825,12 +822,12 @@ pub(crate) fn write_remote_verdict(
         " {}  {} {}  {}",
         fg(color, icon),
         fg(color, &name),
-        fg(p.very_dim, &format!("Uplink{when}{reviewed}{why}{mark}")),
+        fg(p.very_dim, &format!("OpenHash{when}{reviewed}{why}{mark}")),
         fg(p.header_path, &tty_text(label)),
     )
 }
 
-/// The terminal card for an Uplink verdict, laid out as a local result's:
+/// The terminal card for an OpenHash verdict, laid out as a local result's:
 /// name, verdict and reason, SHA-256, then what the answer says fired and
 /// what the artifact points at.
 ///
@@ -845,7 +842,6 @@ fn remote_card(remote: Remote<'_>) -> String {
         verdict,
         class,
         bloom_mark,
-        ..
     } = remote;
     let review = verdict.reviewed;
     // Nothing was analyzed here for a review to confirm or overrule, so it is
@@ -889,7 +885,7 @@ fn remote_card(remote: Remote<'_>) -> String {
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map_or(0, |meta| meta.len());
-    // What each thing it points at does is in Uplink's answer for that thing.
+    // What each thing it points at does is in OpenHash's answer for that thing.
     let known = crate::remote::referenced(&verdict.findings, card::MAX_NESTED);
     card.cite(&verdict.findings, &|finding| local.excerpt(finding), &known);
     for nested in &mut card.nested {

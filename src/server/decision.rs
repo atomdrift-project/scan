@@ -255,8 +255,8 @@ pub struct V1Decision {
     pub(super) pids: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) deleted: Option<bool>,
-    /// For a CLI file that was not analyzed here: what answered for it,
-    /// `bloom` or `uplink`.
+    /// For an artifact that was not analyzed here: what answered for it,
+    /// `openhash`, or for a CLI file also `bloom`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<&'static str>,
     pub(super) sha256: Option<String>,
@@ -273,6 +273,11 @@ pub struct V1Decision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) likelihood: Option<f64>,
     pub(super) reason: Option<String>,
+    /// What this answer went without, for a person to read: that OpenHash was
+    /// wanted and why it could not be asked ([`crate::remote::warning`]). The
+    /// decision stands on everything else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) warning: Option<String>,
     /// A person's ruling on these bytes: `good`, `bad` or `dual-use`. It
     /// outranks what was measured, and `reason` and `findings` still say what
     /// that was. `null` when no review settled them.
@@ -363,6 +368,7 @@ impl V1Decision {
             severity: None,
             fires_at: Level::Manual,
             reason: None,
+            warning: None,
             label: None,
             findings: Vec::new(),
             engine_version: None,
@@ -466,7 +472,7 @@ impl V1Decision {
         let fires_at = v
             .assigned_class
             .map_or(v.lvl, |class| assigned_level(class, v.lvl, default));
-        let (decided, severity) = decide_with_max(fires_at, budget, maximum);
+        let (decided, severity) = reviewed_as(decide_with_max(fires_at, budget, maximum), v.label);
         Self {
             decision: decided,
             // The verdict names the artifact it is about; the caller's spelling
@@ -481,7 +487,8 @@ impl V1Decision {
             severity: Some(severity),
             fires_at,
             reason: v.why.clone(),
-            label: None,
+            warning: None,
+            label: v.label,
             findings: V1Finding::worth_reporting(v.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(v.eng.clone()),
             traits_version: v.traits.clone(),
@@ -492,7 +499,7 @@ impl V1Decision {
             // restarts it, which only shortens how long the answer is kept).
             ingested_at: Some(v.at.clone()),
             cutoff: default,
-            likelihood: likelihood_of(fires_at, default, None),
+            likelihood: likelihood_of(fires_at, default, v.label),
             schema: SCHEMA,
         }
     }
@@ -550,6 +557,7 @@ impl V1Decision {
             cutoff: r.default_fpr,
             likelihood: likelihood_of(fires_at, r.default_fpr, review),
             reason: r.reason.clone(),
+            warning: None,
             label: review,
             // What raised the level comes first: when anything did, it is
             // the reason for `fires_at`, and the limit must not cut it.
@@ -573,10 +581,7 @@ impl V1Decision {
     /// thresholds, where no budget applies, this still has the class.
     pub(crate) fn scanned(result: &crate::engine::ScanResult, path: &str) -> Self {
         let verdict = crate::lookup::Verdict::from_scan(result, None);
-        let review = result
-            .uplink
-            .as_ref()
-            .and_then(|opinion| opinion.verdict.reviewed);
+        let review = verdict.label;
         let (decision, severity) = graded_as(result.response_class(), review);
         let cutoff = verdict.fpr_policy.map(|p| p.default_fpr);
         let ruled = matches!(
@@ -601,13 +606,8 @@ impl V1Decision {
             sha256: Some(verdict.sha256),
             severity: Some(severity),
             fires_at,
-            // A review's account outranks this machine's model; otherwise the
-            // local interpretation leads and Uplink's stands in for none.
-            reason: if review.is_some() {
-                result.uplink_reason.clone().or(verdict.why)
-            } else {
-                verdict.why.or_else(|| result.uplink_reason.clone())
-            },
+            reason: verdict.why,
+            warning: result.warning.clone(),
             label: review,
             findings: V1Finding::worth_reporting(verdict.hits.iter().map(V1Finding::from_hit)),
             engine_version: Some(verdict.eng),
@@ -643,15 +643,60 @@ impl V1Decision {
         d
     }
 
-    /// A file the CLI took the corpus's verdict for (Atomdrift Uplink), graded as
-    /// `class` at the CLI's level.
+    /// Atomdrift OpenHash's verdict for an artifact, graded at the caller's
+    /// `budget`. `None` when it carries no level to grade.
+    pub(super) fn openhash(
+        sha256: &str,
+        purl: Option<&str>,
+        verdict: &crate::corpus_precheck::Verdict,
+        budget: FprSelection,
+    ) -> Option<Self> {
+        let budget = budget.resolve(verdict.default_fpr);
+        let class = crate::remote::adopted_class(verdict, Some(budget))?;
+        Some(Self::adopted(None, sha256, purl, verdict, class))
+    }
+
+    /// This decision after a review OpenHash reports ruled its artifact
+    /// `label`: the ruling settles the class, against the hostile rules that
+    /// fired ([`crate::remote::reviewed_class`]), as it does for an analysis.
+    pub(super) fn reviewed(
+        mut self,
+        label: crate::hopper::ReviewLabel,
+        reason: Option<String>,
+    ) -> Self {
+        use crate::hopper::ReviewLabel;
+        use crate::model::Classification;
+        let measured = match self.severity {
+            Some(Severity::Hostile) => Classification::Hostile,
+            Some(Severity::Suspicious | Severity::DualUse) => Classification::Suspicious,
+            Some(Severity::Benign) | None => Classification::Benign,
+        };
+        let hostile =
+            crate::remote::distinct_hostile(self.findings.iter().map(|f| (f.id.as_str(), f.crit)));
+        let class = crate::remote::reviewed_class(label, measured, hostile);
+        let (decision, severity) = graded_as(class, Some(label));
+        if matches!(label, ReviewLabel::Good | ReviewLabel::Bad) {
+            self.fires_at = assigned_level(class, self.fires_at, self.cutoff);
+        }
+        self.likelihood = likelihood_of(self.fires_at, self.cutoff, Some(label));
+        Self {
+            decision,
+            severity: Some(severity),
+            label: Some(label),
+            reason: reason.or(self.reason.take()),
+            ..self
+        }
+    }
+
+    /// An artifact the corpus's verdict was taken for (Atomdrift OpenHash),
+    /// graded as `class`: a file the CLI scanned at `path`, or one a server
+    /// was asked about.
     pub(crate) fn adopted(
-        path: &str,
+        path: Option<&str>,
         sha256: &str,
         purl: Option<&str>,
         verdict: &crate::corpus_precheck::Verdict,
         class: crate::model::Classification,
-        _budget: u16,
     ) -> Self {
         let (decision, severity) = graded_as(class, verdict.reviewed);
         let ruled = matches!(
@@ -669,14 +714,15 @@ impl V1Decision {
             decision,
             purl: purl.map(str::to_owned),
             url: None,
-            path: Some(path.to_owned()),
+            path: path.map(str::to_owned),
             pids: None,
             deleted: None,
-            source: Some("uplink"),
+            source: Some("openhash"),
             sha256: Some(sha256.to_owned()),
             severity: Some(severity),
             fires_at,
             reason: verdict.reason.clone(),
+            warning: None,
             label: verdict.reviewed,
             findings: V1Finding::worth_reporting(
                 verdict.findings.iter().map(V1Finding::from_corpus),
@@ -901,6 +947,7 @@ mod tests {
             at: "2026-12-01T00:00:00Z".into(),
             purl: None,
             why: None,
+            label: None,
             hits: Vec::new(),
         };
         V1Decision::stored_with_policy(&verdict, None, FprSelection::Exact(25))
@@ -1126,6 +1173,20 @@ mod tests {
         assert_eq!(tightened.severity, Some(Severity::Hostile));
     }
 
+    /// A warning is there only when there is one, and changes nothing else.
+    #[test]
+    fn a_warning_travels_beside_the_decision() {
+        let mut result = crate::engine::fixture_result(&"a".repeat(64), &Default::default());
+        let plain = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
+        assert!(plain.get("warning").is_none(), "{plain}");
+        let warning = "OpenHash not consulted: anonymous quota exceeded";
+        result.warning = Some(warning.into());
+        let mut warned = serde_json::to_value(V1Decision::scanned(&result, "/tmp/x")).unwrap();
+        let said = warned.as_object_mut().unwrap().remove("warning");
+        assert_eq!(said, Some(warning.into()));
+        assert_eq!(warned, plain);
+    }
+
     /// A file the CLI could not analyze says so and nothing more; the server's
     /// shape carries no CLI fields.
     #[test]
@@ -1191,16 +1252,15 @@ mod tests {
             fires_at: Level::At(3),
             ..Default::default()
         };
-        let uplink = serde_json::to_value(V1Decision::adopted(
-            "/tmp/x",
+        let openhash = serde_json::to_value(V1Decision::adopted(
+            Some("/tmp/x"),
             &"a".repeat(64),
             None,
             &verdict,
             crate::model::Classification::Hostile,
-            25,
         ))
         .unwrap();
-        assert_eq!(uplink["source"], "uplink");
-        assert_eq!(uplink["decision"], "block");
+        assert_eq!(openhash["source"], "openhash");
+        assert_eq!(openhash["decision"], "block");
     }
 }

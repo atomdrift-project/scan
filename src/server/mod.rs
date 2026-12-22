@@ -128,10 +128,10 @@ impl RequestGuard {
     /// blocking task instead — tokio cannot stop a blocking thread, only ask it
     /// via the cancellation flag — so the thread's slot and core stay
     /// accounted for as long as it runs.
-    pub(super) async fn run(
+    pub(super) async fn run<T: Send + 'static>(
         self,
-        work: impl FnOnce() -> anyhow::Result<crate::engine::ScanResult> + Send + 'static,
-    ) -> AnalysisOutcome {
+        work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> AnalysisOutcome<T> {
         let state = Arc::clone(&self.state);
         let id = self.request_id;
         let mut handle = tokio::task::spawn_blocking(move || {
@@ -160,7 +160,7 @@ impl RequestGuard {
             }
         };
         match joined {
-            Ok(result) => AnalysisOutcome::Ok(result.map(Box::new)),
+            Ok(result) => AnalysisOutcome::Ok(result),
             Err(e) => AnalysisOutcome::JoinError(e),
         }
     }
@@ -196,13 +196,10 @@ impl Drop for RequestGuard {
 }
 
 /// Outcome of a blocking analysis awaited with a bound.
-///
-/// `Ok` boxes the `ScanResult` (≈376 B) so the idle-path variants — `Timeout`
-/// and `JoinError` — don't carry that much padding each.
 #[derive(Debug)]
-pub(super) enum AnalysisOutcome {
+pub(super) enum AnalysisOutcome<T> {
     /// Task completed (inner `Result` is the analyzer's result).
-    Ok(anyhow::Result<Box<crate::engine::ScanResult>>),
+    Ok(anyhow::Result<T>),
     /// Task join failed (panic, runtime shutdown, etc.).
     JoinError(tokio::task::JoinError),
     /// Task exceeded the configured timeout. The blocking thread keeps running

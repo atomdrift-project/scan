@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use crate::OutputFormat;
+use crate::interpret::Provider;
 
 /// Warn threshold for a single slow cleave rule (ms); was the `--slow-rule-ms`
 /// flag, now a fixed advisory default. Shared, so every binary running this
@@ -56,10 +57,9 @@ pub struct LlmEnv {
     /// `SCAN_LLM_SYSTEM_PROMPT_FILE`: a grading prompt to use in place of the
     /// built-in one, for a prompt-tuning A/B.
     pub system_prompt_file: Option<PathBuf>,
-    /// `~/.tok/llm`: the bearer token for any endpoint but OpenRouter.
-    pub llm_token_file: Option<PathBuf>,
-    /// `~/.tok/openrouter`.
-    pub openrouter_token_file: Option<PathBuf>,
+    /// `~/.tok`, holding one token file per provider
+    /// (see [`Provider::token_file`]).
+    pub token_dir: Option<PathBuf>,
 }
 
 impl LlmEnv {
@@ -88,8 +88,7 @@ impl LlmEnv {
             concurrency: count(env::SCAN_LLM_CONCURRENCY)?,
             background_concurrency: count(env::SCAN_LLM_BACKGROUND_CONCURRENCY)?,
             system_prompt_file: env::path(env::SCAN_LLM_SYSTEM_PROMPT_FILE),
-            llm_token_file: crate::interpret::llm_token_path(),
-            openrouter_token_file: crate::interpret::openrouter_token_path(),
+            token_dir: crate::interpret::tok_dir(),
         })
     }
 }
@@ -151,35 +150,28 @@ pub fn selected_fpr(fpr: Option<u16>, preset: Option<u8>, model_dir: &Path) -> O
 /// One link of an `--llm` chain, with its key and model, or why it cannot be
 /// used.
 ///
-/// `explicit_key` is `SCAN_LLM_KEY`, with whether it belongs to OpenRouter;
-/// it applies only to endpoints of that kind. Otherwise each endpoint takes
-/// its own token file, and only its own: `~/.tok/openrouter` for OpenRouter,
-/// `~/.tok/llm` for everything else, so a host's credential never travels to
-/// a third party. Absent a file the request goes out unauthenticated, which is
-/// right for an endpoint that wants no key.
+/// `explicit_key` is `SCAN_LLM_KEY`, with the provider it belongs to. Failing
+/// that, a provider's key comes from its own file under `~/.tok`, and nowhere
+/// else: one host's credential never travels to another.
+/// Absent a key, a hosted service is unusable, and any other endpoint is asked
+/// unauthenticated, which is right for one that wants no key.
 ///
-/// A pinned model wins. OpenRouter's catalog is large and billed, so nothing
-/// is guessed from it: it gets its own `openrouter/auto` router. Any other
-/// endpoint is asked what it serves — the one network call in resolving the
-/// flags — since a guessed name would surface as an opaque server error
-/// mid-scan instead of here.
+/// Settling the model may take a network call (see
+/// [`resolve_model`](crate::interpret::resolve_model)): a guessed name would
+/// surface as an opaque server error mid-scan instead of here.
 fn resolve_endpoint(
     base_url: String,
-    pinned: Option<String>,
-    explicit_key: Option<(&str, bool)>,
+    model: Option<&str>,
+    explicit_key: Option<(&str, Provider)>,
     env: &LlmEnv,
 ) -> std::result::Result<crate::interpret::LlmEndpoint, String> {
-    let openrouter = crate::interpret::is_openrouter_endpoint(&base_url);
+    let provider = Provider::of(&base_url);
     let api_key = explicit_key
-        .filter(|&(_, for_openrouter)| for_openrouter == openrouter)
+        .filter(|&(_, owner)| owner == provider)
         .map(|(key, _)| key.to_owned())
         .or_else(|| {
-            let file = if openrouter {
-                &env.openrouter_token_file
-            } else {
-                &env.llm_token_file
-            };
-            crate::interpret::read_token_file(file.as_deref()?)
+            let file = env.token_dir.as_ref()?.join(provider.token_file());
+            crate::interpret::read_token_file(&file)
         });
     if api_key.is_some()
         && reqwest::Url::parse(&base_url).is_ok_and(|url| crate::hopper::is_cleartext(&url))
@@ -189,25 +181,24 @@ fn resolve_endpoint(
             "the LLM key is sent to this address in cleartext; use https unless the network itself is encrypted"
         );
     }
-    if openrouter && api_key.is_none() {
+    if provider != Provider::Compatible && api_key.is_none() {
         return Err(format!(
-            "{base_url}: OpenRouter requires a key: SCAN_LLM_KEY or ~/.tok/openrouter"
+            "{base_url}: {} requires a key: {}",
+            provider.label(),
+            provider.key_sources()
         ));
     }
-    let model = match pinned {
-        Some(model) => model,
-        None if openrouter => crate::interpret::OPENROUTER_DEFAULT_MODEL.to_string(),
-        // Say which of the several ways discovery can fail this was — an
-        // unreachable host, a 404 from a base URL missing its /v1, a rejected
-        // key and an endpoint serving nothing all need different fixes, and
-        // only pinning a model is common to all of them.
-        None => crate::interpret::discover_model(&base_url, api_key.as_deref()).map_err(|e| {
+    // The error says which of the several ways this can fail it was — an
+    // unreachable host, a 404 from a base URL missing its /v1, a rejected key
+    // and an endpoint serving nothing all need different fixes, and only
+    // naming a model is common to all of them.
+    let model =
+        crate::interpret::resolve_model(&base_url, api_key.as_deref(), model).map_err(|e| {
             format!(
                 "no LLM model available from {base_url}: {e}. Fix the endpoint, \
                  or name a model with --llm-model (env: SCAN_LLM_MODEL)"
             )
-        })?,
-    };
+        })?;
     Ok(crate::interpret::LlmEndpoint {
         base_url,
         model,
@@ -268,7 +259,7 @@ pub struct GlobalArgs {
     pub no_update: bool,
 
     /// Make no network connection at all: no rule, model or release check, no
-    /// Atomdrift Uplink, no following of references, no hopper and no LLM,
+    /// Atomdrift OpenHash, no following of references, no hopper and no LLM,
     /// whatever other flags and environment variables say. The rules and
     /// models must already be installed. `url`, `purl`, `rules update`,
     /// `serve` and `login` need the network, and refuse to run. Implies
@@ -276,9 +267,10 @@ pub struct GlobalArgs {
     #[arg(long, global = true, conflicts_with = "update")]
     pub offline: bool,
 
-    /// Keep analysis off Atomdrift Uplink and hopper, whatever other flags and
-    /// environment variables say. Configured LLM endpoints (`--llm` /
-    /// `SCAN_LLM`), rule and model updates, and following references still run.
+    /// Never ask Atomdrift OpenHash, from a scan or from `serve`. What you
+    /// configure yourself still runs: a hopper (`--hopper` / `SCAN_HOPPER`)
+    /// and LLM endpoints (`--llm` / `SCAN_LLM`). So do rule and model updates
+    /// and following references.
     /// Also settable via `SCAN_LOCAL`.
     #[arg(
         long,
@@ -354,16 +346,18 @@ pub struct GlobalArgs {
     #[arg(long, global = true, hide = true)]
     pub all_members: bool,
 
-    /// Enable additional LLM interpretation of analyzed samples: a second
-    /// opinion blended with the ML verdict (stored in the `llm` JSON section
-    /// and shown inline). Given with no value, uses a local model (an
-    /// OpenAI-compatible endpoint at `http://localhost:8000/v1`). TARGET may be
-    /// `local`, `openrouter` (`https://openrouter.ai/api/v1`; key from
-    /// `SCAN_LLM_KEY` or `~/.tok/openrouter`; defaults to `openrouter/auto`
-    /// unless `--llm-model` names one), or an explicit OpenAI-compatible base
-    /// URL. Endpoints that require a bearer token take it from `~/.tok/llm`
-    /// when that file exists. Comma-separate several to fail over in order,
-    /// e.g. `https://llm.example.com/v1,openrouter`. (env: SCAN_LLM)
+    /// Ask an LLM for a second opinion on analyzed samples, blended with the
+    /// ML verdict (stored in the `llm` JSON section and shown inline).
+    ///
+    /// TARGET is `claude`, `gemini`, `openai`, `openrouter`, `local`, or an
+    /// OpenAI-compatible base URL. With no value it is `local`,
+    /// `http://localhost:8000/v1`. A name may carry a model and an effort (low,
+    /// medium, high, xhigh, max): `claude:opus`, `openai@high`,
+    /// `claude:opus-5.5@high`. Hosted services are billed to your own key, from
+    /// `SCAN_LLM_KEY` or `~/.tok/NAME`; other endpoints use `SCAN_LLM_KEY` or
+    /// `~/.tok/llm` when either exists. Comma-separate several to fail over in
+    /// order, not to poll them all: `https://llm.example.com/v1,claude`.
+    /// (env: SCAN_LLM)
     #[arg(
         long,
         global = true,
@@ -373,12 +367,12 @@ pub struct GlobalArgs {
     )]
     pub llm: Option<String>,
 
-    /// LLM model name, e.g. Qwen/Qwen3.8-27B. Defaults to the largest model the
-    /// endpoint itself reports serving, or `openrouter/auto` for an OpenRouter
-    /// endpoint; nothing else is hardcoded. With a comma-separated `--llm`
-    /// chain, comma-separate one name per endpoint in the same order (a blank
-    /// slot discovers/defaults, a single name applies to all)
-    /// (env: SCAN_LLM_MODEL)
+    /// LLM model name, e.g. Qwen/Qwen4-35B-A3B, with an optional `@EFFORT`: the
+    /// way to name one for a base URL, where `--llm` cannot. Defaults to a small
+    /// model for a hosted service, or the largest one any other endpoint
+    /// reports serving. With a comma-separated `--llm` chain, comma-separate
+    /// one name per endpoint in the same order (a blank slot takes the
+    /// default, a single name applies to all) (env: SCAN_LLM_MODEL)
     #[arg(long, global = true, value_name = "NAME")]
     pub llm_model: Option<String>,
 
@@ -393,23 +387,16 @@ pub struct GlobalArgs {
     ///   `references`   — packages and URLs named by install/download commands;
     ///   `ci-actions`   — third-party actions referenced by CI configuration.
     /// `all` selects every category; `none` analyzes only the requested artifact.
-    /// A bare `--follow` follows dependencies and references but not CI actions,
-    /// and so does an absent one for an interactive scan. `serve`
-    /// defaults to `all` instead: it answers for other hosts, where a category
-    /// nobody followed is one nobody ever learns. Also settable via
-    /// `SCAN_FOLLOW`.
+    /// Default: `all`. Also settable via `SCAN_FOLLOW`.
     #[arg(
         long = "follow",
         global = true,
         value_name = "TARGETS",
         num_args = 0..=1,
         require_equals = true,
-        // A bare `--follow` selects the artifact's own reachable code, not CI:
-        // `--follow=all` (or `--follow=ci-actions`) is the explicit opt-in for GitHub
-        // Actions, which run only in CI and never reach an installed artifact.
-        // Keep in lockstep with `default_cli_follow_policy`, which resolves an
-        // absent `--follow` to the same targets.
-        default_missing_value = "references,dependencies",
+        // Keep in lockstep with `default_service_follow_policy`, which
+        // resolves an absent `--follow` to the same targets.
+        default_missing_value = "all",
         env = crate::env::SCAN_FOLLOW.name
     )]
     pub follow: Option<crate::fetch::FetchPolicy>,
@@ -418,9 +405,8 @@ pub struct GlobalArgs {
     /// on, the same for dependencies, imports, URLs and install commands: `0`
     /// follows nothing, `1` fetches only what the scanned files reference, `2`
     /// also follows what those payloads reference (a dependency's
-    /// dependencies, a downloaded script's next stage), and so on. Default: 1
-    /// for a scan, 2 for a service that answers for other hosts (`serve`), and
-    /// 4 for a web page or script scanned by its URL.
+    /// dependencies, a downloaded script's next stage), and so on. Default: 1,
+    /// or 4 for a web page or script scanned by its URL.
     #[arg(long = "follow-depth", global = true, value_name = "N")]
     pub follow_depth: Option<u8>,
 }
@@ -447,51 +433,45 @@ impl GlobalArgs {
     ///
     /// # Errors
     ///
-    /// Returns an error when `--llm` names no endpoint, when the only
-    /// endpoint requested is unusable (an OpenRouter target with no key, or
-    /// one whose model can be neither pinned nor discovered), or when every
+    /// Returns an error when `--llm` does not parse or names no endpoint, when
+    /// its models are named twice or cannot be matched to its endpoints, when
+    /// the only endpoint requested is unusable (a hosted service with no key,
+    /// or one whose model can be neither pinned nor discovered), or when every
     /// endpoint in a failover chain was dropped for those reasons.
     pub fn interpret_config_with(
         &self,
         env: &LlmEnv,
     ) -> Result<Option<crate::interpret::InterpretConfig>> {
-        use crate::interpret::{is_openrouter_endpoint, llm_models, llm_targets};
         // The flag wins over the environment, and an empty value means unset.
         fn flag_or<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
             flag.or(env).filter(|s| !s.is_empty())
         }
         // `--llm [TARGET]` / SCAN_LLM (the bare flag defaults TARGET to `local`)
-        // turns the pass on. `local` maps to the local endpoint, `openrouter`
-        // to the public API, anything else is an OpenAI-compatible base URL;
-        // a comma-separated target is a failover chain, tried in order.
+        // turns the pass on; a comma-separated target is a failover chain,
+        // tried in order.
         let Some(target) =
             flag_or(self.llm.as_deref(), env.target.as_deref()).filter(|_| !self.offline)
         else {
             return Ok(None);
         };
-        let targets = llm_targets(target);
+        let targets = crate::interpret::llm_targets(target).context("--llm (env: SCAN_LLM)")?;
         if targets.is_empty() {
             anyhow::bail!("--llm (env: SCAN_LLM) names no endpoint");
         }
-        let pinned = llm_models(
-            flag_or(self.llm_model.as_deref(), env.model.as_deref()),
-            targets.len(),
-        );
+        let models = self.models_for(&targets, env.model.as_deref())?;
         // `SCAN_LLM_KEY` is the operator naming one credential, for the kind
-        // of endpoint named first: an OpenRouter key never goes to another
-        // host, and another host's key never to OpenRouter, whichever the
-        // chain falls back to.
-        let explicit_key = env.key.as_deref().filter(|s| !s.is_empty()).map(|key| {
-            let for_openrouter = targets
-                .first()
-                .is_some_and(|base_url| is_openrouter_endpoint(base_url));
-            (key, for_openrouter)
-        });
+        // of endpoint named first: it never goes to another provider, whichever
+        // the chain falls back to.
+        let explicit_key = env
+            .key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .zip(targets.first().map(|t| Provider::of(&t.base_url)));
         let single = targets.len() == 1;
         let mut resolved = Vec::with_capacity(targets.len());
         let mut skipped: Vec<String> = Vec::new();
-        for (base_url, pinned) in targets.into_iter().zip(pinned) {
-            match resolve_endpoint(base_url, pinned, explicit_key, env) {
+        for (target, model) in targets.into_iter().zip(models) {
+            match resolve_endpoint(target.base_url, model.as_deref(), explicit_key, env) {
                 Ok(endpoint) => resolved.push(endpoint),
                 Err(why) if single => anyhow::bail!("{why}"),
                 Err(why) => {
@@ -528,6 +508,60 @@ impl GlobalArgs {
             },
             fallbacks: resolved.collect(),
         }))
+    }
+
+    /// The `MODEL[@EFFORT]` named for each of `targets`, if one was.
+    ///
+    /// The command line wins over the environment, and a model written into the
+    /// target wins over `SCAN_LLM_MODEL`. That variable goes with `SCAN_LLM`, so
+    /// it says nothing about a vendor picked on the command line: a host set up
+    /// for its own server can still be told `--llm=claude`.
+    fn models_for(
+        &self,
+        targets: &[crate::interpret::LlmTarget],
+        env_model: Option<&str>,
+    ) -> Result<Vec<Option<String>>> {
+        let flag = self.llm_model.as_deref().filter(|m| !m.trim().is_empty());
+        if flag.is_some() && self.llm.is_some() && targets.iter().any(|t| t.model.is_some()) {
+            anyhow::bail!("name the model in --llm or in --llm-model, not both");
+        }
+        let raw = match (flag, &self.llm_model) {
+            (None, None) => env_model,
+            _ => flag,
+        };
+        let listed = crate::interpret::llm_models(raw, targets.len());
+        let one_for_all = raw.is_some_and(|m| !m.contains(','));
+        let mut models = Vec::with_capacity(targets.len());
+        for (target, listed) in targets.iter().zip(listed) {
+            let provider = Provider::of(&target.base_url);
+            let inline = target.model.clone();
+            let model = if flag.is_some() {
+                listed.or(inline)
+            } else if provider.is_vendor() && self.llm.is_some() {
+                inline
+            } else {
+                inline.or(listed)
+            };
+            if let Some(model) = &model {
+                crate::interpret::check_model(provider, model)?;
+                // A vendor serves only its own models, so one name cannot suit
+                // it and somebody else too.
+                if one_for_all
+                    && provider.is_vendor()
+                    && raw == Some(model.as_str())
+                    && targets
+                        .iter()
+                        .any(|t| Provider::of(&t.base_url) != provider)
+                {
+                    anyhow::bail!(
+                        "{model:?} cannot be the model for every endpoint in the --llm list; \
+                         name one for each, as in --llm=claude:opus,openai"
+                    );
+                }
+            }
+            models.push(model);
+        }
+        Ok(models)
     }
 
     /// The `-u`/`--update` and `--no-update` flags as one value.
