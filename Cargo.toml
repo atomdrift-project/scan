@@ -111,9 +111,6 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls", "blocking", "mul
 # reqwest's `Bytes`, handed to cleave without a copy.
 bytes = "1"
 hostname = "0.4"
-# Local time, for the hour a spent quota is said to turn over. cleave already
-# builds it.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rayon = "1"
 ctrlc = { version = "3", features = ["termination"] }
 # Directory walk for scan inputs and the progress total (already in the graph).

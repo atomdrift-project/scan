@@ -58,7 +58,7 @@ If OpenHash was needed but couldn't answer, you still get a `200` and a decision
 plus a `warning` for display. In a batch, each result has its own:
 
 ```json
-{"decision":"unanalyzed","warning":"OpenHash not consulted: anonymous quota exceeded; wait until 2026-12-22 19:00 (UTC-05:00) or upgrade your account at https://console.atomdrift.com/"}
+{"decision":"unanalyzed","warning":"OpenHash not consulted: anonymous quota exceeded; wait until 2026-12-23T00:00:00Z or upgrade your account at https://console.atomdrift.com/"}
 ```
 
 The text after the colon is the technical cause:

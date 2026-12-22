@@ -255,19 +255,6 @@ impl Outage {
     }
 }
 
-/// `at`, in Unix seconds, on a clock in `zone`, with its offset, since an API
-/// caller may live in another: `2026-12-22 19:00 (UTC-05:00)`. To the nearest
-/// minute: a countdown in whole seconds lands a second either side of the
-/// midnight it counts to. `None` for a time no calendar holds.
-fn clock_time<Z>(at: u64, zone: &Z) -> Option<String>
-where
-    Z: chrono::TimeZone<Offset: std::fmt::Display>,
-{
-    let at = i64::try_from(at.saturating_add(30)).ok()?;
-    let at = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(zone);
-    Some(at.format("%Y-%m-%d %H:%M (UTC%:z)").to_string())
-}
-
 impl std::fmt::Display for Outage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::remote::{CONNECT_TIMEOUT, LOOKUP_TIMEOUT};
@@ -277,7 +264,10 @@ impl std::fmt::Display for Outage {
                     f.write_str("anonymous ")?;
                 }
                 f.write_str("quota exceeded; ")?;
-                if let Some(at) = resets.and_then(|at| clock_time(at, &chrono::Local)) {
+                if let Some(at) = resets {
+                    // To the nearest minute: a countdown in whole seconds lands
+                    // a second either side of the midnight it counts to.
+                    let at = crate::civil::rfc3339(at.saturating_add(30) / 60 * 60);
                     write!(f, "wait until {at} or ")?;
                 }
                 write!(f, "upgrade your account at {}", cleave::feed::CONSOLE_COM)
@@ -2044,27 +2034,15 @@ mod tests {
         // 2026-12-23T00:00:00Z, and a second either side of it.
         let midnight = 1_797_984_000;
         let day = crate::civil::SECS_PER_DAY.unsigned_abs();
-        let new_york = chrono::FixedOffset::west_opt(5 * 3600).expect("an offset");
         for resets in [midnight - 1, midnight, midnight + 1] {
             assert_eq!(
-                clock_time(resets, &new_york).as_deref(),
-                Some("2026-12-22 19:00 (UTC-05:00)")
-            );
-            assert_eq!(
-                clock_time(resets, &chrono::Utc).as_deref(),
-                Some("2026-12-23 00:00 (UTC+00:00)")
+                precheck
+                    .quota_outage(Some(resets), midnight - day / 2)
+                    .to_string(),
+                "anonymous quota exceeded; wait until 2026-12-23T00:00:00Z or \
+                 upgrade your account at https://console.atomdrift.com/"
             );
         }
-        let here = clock_time(midnight, &chrono::Local).expect("a time");
-        assert_eq!(
-            precheck
-                .quota_outage(Some(midnight), midnight - day / 2)
-                .to_string(),
-            format!(
-                "anonymous quota exceeded; wait until {here} or \
-                 upgrade your account at https://console.atomdrift.com/"
-            )
-        );
         let never = precheck.quota_outage(Some(midnight), midnight - 2 * day);
         assert!(!never.to_string().contains("wait"), "{never}");
 
