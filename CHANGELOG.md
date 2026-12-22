@@ -2,18 +2,24 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 3.2.0 (unreleased)
+## 3.2.0 (2026-12-21)
 
 ### Features
 
 - Multi-arch Wolfi OCI images bundle rules and models in separate layers for offline non-root scans via `make oci`.
 - A hardened Kubernetes manifest in `packaging/k8s/atomscan.yaml` runs restricted non-root pods with read-only filesystems, network policies and graceful drain.
 - Deployment guides now cover rootless Podman, Docker, Kubernetes clusters and scale-to-zero Cloud Run with IAM or bearer tokens.
+- Server mode reads `PORT`, SCAN_BIND and SCAN_ALLOW_CIDR from the environment, so cloud platforms stop needing wrapper scripts.
+- `SCAN_SERVER_TOKEN` configures server bearer auth from the environment, failing closed when empty instead of running open.
+- `--allow-cidr=private` matches RFC 1918, CGNAT, link-local and IPv6 ULA peers, and composes with explicit CIDRs.
 
 ### Fixes
 
+- `serve` finishes loading models and rules before binding its socket, so TCP startup probes never hit an unready server.
+- Rayon threads and server workers now obey container cgroup CPU limits instead of sizing themselves to the host node.
 - `--no-update` no longer demands a token for paid feeds whose rules are already installed on disk.
 - `--offline` now disables fallback rule downloads; incompatible compiled rules fail cleanly instead of touching the network.
+- Rule recovery errors now suggest `atomscan rules update` instead of hardcoding cleave.
 
 ## 3.1.0 (2026-12-20)
 
