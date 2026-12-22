@@ -10,10 +10,11 @@
 #
 # "Re-run failed jobs" reruns the failed and cancelled jobs and the jobs that
 # depend on them, at the original commit:
-#   * For `release` tag pushes, any attempt-1 failure is retried once. The
-#     retry uploads the missing archives (publish-assets skips any already on
-#     the release), rewrites SHA256SUMS, and signs SLSA provenance over the
-#     full set. A recovery dispatch from main cannot sign that provenance.
+#   * For `release` tag pushes, any attempt-1 failure is retried once as long
+#     as the tag still exists on the repository. The retry uploads the missing
+#     archives (publish-assets skips any already on the release), rewrites
+#     SHA256SUMS, and signs SLSA provenance over the full set. A recovery
+#     dispatch from main cannot sign that provenance.
 #   * For `ci` runs from this repository, attempt-1 failures are retried once
 #     ONLY when every non-passing job was dropped before acquiring a runner
 #     (`conclusion == "cancelled"`, `runner_id` unset/0, zero steps executed)
@@ -49,6 +50,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write # inspect and re-run the failed jobs of the workflow run
+      contents: read # check that a release tag still exists before retrying it
     steps:
       - name: Re-run failed jobs
         env:
@@ -87,6 +89,16 @@ jobs:
 
             echo "::notice::ci run $RUN_ID for $SAFE_REF failed on its first attempt due to unacquired hosted runner(s); re-running its failed jobs"
           else
+            if [ -n "${HEAD_BRANCH:-}" ]; then
+              encoded_tag="$(jq -rn --arg tag "$HEAD_BRANCH" '$tag | @uri')"
+              ref_status="$(gh api -i "repos/$GH_REPO/git/ref/tags/$encoded_tag" 2>/dev/null \
+                | awk 'NR == 1 { print $2 }' || true)"
+              if [ "$ref_status" = "404" ]; then
+                echo "release tag $SAFE_REF no longer exists; skipping automatic rerun"
+                exit 0
+              fi
+            fi
+
             echo "::notice::release run $RUN_ID for $SAFE_REF failed on its first attempt; re-running its failed jobs"
           fi
 
