@@ -297,8 +297,17 @@ fn run_paths_with(
     // than one file.
     let total = targets.files.len() + targets.dir_files.len();
     if config.format() == OutputFormat::Terminal && total > 1 {
-        crate::output::print_banner(detection_counts(config));
-        session.progress = Some(Progress::new(u32::try_from(total).unwrap_or(u32::MAX)));
+        let total = u32::try_from(total).unwrap_or(u32::MAX);
+        // The browser first, so the banner lands in its log like any other
+        // stderr line and is replayed in its place.
+        if session.open_browser(total) {
+            crate::output::print_banner(detection_counts(config));
+        } else {
+            crate::output::print_banner(detection_counts(config));
+            session.progress = Some(Progress::new(total));
+        }
+    } else if config.tui() {
+        eprintln!("--tui needs more than one file; showing normal output");
     }
     // A file scanned the same way before prints what it printed then. Each
     // batch of the rest keeps its own policy, so each is offered to Uplink
@@ -760,6 +769,9 @@ struct Session<'a> {
     cancel: Arc<AtomicBool>,
     tally: Tally,
     progress: Option<Progress>,
+    /// The `--tui` results browser, open in place of `progress`.
+    #[cfg(unix)]
+    browser: Option<crate::tui::Browser>,
     /// Renews each result on hopper (`--hopper`). Dropped in `finish`, which
     /// joins its thread, so every result lands before the summary prints.
     uploader: Option<crate::upload::Uploader>,
@@ -797,11 +809,41 @@ impl<'a> Session<'a> {
             cancel,
             tally: Tally::default(),
             progress: None,
+            #[cfg(unix)]
+            browser: None,
             uploader,
             broken_pipe: AtomicBool::new(false),
             shown: Mutex::default(),
             started: Instant::now(),
         }
+    }
+
+    /// Open the `--tui` results browser for a scan of `total` files, when it
+    /// was asked for. `false` means the scan shows the usual progress bar: not
+    /// asked for, or the terminal would not take it (said once, as a warning).
+    fn open_browser(&mut self, total: u32) -> bool {
+        if !self.config.tui() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let title = format!(
+                "Atomdrift Scan v{} [{}]",
+                env!("CARGO_PKG_VERSION"),
+                cleave::rules_label()
+            );
+            match crate::tui::Browser::start(total, title, Arc::clone(&self.cancel)) {
+                Ok(browser) => {
+                    self.browser = Some(browser);
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not open the results browser; showing normal output")
+                }
+            }
+        }
+        let _ = total;
+        false
     }
 
     /// Classify one analyzed file and account for it: tally, print, renew.
@@ -922,7 +964,14 @@ impl<'a> Session<'a> {
         }
         if let Some(output) = &replay.output {
             let label = path.display().to_string();
-            self.write_result(|| self.write_card(&replay.sha256, &label, output.as_bytes()));
+            self.write_result(|| {
+                self.write_card(
+                    &replay.sha256,
+                    &label,
+                    replay.response_class,
+                    output.as_bytes(),
+                )
+            });
         }
     }
 
@@ -1058,7 +1107,7 @@ impl<'a> Session<'a> {
                     bloom_mark,
                 };
                 crate::output::write_remote_verdict(&mut bytes, remote, self.config.format())?;
-                self.write_card(sha, label, &bytes)?;
+                self.write_card(sha, label, class, &bytes)?;
                 written = Some(bytes);
                 Ok(())
             });
@@ -1081,8 +1130,15 @@ impl<'a> Session<'a> {
     /// Write the result `card` of the file `label`, whose bytes are `sha`.
     /// The terminal does not repeat a card for bytes it already showed under
     /// another name: a copy keeps its verdict and its name, and points at the
-    /// first. Every other format carries each result whole.
-    fn write_card(&self, sha: &str, label: &str, card: &[u8]) -> io::Result<()> {
+    /// first. Every other format carries each result whole. With the results
+    /// browser open, the card goes to it instead, `class` naming its verdict.
+    fn write_card(
+        &self,
+        sha: &str,
+        label: &str,
+        class: Classification,
+        card: &[u8],
+    ) -> io::Result<()> {
         if !matches!(self.config.format(), OutputFormat::Terminal) {
             return write_stdout(card);
         }
@@ -1107,7 +1163,19 @@ impl<'a> Session<'a> {
                 .map_or(first.as_str().into(), |name| name.to_string_lossy());
             crate::output::copy_card(std::str::from_utf8(card).ok()?, sha, &name)
         });
-        write_stdout(copy.as_deref().map_or(card, str::as_bytes))
+        let bytes = copy.as_deref().map_or(card, str::as_bytes);
+        #[cfg(unix)]
+        if let Some(browser) = &self.browser {
+            browser.card(crate::tui::log::Card {
+                sha256: sha.to_owned(),
+                label: label.to_owned(),
+                class,
+                bytes: bytes.to_vec(),
+            });
+            return Ok(());
+        }
+        let _ = class;
+        write_stdout(bytes)
     }
 
     /// Write one result to stdout around the progress bar, unless an earlier
@@ -1128,6 +1196,10 @@ impl<'a> Session<'a> {
     fn advance(&self) {
         if let Some(progress) = &self.progress {
             progress.increment();
+        }
+        #[cfg(unix)]
+        if let Some(browser) = &self.browser {
+            browser.increment();
         }
     }
 
@@ -1209,7 +1281,7 @@ impl<'a> Session<'a> {
             self.write_result(|| {
                 let bytes = encode_result(&result, self.config)?;
                 let label = target.origin.path.display().to_string();
-                self.write_card(&result.sha256, &label, &bytes)?;
+                self.write_card(&result.sha256, &label, class, &bytes)?;
                 written = Some(bytes);
                 Ok(())
             });
@@ -1306,6 +1378,13 @@ impl<'a> Session<'a> {
         cleave::log_scan_stats();
         crate::bloom_repo::log_gates();
         let summary = self.tally.summary(self.started);
+        // The browser shows the final tally and stays until the user leaves;
+        // closing it writes everything it held, so the summary below follows
+        // the cards as it always does.
+        #[cfg(unix)]
+        if let Some(browser) = self.browser {
+            browser.finish(&summary);
+        }
         if self.broken_pipe.load(Ordering::Relaxed) {
             // The reader went away (`atomscan … | head`), so nothing more is
             // printed. Anything already reached that decides a non-zero exit

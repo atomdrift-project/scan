@@ -122,18 +122,37 @@ fn active_bar() -> Option<Arc<Inner>> {
 /// bar owns external-fetch status, so only a single-artifact scan — where no bar
 /// is live — takes over stderr with an in-place tree.
 pub(crate) fn bar_active() -> bool {
-    active_bar().is_some()
+    active_bar().is_some() || browser_active()
+}
+
+/// Whether the `--tui` results browser owns the terminal. It stands in for
+/// the bar: it shows the fetch status, and nothing may draw in place beneath
+/// it. (Lines printed "above the bar" need nothing more while it is open:
+/// stderr is captured into the browser's log.)
+fn browser_active() -> bool {
+    #[cfg(unix)]
+    return crate::tui::active();
+    #[cfg(not(unix))]
+    return false;
 }
 
 /// Add one file's active external-reference work to the main scan bar. The
 /// counters are process-wide only while that bar is alive; concurrent files
 /// contribute to the same compact status note.
 pub(crate) fn external_fetch_started(dependencies: usize, urls: usize) {
+    #[cfg(unix)]
+    if let Some(browser) = crate::tui::shared() {
+        browser.external_started(dependencies, urls);
+    }
     adjust_external(dependencies, urls, u32::saturating_add);
 }
 
 /// Remove one file's external-reference work from the main scan bar.
 pub(crate) fn external_fetch_finished(dependencies: usize, urls: usize) {
+    #[cfg(unix)]
+    if let Some(browser) = crate::tui::shared() {
+        browser.external_finished(dependencies, urls);
+    }
     adjust_external(dependencies, urls, u32::saturating_sub);
 }
 
@@ -270,7 +289,7 @@ fn progress_stats(done: u32, total: u32, elapsed: Duration) -> String {
 
 /// Compact status text for external work currently shared by the scan's
 /// concurrent workers. Keep it short enough to coexist with the file counter.
-fn external_fetch_note(dependencies: u32, urls: u32) -> Option<String> {
+pub(crate) fn external_fetch_note(dependencies: u32, urls: u32) -> Option<String> {
     fn noun(count: u32, singular: &str, plural: &str) -> String {
         format!("{count} {}", if count == 1 { singular } else { plural })
     }
@@ -590,10 +609,34 @@ mod tests {
     fn a_dropped_bar_unpublishes_only_itself() {
         let first = Progress::new(2);
         let second = Progress::new(2);
+        // The bar registry itself, not `bar_active`, which a results browser
+        // published by a concurrent test would also make true.
         drop(first);
-        assert!(bar_active(), "the newer bar is still the live one");
+        assert!(
+            active_bar().is_some(),
+            "the newer bar is still the live one"
+        );
         drop(second);
-        assert!(!bar_active());
+        assert!(active_bar().is_none());
+    }
+
+    /// An open results browser owns the terminal as a bar does: the live
+    /// dependency tree must stay quiet, and fetch counts reach the browser.
+    #[cfg(unix)]
+    #[test]
+    fn bar_active_while_browser_is_published() {
+        let shared = crate::tui::Shared::for_test(Vec::new());
+        let guard = crate::tui::publish_for_test(std::sync::Arc::clone(&shared));
+        assert!(bar_active());
+        external_fetch_started(1, 2);
+        assert_eq!(
+            shared.status().external.as_deref(),
+            Some("fetching 1 dependency · 2 URLs")
+        );
+        external_fetch_finished(1, 2);
+        assert_eq!(shared.status().external, None);
+        drop(guard);
+        assert!(!crate::tui::active());
     }
 
     #[test]

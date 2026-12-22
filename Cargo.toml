@@ -131,6 +131,10 @@ tree-sitter = { version = "0.28", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The `--tui` results browser (src/tui/): ratatui draws it, ansi-to-tui shows
+# the already-rendered ANSI cards in it. Unix-only, like its stderr capture.
+ratatui = "0.30"
+ansi-to-tui = "9"
 
 # In-process backtraces for the SIGUSR1 thread dump. Keep this target list in
 # lockstep with the `cfg` on `mod capture` in src/thread_dump.rs.

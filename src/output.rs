@@ -1153,7 +1153,8 @@ pub(crate) fn with_commas(n: u64) -> String {
     out
 }
 
-fn format_elapsed(ms: u64) -> String {
+/// A duration as the summary line spells it: `840ms`, `4.7s`, `3m 05s`.
+pub(crate) fn format_elapsed(ms: u64) -> String {
     let seconds = ms / 1000;
     match seconds {
         0 => format!("{ms}ms"),

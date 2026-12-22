@@ -1,6 +1,6 @@
 use super::{
     Cli, Commands, MaxRssPolicy, RulesAction, Run, default_cli_follow_policy, fetch_policy,
-    resolve_bind, resolve_hopper_value, with_default_subcommand,
+    resolve_bind, resolve_hopper_value, tui_refusal, with_default_subcommand,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -304,11 +304,13 @@ fn shorthand_accepts_every_fs_flag() -> Result<()> {
             hopper,
             registry_map,
             enable_sidecar,
+            tui,
         } => {
             assert_eq!(paths, vec![PathBuf::from("/tmp/a")]);
             assert_eq!(hopper.hopper.as_deref(), Some("http://hopper:8081"));
             assert_eq!(registry_map, Some(PathBuf::from("/tmp/map.json")));
             assert!(!enable_sidecar, "sidecar handling is opt-in");
+            assert!(!tui, "the results browser is opt-in");
         }
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
@@ -1024,4 +1026,45 @@ fn the_shorthand_skips_flag_values() -> Result<()> {
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
     Ok(())
+}
+
+/// `--tui` is a flag of the path scan, and the bare-path shorthand carries it.
+#[test]
+fn tui_is_a_path_scan_flag() -> Result<()> {
+    for (args, want) in [
+        (vec!["scan", "--tui", "/tmp/a"], true),
+        (vec!["scan", "/tmp/a"], false),
+    ] {
+        let cli =
+            Cli::try_parse_from(with_default_subcommand(args)).context("parse should work")?;
+        match run_of(cli.command).context("path subcommand expected")? {
+            Run::Path { tui, .. } => assert_eq!(tui, want),
+            other => anyhow::bail!("unexpected command: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// The browser opens only for the terminal format with a terminal on both
+/// ends; anything else says why and runs the normal output.
+#[test]
+fn tui_refusal_reasons() {
+    if cfg!(unix) {
+        assert_eq!(tui_refusal(OutputFormat::Terminal, true, true), None);
+        assert_eq!(
+            tui_refusal(OutputFormat::Json, true, true),
+            Some("--tui needs the terminal format")
+        );
+        for (stdin, stdout) in [(false, true), (true, false)] {
+            assert_eq!(
+                tui_refusal(OutputFormat::Terminal, stdin, stdout),
+                Some("--tui needs a terminal on stdin and stdout")
+            );
+        }
+    } else {
+        assert_eq!(
+            tui_refusal(OutputFormat::Terminal, true, true),
+            Some("--tui is not available on this platform yet")
+        );
+    }
 }
