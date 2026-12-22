@@ -832,7 +832,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.4.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#1f43e799f2390e7baeaa26120a9488ed9acb0b49"
+source = "git+https://github.com/atomdrift-project/cleave.git#1dbae6af32a08d03805b88a58b3b603691e0a37c"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -913,7 +913,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1f43e799f2390e7baeaa26120a9488ed9acb0b49"
+source = "git+https://github.com/atomdrift-project/cleave.git#1dbae6af32a08d03805b88a58b3b603691e0a37c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1886,7 +1886,7 @@ dependencies = [
 [[package]]
 name = "fletch"
 version = "3.4.0"
-source = "git+https://github.com/atomdrift-project/fletch.git#b38c01971d08bb459515684dc495f1c724fe5809"
+source = "git+https://github.com/atomdrift-project/fletch.git#30ab9c941a03135d482d3f5c192e8f70912c8bae"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -2917,7 +2917,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1f43e799f2390e7baeaa26120a9488ed9acb0b49"
+source = "git+https://github.com/atomdrift-project/cleave.git#1dbae6af32a08d03805b88a58b3b603691e0a37c"
 
 [[package]]
 name = "lzxd"
@@ -4865,7 +4865,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1f43e799f2390e7baeaa26120a9488ed9acb0b49"
+source = "git+https://github.com/atomdrift-project/cleave.git#1dbae6af32a08d03805b88a58b3b603691e0a37c"
 
 [[package]]
 name = "tap"
@@ -5627,7 +5627,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "1.0.1"
-source = "git+https://github.com/atomdrift-project/unpack.git#577fb3a05867e4ce46936cbe32e9994fc3dc6f50"
+source = "git+https://github.com/atomdrift-project/unpack.git#fc7f3e425cc0879bb0ebd834c959460333117a9a"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6546,7 +6546,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#1f43e799f2390e7baeaa26120a9488ed9acb0b49"
+source = "git+https://github.com/atomdrift-project/cleave.git#1dbae6af32a08d03805b88a58b3b603691e0a37c"
 
 [[package]]
 name = "yara-x"
