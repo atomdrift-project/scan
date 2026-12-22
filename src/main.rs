@@ -616,8 +616,8 @@ struct ServeArgs {
     )]
     max_rss_gb: MaxRssPolicy,
 
-    /// Let `POST /v1/analyze?path=` scan files under DIR. Repeatable. Refused
-    /// unless bound to 127.0.0.1, or both --allow-cidr and --token-file are set.
+    /// Let `POST /v1/analyze?path=` scan files under DIR. Repeatable. Requires
+    /// --token-file (or `SCAN_SERVER_TOKEN`), and a loopback --bind or --allow-cidr.
     #[arg(long, value_name = "DIR")]
     allow_local_paths: Vec<PathBuf>,
 

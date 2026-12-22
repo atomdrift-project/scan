@@ -206,6 +206,151 @@ fn resolve_endpoint(
     })
 }
 
+/// Resolve an `--llm` chain to the endpoints, models and keys to call.
+///
+/// `llm` and `llm_model` are the command line's values and win over `env`'s.
+/// This is the one resolver: `atomscan` and postdoc reach it through
+/// [`GlobalArgs`], isomer directly. `None` when no target is named.
+///
+/// Each endpoint in a failover chain resolves on its own, which may mean
+/// asking it what model it serves. One
+/// endpoint must work; the rest are a cushion. So a problem is fatal when
+/// it is the only endpoint — a misconfigured `--llm` must not be silent —
+/// and a warning when others remain.
+///
+/// # Errors
+///
+/// Returns an error when `--llm` does not parse or names no endpoint, when
+/// its models are named twice or cannot be matched to its endpoints, when
+/// the only endpoint requested is unusable (a hosted service with no key,
+/// or one whose model can be neither pinned nor discovered), or when every
+/// endpoint in a failover chain was dropped for those reasons.
+pub fn resolve_llm(
+    llm: Option<&str>,
+    llm_model: Option<&str>,
+    env: &LlmEnv,
+) -> Result<Option<crate::interpret::InterpretConfig>> {
+    // The flag wins over the environment, and an empty value means unset.
+    fn flag_or<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
+        flag.or(env).filter(|s| !s.is_empty())
+    }
+    // `--llm [TARGET]` / SCAN_LLM (the bare flag defaults TARGET to `local`)
+    // turns the pass on; a comma-separated target is a failover chain,
+    // tried in order.
+    let Some(target) = flag_or(llm, env.target.as_deref()) else {
+        return Ok(None);
+    };
+    let targets = crate::interpret::llm_targets(target).context("--llm (env: SCAN_LLM)")?;
+    if targets.is_empty() {
+        anyhow::bail!("--llm (env: SCAN_LLM) names no endpoint");
+    }
+    let models = models_for(llm, llm_model, &targets, env.model.as_deref())?;
+    // `SCAN_LLM_KEY` is the operator naming one credential, for the kind
+    // of endpoint named first: it never goes to another provider, whichever
+    // the chain falls back to.
+    let explicit_key = env
+        .key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(targets.first().map(|t| Provider::of(&t.base_url)));
+    let single = targets.len() == 1;
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut skipped: Vec<String> = Vec::new();
+    for (target, model) in targets.into_iter().zip(models) {
+        match resolve_endpoint(target.base_url, model.as_deref(), explicit_key, env) {
+            Ok(endpoint) => resolved.push(endpoint),
+            Err(why) if single => anyhow::bail!("{why}"),
+            Err(why) => {
+                tracing::warn!(reason = %why, "LLM endpoint unusable, dropped from the failover chain");
+                skipped.push(why);
+            }
+        }
+    }
+    let mut resolved = resolved.into_iter();
+    let primary = resolved
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no usable LLM endpoint:\n  {}", skipped.join("\n  ")))?;
+    Ok(Some(crate::interpret::InterpretConfig {
+        base_url: primary.base_url,
+        model: primary.model,
+        api_key: primary.api_key,
+        // The admission gate is not a flag: ML admits anything it placed
+        // on the level grid, and the probability floor sits at its
+        // measured default.
+        min_level: None,
+        min_prob: crate::interpret::DEFAULT_LLM_MIN_PROB,
+        // One budget per hop for every mode: a wedged endpoint is caught
+        // by the connect timeout and the breaker, not by this.
+        timeout: std::time::Duration::from_secs(crate::interpret::DEFAULT_TIMEOUT_SECS),
+        // `SCAN_LLM_CONCURRENCY` overrides the in-flight cap; the default
+        // scales with the box (see `interpret::default_max_concurrency`).
+        max_concurrency: env
+            .concurrency
+            .unwrap_or_else(crate::interpret::default_max_concurrency),
+        background_concurrency: env.background_concurrency,
+        system_prompt: match &env.system_prompt_file {
+            Some(path) => crate::interpret::read_system_prompt(path)?,
+            None => crate::interpret::SYSTEM_PROMPT.into(),
+        },
+        fallbacks: resolved.collect(),
+    }))
+}
+
+/// The `MODEL[@EFFORT]` named for each of `targets`, if one was.
+///
+/// The command line wins over the environment, and a model written into the
+/// target wins over `SCAN_LLM_MODEL`. That variable goes with `SCAN_LLM`, so
+/// it says nothing about a vendor picked on the command line: a host set up
+/// for its own server can still be told `--llm=claude`.
+fn models_for(
+    llm: Option<&str>,
+    llm_model: Option<&str>,
+    targets: &[crate::interpret::LlmTarget],
+    env_model: Option<&str>,
+) -> Result<Vec<Option<String>>> {
+    let flag = llm_model.filter(|m| !m.trim().is_empty());
+    if flag.is_some() && llm.is_some() && targets.iter().any(|t| t.model.is_some()) {
+        anyhow::bail!("name the model in --llm or in --llm-model, not both");
+    }
+    let raw = match (flag, llm_model) {
+        (None, None) => env_model,
+        _ => flag,
+    };
+    let listed = crate::interpret::llm_models(raw, targets.len());
+    let one_for_all = raw.is_some_and(|m| !m.contains(','));
+    let mut models = Vec::with_capacity(targets.len());
+    for (target, listed) in targets.iter().zip(listed) {
+        let provider = Provider::of(&target.base_url);
+        let inline = target.model.clone();
+        let model = if flag.is_some() {
+            listed.or(inline)
+        } else if provider.is_vendor() && llm.is_some() {
+            inline
+        } else {
+            inline.or(listed)
+        };
+        if let Some(model) = &model {
+            crate::interpret::check_model(provider, model)?;
+            // A vendor serves only its own models, so one name cannot suit
+            // it and somebody else too.
+            if one_for_all
+                && provider.is_vendor()
+                && raw == Some(model.as_str())
+                && targets
+                    .iter()
+                    .any(|t| Provider::of(&t.base_url) != provider)
+            {
+                anyhow::bail!(
+                    "{model:?} cannot be the model for every endpoint in the --llm list; \
+                     name one for each, as in --llm=claude:opus,openai"
+                );
+            }
+        }
+        models.push(model);
+    }
+    Ok(models)
+}
+
 /// Classification values accepted by `--show`.
 //
 // clap's `ValueEnum` derive turns a variant doc comment into that value's help
@@ -425,143 +570,17 @@ impl GlobalArgs {
 
     /// [`GlobalArgs::interpret_config`] against an explicit environment.
     ///
-    /// Each endpoint in a failover chain resolves on its own, which may mean
-    /// asking it what model it serves. One
-    /// endpoint must work; the rest are a cushion. So a problem is fatal when
-    /// it is the only endpoint — a misconfigured `--llm` must not be silent —
-    /// and a warning when others remain.
-    ///
     /// # Errors
     ///
-    /// Returns an error when `--llm` does not parse or names no endpoint, when
-    /// its models are named twice or cannot be matched to its endpoints, when
-    /// the only endpoint requested is unusable (a hosted service with no key,
-    /// or one whose model can be neither pinned nor discovered), or when every
-    /// endpoint in a failover chain was dropped for those reasons.
+    /// Returns an error for any reason [`resolve_llm`] gives.
     pub fn interpret_config_with(
         &self,
         env: &LlmEnv,
     ) -> Result<Option<crate::interpret::InterpretConfig>> {
-        // The flag wins over the environment, and an empty value means unset.
-        fn flag_or<'a>(flag: Option<&'a str>, env: Option<&'a str>) -> Option<&'a str> {
-            flag.or(env).filter(|s| !s.is_empty())
-        }
-        // `--llm [TARGET]` / SCAN_LLM (the bare flag defaults TARGET to `local`)
-        // turns the pass on; a comma-separated target is a failover chain,
-        // tried in order.
-        let Some(target) =
-            flag_or(self.llm.as_deref(), env.target.as_deref()).filter(|_| !self.offline)
-        else {
+        if self.offline {
             return Ok(None);
-        };
-        let targets = crate::interpret::llm_targets(target).context("--llm (env: SCAN_LLM)")?;
-        if targets.is_empty() {
-            anyhow::bail!("--llm (env: SCAN_LLM) names no endpoint");
         }
-        let models = self.models_for(&targets, env.model.as_deref())?;
-        // `SCAN_LLM_KEY` is the operator naming one credential, for the kind
-        // of endpoint named first: it never goes to another provider, whichever
-        // the chain falls back to.
-        let explicit_key = env
-            .key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .zip(targets.first().map(|t| Provider::of(&t.base_url)));
-        let single = targets.len() == 1;
-        let mut resolved = Vec::with_capacity(targets.len());
-        let mut skipped: Vec<String> = Vec::new();
-        for (target, model) in targets.into_iter().zip(models) {
-            match resolve_endpoint(target.base_url, model.as_deref(), explicit_key, env) {
-                Ok(endpoint) => resolved.push(endpoint),
-                Err(why) if single => anyhow::bail!("{why}"),
-                Err(why) => {
-                    tracing::warn!(reason = %why, "LLM endpoint unusable, dropped from the failover chain");
-                    skipped.push(why);
-                }
-            }
-        }
-        let mut resolved = resolved.into_iter();
-        let primary = resolved.next().ok_or_else(|| {
-            anyhow::anyhow!("no usable LLM endpoint:\n  {}", skipped.join("\n  "))
-        })?;
-        Ok(Some(crate::interpret::InterpretConfig {
-            base_url: primary.base_url,
-            model: primary.model,
-            api_key: primary.api_key,
-            // The admission gate is not a flag: ML admits anything it placed
-            // on the level grid, and the probability floor sits at its
-            // measured default.
-            min_level: None,
-            min_prob: crate::interpret::DEFAULT_LLM_MIN_PROB,
-            // One budget per hop for every mode: a wedged endpoint is caught
-            // by the connect timeout and the breaker, not by this.
-            timeout: std::time::Duration::from_secs(crate::interpret::DEFAULT_TIMEOUT_SECS),
-            // `SCAN_LLM_CONCURRENCY` overrides the in-flight cap; the default
-            // scales with the box (see `interpret::default_max_concurrency`).
-            max_concurrency: env
-                .concurrency
-                .unwrap_or_else(crate::interpret::default_max_concurrency),
-            background_concurrency: env.background_concurrency,
-            system_prompt: match &env.system_prompt_file {
-                Some(path) => crate::interpret::read_system_prompt(path)?,
-                None => crate::interpret::SYSTEM_PROMPT.into(),
-            },
-            fallbacks: resolved.collect(),
-        }))
-    }
-
-    /// The `MODEL[@EFFORT]` named for each of `targets`, if one was.
-    ///
-    /// The command line wins over the environment, and a model written into the
-    /// target wins over `SCAN_LLM_MODEL`. That variable goes with `SCAN_LLM`, so
-    /// it says nothing about a vendor picked on the command line: a host set up
-    /// for its own server can still be told `--llm=claude`.
-    fn models_for(
-        &self,
-        targets: &[crate::interpret::LlmTarget],
-        env_model: Option<&str>,
-    ) -> Result<Vec<Option<String>>> {
-        let flag = self.llm_model.as_deref().filter(|m| !m.trim().is_empty());
-        if flag.is_some() && self.llm.is_some() && targets.iter().any(|t| t.model.is_some()) {
-            anyhow::bail!("name the model in --llm or in --llm-model, not both");
-        }
-        let raw = match (flag, &self.llm_model) {
-            (None, None) => env_model,
-            _ => flag,
-        };
-        let listed = crate::interpret::llm_models(raw, targets.len());
-        let one_for_all = raw.is_some_and(|m| !m.contains(','));
-        let mut models = Vec::with_capacity(targets.len());
-        for (target, listed) in targets.iter().zip(listed) {
-            let provider = Provider::of(&target.base_url);
-            let inline = target.model.clone();
-            let model = if flag.is_some() {
-                listed.or(inline)
-            } else if provider.is_vendor() && self.llm.is_some() {
-                inline
-            } else {
-                inline.or(listed)
-            };
-            if let Some(model) = &model {
-                crate::interpret::check_model(provider, model)?;
-                // A vendor serves only its own models, so one name cannot suit
-                // it and somebody else too.
-                if one_for_all
-                    && provider.is_vendor()
-                    && raw == Some(model.as_str())
-                    && targets
-                        .iter()
-                        .any(|t| Provider::of(&t.base_url) != provider)
-                {
-                    anyhow::bail!(
-                        "{model:?} cannot be the model for every endpoint in the --llm list; \
-                         name one for each, as in --llm=claude:opus,openai"
-                    );
-                }
-            }
-            models.push(model);
-        }
-        Ok(models)
+        resolve_llm(self.llm.as_deref(), self.llm_model.as_deref(), env)
     }
 
     /// The `-u`/`--update` and `--no-update` flags as one value.

@@ -221,6 +221,12 @@ enum Readiness {
 /// `--max-size-mb`, and nothing else bounds them.
 const MAX_BUFFERED: usize = 4;
 
+/// How many largest-size uploads may be in memory at once, across every
+/// request still sending one or not yet handed to an analysis: one per worker,
+/// and never fewer than this. Without it, [`MAX_CONNECTIONS`] uploads of
+/// `--max-size-mb` each pass the memory check together, before any has arrived.
+const MIN_UPLOADS: usize = 4;
+
 /// How long an analysis runs before the watchdog calls it long-running.
 const LONG_RUNNING_SECS: u64 = 120;
 
@@ -265,6 +271,8 @@ struct AppState {
     flights: Arc<flight::Flights>,
     /// Bounds the artifacts held outside a slot; see [`MAX_BUFFERED`].
     buffered: Arc<Semaphore>,
+    /// Bytes of request bodies that may be held at once; see [`MIN_UPLOADS`].
+    uploads: Arc<Semaphore>,
     /// Background hopper uploader (`--hopper`); `None` disables result renewal.
     uploader: Option<Arc<crate::upload::Uploader>>,
     /// The corpus behind this server's index. `None` when no hopper is
@@ -529,6 +537,12 @@ fn assemble_with_loader(
         shutdown,
         tasks: Arc::new(Tasks::default()),
         buffered: Arc::new(Semaphore::new(MAX_BUFFERED)),
+        uploads: Arc::new(Semaphore::new(
+            config
+                .max_body_size
+                .saturating_mul(max_concurrent.max(MIN_UPLOADS))
+                .min(Semaphore::MAX_PERMITS),
+        )),
         uploader,
         corpus,
         config,

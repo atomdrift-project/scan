@@ -302,14 +302,16 @@ fn chat_raw(
 }
 
 /// The process's one HTTP client for LLM endpoints, built on first use.
-/// It carries only what is the same for every request — the connect timeout
-/// and the user agent; each request sets its own total timeout.
+/// It carries only what is the same for every request — the connect timeout,
+/// the redirect policy and the user agent; each request sets its own total
+/// timeout.
 fn http_client() -> Result<&'static Client> {
     static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             Client::builder()
                 .connect_timeout(LLM_CONNECT_TIMEOUT)
+                .redirect(crate::hopper::same_host_redirects())
                 .user_agent(concat!("scan/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|e| e.to_string())

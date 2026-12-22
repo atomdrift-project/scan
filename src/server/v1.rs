@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Json, Response};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::AppState;
 use super::access::{RequestId, Subject, with_subject};
@@ -203,11 +204,13 @@ fn v1_follow_policy(
     })
 }
 
-/// Longest an upload may go without delivering a byte. An idle bound, not a
-/// total one: a large artifact on a slow link still arrives, but a client
-/// dripping a body (or stalling mid-upload) cannot hold its buffer and its
-/// busy mark open indefinitely.
+/// Longest an upload may go without delivering a byte.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Slowest an upload may average, past its first [`BODY_IDLE_TIMEOUT`]. A large
+/// artifact on a slow link still arrives, but a client dripping a byte at a
+/// time, never idle, cannot hold its buffer open indefinitely.
+const BODY_MIN_BYTES_PER_SEC: u64 = 8 * 1024;
 
 /// How long the ordinary response still applies.
 ///
@@ -218,9 +221,9 @@ const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// buried in a 200 body.
 const V1_ANALYZE_GRACE: Duration = Duration::from_millis(250);
 
-/// `Retry-After` for a refresh refused because too many artifacts are already
-/// held in memory: a download, not an analysis, so a short wait.
-const DOWNLOAD_RETRY_AFTER_SECS: u32 = 5;
+/// `Retry-After` for an upload or refresh refused because too many artifacts are
+/// already held in memory: a transfer, not an analysis, so a short wait.
+const TRANSFER_RETRY_AFTER_SECS: u32 = 5;
 
 /// When the first progress frame goes out, for an analysis still running.
 const V1_PROGRESS_FIRST: Duration = Duration::from_secs(1);
@@ -458,17 +461,20 @@ pub(super) async fn v1_analyze(
     {
         return refusal.response();
     }
-    let (bytes, sha) = match read_body(body, state.config.max_body_size).await {
-        Ok(read) => read,
-        Err(refusal) => {
-            tracing::warn!(
-                id = request_id,
-                status = refusal.status.as_u16(),
-                "request body refused"
-            );
-            return refusal.response();
-        }
-    };
+    // `_held` counts the bytes against every upload in memory until they have
+    // been answered for or handed to an analysis, which holds a slot.
+    let (bytes, sha, _held) =
+        match read_body(body, state.config.max_body_size, &state.uploads).await {
+            Ok(read) => read,
+            Err(refusal) => {
+                tracing::warn!(
+                    id = request_id,
+                    status = refusal.status.as_u16(),
+                    "request body refused"
+                );
+                return refusal.response();
+            }
+        };
     if !bytes.is_empty() {
         if req.q.refresh {
             return ApiError::bad_request(
@@ -505,16 +511,32 @@ pub(super) async fn v1_analyze(
 
 /// Read a request body of at most `limit` bytes, hashing it as it arrives so
 /// the digest costs no second pass over the bytes, and none of it at once.
+///
+/// Each byte is claimed from `uploads`, the bound on all bodies held at once,
+/// as it arrives; the claim lasts as long as the returned permit.
 async fn read_body(
     body: axum::body::Body,
     limit: usize,
-) -> Result<(bytes::Bytes, String), ApiError> {
+    uploads: &Arc<Semaphore>,
+) -> Result<(bytes::Bytes, String, OwnedSemaphorePermit), ApiError> {
     let too_large = || {
         ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "artifact_too_large",
             format!("The artifact exceeds the {limit} byte limit."),
         )
+    };
+    let claim = |bytes: usize| {
+        u32::try_from(bytes)
+            .ok()
+            .and_then(|bytes| Arc::clone(uploads).try_acquire_many_owned(bytes).ok())
+            .ok_or_else(|| {
+                ApiError::at_capacity(
+                    "Too many uploads in progress",
+                    None,
+                    Some(TRANSFER_RETRY_AFTER_SECS),
+                )
+            })
     };
     // A declared `Content-Length` past the limit is refused before a byte of
     // it is read, rather than after the first `limit` bytes are.
@@ -524,15 +546,21 @@ async fn read_body(
     let mut stream = body.into_data_stream();
     let mut digest = Sha256::new();
     let mut buf = bytes::BytesMut::new();
+    let mut held = claim(0)?;
+    let started = Instant::now();
     loop {
+        let earned = Duration::from_secs(buf.len() as u64 / BODY_MIN_BYTES_PER_SEC);
+        let patience = (BODY_IDLE_TIMEOUT + earned)
+            .saturating_sub(started.elapsed())
+            .min(BODY_IDLE_TIMEOUT);
         let next = std::future::poll_fn(|cx| {
             futures_core::Stream::poll_next(std::pin::Pin::new(&mut stream), cx)
         });
-        let Ok(next) = tokio::time::timeout(BODY_IDLE_TIMEOUT, next).await else {
+        let Ok(next) = tokio::time::timeout(patience, next).await else {
             return Err(ApiError::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "body_timeout",
-                "The request body stalled.",
+                "The request body stalled or arrived too slowly.",
             ));
         };
         let Some(chunk) = next else {
@@ -545,10 +573,11 @@ async fn read_body(
         if buf.len().saturating_add(chunk.len()) > limit {
             return Err(too_large());
         }
+        held.merge(claim(chunk.len())?);
         digest.update(&chunk);
         buf.extend_from_slice(&chunk);
     }
-    Ok((buf.freeze(), crate::digest::hex(&digest.finalize())))
+    Ok((buf.freeze(), crate::digest::hex(&digest.finalize()), held))
 }
 
 /// What is known of `key` before spending an analysis on it: what a lookup
@@ -841,7 +870,7 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
         return ApiError::at_capacity(
             "Too many artifacts downloading",
             None,
-            Some(DOWNLOAD_RETRY_AFTER_SECS),
+            Some(TRANSFER_RETRY_AFTER_SECS),
         )
         .response();
     };

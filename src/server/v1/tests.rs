@@ -1024,12 +1024,13 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
 /// inside it comes back whole, with the digest of exactly those bytes.
 #[tokio::test]
 async fn a_body_is_bounded_and_hashed_as_it_arrives() {
-    let refused = read_body(axum::body::Body::from(vec![0u8; 16]), 15)
+    let uploads = Arc::new(Semaphore::new(100));
+    let refused = read_body(axum::body::Body::from(vec![0u8; 16]), 15, &uploads)
         .await
         .expect_err("over the limit");
     assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
 
-    let (bytes, sha) = read_body(axum::body::Body::from("hello"), 5)
+    let (bytes, sha, _held) = read_body(axum::body::Body::from("hello"), 5, &uploads)
         .await
         .expect("inside the limit");
     assert_eq!(&bytes[..], b"hello");
@@ -1037,6 +1038,24 @@ async fn a_body_is_bounded_and_hashed_as_it_arrives() {
         sha,
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
+}
+
+/// Uploads share one memory bound: past it another is refused as "try later",
+/// and a finished one gives its bytes back.
+#[tokio::test]
+async fn uploads_in_memory_are_bounded_together() {
+    let uploads = Arc::new(Semaphore::new(8));
+    let read = || read_body(axum::body::Body::from("hello"), 5, &uploads);
+
+    let first = read().await.expect("room for one");
+    let refused = read().await.expect_err("no room for two");
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.retry_after_secs, Some(TRANSFER_RETRY_AFTER_SECS));
+    assert_eq!(uploads.available_permits(), 3, "a refusal holds nothing");
+
+    drop(first);
+    assert_eq!(uploads.available_permits(), 8);
+    drop(read().await.expect("room again"));
 }
 
 /// What raised an artifact's level reaches the wire as findings a person can

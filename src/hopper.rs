@@ -61,6 +61,7 @@ pub fn http() -> Option<&'static reqwest::blocking::Client> {
             // A blackholed address must fail fast so the retry moves on to the
             // next endpoint, rather than spend the transfer ceiling connecting.
             .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(same_host_redirects())
             // Hopper refuses a client that does not name itself.
             .user_agent(concat!("atomdrift-scan/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -176,6 +177,34 @@ fn is_placeholder(host: &str) -> bool {
 /// encrypts on its own, cannot be told apart and so still counts.
 pub(crate) fn is_cleartext(url: &reqwest::Url) -> bool {
     url.scheme() == "http" && !crate::hosts::is_loopback(url)
+}
+
+/// The redirect policy for a client that sends samples, prompts or credentials
+/// to an address an operator named: followed on that host only, and never from
+/// https to http.
+///
+/// reqwest drops `Authorization` when a redirect changes host, but a 307 or 308
+/// also resends the body, so by default whatever answers for the address could
+/// send a private sample anywhere.
+pub(crate) fn same_host_redirects() -> reqwest::redirect::Policy {
+    const MAX_REDIRECTS: usize = 10;
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url();
+        let stays = attempt.previous().last().is_some_and(|from| {
+            let same_origin = next.scheme() == from.scheme()
+                && next.port_or_known_default() == from.port_or_known_default();
+            let upgraded = from.scheme() == "http" && next.scheme() == "https";
+            next.host_str() == from.host_str() && (same_origin || upgraded)
+        });
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.error("refused a redirect to another host, port or cleartext http")
+        }
+    })
 }
 
 /// Warn, once per address, when the hopper token would cross the network in
@@ -1254,6 +1283,44 @@ mod tests {
         assert_eq!(super::replica(&raw), Some(replica));
         assert_eq!(replica_asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(primary_asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A body follows a redirect on the same host, and is never resent to
+    /// another origin.
+    #[test]
+    fn a_redirect_never_carries_a_body_to_another_origin() {
+        use std::io::{Read, Write};
+        // Answers one request with a 307 to `location`, then any with a 200.
+        let redirecting = |location: Option<String>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("address"));
+            let location = location.unwrap_or_else(|| format!("{base}/moved"));
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().map_while(Result::ok) {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let answer = if buf[..n].starts_with(b"POST /moved") {
+                        "HTTP/1.1 200 OK\r\n".to_owned()
+                    } else {
+                        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\n")
+                    };
+                    let _ = write!(
+                        stream,
+                        "{answer}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+            base
+        };
+        let post = |base: &str| http().expect("client").post(base).body("sample").send();
+
+        let same = redirecting(None);
+        assert_eq!(post(&same).expect("followed").status(), StatusCode::OK);
+
+        let (elsewhere, asked) = answer_role("{}");
+        let refused = post(&redirecting(Some(elsewhere))).expect_err("refused");
+        assert!(refused.is_redirect(), "{refused:?}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// 408 and 429 ask to be retried; every other 4xx is final.

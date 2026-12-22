@@ -112,6 +112,7 @@ impl Corpus {
         // on the same TLS-backend failure that failed this build.
         let client = reqwest::Client::builder()
             .timeout(READ_TIMEOUT)
+            .redirect(crate::hopper::same_host_redirects())
             .user_agent(concat!("atomdrift-scan/", env!("CARGO_PKG_VERSION")))
             .build()
             .inspect_err(|e| {
