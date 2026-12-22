@@ -22,7 +22,7 @@
 //! both IPv4 and IPv6.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -130,17 +130,55 @@ impl Cidr {
     }
 }
 
-/// Parse a comma-separated list of CIDRs. Whitespace is trimmed; empty
-/// entries are skipped.
+/// Non-routable peer networks expanded by `--allow-cidr=private`:
+/// RFC 1918 private, RFC 6598 CGNAT, RFC 3927 IPv4 link-local,
+/// RFC 4193 IPv6 ULA, and RFC 4291 IPv6 link-local.
+const PRIVATE_CIDRS: [Cidr; 7] = [
+    Cidr {
+        network: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+        prefix_len: 8,
+    },
+    Cidr {
+        network: IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)),
+        prefix_len: 12,
+    },
+    Cidr {
+        network: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)),
+        prefix_len: 16,
+    },
+    Cidr {
+        network: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)),
+        prefix_len: 10,
+    },
+    Cidr {
+        network: IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)),
+        prefix_len: 16,
+    },
+    Cidr {
+        network: IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)),
+        prefix_len: 7,
+    },
+    Cidr {
+        network: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
+        prefix_len: 10,
+    },
+];
+
+/// Parse a comma-separated list of CIDRs (and the `private` shorthand).
+/// Whitespace is trimmed; empty entries are skipped.
 ///
 /// # Errors
 /// Returns the first entry's parse error.
 pub(super) fn parse_cidr_list(s: &str) -> Result<Vec<Cidr>, CidrError> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(Cidr::parse)
-        .collect()
+    let mut out = Vec::new();
+    for entry in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if entry.eq_ignore_ascii_case("private") {
+            out.extend_from_slice(&PRIVATE_CIDRS);
+        } else {
+            out.push(Cidr::parse(entry)?);
+        }
+    }
+    Ok(out)
 }
 
 /// Shortest token accepted from `--token-file`. A short secret in front of a
@@ -467,6 +505,30 @@ mod tests {
     #[test]
     fn list_propagates_error() {
         assert!(parse_cidr_list("10.0.0.0/8,bogus").is_err());
+    }
+
+    #[test]
+    fn private_shorthand_expands_non_routable_ranges_only() {
+        let list = parse_cidr_list("private").unwrap();
+        let allowed = |addr: &str| list.iter().any(|c| c.contains(ip(addr)));
+        for addr in [
+            "10.1.2.3",
+            "172.17.0.1",
+            "192.168.1.5",
+            "100.64.0.1",
+            "169.254.169.126",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(allowed(addr), "{addr} should match `private`");
+        }
+        for addr in ["1.1.1.1", "8.8.8.8", "35.191.0.1", "2001:db8::1"] {
+            assert!(!allowed(addr), "{addr} must not match `private`");
+        }
+        // Composes with explicit CIDRs (e.g. GCP load balancer probe ranges).
+        let combined = parse_cidr_list("PRIVATE, 35.191.0.0/16").unwrap();
+        assert!(combined.iter().any(|c| c.contains(ip("10.0.0.1"))));
+        assert!(combined.iter().any(|c| c.contains(ip("35.191.0.1"))));
     }
 
     fn auth_header(value: &str) -> HeaderMap {

@@ -205,8 +205,12 @@ fn spawn_sigusr1_thread() {
 pub fn install_rayon_pool() {
     let override_threads =
         crate::env::number::<usize>(crate::env::CLEAVE_RAYON_THREADS).filter(|&n| n > 0);
-    let physical = cleave::memory_tracker::physical_cpu_count();
-    let logical = cleave::memory_tracker::cpu_count();
+    let available = available_cpus();
+    let (physical, logical) = clamp_cpus(
+        cleave::memory_tracker::physical_cpu_count(),
+        cleave::memory_tracker::cpu_count(),
+        available,
+    );
     let detected_cores = pool_cores(physical, logical, extra_cpus());
     let threads = override_threads.unwrap_or_else(|| {
         detected_cores.unwrap_or_else(|| {
@@ -263,24 +267,68 @@ pub fn install_rayon_pool() {
     );
 }
 
-/// Default request slots: three per physical core.
+/// Default request slots: three per physical core (clamped to any container
+/// cgroup CPU quota or affinity mask).
 ///
 /// A slot spends much of its life on the network — dependency fetches and the
 /// LLM second opinion — so one per core leaves the CPU idle. Memory is bounded
 /// by the RSS ceiling, not by the slot count.
 #[must_use]
 pub fn default_workers() -> NonZeroUsize {
-    if let Some(cores) = cleave::memory_tracker::physical_cpu_count() {
-        return NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3)))
-            .unwrap_or(NonZeroUsize::MIN);
-    }
-    let cores = cleave::memory_tracker::cpu_count().unwrap_or_else(|| {
+    let available = available_cpus();
+    let physical = cleave::memory_tracker::physical_cpu_count();
+    let logical = cleave::memory_tracker::cpu_count();
+    if physical.is_none() && logical.is_none() && available.is_none() {
         tracing::warn!(
             fallback = 4,
             "CPU count detection failed; defaulting slot basis to 4 cores",
         );
-        4
-    });
+    }
+    workers_for_cpus(physical, logical, available)
+}
+
+/// Logical CPUs available to this process, respecting Linux cgroup v1/v2 CPU
+/// quotas and scheduler affinity masks.
+fn available_cpus() -> Option<usize> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(NonZeroUsize::get)
+}
+
+/// Clamp host CPU counts to what this process may actually use (e.g. a
+/// Kubernetes `limits.cpu` or Cloud Run `--cpu` cgroup quota).
+fn clamp_cpus(
+    physical: Option<usize>,
+    logical: Option<usize>,
+    available: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let physical = physical.map(|p| available.map_or(p, |cap| p.min(cap)));
+    let logical = logical
+        .map(|l| available.map_or(l, |cap| l.min(cap)))
+        .or(available);
+    (physical, logical)
+}
+
+/// Pure core of [`default_workers`], separated for unit testing.
+fn workers_for_cpus(
+    physical: Option<usize>,
+    logical: Option<usize>,
+    available: Option<usize>,
+) -> NonZeroUsize {
+    let (physical, logical_clamped) = clamp_cpus(physical, logical, available);
+    if let Some(cores) = physical {
+        return NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3)))
+            .unwrap_or(NonZeroUsize::MIN);
+    }
+    // When a container caps `available` below host `logical`, the cap is the
+    // effective core budget (not hyperthreads to halve).
+    if let (Some(cap), Some(host_logical)) = (available, logical)
+        && cap < host_logical
+    {
+        return NonZeroUsize::new(std::cmp::max(2, cap.saturating_mul(3)))
+            .unwrap_or(NonZeroUsize::MIN);
+    }
+    let cores = logical_clamped.unwrap_or(4);
     // A logical count is about twice the physical one.
     NonZeroUsize::new(std::cmp::max(2, cores.saturating_mul(3) / 2)).unwrap_or(NonZeroUsize::MIN)
 }
@@ -374,7 +422,28 @@ fn extra_cpus() -> ExtraCpus {
 
 #[cfg(test)]
 mod pool_tests {
-    use super::{ExtraCpus, cleave_concurrency, pool_cores};
+    use super::{ExtraCpus, clamp_cpus, cleave_concurrency, pool_cores, workers_for_cpus};
+
+    #[test]
+    fn container_cpu_quota_clamps_pool_and_workers() {
+        // 2-CPU container on a 64c/128t host: Rayon gets 2 threads, serve gets 6 workers.
+        let (phys, log) = clamp_cpus(Some(64), Some(128), Some(2));
+        assert_eq!((phys, log), (Some(2), Some(2)));
+        assert_eq!(pool_cores(phys, log, ExtraCpus::Smt), Some(2));
+        assert_eq!(workers_for_cpus(Some(64), Some(128), Some(2)).get(), 6);
+
+        // 1-CPU container still keeps the 2-worker floor.
+        assert_eq!(workers_for_cpus(Some(64), Some(128), Some(1)).get(), 3);
+
+        // Bare-metal 16c/32t host is untouched by available_parallelism=32.
+        let (phys, log) = clamp_cpus(Some(16), Some(32), Some(32));
+        assert_eq!((phys, log), (Some(16), Some(32)));
+        assert_eq!(pool_cores(phys, log, ExtraCpus::Smt), Some(24));
+        assert_eq!(workers_for_cpus(Some(16), Some(32), Some(32)).get(), 48);
+
+        // Unknown physical count with a container cap uses the cap directly.
+        assert_eq!(workers_for_cpus(None, Some(64), Some(2)).get(), 6);
+    }
 
     #[test]
     fn cleave_concurrency_scales_with_pool_and_respects_slot_cap() {

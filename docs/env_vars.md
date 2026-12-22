@@ -15,6 +15,10 @@ Normal configuration is done via the command line (`atomscan --help`).
 | `SCAN_TOKEN` | An Atomdrift sign-in token, in place of `atomscan login`: how CI reaches the paid feeds and OpenHash with no saved sign-in. |
 | `SCAN_LOCAL` | `--local`: never ask Atomdrift OpenHash or report to hopper; `--llm` / `SCAN_LLM` and rule updates still run. |
 | `SCAN_FEED` | `--feed`: the rule feed for this run (`auto`, the default, or `zero-day`, `supporter`, `oss`). |
+| `PORT` | Port for `serve` when `--bind` is not given (binds `0.0.0.0:$PORT`, e.g. Cloud Run). |
+| `SCAN_BIND` | `--bind`: listen address for `serve`, when `--bind` and `PORT` are not given. |
+| `SCAN_ALLOW_CIDR` | `--allow-cidr`: peer CIDR list (or `private`) for `serve`, when `--allow-cidr` is not given. |
+| `SCAN_SERVER_TOKEN` | Bearer token for `serve`, in place of `--token-file`. Fails closed if set and empty. |
 
 ## LLM second opinion
 

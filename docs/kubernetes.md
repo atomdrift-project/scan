@@ -29,7 +29,7 @@ gcloud container clusters get-credentials CLUSTER_NAME \
 ```
 
 If a GKE load balancer probes pods directly, add
-`35.191.0.0/16,130.211.0.0/22` to `--allow-cidr` in the manifest.
+`--allow-cidr=private,35.191.0.0/16,130.211.0.0/22` to `args` in the manifest.
 
 </details>
 
@@ -77,6 +77,16 @@ kubectl apply -f packaging/k8s/atomscan.yaml
 kubectl -n atomscan rollout status deployment/atomscan
 ```
 
+<details>
+<summary>Quick one-line test deployment (no manifest)</summary>
+
+```bash
+kubectl create deployment atomscan --image=oci.atomdrift.org/scan --port=49999 -- atomscan serve
+kubectl expose deployment atomscan --port=49999
+```
+
+</details>
+
 ## Scan a package
 
 Leave the port forward running in one terminal.
@@ -102,5 +112,5 @@ curl -fsS -H "Authorization: Bearer $TOKEN" \
   `kubectl -n atomscan rollout restart deployment/atomscan`.
 - Terminate TLS at an internal gateway and restrict `NetworkPolicy` ingress
   to callers. For isolated, upload-only scans, set `--follow=none` and deny egress.
-- Set `--workers` to about three per CPU. Threads and memory follow pod limits.
+- Workers, threads, and memory follow pod limits automatically.
   Use [`--hopper`](SERVER_API.md#running-the-server) to share verdicts across replicas.

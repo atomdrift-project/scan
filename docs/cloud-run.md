@@ -33,18 +33,18 @@ crane copy oci.atomdrift.org/scan:latest "$IMAGE"
 
 ## Deploy with IAM
 
-The startup probe waits for the models to load. Each instance handles up
-to six scans at a time.
+Cloud Run sets `PORT` automatically. The image binds `0.0.0.0:$PORT`, allows
+Cloud Run's internal proxy, sizes workers to `--cpu`, and waits for models to
+load before accepting connections.
 
 ```bash
 gcloud run deploy atomscan --image="$IMAGE" --region=us-central1 \
-  --no-allow-unauthenticated --execution-environment=gen2 \
-  --port=49999 --cpu=2 --memory=4Gi --concurrency=6 \
-  --args=serve,--bind=0.0.0.0:49999,--allow-cidr=169.254.0.0/16,--workers=6,--no-update \
-  --startup-probe=httpGet.path=/healthz,httpGet.port=49999,failureThreshold=15
+  --no-allow-unauthenticated --cpu=2 --memory=4Gi --concurrency=6 \
+  --args=serve
 ```
 
-To update rules, repeat `crane copy` and deploy a new revision.
+New instances refresh rules at startup. Pass `--args=serve,--no-update` to pin
+the rules baked into the image, then repeat `crane copy` and redeploy to update.
 
 ## Scan a package
 
@@ -78,17 +78,13 @@ gcloud secrets add-iam-policy-binding atomscan-auth \
   --role=roles/secretmanager.secretAccessor
 ```
 
-Mount the token read-only at startup.
+Expose the secret as `SCAN_SERVER_TOKEN`.
 
 ```bash
-ARGS=serve,--bind=0.0.0.0:49999,--allow-cidr=169.254.0.0/16,--workers=6,--no-update
-
 gcloud run deploy atomscan --image="$IMAGE" --region=us-central1 \
-  --allow-unauthenticated --execution-environment=gen2 \
-  --port=49999 --cpu=2 --memory=4Gi --concurrency=6 \
-  --set-secrets=/etc/atomscan/token=atomscan-auth:latest \
-  --args="$ARGS,--token-file=/etc/atomscan/token" \
-  --startup-probe=httpGet.path=/healthz,httpGet.port=49999,failureThreshold=15
+  --allow-unauthenticated --cpu=2 --memory=4Gi --concurrency=6 \
+  --set-secrets=SCAN_SERVER_TOKEN=atomscan-auth:latest \
+  --args=serve
 ```
 
 Use this token in the [scan example](#scan-a-package).

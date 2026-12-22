@@ -54,6 +54,10 @@ vars! {
     SCAN_MODELS_DIR: Text, "Use the model bundle in this directory, and never update it.";
     SCAN_NO_ANALYSIS_CACHE: Flag, "Disable every analysis cache in the stack, for benchmarks.";
     SCAN_NO_UPDATE_CHECK: Flag, "Do not check for a newer release.";
+    PORT: Text, "Port for `serve` to listen on when `--bind` is not given (binds `0.0.0.0:PORT`).";
+    SCAN_BIND: Text, "Bind address for `serve`, when `--bind` and `PORT` are not given.";
+    SCAN_ALLOW_CIDR: Text, "Peer CIDR list for `serve`, when `--allow-cidr` is not given.";
+    SCAN_SERVER_TOKEN: Text, "Bearer token for `serve`, in place of `--token-file`.";
     CLEAVE_RAYON_THREADS: Number, "Width of the analysis thread pool.";
     CLEAVE_TRAITS_DIR: Text, "Read traits from this directory instead of the installed ones.";
     RUST_LOG: Text, "Log filter.";
@@ -71,6 +75,27 @@ pub fn text(var: Var) -> Option<String> {
     std::env::var(var.name)
         .ok()
         .filter(|value| !value.is_empty())
+}
+
+/// The raw value if the variable is set, even when empty. Use for fail-closed
+/// settings like secrets where an empty value must error rather than read as
+/// unset.
+///
+/// # Errors
+/// Returns an error when the variable is set but not valid UTF-8.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place the environment is read"
+)]
+pub fn text_present(var: Var) -> anyhow::Result<Option<String>> {
+    match std::env::var_os(var.name) {
+        None => Ok(None),
+        Some(raw) => match raw.into_string() {
+            Ok(text) => Ok(Some(text)),
+            // Do not echo the raw value — callers use this for secrets.
+            Err(_non_utf8) => Err(anyhow::anyhow!("{} is not valid UTF-8", var.name)),
+        },
+    }
 }
 
 /// The value as a path, or `None` when unset or empty.

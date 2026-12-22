@@ -588,9 +588,10 @@ struct HopperArg {
 // replacing the variant's own description in `--help`.
 #[derive(Debug, clap::Args)]
 struct ServeArgs {
-    /// Address to listen on
-    #[arg(long, default_value = "127.0.0.1:49999")]
-    bind: SocketAddr,
+    /// Address to listen on. Defaults to `0.0.0.0:$PORT` when `PORT` is set,
+    /// then `SCAN_BIND`, then `127.0.0.1:49999`.
+    #[arg(long, value_name = "ADDR")]
+    bind: Option<SocketAddr>,
 
     /// Maximum upload size in megabytes
     #[arg(long, default_value = "100")]
@@ -618,16 +619,19 @@ struct ServeArgs {
     #[arg(long)]
     workers: Option<NonZeroUsize>,
 
-    /// Comma-separated CIDR networks (in addition to loopback) allowed to
-    /// reach the server. Pair with --bind 0.0.0.0:PORT to actually accept
-    /// remote connections.
-    #[arg(long)]
+    /// Comma-separated CIDR networks (or `private` for RFC 1918, CGNAT,
+    /// link-local, and IPv6 ULA/link-local) allowed to reach the server in
+    /// addition to loopback. Pair with --bind 0.0.0.0:PORT to actually accept
+    /// remote connections. Also settable via `SCAN_ALLOW_CIDR`.
+    #[arg(long, env = scan::env::SCAN_ALLOW_CIDR.name)]
     allow_cidr: Option<String>,
 
     /// Require `Authorization: Bearer <token>` on every route except
     /// `/healthz`, reading the token from the first non-empty line of PATH. Loopback is not exempt: behind a tunnel or reverse proxy every
     /// request arrives from loopback. A missing, empty, or unreadable
     /// file is a startup error — never a silent drop to unauthenticated.
+    /// When omitted, `SCAN_SERVER_TOKEN` enables authentication with the
+    /// token from the environment instead.
     #[arg(long, value_name = "PATH")]
     token_file: Option<PathBuf>,
 
@@ -1213,6 +1217,32 @@ fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Resolve `serve`'s bind address: explicit `--bind`, then `0.0.0.0:$PORT`,
+/// then `SCAN_BIND`, then `127.0.0.1:49999`.
+fn resolve_bind(
+    flag: Option<SocketAddr>,
+    port_env: Option<&str>,
+    bind_env: Option<&str>,
+) -> Result<SocketAddr> {
+    if let Some(addr) = flag {
+        return Ok(addr);
+    }
+    if let Some(raw) = port_env {
+        let port: std::num::NonZeroU16 = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("PORT={raw:?} must be a port number in 1..=65535"))?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port.get())));
+    }
+    if let Some(raw) = bind_env {
+        return raw
+            .trim()
+            .parse()
+            .with_context(|| format!("SCAN_BIND={raw:?} is not a valid socket address"));
+    }
+    Ok(SocketAddr::from(([127, 0, 0, 1], 49999)))
+}
+
 /// `atomscan serve`.
 fn serve(
     global: GlobalArgs,
@@ -1220,6 +1250,12 @@ fn serve(
     interpret: Option<InterpretConfig>,
     fetch: scan::fetch::FetchPolicy,
 ) -> Result<ExitCode> {
+    let bind = resolve_bind(
+        args.bind,
+        scan::env::text(scan::env::PORT).as_deref(),
+        scan::env::text(scan::env::SCAN_BIND).as_deref(),
+    )?;
+    let token = scan::env::text_present(scan::env::SCAN_SERVER_TOKEN)?;
     let hopper = resolve_hopper(args.hopper);
     let max_rss = args.max_rss_gb;
     log_max_rss_resolution(
@@ -1238,13 +1274,14 @@ fn serve(
     // reports healthy, and fails every analysis on a tree that never got
     // created.
     let config = scan::server::Startup {
-        bind: args.bind,
+        bind,
         max_size_mb: args.max_size_mb,
         max_rss,
         allow_local_paths: args.allow_local_paths,
         workers: args.workers,
         allow_cidr: args.allow_cidr,
         token_file: args.token_file,
+        token,
         hopper,
         hopper_replica: args.hopper_replica,
         analysis_timeout_secs: args.analysis_timeout,
@@ -1271,7 +1308,7 @@ fn serve(
     // endpoint and the --follow dependency gate read the process-wide handle.
     // Missing files fail closed (no skip).
     publish_bloom_filters(global.mode);
-    tracing::info!(bind = %args.bind, "starting Atomdrift Scan server");
+    tracing::info!(bind = %bind, "starting Atomdrift Scan server");
     // The runtime's blocking threads run small analyses inline, so they get
     // the stack every analysis pool has ([`scan::RAYON_STACK_MB`]): a hostile
     // sample that recurses fine on a pool must not overflow tokio's 2 MiB

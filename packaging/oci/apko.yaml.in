@@ -57,17 +57,17 @@ paths:
     type: directory
     uid: 65532
     gid: 65532
-    permissions: 0o755
+    permissions: 0o1777
   - path: /var/cache/atomdrift/atomdrift
     type: directory
     uid: 65532
     gid: 65532
-    permissions: 0o755
+    permissions: 0o1777
   - path: /var/cache/atomdrift/atomdrift/scan
     type: directory
     uid: 65532
     gid: 65532
-    permissions: 0o755
+    permissions: 0o1777
 
 entrypoint:
   command: /usr/bin/atomscan
@@ -78,6 +78,8 @@ environment:
   XDG_CACHE_HOME: /var/cache/atomdrift
   SCAN_FEED: @FEED@
   SCAN_NO_UPDATE_CHECK: "1"
+  SCAN_BIND: "0.0.0.0:49999"
+  SCAN_ALLOW_CIDR: private
   PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 layering:

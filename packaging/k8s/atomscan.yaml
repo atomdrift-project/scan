@@ -82,15 +82,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - serve
-            - --bind=0.0.0.0:49999
-            # Covers kubelet node-IP /healthz probes (including GKE Dataplane V2
-            # link-local 169.254.0.0/16) and in-cluster pod/service traffic
-            # across Minikube, GKE, EKS, AKS, and k3s while refusing unexpected peers.
-            - --allow-cidr=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,169.254.0.0/16,fc00::/7
             - --token-file=/etc/atomscan/token
-            # Size HTTP analysis slots to ~3x limits.cpu so large host nodes do
-            # not over-admit concurrent requests into a cgroup-capped pod.
-            - --workers=6
             # Serve directly from the pre-baked rules/models/bloom/NSRL layers
             # on the read-only rootfs. Roll a new image to pick up fresh rules.
             - --no-update
@@ -98,17 +90,6 @@ spec:
             - name: http
               containerPort: 49999
               protocol: TCP
-          env:
-            - name: RUST_LOG
-              value: "scan=info,cleave=warn"
-            # Pin the Rayon thread pool to the container's cgroup CPU limit
-            # instead of the host node's core count to avoid CFS throttling.
-            - name: CLEAVE_RAYON_THREADS
-              valueFrom:
-                resourceFieldRef:
-                  containerName: atomscan
-                  resource: limits.cpu
-                  divisor: "1"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

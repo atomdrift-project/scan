@@ -462,20 +462,32 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 ///
 /// Returns an error if the configuration is invalid.
 pub async fn build_app(config: &ServerConfig) -> anyhow::Result<Router> {
-    Ok(assembled(config.clone()).await?.0)
+    Ok(assembled(config.clone(), true).await?.0)
 }
 
-/// [`assemble`] off the reactor: it probes each hopper address's role, which
-/// blocks for up to a timeout per address.
-async fn assembled(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
-    tokio::task::spawn_blocking(move || assemble(config)).await?
+/// [`assemble_with_loader`] off the reactor: it probes each hopper address's
+/// role, which blocks for up to a timeout per address.
+async fn assembled(
+    config: ServerConfig,
+    spawn_loader: bool,
+) -> anyhow::Result<(Router, Arc<AppState>)> {
+    tokio::task::spawn_blocking(move || assemble_with_loader(config, spawn_loader)).await?
+}
+
+/// Assemble the router and state and start background resource loading.
+#[cfg(test)]
+fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
+    assemble_with_loader(config, true)
 }
 
 /// The router and the state behind it. Must run inside a tokio runtime, on a
 /// thread that may block.
-fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
+fn assemble_with_loader(
+    config: ServerConfig,
+    spawn_loader: bool,
+) -> anyhow::Result<(Router, Arc<AppState>)> {
     config.validate()?;
-    tracing::info!(model_dir = %config.model_dir.display(), "starting — resources loading in background");
+    tracing::info!(model_dir = %config.model_dir.display(), "starting — loading model resources");
 
     // CPU-bound cleave + ONNX work overlaps poorly across many threads, so a
     // smaller pool typically delivers higher aggregate throughput than 1/core.
@@ -525,7 +537,9 @@ fn assemble(config: ServerConfig) -> anyhow::Result<(Router, Arc<AppState>)> {
         config,
     });
 
-    state.tasks.spawn(load_resources(Arc::clone(&state)));
+    if spawn_loader {
+        state.tasks.spawn(load_resources(Arc::clone(&state)));
+    }
     spawn_watchdog(&state);
 
     // No ConcurrencyLimitLayer: each analyze handler refuses past capacity
@@ -714,13 +728,15 @@ fn spawn_watchdog(state: &Arc<AppState>) {
 
 /// Start the HTTP server and serve until `SIGINT` or `SIGTERM`.
 ///
-/// Binds the configured address, starts background resource loading, and on
-/// a signal stops accepting, lets open requests finish, then drains the work
-/// no client is waiting on.
+/// Loads model and rule resources before binding the configured address so TCP
+/// startup probes (such as Cloud Run's default probe) never mark the instance
+/// ready before it can analyze. On a signal it stops accepting, lets open
+/// requests finish, then drains the work no client is waiting on.
 ///
 /// # Errors
-/// Returns an error if the configuration is invalid, the listening socket
-/// cannot be bound, or the server fails while serving requests.
+/// Returns an error if the configuration is invalid, model/rule loading fails,
+/// the listening socket cannot be bound, or the server fails while serving
+/// requests.
 pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // Warm cleave's YARA engine + capability mapper off the rayon pool before
     // the listener binds. The first request's analysis spawns rayon work; if
@@ -748,7 +764,24 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         })
     });
 
-    let (app, state) = assembled(config).await?;
+    let (app, state) = assembled(config, false).await?;
+
+    // Wait for model, SHAP, and YARA loading to finish before binding the
+    // socket so TCP startup probes never route traffic to an unready instance.
+    let loaded = tokio::select! {
+        () = load_resources(Arc::clone(&state)) => true,
+        () = shutdown_signal() => false,
+    };
+    if !loaded {
+        state.drain().await;
+        tracing::info!("server shut down before becoming ready");
+        return Ok(());
+    }
+    if let Some(message) = state.init_failure() {
+        state.drain().await;
+        anyhow::bail!("startup failed: {message}");
+    }
+
     let config = &state.config;
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -764,7 +797,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         allow_cidrs = config.allow_cidrs.len(),
         local_paths = config.local_paths.len(),
         authenticated = config.auth_digest.is_some(),
-        "listening (resources loading in background)",
+        "listening",
     );
 
     // An unauthenticated API is open to anyone who can reach the socket. Warn
@@ -773,7 +806,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // the other side of it.
     if config.auth_digest.is_none() {
         tracing::warn!(
-            "no --token-file: the API is unauthenticated; any peer that reaches the socket can submit work",
+            "no --token-file or SCAN_SERVER_TOKEN: the API is unauthenticated; any peer that reaches the socket can submit work",
         );
     }
 

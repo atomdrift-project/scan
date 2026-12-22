@@ -154,8 +154,8 @@ python3 - "$WORK_TMP/pod.log" <<'PY'
 import re, sys
 
 log = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1]).read())
-assert "rayon pool ready threads=2" in log, f"expected Downward API CLEAVE_RAYON_THREADS=2 in logs:\n{log}"
-assert "concurrency limit set max_concurrent=6 cores=2" in log, f"expected workers=6 cores=2 in logs:\n{log}"
+assert "rayon pool ready threads=2" in log, f"expected cgroup-derived rayon threads=2 in logs:\n{log}"
+assert "concurrency limit set max_concurrent=6 cores=2" in log, f"expected cgroup-derived workers=6 cores=2 in logs:\n{log}"
 assert "authenticated=true" in log, f"expected authenticated=true in logs:\n{log}"
 assert "server ready" in log, f"expected server ready in logs:\n{log}"
 m = re.search(r"resolved_max_rss_mb=(\d+)", log)

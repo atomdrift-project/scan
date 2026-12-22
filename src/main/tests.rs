@@ -1,6 +1,6 @@
 use super::{
     Cli, Commands, MaxRssPolicy, RulesAction, Run, default_cli_follow_policy, fetch_policy,
-    resolve_hopper_value, with_default_subcommand,
+    resolve_bind, resolve_hopper_value, with_default_subcommand,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -517,11 +517,41 @@ fn serve_accepts_negative_max_rss_disable() -> Result<()> {
     .context("serve -1 should parse")?;
     match run_of(cli.command).context("serve subcommand expected")? {
         Run::Serve(args) => {
-            assert_eq!(args.bind, "127.0.0.1:49999".parse::<SocketAddr>()?);
+            assert_eq!(args.bind, Some("127.0.0.1:49999".parse::<SocketAddr>()?));
             assert_eq!(args.max_rss_gb, MaxRssPolicy::Disabled);
         }
         other => anyhow::bail!("unexpected command: {other:?}"),
     }
+    Ok(())
+}
+
+#[test]
+fn resolve_bind_precedence_and_validation() -> Result<()> {
+    let explicit: SocketAddr = "127.0.0.1:9000".parse()?;
+    // 1. Explicit --bind wins over PORT and SCAN_BIND.
+    assert_eq!(
+        resolve_bind(Some(explicit), Some("8080"), Some("0.0.0.0:49999"))?,
+        explicit
+    );
+    // 2. PORT wins over SCAN_BIND and listens on 0.0.0.0:$PORT.
+    assert_eq!(
+        resolve_bind(None, Some("8080"), Some("0.0.0.0:49999"))?,
+        "0.0.0.0:8080".parse::<SocketAddr>()?
+    );
+    // 3. SCAN_BIND applies when neither --bind nor PORT is set.
+    assert_eq!(
+        resolve_bind(None, None, Some("0.0.0.0:49999"))?,
+        "0.0.0.0:49999".parse::<SocketAddr>()?
+    );
+    // 4. Default stays loopback on 49999.
+    assert_eq!(
+        resolve_bind(None, None, None)?,
+        "127.0.0.1:49999".parse::<SocketAddr>()?
+    );
+    // Invalid values fail clearly.
+    assert!(resolve_bind(None, Some("0"), None).is_err());
+    assert!(resolve_bind(None, Some("not-a-port"), None).is_err());
+    assert!(resolve_bind(None, None, Some("not-an-addr")).is_err());
     Ok(())
 }
 

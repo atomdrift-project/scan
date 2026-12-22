@@ -126,7 +126,8 @@ impl ServerConfig {
             let reachable = self.bind.ip().is_loopback() || !self.allow_cidrs.is_empty();
             if self.auth_digest.is_none() || !reachable {
                 anyhow::bail!(
-                    "--allow-local-paths requires --token-file, and a loopback --bind or --allow-cidr"
+                    "--allow-local-paths requires --token-file (or SCAN_SERVER_TOKEN), \
+                     and a loopback --bind or --allow-cidr"
                 );
             }
         }
@@ -169,8 +170,11 @@ pub struct Startup {
     pub workers: Option<NonZeroUsize>,
     /// Comma-separated CIDRs allowed to reach non-loopback routes.
     pub allow_cidr: Option<String>,
-    /// File holding the bearer token. `None` disables authentication.
+    /// File holding the bearer token. `None` falls back to `token`.
     pub token_file: Option<PathBuf>,
+    /// Bearer token supplied directly (e.g. from `SCAN_SERVER_TOKEN`), used
+    /// when `token_file` is `None`. `Some("")` fails closed.
+    pub token: Option<String>,
     /// The primary hopper's address list. Enables result renewal and corpus
     /// deferral.
     pub hopper: Option<String>,
@@ -225,27 +229,7 @@ impl Startup {
             None => Vec::new(),
         };
 
-        let auth_digest = match self.token_file {
-            Some(ref path) => {
-                let token = crate::interpret::read_token_file(path).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "--token-file {}: missing, empty, or unreadable",
-                        path.display()
-                    )
-                })?;
-                let digest = TokenDigest::new(&token)
-                    .map_err(|e| anyhow::anyhow!("--token-file {}: {e}", path.display()))?;
-                // Name the file the running process actually read: after a
-                // rotation the token in a file and the token in memory can
-                // differ, and the 401 that follows is otherwise unreadable.
-                tracing::info!(
-                    token_file = %path.display(),
-                    "bearer authentication enabled (token is read once, at startup)",
-                );
-                Some(digest)
-            }
-            None => None,
-        };
+        let auth_digest = resolve_auth_token(self.token_file.as_deref(), self.token.as_deref())?;
 
         let hopper = self.hopper.filter(|s| !s.trim().is_empty());
         let hopper_replica = self.hopper_replica.filter(|s| !s.trim().is_empty());
@@ -271,6 +255,45 @@ impl Startup {
         };
         config.validate()?;
         Ok(config)
+    }
+}
+
+/// Resolve the server bearer token from `--token-file` or `SCAN_SERVER_TOKEN`.
+/// Both fail closed if configured with an empty, missing, or invalid token.
+fn resolve_auth_token(
+    token_file: Option<&std::path::Path>,
+    token_env: Option<&str>,
+) -> anyhow::Result<Option<TokenDigest>> {
+    match (token_file, token_env) {
+        (Some(path), _) => {
+            let token = crate::interpret::read_token_file(path).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--token-file {}: missing, empty, or unreadable",
+                    path.display()
+                )
+            })?;
+            let digest = TokenDigest::new(&token)
+                .map_err(|e| anyhow::anyhow!("--token-file {}: {e}", path.display()))?;
+            // Name the file the running process actually read: after a
+            // rotation the token in a file and the token in memory can
+            // differ, and the 401 that follows is otherwise unreadable.
+            tracing::info!(
+                token_file = %path.display(),
+                "bearer authentication enabled (token is read once, at startup)",
+            );
+            Ok(Some(digest))
+        }
+        (None, Some(raw)) => {
+            let token = raw.trim();
+            if token.is_empty() {
+                anyhow::bail!("SCAN_SERVER_TOKEN is set but empty");
+            }
+            let digest =
+                TokenDigest::new(token).map_err(|e| anyhow::anyhow!("SCAN_SERVER_TOKEN: {e}"))?;
+            tracing::info!("bearer authentication enabled (from SCAN_SERVER_TOKEN)");
+            Ok(Some(digest))
+        }
+        (None, None) => Ok(None),
     }
 }
 
@@ -320,5 +343,30 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(config.hopper(), None);
+    }
+
+    #[test]
+    fn server_token_env_trims_newlines_and_fails_closed() {
+        // Unset leaves authentication off.
+        assert!(resolve_auth_token(None, None).unwrap().is_none());
+        // Trailing newline (e.g. from Secret Manager) is trimmed cleanly.
+        assert!(
+            resolve_auth_token(None, Some("0123456789abcdef0123\n"))
+                .unwrap()
+                .is_some()
+        );
+        // Set-but-empty or too-short fails closed instead of running open.
+        assert!(resolve_auth_token(None, Some("")).is_err());
+        assert!(resolve_auth_token(None, Some("   \n")).is_err());
+        assert!(resolve_auth_token(None, Some("short")).is_err());
+        // Explicit --token-file wins over SCAN_SERVER_TOKEN.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "fedcba9876543210fedcba\n").unwrap();
+        assert!(
+            resolve_auth_token(Some(&file), Some("short"))
+                .unwrap()
+                .is_some()
+        );
     }
 }
