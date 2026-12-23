@@ -30,6 +30,19 @@ const TAIL_FILES: u32 = 4;
 /// the scan is grinding, not hung.
 const TAIL_STALL: Duration = Duration::from_millis(150);
 
+/// Time constant of the recent-throughput average behind the ETA: progress
+/// this old counts for about a third as much as progress now.
+const PACE_WINDOW_SECS: f64 = 45.0;
+
+/// Shortest run that supports an ETA; the first files mostly time startup.
+const MIN_ETA_ELAPSED: Duration = Duration::from_secs(5);
+
+/// Fewest recently completed files, after decay, that support an ETA.
+const MIN_ETA_FILES: f64 = 3.0;
+
+/// How long no file may complete before the bar reports that, not an ETA.
+const ETA_STALL: Duration = Duration::from_secs(30);
+
 /// The long-tail reassurance text (plain; colorized at render time).
 const TAIL_MESSAGE: &str =
     "\u{2014} on the final long tail of difficult reverse engineering; please be patient\u{2026}";
@@ -100,8 +113,37 @@ struct Inner {
     /// render runs, so a late redraw can never clobber the final summary line.
     stopped: AtomicBool,
     /// Serialises renders from the rayon workers and the heartbeat thread; their
-    /// `\r`-prefixed writes must never interleave.
-    draw_lock: Mutex<()>,
+    /// `\r`-prefixed writes must never interleave. Guards the recent pace, which
+    /// each render brings up to date.
+    draw_lock: Mutex<Pace>,
+}
+
+/// Recent throughput: completed files and the seconds they took, both decayed
+/// exponentially so that old progress stops steering the ETA.
+#[derive(Debug, Default)]
+struct Pace {
+    files: f64,
+    secs: f64,
+    /// Completed files and elapsed time at the last observation.
+    done: u32,
+    at: Duration,
+}
+
+impl Pace {
+    /// Account for the progress made since the last observation.
+    fn observe(&mut self, done: u32, elapsed: Duration) {
+        let secs = elapsed.saturating_sub(self.at).as_secs_f64();
+        let keep = (-secs / PACE_WINDOW_SECS).exp();
+        self.files = self.files * keep + f64::from(done.saturating_sub(self.done));
+        self.secs = self.secs * keep + secs;
+        self.done = done;
+        self.at = elapsed;
+    }
+
+    /// Files per second, or `None` while the sample is too small to trust.
+    fn rate(&self) -> Option<f64> {
+        (self.at >= MIN_ETA_ELAPSED && self.files >= MIN_ETA_FILES).then(|| self.files / self.secs)
+    }
 }
 
 /// The active terminal progress bar, published so incidental stderr writers —
@@ -204,14 +246,14 @@ impl std::io::Write for LogWriter {
 
 impl Inner {
     fn draw(&self) {
-        let _guard = lock(&self.draw_lock);
+        let mut pace = lock(&self.draw_lock);
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
-        self.render();
+        self.render(&mut pace);
     }
 
-    fn render(&self) {
+    fn render(&self, pace: &mut Pace) {
         let done = self.analyzed.load(Ordering::Relaxed);
         let external_dependencies = self.external_dependencies.load(Ordering::Relaxed);
         let external_urls = self.external_urls.load(Ordering::Relaxed);
@@ -224,7 +266,11 @@ impl Inner {
         let filled_str = format!("{}{tip}", "\u{2501}".repeat(filled));
         let dim_str = "\u{2500}".repeat(BAR_WIDTH.saturating_sub(filled + 1));
 
-        let stats = progress_stats(done, self.total, elapsed);
+        let stalled = elapsed.saturating_sub(Duration::from_millis(
+            self.last_advance_ms.load(Ordering::Relaxed),
+        ));
+        pace.observe(done, elapsed);
+        let stats = progress_stats(done, self.total, pace.rate(), stalled);
 
         // Long-tail reassurance: when only a few files remain and the count has
         // not moved for a while, the scan is almost certainly deep in a slow
@@ -233,9 +279,6 @@ impl Inner {
         // the tail is stalled and vanishes the instant a file completes or the
         // scan ends. Capped to the terminal width so it can never wrap.
         let left = self.total.saturating_sub(done);
-        let stalled = elapsed.saturating_sub(Duration::from_millis(
-            self.last_advance_ms.load(Ordering::Relaxed),
-        ));
         let note_text = external_fetch_note(external_dependencies, external_urls).or_else(|| {
             ((1..=TAIL_FILES).contains(&left) && stalled >= TAIL_STALL)
                 .then(|| TAIL_MESSAGE.to_string())
@@ -256,16 +299,21 @@ impl Inner {
     }
 }
 
-/// Stable right-hand progress text. There is no rate before the first file
-/// completes, so keep that otherwise-nonsensical initial ETA qualitative.
-fn progress_stats(done: u32, total: u32, elapsed: Duration) -> String {
-    if done == 0 {
-        return format!("{done}/{total}  Estimating\u{2026}");
+/// Right-hand progress text. An ETA needs a trustworthy recent `rate` and files
+/// still completing: during a stall it would only climb, so say how long the
+/// count has been stuck instead.
+fn progress_stats(done: u32, total: u32, rate: Option<f64>, stalled: Duration) -> String {
+    if stalled >= ETA_STALL && done < total {
+        let stuck = format_coarse(stalled.as_secs());
+        return format!("{done}/{total}  no file finished for {stuck}");
     }
-
-    let rate = f64::from(done) / elapsed.as_secs_f64().max(0.001);
-    let eta = f64::from(total.saturating_sub(done)) / rate.max(0.001);
-    format!("{done}/{total}  {rate:.0}/s  {}", format_eta(eta))
+    let Some(rate) = rate else {
+        return format!("{done}/{total}  Estimating\u{2026}");
+    };
+    let eta = format_eta(f64::from(total.saturating_sub(done)) / rate);
+    // A slow scan would otherwise read "0/s".
+    let precision = usize::from(rate < 10.0);
+    format!("{done}/{total}  {rate:.precision$}/s  {eta} left")
 }
 
 /// Compact status text for external work currently shared by the scan's
@@ -458,7 +506,7 @@ impl Progress {
             tick: AtomicU32::new(0),
             term_cols: cleave::output::terminal_width(),
             stopped: AtomicBool::new(false),
-            draw_lock: Mutex::new(()),
+            draw_lock: Mutex::default(),
         });
         // Publish this bar so fetch status can join it and actionable failures
         // can print above it (see `print_above_bar`). The terminal CLI runs one
@@ -496,11 +544,11 @@ impl Progress {
     /// last render left on screen (cursor parked at its end, no newline).
     pub(crate) fn around_result<T>(&self, print: impl FnOnce() -> T) -> T {
         let inner = &self.inner;
-        let _guard = lock(&inner.draw_lock);
+        let mut pace = lock(&inner.draw_lock);
         draw_stderr(ERASE_LINE);
         let printed = print();
         if !inner.stopped.load(Ordering::Relaxed) {
-            inner.render();
+            inner.render(&mut pace);
         }
         printed
     }
@@ -550,18 +598,30 @@ impl Drop for Progress {
     }
 }
 
+/// An estimated time remaining, no more precise than an estimate deserves.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "`secs` is a positive, finite ETA; minutes fit a u32 for any real scan"
+    reason = "`secs` is a positive ETA, and the cast saturates"
 )]
 pub(crate) fn format_eta(secs: f64) -> String {
     if secs < 1.0 {
         "<1s".to_string()
-    } else if secs < 60.0 {
-        format!("~{secs:.0}s")
     } else {
-        format!("~{}m{:.0}s", (secs / 60.0) as u32, secs % 60.0)
+        format!("~{}", format_coarse(secs.round() as u64))
+    }
+}
+
+/// `45s`, `22m` or `1h57m`: seconds only below a minute.
+fn format_coarse(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs.saturating_add(30) / 60;
+    if mins < 60 {
+        format!("{mins}m")
+    } else {
+        format!("{}h{:02}m", mins / 60, mins % 60)
     }
 }
 
@@ -569,20 +629,69 @@ pub(crate) fn format_eta(secs: f64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn eta_waits_for_a_real_sample() {
-        assert_eq!(
-            progress_stats(0, 100, Duration::from_secs(30)),
-            "0/100  Estimating…",
-            "elapsed time alone cannot produce a rate"
-        );
+    /// A pace fed `rate` files per second, one observation a second.
+    fn run(pace: &mut Pace, rate: u32, secs: u64) {
+        for _ in 0..secs {
+            pace.observe(pace.done + rate, pace.at + Duration::from_secs(1));
+        }
     }
 
     #[test]
-    fn eta_appears_after_the_first_completed_file() {
-        let stats = progress_stats(1, 100, Duration::from_millis(500));
-        assert!(!stats.contains("Estimating"));
-        assert!(stats.contains("/s"));
+    fn eta_waits_for_a_real_sample() {
+        let mut pace = Pace::default();
+        run(&mut pace, 0, 20);
+        assert_eq!(pace.rate(), None, "elapsed time alone is not a rate");
+        assert_eq!(
+            progress_stats(0, 100, pace.rate(), Duration::from_secs(20)),
+            "0/100  Estimating\u{2026}"
+        );
+
+        let mut pace = Pace::default();
+        run(&mut pace, 50, 2);
+        assert_eq!(pace.rate(), None, "too early to trust");
+        run(&mut pace, 50, 3);
+        assert!(pace.rate().is_some());
+    }
+
+    #[test]
+    fn a_steady_pace_is_measured_exactly() {
+        let mut pace = Pace::default();
+        run(&mut pace, 4, 600);
+        let rate = pace.rate().unwrap();
+        // Each step credits its files at its end, so allow a small bias.
+        assert!((rate - 4.0).abs() < 0.1, "{rate}");
+    }
+
+    #[test]
+    fn eta_follows_recent_throughput_not_the_lifetime_average() {
+        let mut pace = Pace::default();
+        run(&mut pace, 100, 600);
+        run(&mut pace, 2, 300);
+        let rate = pace.rate().unwrap();
+        assert!(rate < 3.0, "lifetime average would be about 67/s: {rate}");
+    }
+
+    /// Issue #36: a scan stuck for two hours showed an ever-growing ETA.
+    #[test]
+    fn a_stall_replaces_the_eta() {
+        let stats = |secs| progress_stats(20_575, 22_873, Some(4.19), Duration::from_secs(secs));
+        assert_eq!(stats(29), "20575/22873  4.2/s  ~9m left");
+        assert_eq!(stats(30), "20575/22873  no file finished for 30s");
+        assert_eq!(stats(7_055), "20575/22873  no file finished for 1h58m");
+    }
+
+    #[test]
+    fn eta_precision_falls_with_its_length() {
+        for (secs, want) in [
+            (0.4, "<1s"),
+            (59.4, "~59s"),
+            (59.6, "~1m"),
+            (1_336.0, "~22m"),
+            (3_599.0, "~1h00m"),
+            (39_320.0, "~10h55m"),
+        ] {
+            assert_eq!(format_eta(secs), want);
+        }
     }
 
     /// Dropping an older bar must not unpublish the newer one.

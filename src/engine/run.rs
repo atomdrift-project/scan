@@ -463,7 +463,11 @@ fn scan_partitioned(
             files,
             alone && session.config.format() == OutputFormat::Terminal,
         ) {
-            record(path, analyze_alone(path, &session.opts), true);
+            record(
+                path,
+                analyze_alone(path, &session.opts, session.model),
+                true,
+            );
             return Ok(());
         }
         // The two batches differ in exactly one way: a file the operator
@@ -523,14 +527,30 @@ fn scan_partitioned(
 /// no file-count bar, so its static analysis would otherwise run with nothing
 /// on screen. The spinner is gone before the result is recorded, so its fetch
 /// tree and final render own the terminal.
-fn analyze_alone(path: &Path, opts: &AnalysisOptions) -> Result<AnalysisReport> {
+///
+/// The specialists that will score the file are built beside its analysis:
+/// built after it, they are the whole of what the scan then waits for.
+fn analyze_alone(path: &Path, opts: &AnalysisOptions, model: &Model) -> Result<AnalysisReport> {
     let label = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
     let _spinner = Spinner::start(&label);
-    cleave::analyze_file(path, &named_target_opts(opts))
-        .with_context(|| format!("cleave analysis of {}", path.display()))
+    std::thread::scope(|scope| {
+        let warm = std::thread::Builder::new()
+            .name("route-warm".into())
+            .spawn_scoped(scope, || match cleave::detect_file_type(path) {
+                Ok(file_type) => model.warm(file_type.label()),
+                Err(error) => {
+                    tracing::debug!(path = %path.display(), %error, "file type not read; specialists build at scoring");
+                }
+            });
+        if let Err(error) = warm {
+            tracing::debug!(%error, "no thread to build specialists on; they build at scoring");
+        }
+        cleave::analyze_file(path, &named_target_opts(opts))
+            .with_context(|| format!("cleave analysis of {}", path.display()))
+    })
 }
 
 /// Bytes fetched for `scan url` or `scan purl`, and where they came from.

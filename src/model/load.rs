@@ -642,16 +642,20 @@ impl RouteSet {
         }
         unbuilt.sort_unstable_by_key(|route| std::ptr::from_ref(*route));
         unbuilt.dedup_by_key(|route| std::ptr::from_ref(*route));
-        if unbuilt.len() > 1 {
+        match unbuilt.as_slice() {
+            [] => {}
+            [route] => {
+                route.load_once();
+            }
             // `load_once` builds on a thread of its own and joins it, so these
             // only wait.
-            std::thread::scope(|scope| {
+            _ => std::thread::scope(|scope| {
                 for route in unbuilt {
                     scope.spawn(|| {
                         route.load_once();
                     });
                 }
-            });
+            }),
         }
     }
 
