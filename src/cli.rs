@@ -206,6 +206,20 @@ fn resolve_endpoint(
     })
 }
 
+/// No endpoint the run was given for its LLM pass can be used: it is down,
+/// refuses the key, or serves no model. A type of its own so that the process
+/// can exit with a status no verdict uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmUnavailable(String);
+
+impl std::fmt::Display for LlmUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LlmUnavailable {}
+
 /// Resolve an `--llm` chain to the endpoints, models and keys to call.
 ///
 /// `llm` and `llm_model` are the command line's values and win over `env`'s.
@@ -259,7 +273,7 @@ pub fn resolve_llm(
     for (target, model) in targets.into_iter().zip(models) {
         match resolve_endpoint(target.base_url, model.as_deref(), explicit_key, env) {
             Ok(endpoint) => resolved.push(endpoint),
-            Err(why) if single => anyhow::bail!("{why}"),
+            Err(why) if single => return Err(LlmUnavailable(why).into()),
             Err(why) => {
                 tracing::warn!(reason = %why, "LLM endpoint unusable, dropped from the failover chain");
                 skipped.push(why);
@@ -267,9 +281,12 @@ pub fn resolve_llm(
         }
     }
     let mut resolved = resolved.into_iter();
-    let primary = resolved
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no usable LLM endpoint:\n  {}", skipped.join("\n  ")))?;
+    let primary = resolved.next().ok_or_else(|| {
+        LlmUnavailable(format!(
+            "no usable LLM endpoint:\n  {}",
+            skipped.join("\n  ")
+        ))
+    })?;
     Ok(Some(crate::interpret::InterpretConfig {
         base_url: primary.base_url,
         model: primary.model,

@@ -113,12 +113,8 @@ impl ExtractContext {
         // family that keeps only a SUBSET of its (often shared) vocab maps each
         // kept member to its true slot, so writes never land on the wrong
         // feature.
-        let family_slots = |prefix: &str, vocab: &StrList| -> Slots {
-            vocab
-                .iter()
-                .map(|v| absolute_lookup.get(&format!("{prefix}{v}")))
-                .collect()
-        };
+        let family_slots =
+            |prefix: &str, vocab: &StrList| absolute_lookup.family(prefix, vocab.iter());
         let present_slots = family_slots("present:", &spec.presence_vocab);
         let maxcrit_slots = family_slots("maxcrit:", &spec.presence_vocab);
         let bigram_slots = family_slots("bigrams:", &spec.bigram_vocab);
@@ -617,13 +613,10 @@ fn keyword_slots(
     spec.keyword_vocabs
         .iter()
         .filter_map(|(&source, words)| {
-            let slots: Vec<Option<usize>> = words
-                .iter()
-                .map(|word| lookup.get(&format!("{}:{word}", source.name())))
-                .collect();
-            slots.iter().any(Option::is_some).then(|| {
+            let slots = lookup.family(&format!("{}:", source.name()), words.iter());
+            (!slots.is_vacant()).then(|| {
                 let words = NameIndex::new(std::sync::Arc::clone(words));
-                (source, (words, slots.into_iter().collect()))
+                (source, (words, slots))
             })
         })
         .collect()
@@ -635,6 +628,9 @@ fn tiered_slots(spec: &FeatureSpec) -> Vec<(usize, Vec<String>)> {
     spec.feature_names
         .iter()
         .enumerate()
+        // Few of a million names are of these families: told by their first
+        // letters, before any is searched for its colon.
+        .filter(|(_, name)| name.starts_with("tier"))
         .filter_map(|(slot, name)| {
             let (family, value) = name.split_once(':')?;
             ["tierbi", "tiertri", "tierquad"]

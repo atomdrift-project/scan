@@ -892,6 +892,27 @@ fn openrouter_key_falls_back_to_tok_file() -> Result<()> {
     Ok(())
 }
 
+/// An LLM endpoint that is down must not exit as a hostile verdict would.
+#[test]
+fn an_unusable_llm_endpoint_exits_as_unavailable() -> Result<()> {
+    // Bound and dropped, so nothing listens on it.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let dead = format!("--llm=http://{addr}/v1");
+    let chain = format!("--llm=http://{addr}/v1,claude");
+    for args in [[dead.as_str()], [chain.as_str()], ["--llm=claude"]] {
+        let err = resolve_llm(&args, &llm_env(None)).expect_err("no endpoint can be used");
+        assert_eq!(
+            super::exit_code(Err(err.context("starting the scan"))),
+            std::process::ExitCode::from(super::EX_UNAVAILABLE),
+            "{args:?}"
+        );
+    }
+    // A flag that names no endpoint is a mistake in the command, not an outage.
+    let typo = resolve_llm(&["--llm=cluade"], &llm_env(None)).expect_err("unknown name");
+    assert_eq!(super::exit_code(Err(typo)), std::process::ExitCode::FAILURE);
+    Ok(())
+}
+
 /// Resolve `args` to `(base_url, model, key)` for each endpoint of the chain.
 fn resolve_llm(args: &[&str], env: &LlmEnv) -> Result<Vec<(String, String, Option<String>)>> {
     let argv = ["atomscan"].iter().chain(args).chain(&["/tmp/a"]).copied();

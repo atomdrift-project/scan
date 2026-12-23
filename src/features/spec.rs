@@ -501,22 +501,36 @@ impl FeatureSpec {
     /// accuracy rather than the whole model; `atomscan validate` treats the
     /// same list as fatal (see [`Self::degraded_feature_names`]).
     fn note_unknown_features(&self) {
-        let expected = self.expected_feature_names();
-        if self.feature_names.iter().eq(&expected) {
+        // A spec as trained lists the extractor's names in the extractor's
+        // order, less the families left out: one walk down both lists shows
+        // that none is unknown. Listing a million names to look each of the
+        // spec's up among them took 0.07 s at every load of such a route.
+        let mut names = self.feature_names.iter().peekable();
+        let mut extractor_features = 0_usize;
+        self.each_expected_feature_name(|name| {
+            extractor_features += 1;
+            names.next_if_eq(&name);
+        });
+        let in_order = names.peek().is_none();
+        if in_order && extractor_features == self.feature_names.len() {
             return;
         }
-        let unknown = self.unknown_feature_names(&expected);
+        let unknown = if in_order {
+            Vec::new()
+        } else {
+            self.unknown_feature_names(&self.expected_feature_names())
+        };
         if unknown.is_empty() {
             tracing::debug!(
                 spec_features = self.feature_names.len(),
-                extractor_features = expected.len(),
-                absent_optional = expected.len().saturating_sub(self.feature_names.len()),
+                extractor_features,
+                absent_optional = extractor_features.saturating_sub(self.feature_names.len()),
                 "feature spec is a subset of the extractor's layout",
             );
         } else {
             tracing::warn!(
                 spec_features = self.feature_names.len(),
-                expected_max = expected.len(),
+                expected_max = extractor_features,
                 unknown_count = unknown.len(),
                 sample = ?unknown.iter().take(5).collect::<Vec<_>>(),
                 "feature spec contains features unknown to this extractor — they will extract as zeros (model accuracy may degrade for those slots)"
@@ -558,18 +572,47 @@ impl FeatureSpec {
     /// against. The fixed-name families come from the same tables that
     /// [`FeatureWriter::set`] checks its names against.
     fn expected_feature_names(&self) -> Vec<String> {
-        if self.package_findings_v1 {
-            let mut names = super::package_findings::feature_names();
-            names.extend(super::package_shapes::feature_names());
-            return names;
-        }
-        fn vocab(names: &mut Vec<String>, prefix: &str, vocab: &StrList) {
-            names.extend(vocab.iter().map(|v| format!("{prefix}{v}")));
-        }
-        fn fixed(names: &mut Vec<String>, fixed: &[&str]) {
-            names.extend(fixed.iter().map(|n| (*n).to_string()));
-        }
         let mut names = Vec::with_capacity(self.total_features.max(1024));
+        self.each_expected_feature_name(|name| names.push(name.to_owned()));
+        names
+    }
+
+    /// Hand `emit` each name of [`Self::expected_feature_names`], in order,
+    /// without keeping the list.
+    fn each_expected_feature_name(&self, emit: impl FnMut(&str)) {
+        /// Where the names go, and the one buffer each prefixed name is
+        /// built in.
+        struct Names<F> {
+            emit: F,
+            built: String,
+        }
+        impl<F: FnMut(&str)> Names<F> {
+            fn extend<S: AsRef<str>>(&mut self, names: impl IntoIterator<Item = S>) {
+                for name in names {
+                    (self.emit)(name.as_ref());
+                }
+            }
+        }
+        fn vocab<F: FnMut(&str)>(names: &mut Names<F>, prefix: &str, vocab: &StrList) {
+            for v in vocab.iter() {
+                names.built.clear();
+                names.built.push_str(prefix);
+                names.built.push_str(v);
+                (names.emit)(&names.built);
+            }
+        }
+        fn fixed<F: FnMut(&str)>(names: &mut Names<F>, fixed: &[&str]) {
+            names.extend(fixed);
+        }
+        let mut names = Names {
+            emit,
+            built: String::new(),
+        };
+        if self.package_findings_v1 {
+            names.extend(super::package_findings::feature_names());
+            names.extend(super::package_shapes::feature_names());
+            return;
+        }
         vocab(&mut names, "present:", &self.presence_vocab);
         vocab(&mut names, "maxcrit:", &self.presence_vocab);
         fixed(&mut names, AGG_FEATURES);
@@ -628,7 +671,6 @@ impl FeatureSpec {
         if self.version >= super::package_shapes::ADDITIVE_SPEC_VERSION {
             names.extend(super::package_shapes::feature_names());
         }
-        names
     }
 }
 

@@ -337,7 +337,7 @@ const TRAIT_FLOOR_MIN_CONFIDENCE: f32 = 0.76;
 const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
     "objectives/impact/crypto-manipulation/hijack-transfer/address::browser-selected-wallet-copy-override",
     "objectives/exfiltration/stealer/financial/payment-card::payment-input-websocket-value-flow",
-    "objectives/exfiltration/stealer/credential/environment/current-process/selected-value::httpx-credential-env-values-concealed-upload",
+    "objectives/exfiltration/stealer/environment/current-process/selected-value::httpx-credential-env-values-concealed-upload",
     // A model's chat template or prompt layer that carries a fetch-and-run
     // command, orders secrets sent to a URL, or builds a URL from the chat.
     // Each requires a template marker beside its own harmful evidence.
@@ -350,6 +350,20 @@ const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
     // exploit kit's chain selection. Requires the frame, its hiding and the
     // version-bearing URL within one script, and skips app-scheme frames.
     "objectives/supply-chain/hidden-payload/remote-loader/page-script::ios-version-keyed-concealed-frame",
+    // A shell script whose own command, or the command string it hands to
+    // `sh -c`, connects an interactive shell to a TCP address. Parsed commands
+    // only: printing, searching for or documenting the one-liner is not a match.
+    "objectives/command-and-control/reverse-shell/dev-tcp/statement::shell-runs-dev-tcp-reverse-shell",
+    // The same act through Netcat (`-e`, or a FIFO looped back to the shell) or
+    // socat. Parsed commands that dial out; a listener is not a match.
+    "objectives/command-and-control/reverse-shell/netcat::shell-runs-netcat-reverse-shell",
+    "objectives/command-and-control/reverse-shell/netcat::shell-runs-socat-reverse-shell",
+    // Python that puts a socket's own descriptor on a shell's standard streams,
+    // its own or a child's. Each follows the descriptor from the socket call,
+    // so duplicating a log file or `/dev/null` beside a client is not a match.
+    "objectives/command-and-control/reverse-shell/fd-redirect/own-stdio::inline-python-reverse-shell",
+    "objectives/command-and-control/reverse-shell/pty::python-socket-dup2-pty-revshell",
+    "objectives/command-and-control/reverse-shell/fd-redirect/child-stdio::python-shell-child-on-dialed-socket",
 ];
 const REVIEWED_HOSTILE_MIN_CONFIDENCE: f32 = 0.98;
 

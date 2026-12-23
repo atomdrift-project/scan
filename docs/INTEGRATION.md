@@ -24,7 +24,8 @@ tree of thousands is enough to return `1`.
 | `0` | Clean scan | Carry on. |
 
 An interrupted scan (`130`) or closed output pipe (`141`) can leave files unchecked.
-A startup failure can also exit `1`. Check stderr before calling it malware.
+If the `--llm` endpoint can't be used, atomscan exits `69` without scanning anything.
+Any other startup failure can also exit `1`. Check stderr before calling it malware.
 
 Need a report? Run `atomscan -f json ./project > scan.jsonl`. Redirecting to a file
 preserves the exit code. Piping straight into `jq` can hide it.

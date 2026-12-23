@@ -311,8 +311,8 @@ pub type CpuLease = Box<dyn FnOnce() + Send>;
 static DEFAULT_GATE: std::sync::LazyLock<crate::interpret::InterpretConfig> =
     std::sync::LazyLock::new(crate::interpret::InterpretConfig::default);
 
-/// An LLM second opinion the caller has agreed to run itself, after the
-/// analysis has been posted with its ML verdict. Produced by
+/// An LLM second opinion the caller has agreed to run itself, once the
+/// analysis is done. Produced by
 /// `classify_report` instead of calling the model when a `CpuLease` is
 /// given: that caller owns the post-CPU tail and can post the ML result now
 /// and the LLM's amendment later (`apply_pending_interpretation`), so the
@@ -340,8 +340,8 @@ pub fn apply_pending_interpretation(
     let Some(pending) = result.pending_llm.take() else {
         return false;
     };
-    // Deferred means nobody is on the line: the caller has already posted the
-    // ML verdict. It takes its permit behind foreground callers.
+    // Deferred means nobody is on the line: the caller posts the ML verdict
+    // without a slow answer. It takes its permit behind foreground callers.
     let Some(interp) = crate::interpret::interpret_admitted(
         cfg,
         &pending.admitted,

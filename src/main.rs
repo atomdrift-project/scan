@@ -729,6 +729,9 @@ fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
         // What `main() -> Result` printed, so scripts see the same text.
         Err(e) => {
             eprintln!("Error: {e:?}");
+            if e.is::<scan::cli::LlmUnavailable>() {
+                return ExitCode::from(EX_UNAVAILABLE);
+            }
             ExitCode::FAILURE
         }
     }
@@ -736,6 +739,12 @@ fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
 
 /// The exit status of a scan whose reader went away before it finished.
 const CLOSED_PIPE: u8 = 141;
+
+/// `sysexits.h`'s "a service is unavailable": the LLM endpoint the run was
+/// given cannot be used, so nothing was scanned. `ExitCode::FAILURE` is 1,
+/// which is also a hostile verdict. Not `EX_TEMPFAIL`: a rejected key or a
+/// wrong address fails the same way, and retrying fixes neither.
+const EX_UNAVAILABLE: u8 = 69;
 
 /// Whether an I/O error of `kind` appears anywhere in `e`'s cause chain.
 fn caused_by(e: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
