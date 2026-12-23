@@ -792,12 +792,12 @@ impl Model {
         &self.tables.ctx
     }
 
-    /// Build the specialists a file of `file_type` is scored by, if they are
-    /// not built yet. A specialist is a bundle read from disk (the archive
+    /// Build the specialists files of `file_types` are scored by, if they
+    /// are not built yet. A specialist is a bundle read from disk (the archive
     /// group's feature spec alone is tens of megabytes), and one not built
     /// when its first report arrives is built while that report waits.
-    pub(crate) fn warm(&self, file_type: &str) {
-        self.routes.warm([file_type]);
+    pub(crate) fn warm<'a>(&self, file_types: impl IntoIterator<Item = &'a str>) {
+        self.routes.warm(file_types);
     }
 
     /// The optional raw inputs a report must have parsed for every route that

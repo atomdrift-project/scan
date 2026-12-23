@@ -216,10 +216,26 @@ pub(super) fn load_bundle(bundle_dir: &Path) -> Result<LoadedBundle> {
         "model bundle is incomplete: missing {}",
         spec_path.display(),
     );
-    let mut backend = load_backend(bundle_dir)?;
-    tracing::debug!(path = %spec_path.display(), "loading feature spec");
-    let tables = shared_spec_tables(&spec_path)
-        .with_context(|| format!("loading feature spec from {}", spec_path.display()))?;
+    // The model and the spec are files of their own, so the model loads on a
+    // thread beside the spec: one after the other, the general route's 12 ms
+    // of model were added to the 45 ms of spec a scan's first file waits for.
+    let (backend, tables) = std::thread::scope(|scope| {
+        let backend = std::thread::Builder::new()
+            .name("route-backend".into())
+            .spawn_scoped(scope, || load_backend(bundle_dir));
+        tracing::debug!(path = %spec_path.display(), "loading feature spec");
+        let tables = shared_spec_tables(&spec_path)
+            .with_context(|| format!("loading feature spec from {}", spec_path.display()));
+        let backend = match backend {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => load_backend(bundle_dir),
+        };
+        (backend, tables)
+    });
+    let mut backend = backend?;
+    let tables = tables?;
     let spec = &tables.spec;
     backend.aggregation = spec.ensemble_aggregation();
     anyhow::ensure!(

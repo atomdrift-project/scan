@@ -99,7 +99,15 @@ pub(super) struct Hashed {
     pub(super) sha256: String,
     /// Its replay, when one is kept and has not expired.
     pub(super) replay: Option<Replay>,
+    /// The file as it was read to hash it, when its analysis can take that
+    /// read (see [`Replay::load`]).
+    pub(super) read: Option<cleave::file_io::FileRead>,
 }
+
+/// The longest file whose read is kept for its analysis. A longer one is
+/// hashed a piece at a time, as every other file is: held whole, a replayed
+/// file of gigabytes would cost its length in memory to print one card.
+const KEPT_READ_MAX_BYTES: u64 = 1 << 30;
 
 /// What a finished scan contributed: its line in the tally, and what it
 /// printed.
@@ -187,10 +195,31 @@ impl Replay {
     /// The file at `path`, hashed, with the replay of an earlier scan of
     /// its bytes as `role` under `config` if one is kept and has not expired.
     /// `None` when the file cannot be read.
+    ///
+    /// The one file a terminal scan names is analyzed by a call that can
+    /// take a read (`analyze_alone`), so it is read whole, as cleave reads
+    /// it, and the read is kept unless the file is replayed: hashed here and
+    /// read again there, a 25 MB archive spent 20 ms of every first scan on
+    /// its second hash. The digest stays with the bytes it is of.
     pub(super) fn load(path: &Path, role: Role, config: &ScanConfig) -> Option<Hashed> {
-        let sha256 = crate::digest::sha256_file(path).ok()?;
+        let kept = role == Role::Alone
+            && config.format() == OutputFormat::Terminal
+            && path
+                .metadata()
+                .is_ok_and(|file| file.len() <= KEPT_READ_MAX_BYTES);
+        let (sha256, read) = if kept {
+            let read = cleave::file_io::FileRead::open(path).ok()?;
+            (read.sha256().to_owned(), Some(read))
+        } else {
+            (crate::digest::sha256_file(path).ok()?, None)
+        };
         let replay = Self::find(&sha256, &path.display().to_string(), role, config);
-        Some(Hashed { sha256, replay })
+        let read = read.filter(|_| replay.is_none());
+        Some(Hashed {
+            sha256,
+            replay,
+            read,
+        })
     }
 
     /// The replay of an earlier scan of the bytes `sha256` as `role` under
@@ -813,6 +842,39 @@ mod tests {
         assert!(kept.expires, "the service may change its mind");
         assert!(kept.fresh(kept.at + RESOLUTION_TTL.as_secs()));
         assert!(!kept.fresh(kept.at + RESOLUTION_TTL.as_secs() + 1));
+    }
+
+    /// The one file a terminal scan names keeps the read it was hashed
+    /// from, for its analysis to take. A file among others, a walked file
+    /// and another format are analyzed by calls that take no read, and a
+    /// replayed file is not analyzed at all: they keep none.
+    #[test]
+    fn only_the_one_terminal_file_left_to_analyze_keeps_its_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lone.bin");
+        std::fs::write(&path, b"bytes read once, for the hash and the analysis").expect("write");
+        let sha256 = crate::digest::sha256_file(&path).expect("hash");
+        let config = |format| ScanConfig::new(dir.path(), format, None).expect("config");
+        let terminal = config(OutputFormat::Terminal);
+        let kept = |role, config: &ScanConfig| {
+            let hashed = Replay::load(&path, role, config).expect("hashed");
+            assert_eq!(hashed.sha256, sha256);
+            hashed.read.map(|read| read.sha256().to_owned())
+        };
+        assert_eq!(kept(Role::Alone, &terminal), Some(sha256.clone()));
+        assert_eq!(kept(Role::Named, &terminal), None, "among others");
+        assert_eq!(kept(Role::Found, &terminal), None, "in a walk");
+        assert_eq!(kept(Role::Alone, &config(OutputFormat::Json)), None);
+
+        Replay {
+            sha256: sha256.clone(),
+            label: path.display().to_string(),
+            ..replay(false, now_secs())
+        }
+        .store(Role::Alone, &terminal);
+        let replayed = Replay::load(&path, Role::Alone, &terminal).expect("hashed");
+        assert!(replayed.replay.is_some());
+        assert!(replayed.read.is_none(), "a replayed file is not analyzed");
     }
 
     /// A batch finds each file's replay in the files' own order, and reads no

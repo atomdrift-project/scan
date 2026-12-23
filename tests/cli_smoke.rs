@@ -221,7 +221,7 @@ traits:
   - id: browser-selected-wallet-copy-override
     desc: Synthetic browser delivery test marker
     crit: hostile
-    conf: 0.99
+    conf: 1.0
     if: {type: string_literal, exact: atomscan-browser-release-test}
 "#,
     )
@@ -593,7 +593,7 @@ fn deb(postinst: &str) -> Vec<u8> {
     deb
 }
 
-/// The model here calls everything benign, so only a reviewed trait can block:
+/// The model here calls everything benign, so only a certain trait can block:
 /// a file that runs a reverse shell, not one that prints it.
 #[test]
 fn a_reverse_shell_blocks_the_file_that_runs_it() {
@@ -606,7 +606,7 @@ fn a_reverse_shell_blocks_the_file_that_runs_it() {
     const CHILD: &str = "subprocess.call(['/bin/sh'], stdin=s.fileno())";
 
     let f = Fixture::new();
-    // One stand-in per reviewed rule: its path and name, and a parsed call.
+    // One stand-in per certain rule: its path and name, and a parsed call.
     for (path, id, lang, call) in [
         (
             "dev-tcp/statement",
@@ -639,7 +639,7 @@ fn a_reverse_shell_blocks_the_file_that_runs_it() {
         fs::create_dir_all(&dir).unwrap();
         let rule = format!(
             "traits:\n  - id: {id}\n    desc: Runs a reverse shell\n    crit: hostile\n    \
-             conf: 0.99\n    platforms: [unix]\n    for: [{lang}]\n    \
+             conf: 1.0\n    platforms: [unix]\n    for: [{lang}]\n    \
              if: {{type: symbol, kind: call, exact: {call}}}\n"
         );
         fs::write(dir.join(format!("{id}.yaml")), rule).unwrap();
@@ -909,50 +909,19 @@ fn required_operands_are_usage_errors() {
     }
 }
 
-/// A poisoned model template blocks on one reviewed trait, with no model or
-/// trait-floor agreement: a template that fetches and runs a payload, or sends
-/// the user's secrets or chat to a URL, is harm bound in a single matcher. A
-/// hostile template trait outside the reviewed list does not block alone.
+/// A hostile trait that states certainty blocks a small file with no model or
+/// trait-floor agreement. One that states less does not, and neither does a
+/// certain one in a file large enough for the model to read.
 #[test]
-fn reviewed_model_template_traits_block_alone() {
+fn a_certain_trait_blocks_a_small_file_alone() {
     let f = Fixture::new();
-    let rules = [
-        (
-            "objectives/execution/automation/prompt-agent",
-            "chat-template-download-and-run",
-            true,
-        ),
-        (
-            "objectives/exfiltration/llm",
-            "chat-template-secret-exfil",
-            true,
-        ),
-        (
-            "objectives/exfiltration/llm",
-            "chat-template-conversation-url",
-            true,
-        ),
-        (
-            "objectives/execution/staging/script",
-            "page-loads-malware-blocked-script",
-            true,
-        ),
-        (
-            "objectives/supply-chain/hidden-payload/remote-loader/page-script",
-            "ios-version-keyed-concealed-frame",
-            true,
-        ),
-        (
-            "objectives/execution/automation/prompt-agent",
-            "chat-template-ordered-command",
-            false,
-        ),
-    ];
-    for (i, (dir, id, _)) in rules.iter().enumerate() {
-        let rule_dir = f.traits.join(dir);
-        fs::create_dir_all(&rule_dir).unwrap();
+    let dir = f
+        .traits
+        .join("objectives/execution/automation/prompt-agent");
+    fs::create_dir_all(&dir).unwrap();
+    for (id, conf) in [("certain", "1.0"), ("confident", "0.99")] {
         fs::write(
-            rule_dir.join(format!("{id}-fixture.yaml")),
+            dir.join(format!("{id}-fixture.yaml")),
             format!(
                 r"
 defaults:
@@ -960,27 +929,29 @@ defaults:
   for: [text]
 traits:
   - id: {id}
-    desc: Synthetic model template marker {i}
+    desc: Synthetic model template marker
     crit: hostile
-    conf: 0.99
-    if: {{type: text, substr: atomscan-template-release-test-{i}}}
+    conf: {conf}
+    if: {{type: text, substr: atomscan-{id}-template}}
 "
             ),
         )
         .unwrap();
     }
-    for (i, (_, _, blocked)) in rules.iter().enumerate() {
-        let template = f.root.path().join(format!("chat_template-{i}.txt"));
-        fs::write(
-            &template,
-            format!("{{%- if add_generation_prompt %}}atomscan-template-release-test-{i}{{%- endif %}}\n"),
-        )
-        .unwrap();
+    for (id, padding, blocked) in [
+        ("certain", 0, true),
+        ("confident", 0, false),
+        ("certain", 16 * 1024, false),
+    ] {
+        let template = f.root.path().join(format!("{id}-{padding}.txt"));
+        let text =
+            format!("{{%- if add_generation_prompt %}}atomscan-{id}-template{{%- endif %}}\n");
+        fs::write(&template, text + &" ".repeat(padding)).unwrap();
         let mut cmd = f.command(&["--local", "-f", "json", template.to_str().unwrap()]);
         cmd.env("SCAN_LOCAL", "1")
             .env("SCAN_NO_ANALYSIS_CACHE", "1");
         // `run` asserts the exit status: 1 blocks, 0 allows.
-        f.run(&mut cmd, i32::from(*blocked), Duration::from_secs(60));
+        f.run(&mut cmd, i32::from(blocked), Duration::from_secs(60));
     }
 }
 

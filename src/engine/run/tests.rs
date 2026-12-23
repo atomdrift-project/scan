@@ -34,6 +34,7 @@ fn replays_answer_for_all_only_when_no_file_is_left() {
         Some(Hashed {
             sha256: "ab".repeat(32),
             replay: replay.map(|json| serde_json::from_str(json).expect("a replay")),
+            read: None,
         })
     };
     let kept = || {

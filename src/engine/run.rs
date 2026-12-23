@@ -1,7 +1,7 @@
 //! The CLI scan drivers: walk paths, analyze, classify, print, tally.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,7 +19,7 @@ use super::replay::{Hashed, Replay, Role};
 use super::turns::{Turns, first_of_each_content, release};
 use super::{
     DisplayFilter, ScanConfig, ScanResult, ScanSummary, add_zip_passwords,
-    prefetch_cleave_resources_for,
+    ensure_yara_engine_warmed, prefetch_cleave_resources_for,
 };
 use crate::analysis::MIN_MEANINGFUL_BYTES;
 use crate::bloom_repo::{Decision as BloomDecision, Gate, Lookup};
@@ -125,11 +125,11 @@ pub fn run_paths(
         // The one file named has no banner, and no rule is needed to replay
         // it, so its rules wait to hear that it has to be analyzed.
         if !alone {
-            prefetch_cleave_resources_for(paths);
+            ready_rules(paths, alone, config);
         }
         let replays = joined(replays, load_replays);
         if alone && !replays.answer_all() {
-            prefetch_cleave_resources_for(paths);
+            ready_rules(paths, alone, config);
         }
         (joined(model, || load_model(config)), replays)
     });
@@ -143,6 +143,23 @@ pub fn run_paths(
         registry_map,
         replays,
     )
+}
+
+/// Ready cleave's rules and YARA for a scan of `paths`, from a thread that is
+/// not a rayon worker (see `prefetch_cleave_resources`).
+///
+/// The one file a terminal scan analyzes under a spinner is read, hashed and
+/// unpacked by one call before it asks for a rule (see [`analyze_alone`]), so
+/// its rules only start loading here and load beside all of that: waiting
+/// for them first added their ~150 ms to the scan of a large archive. Any
+/// other scan fans out, and has them built before its workers start.
+fn ready_rules(paths: &[PathBuf], alone: bool, config: &ScanConfig) {
+    if alone && config.format() == OutputFormat::Terminal {
+        cleave::preload_rules(&analysis_options(config));
+        ensure_yara_engine_warmed(true);
+    } else {
+        prefetch_cleave_resources_for(paths);
+    }
 }
 
 /// What `work` returned on the thread started for it, or what it returns
@@ -212,10 +229,26 @@ impl Targets {
         // A named file is analyzed whatever its size; a walked one only up
         // to cleave's limit.
         let limit = analysis_options(config).max_scan_file_size;
-        Replays {
-            files: Replay::load_each(&self.files, named, 0, config),
-            dir_files: Replay::load_each(&self.dir_files, Role::Found, limit, config),
-        }
+        // Every replay is kept under the ruleset's version, whose fingerprint
+        // reads the rules (~10 ms), so the store is opened while the files
+        // are hashed: one after the other, a scan of one file learned that
+        // it had to analyze it that much later. It is the store that is
+        // opened, not the fingerprint that is asked for: a lookup that
+        // arrives early waits for the one opening, where cleave would let it
+        // take the fingerprint a second time, and a 25 MB file is hashed in
+        // just the time the fingerprint takes.
+        std::thread::scope(|scope| {
+            let store = std::thread::Builder::new()
+                .name("ruleset-version".into())
+                .spawn_scoped(scope, crate::analysis_cache::AnalysisCache::shared);
+            if let Err(error) = store {
+                tracing::debug!(%error, "no thread to open the replay store; the first lookup opens it");
+            }
+            Replays {
+                files: Replay::load_each(&self.files, named, 0, config),
+                dir_files: Replay::load_each(&self.dir_files, Role::Found, limit, config),
+            }
+        })
     }
 }
 
@@ -291,7 +324,7 @@ fn run_paths_with(
     // Nothing is analyzed when the one file named is replayed, so no rule is
     // needed. Anything else needs them, for the banner if for nothing else.
     if !(alone && replays.answer_all()) {
-        prefetch_cleave_resources_for(paths);
+        ready_rules(paths, alone, config);
     }
     // Print the banner and start the bar, when a terminal scan covers more
     // than one file.
@@ -306,6 +339,14 @@ fn run_paths_with(
     // OpenHash is asked only about what is left, by the digests replaying
     // already took, and never about a walked file too large to analyze.
     let (mut named_shas, mut shas) = (HashMap::new(), HashMap::new());
+    // The one file named, as it was read to hash it: its analysis takes the
+    // read (see [`Replay::load`]).
+    let mut replays = replays;
+    let mut read = replays
+        .files
+        .first_mut()
+        .and_then(Option::as_mut)
+        .and_then(|hashed| hashed.read.take());
     let files = session.replay_kept(targets.files, replays.files, &mut named_shas);
     let dir_files = session.replay_kept(targets.dir_files, replays.dir_files, &mut shas);
     let named = if alone { Role::Alone } else { Role::Named };
@@ -317,7 +358,7 @@ fn run_paths_with(
     // time, and every file answered for is an analysis saved.
     let (asked, unasked) = session.worth_asking(dir_files, &shas, limit);
     if asked.is_empty() {
-        scan_partitioned(&session, &files, unasked, &shas, registry_map, alone)?;
+        scan_partitioned(&session, &files, unasked, &shas, registry_map, alone, read)?;
     } else {
         // The files are hashed on threads of their own: every thread of the
         // shared pool is analyzing by then, and digests left to it waited for
@@ -337,9 +378,10 @@ fn run_paths_with(
             let judged = std::thread::Builder::new()
                 .name("openhash-ask".into())
                 .spawn_scoped(scope, judge);
-            scan_partitioned(&session, &files, unasked, &shas, registry_map, alone)?;
+            let read = read.take();
+            scan_partitioned(&session, &files, unasked, &shas, registry_map, alone, read)?;
             let left = joined(judged, judge);
-            scan_partitioned(&session, &[], left, &shas, registry_map, alone)
+            scan_partitioned(&session, &[], left, &shas, registry_map, alone, None)
         })?;
     }
     session.finish()
@@ -347,8 +389,9 @@ fn run_paths_with(
 
 /// Analyze the named files and the files found in named directories, and
 /// record each result as it completes. `alone` says the scan is of one named
-/// file (see [`Targets::alone`]), whatever is left of it to analyze, and
-/// `shas` names the content of each walked file that was hashed.
+/// file (see [`Targets::alone`]), whatever is left of it to analyze, `read`
+/// is that file as it was already read, when it was, and `shas` names the
+/// content of each walked file that was hashed.
 fn scan_partitioned(
     session: &Session<'_>,
     files: &[PathBuf],
@@ -356,6 +399,7 @@ fn scan_partitioned(
     shas: &HashMap<PathBuf, String>,
     registry_map: Option<&HashMap<String, RegistryProvenance>>,
     alone: bool,
+    read: Option<cleave::file_io::FileRead>,
 ) -> Result<()> {
     let kept = replays_apply(session.config, registry_map);
     let sidecar_of =
@@ -465,7 +509,7 @@ fn scan_partitioned(
         ) {
             record(
                 path,
-                analyze_alone(path, &session.opts, session.model),
+                analyze_alone(path, &session.opts, session.model, read),
                 true,
             );
             return Ok(());
@@ -529,27 +573,80 @@ fn scan_partitioned(
 /// tree and final render own the terminal.
 ///
 /// The specialists that will score the file are built beside its analysis:
-/// built after it, they are the whole of what the scan then waits for.
-fn analyze_alone(path: &Path, opts: &AnalysisOptions, model: &Model) -> Result<AnalysisReport> {
+/// built after it, they are the whole of what the scan then waits for. An
+/// archive's members are scored by their own types' specialists, so cleave
+/// names each member's type as it meets it, and those are built then too.
+///
+/// `read` is the file as it was read to look for its replay, when it was:
+/// the analysis is then of those bytes, and the file is not read again.
+fn analyze_alone(
+    path: &Path,
+    opts: &AnalysisOptions,
+    model: &Model,
+    read: Option<cleave::file_io::FileRead>,
+) -> Result<AnalysisReport> {
     let label = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
     let _spinner = Spinner::start(&label);
+    // Each member's type, then `None` when the analysis is over: cleave may
+    // keep the options, and the sender in them, past the call.
+    let (seen, types) = std::sync::mpsc::channel::<Option<String>>();
+    let over = seen.clone();
     std::thread::scope(|scope| {
         let warm = std::thread::Builder::new()
             .name("route-warm".into())
-            .spawn_scoped(scope, || match cleave::detect_file_type(path) {
-                Ok(file_type) => model.warm(file_type.label()),
-                Err(error) => {
-                    tracing::debug!(path = %path.display(), %error, "file type not read; specialists build at scoring");
+            .spawn_scoped(scope, move || {
+                match cleave::detect_file_type(path) {
+                    Ok(file_type) => model.warm([file_type.label()]),
+                    Err(error) => {
+                        tracing::debug!(path = %path.display(), %error, "file type not read; specialists build at scoring");
+                    }
+                }
+                // The types waiting are built together, as scoring would
+                // build them. Any left when the analysis ends build there.
+                let mut built = HashSet::new();
+                while let Ok(Some(first)) = types.recv() {
+                    let mut batch = vec![first];
+                    let mut over = false;
+                    for next in types.try_iter() {
+                        match next {
+                            Some(file_type) => batch.push(file_type),
+                            None => over = true,
+                        }
+                    }
+                    batch.retain(|file_type| built.insert(file_type.clone()));
+                    model.warm(batch.iter().map(String::as_str));
+                    if over {
+                        break;
+                    }
                 }
             });
         if let Err(error) = warm {
             tracing::debug!(%error, "no thread to build specialists on; they build at scoring");
         }
-        cleave::analyze_file(path, &named_target_opts(opts))
-            .with_context(|| format!("cleave analysis of {}", path.display()))
+        // The rules loaded beside the analysis, so one that fails for want
+        // of them is run again once they are healed, as a fetched artifact's is.
+        let opts = AnalysisOptions {
+            member_types: Some(cleave::MemberTypes(Arc::new(move |file_type| {
+                // Nothing listens once the analysis is over.
+                let _ = seen.send(Some(file_type.to_owned()));
+            }))),
+            ..named_target_opts(opts)
+        };
+        let analyzed = match read {
+            Some(read) => cleave::analyze_file_read(path, read, &opts),
+            None => cleave::analyze_file(path, &opts),
+        };
+        let analyzed = match analyzed {
+            Err(_) if crate::traits_repo::try_recover_after_failure() => {
+                cleave::analyze_file(path, &opts)
+            }
+            analyzed => analyzed,
+        };
+        let _ = over.send(None);
+        analyzed.with_context(|| format!("cleave analysis of {}", path.display()))
     })
 }
 

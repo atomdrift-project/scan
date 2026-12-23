@@ -332,40 +332,16 @@ pub(super) fn trait_family(id: &str) -> &str {
 /// above the speculative ones that system binaries carry.
 const TRAIT_FLOOR_MIN_CONFIDENCE: f32 = 0.76;
 
-// Each entry must bind the harmful action in its own matcher, pass clean
-// lookalikes, and have an end-to-end default-block regression.
-const REVIEWED_HOSTILE_TRAITS: &[&str] = &[
-    "objectives/impact/crypto-manipulation/hijack-transfer/address::browser-selected-wallet-copy-override",
-    "objectives/exfiltration/stealer/financial/payment-card::payment-input-websocket-value-flow",
-    "objectives/exfiltration/stealer/environment/current-process/selected-value::httpx-credential-env-values-concealed-upload",
-    // A model's chat template or prompt layer that carries a fetch-and-run
-    // command, orders secrets sent to a URL, or builds a URL from the chat.
-    // Each requires a template marker beside its own harmful evidence.
-    "objectives/execution/automation/prompt-agent::chat-template-download-and-run",
-    "objectives/exfiltration/llm::chat-template-secret-exfil",
-    "objectives/exfiltration/llm::chat-template-conversation-url",
-    // A page that loads a script or frame whose own CDN blocks it as malware.
-    "objectives/execution/staging/script::page-loads-malware-blocked-script",
-    // An invisible frame that, on iOS, tells its server the OS version: the
-    // exploit kit's chain selection. Requires the frame, its hiding and the
-    // version-bearing URL within one script, and skips app-scheme frames.
-    "objectives/supply-chain/hidden-payload/remote-loader/page-script::ios-version-keyed-concealed-frame",
-    // A shell script whose own command, or the command string it hands to
-    // `sh -c`, connects an interactive shell to a TCP address. Parsed commands
-    // only: printing, searching for or documenting the one-liner is not a match.
-    "objectives/command-and-control/reverse-shell/dev-tcp/statement::shell-runs-dev-tcp-reverse-shell",
-    // The same act through Netcat (`-e`, or a FIFO looped back to the shell) or
-    // socat. Parsed commands that dial out; a listener is not a match.
-    "objectives/command-and-control/reverse-shell/netcat::shell-runs-netcat-reverse-shell",
-    "objectives/command-and-control/reverse-shell/netcat::shell-runs-socat-reverse-shell",
-    // Python that puts a socket's own descriptor on a shell's standard streams,
-    // its own or a child's. Each follows the descriptor from the socket call,
-    // so duplicating a log file or `/dev/null` beside a client is not a match.
-    "objectives/command-and-control/reverse-shell/fd-redirect/own-stdio::inline-python-reverse-shell",
-    "objectives/command-and-control/reverse-shell/pty::python-socket-dup2-pty-revshell",
-    "objectives/command-and-control/reverse-shell/fd-redirect/child-stdio::python-shell-child-on-dialed-socket",
-];
-const REVIEWED_HOSTILE_MIN_CONFIDENCE: f32 = 0.98;
+/// Confidence at which one hostile finding blocks alone. A rule states it only
+/// when a false positive is impossible, and cleave's validation asks two kinds
+/// of evidence of one that does.
+const CERTAIN_CONFIDENCE: f32 = 1.0;
+
+/// Largest file, in bytes, that a certain finding blocks alone. A short script
+/// or template gives the model little to read; a larger file gives it enough,
+/// and more room for a rule to match by accident. Room to spare over the
+/// largest poisoned chat templates seen, which are about 8 KB.
+const CERTAIN_MAX_FILE_SIZE: u64 = 16 * 1024;
 
 /// Confidence-filtered crit-5/crit-4 tallies, with the trait families each tier
 /// drew from. Only findings scoring `>= TRAIT_FLOOR_MIN_CONFIDENCE` are counted
@@ -429,13 +405,14 @@ fn trait_floor_counts(findings: &[CompactTrait]) -> TraitFloorCounts<'_> {
 
 /// Which arm of the trait floor fired.
 ///
-/// The two arms answer different questions — "this is malicious" versus "a
+/// The arms answer different questions — "this is malicious" versus "a
 /// human should look" — and they are reached by different evidence, so a
 /// consumer that reports or meters the floor wants to tell them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FloorArm {
-    /// A reviewed trait individually proves the harmful action.
-    Reviewed,
+    /// A certain hostile finding in a small file, which needs no corroboration.
+    #[serde(alias = "Reviewed")]
+    Certain,
     /// A confident hostile (crit-5) anchor, corroborated across families.
     Crit5,
     /// Confident suspicious (crit-4) traits spanning enough families.
@@ -447,7 +424,7 @@ impl FloorArm {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Reviewed => "reviewed",
+            Self::Certain => "certain",
             Self::Crit5 => "crit5",
             Self::Crit4 => "crit4",
         }
@@ -510,14 +487,16 @@ impl FloorDecision {
 
 /// Trait floor: raise a model verdict when cleave surfaced high-criticality
 /// evidence the model did not act on:
+///   - a hostile trait stating `CERTAIN_CONFIDENCE`, in a file of at most
+///     `CERTAIN_MAX_FILE_SIZE` bytes, needs nothing beside it → **Hostile**
 ///   - a hostile (crit-5) trait, corroborated by enough further severe findings
 ///     to reach `TRAIT_FLOOR_HOSTILE_SEVERE` across
 ///     `TRAIT_FLOOR_HOSTILE_FAMILIES` trait families → **Hostile**
 ///   - suspicious (crit-4) traits spanning
 ///     `TRAIT_FLOOR_SUSPICIOUS_FAMILIES` families → **Suspicious**
 ///
-/// Both arms count only confident findings (`c >= TRAIT_FLOOR_MIN_CONFIDENCE`),
-/// and both measure evidence by the families it comes from, so one behavior
+/// The other two count only confident findings (`c >= TRAIT_FLOOR_MIN_CONFIDENCE`),
+/// and measure evidence by the families it comes from, so one behavior
 /// spelled several ways cannot corroborate itself.
 ///
 /// This is a backstop for model misses, not a second opinion: every threshold
@@ -537,6 +516,7 @@ fn trait_floor(
     active_level: Option<u16>,
     grid_max: u16,
     cutoff: Option<u16>,
+    size: u64,
 ) -> Option<FloorDecision> {
     let counts = trait_floor_counts(findings);
     // Whether cleave confidently recognized this sample as a named application,
@@ -563,19 +543,15 @@ fn trait_floor(
     } else {
         TRAIT_FLOOR_HOSTILE_CRIT5
     };
-    let reviewed = findings
-        .iter()
-        .filter(|finding| {
+    let certain = size <= CERTAIN_MAX_FILE_SIZE
+        && findings.iter().any(|finding| {
             compact_crit(finding) == Criticality::Hostile
-                && finding.confidence >= REVIEWED_HOSTILE_MIN_CONFIDENCE
-                && REVIEWED_HOSTILE_TRAITS.contains(&finding.id.as_str())
-        })
-        .map(|finding| finding.confidence)
-        .max_by(f32::total_cmp);
-    let floor = if let Some(confidence) = reviewed {
+                && finding.confidence >= CERTAIN_CONFIDENCE
+        });
+    let floor = if certain {
         FloorDecision {
             class: Classification::Hostile,
-            confidence,
+            confidence: CERTAIN_CONFIDENCE,
             level: interpreted_level(
                 active_level,
                 grid_max,
@@ -583,7 +559,7 @@ fn trait_floor(
                 Classification::Hostile,
                 true,
             ),
-            arm: FloorArm::Reviewed,
+            arm: FloorArm::Certain,
             hostile: counts.hostile,
             suspicious: counts.suspicious,
             families: counts.severe_families.len(),
@@ -653,9 +629,10 @@ pub(super) fn apply_trait_floor(
     active_level: Option<u16>,
     grid_max: u16,
     cutoff: Option<u16>,
+    size: u64,
     label: &str,
 ) -> Option<FloorDecision> {
-    let floor = trait_floor(findings, *decision, active_level, grid_max, cutoff)?;
+    let floor = trait_floor(findings, *decision, active_level, grid_max, cutoff, size)?;
     decision.class = floor.class;
     decision.probability = floor.confidence;
     decision.level = floor.level;
@@ -735,6 +712,9 @@ mod tests {
         }
     }
 
+    /// A file small enough for a certain finding to block alone.
+    const SMALL: u64 = CERTAIN_MAX_FILE_SIZE;
+
     /// One finding, in the family `objectives/<area>/<n>` — distinct `area`
     /// values put findings in distinct families.
     fn finding(area: &str, crit: u8, conf: f32) -> cleave::types::CompactTrait {
@@ -764,6 +744,19 @@ mod tests {
                 ..cleave::types::CompactTrait::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_certain_hostile_finding_in_a_small_file_blocks_alone() {
+        let alone = |crit, conf, size| {
+            trait_floor(&spread(crit, conf, 1), benign(), Some(50), 100, None, size)
+        };
+        let floor = alone(5, 1.0, SMALL).expect("a certain hostile finding blocks alone");
+        assert_eq!(floor.class, Classification::Hostile);
+        assert_eq!(floor.arm, FloorArm::Certain);
+        assert!(alone(5, 0.99, SMALL).is_none(), "0.99 is not certain");
+        assert!(alone(5, 1.0, SMALL + 1).is_none(), "the file is too large");
+        assert!(alone(4, 1.0, SMALL).is_none(), "suspicious is not hostile");
     }
 
     #[test]
@@ -831,7 +824,7 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.8, 2);
         ts.push(finding("supply-chain", 4, 0.9));
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Hostile);
         // The probability is the strongest *crit-5*, not the strongest finding.
         assert_eq!(d.probability, 0.8);
@@ -841,10 +834,18 @@ mod tests {
     #[test]
     fn a_lone_crit5_stays_benign() {
         let mut d = benign();
-        // One hostile trait cannot carry a verdict, however confident: nothing
+        // One hostile trait short of certain cannot carry a verdict: nothing
         // corroborates it. This is the shape that graded WannaCry hostile off a
         // single finding — and static-keys benign code with it.
-        apply_trait_floor(&mut d, &spread(5, 0.98, 1), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(5, 0.98, 1),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -858,7 +859,7 @@ mod tests {
             finding("command-and-control", 5, 0.9),
             finding("binary-anomaly", 4, 0.97),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -868,7 +869,7 @@ mod tests {
         // Two anchors plus a further severe finding.
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.probability, 0.98);
         assert_eq!(d.level, Level::At(50));
@@ -883,14 +884,14 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("area0", 4, 0.94), finding("area1", 4, 0.92)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_ne!(d.class, Classification::Hostile);
 
         // A third family is what earns it.
         let mut wider = benign();
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut wider, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut wider, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(wider.class, Classification::Hostile);
     }
 
@@ -903,7 +904,7 @@ mod tests {
         let mut d = benign();
         let mut ts = spread(5, 0.98, 1);
         ts.extend([finding("evasion", 4, 0.8), finding("execution", 4, 0.94)]);
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_ne!(d.class, Classification::Hostile);
     }
 
@@ -916,7 +917,15 @@ mod tests {
         };
         // Two anchors clear the arm for a sample cleave cannot name...
         let mut unknown = benign();
-        apply_trait_floor(&mut unknown, &evidence(), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut unknown,
+            &evidence(),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(unknown.class, Classification::Hostile);
 
         // ...and the same evidence does not, once it can: evidence this thin
@@ -929,7 +938,7 @@ mod tests {
             confidence: 0.95,
             ..cleave::types::CompactTrait::default()
         });
-        apply_trait_floor(&mut known, &with_id, Some(50), 100, None, "test");
+        apply_trait_floor(&mut known, &with_id, Some(50), 100, None, SMALL, "test");
         assert_ne!(known.class, Classification::Hostile);
 
         // Recognizing a sample as *malware* is not recognition that holds back.
@@ -947,6 +956,7 @@ mod tests {
             Some(50),
             100,
             None,
+            SMALL,
             "test",
         );
         assert_eq!(named_malware.class, Classification::Hostile);
@@ -961,14 +971,22 @@ mod tests {
             finding("evasion", 4, 0.92),
             finding("execution", 4, 0.88),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
     #[test]
     fn two_crit5_without_further_corroboration_stays_benign() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(5, 0.9, 2), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(5, 0.9, 2),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -977,11 +995,27 @@ mod tests {
         let mut d = benign();
         // Three confident crit-5s, all from `objectives/evasion/process` —
         // counts clear, diversity does not. This is the static-keys shape.
-        apply_trait_floor(&mut d, &clustered(5, 0.98, 3), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &clustered(5, 0.98, 3),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
         // Same for the suspicious arm.
         let mut d = benign();
-        apply_trait_floor(&mut d, &clustered(4, 0.93, 4), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &clustered(4, 0.93, 4),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -989,14 +1023,30 @@ mod tests {
     fn low_confidence_crit5_is_ignored() {
         let mut d = benign();
         // c < 0.76 → not counted, stays benign.
-        apply_trait_floor(&mut d, &spread(5, 0.5, 3), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(5, 0.5, 3),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
     }
 
     #[test]
     fn three_confident_crit4_across_families_escalates_to_suspicious_band() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(4, 0.9, 3), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(4, 0.9, 3),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Suspicious);
         assert_eq!(d.probability, 0.9);
         // Placed inside the band (51..=100) rather than pinned to its weakest
@@ -1011,7 +1061,15 @@ mod tests {
     #[test]
     fn two_confident_crit4_stays_benign() {
         let mut d = benign();
-        apply_trait_floor(&mut d, &spread(4, 0.9, 2), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(4, 0.9, 2),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -1024,7 +1082,7 @@ mod tests {
         // these three.
         let mut ts = spread(4, 0.9, 3);
         ts.extend((0..200).map(|i| finding(&format!("noise{i}"), 0, 0.9)));
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Suspicious);
     }
 
@@ -1037,7 +1095,7 @@ mod tests {
             finding("b", 4, 0.5),
             finding("c", 4, 0.6),
         ];
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -1057,7 +1115,7 @@ mod tests {
             ts[0].confidence, 0.0,
             "an omitted conf records no confidence"
         );
-        apply_trait_floor(&mut d, &ts, Some(50), 100, None, "test");
+        apply_trait_floor(&mut d, &ts, Some(50), 100, None, SMALL, "test");
         assert_eq!(d.class, Classification::Benign);
     }
 
@@ -1066,7 +1124,15 @@ mod tests {
         let mut d = benign();
         d.class = Classification::Hostile;
         d.level = Level::At(50);
-        apply_trait_floor(&mut d, &spread(4, 0.9, 5), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            &spread(4, 0.9, 5),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.level, Level::At(50));
     }
@@ -1076,7 +1142,7 @@ mod tests {
         // Two anchors plus a further severe finding, across three families.
         let mut ts = spread(5, 0.98, 2);
         ts.extend([finding("execution", 4, 0.94)]);
-        let floor = trait_floor(&ts, benign(), Some(50), 100, None)
+        let floor = trait_floor(&ts, benign(), Some(50), 100, None, SMALL)
             .expect("corroborated crit-5 evidence must reach the hostile arm");
 
         assert_eq!(floor.arm, FloorArm::Crit5);
@@ -1092,7 +1158,7 @@ mod tests {
 
     #[test]
     fn the_reported_floor_counts_the_suspicious_arms_own_families() {
-        let floor = trait_floor(&spread(4, 0.9, 3), benign(), Some(50), 100, None)
+        let floor = trait_floor(&spread(4, 0.9, 3), benign(), Some(50), 100, None, SMALL)
             .expect("three confident crit-4 families must reach the suspicious arm");
 
         assert_eq!(floor.arm, FloorArm::Crit4);
@@ -1107,8 +1173,8 @@ mod tests {
         // A caller reading the floor separately from the model must be able to
         // tell "the floor was silent" from "the floor said benign" — it never
         // says benign, and a silent floor must not be read as a clean bill.
-        assert!(trait_floor(&spread(4, 0.9, 2), benign(), Some(50), 100, None).is_none());
-        assert!(trait_floor(&[], benign(), Some(50), 100, None).is_none());
+        assert!(trait_floor(&spread(4, 0.9, 2), benign(), Some(50), 100, None, SMALL).is_none());
+        assert!(trait_floor(&[], benign(), Some(50), 100, None, SMALL).is_none());
     }
 
     fn model_says(class: Classification) -> Decision {
@@ -1119,7 +1185,15 @@ mod tests {
     fn the_floor_declines_a_verdict_the_model_already_reached() {
         for already in [Classification::Suspicious, Classification::Hostile] {
             assert!(
-                trait_floor(&spread(4, 0.9, 5), model_says(already), Some(50), 100, None).is_none(),
+                trait_floor(
+                    &spread(4, 0.9, 5),
+                    model_says(already),
+                    Some(50),
+                    100,
+                    None,
+                    SMALL
+                )
+                .is_none(),
                 "the floor is a backstop for model misses, not a second opinion"
             );
         }
@@ -1131,7 +1205,8 @@ mod tests {
                 model_says(Classification::Hostile),
                 Some(50),
                 100,
-                None
+                None,
+                SMALL
             )
             .is_none()
         );
@@ -1145,8 +1220,15 @@ mod tests {
         let mut hostile_evidence = spread(5, 0.98, 2);
         hostile_evidence.push(finding("execution", 4, 0.94));
         for model in [Classification::Benign, Classification::Suspicious] {
-            let floor = trait_floor(&hostile_evidence, model_says(model), Some(50), 100, None)
-                .expect("corroborated crit-5 evidence fires the hostile arm");
+            let floor = trait_floor(
+                &hostile_evidence,
+                model_says(model),
+                Some(50),
+                100,
+                None,
+                SMALL,
+            )
+            .expect("corroborated crit-5 evidence fires the hostile arm");
             assert_eq!(floor.class, Classification::Hostile);
             assert_eq!(floor.model.class, model, "the model's own reading is kept");
         }
@@ -1175,8 +1257,8 @@ mod tests {
 
         for findings in shapes {
             let mut applied = benign();
-            apply_trait_floor(&mut applied, &findings, Some(50), 100, None, "test");
-            let reported = trait_floor(&findings, benign(), Some(50), 100, None);
+            apply_trait_floor(&mut applied, &findings, Some(50), 100, None, SMALL, "test");
+            let reported = trait_floor(&findings, benign(), Some(50), 100, None, SMALL);
 
             match reported {
                 Some(floor) => {
@@ -1211,7 +1293,15 @@ mod tests {
                        ]}]
         }))
         .unwrap();
-        apply_trait_floor(&mut d, root_findings(&report), Some(50), 100, None, "test");
+        apply_trait_floor(
+            &mut d,
+            root_findings(&report),
+            Some(50),
+            100,
+            None,
+            SMALL,
+            "test",
+        );
         assert_eq!(d.class, Classification::Hostile);
         assert_eq!(d.probability, 0.98);
         assert_eq!(d.level, Level::At(50));

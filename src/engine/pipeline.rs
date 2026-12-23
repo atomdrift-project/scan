@@ -886,6 +886,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         model.active_level(),
         model.grid_max(),
         model.cutoff(),
+        root_for_scoring.as_ref().map_or(0, |file| file.size),
         label,
     );
     let root = OwnReading {
@@ -1260,6 +1261,7 @@ fn classify_dependency(
         model.active_level(),
         model.grid_max(),
         model.cutoff(),
+        root_for_scoring.as_ref().map_or(0, |file| file.size),
         label,
     );
     let root = OwnReading {
@@ -1454,6 +1456,7 @@ fn score_embedded_files(
                 model.active_level(),
                 model.grid_max(),
                 model.cutoff(),
+                ef.size,
                 if ef.path.is_empty() { label } else { &ef.path },
             );
             let file = EmbeddedFile {
