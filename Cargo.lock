@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "atomdrift-scan"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -831,8 +831,8 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cleave"
-version = "3.5.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c0b1103ab6cd31d47da9e8fb94e1a4e8c8e664ad"
+version = "3.6.0"
+source = "git+https://github.com/atomdrift-project/cleave.git#49039a0664cd08b9cd41162edf50987923f19af1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -913,7 +913,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c0b1103ab6cd31d47da9e8fb94e1a4e8c8e664ad"
+source = "git+https://github.com/atomdrift-project/cleave.git#49039a0664cd08b9cd41162edf50987923f19af1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2917,7 +2917,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c0b1103ab6cd31d47da9e8fb94e1a4e8c8e664ad"
+source = "git+https://github.com/atomdrift-project/cleave.git#49039a0664cd08b9cd41162edf50987923f19af1"
 
 [[package]]
 name = "lzxd"
@@ -4865,7 +4865,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c0b1103ab6cd31d47da9e8fb94e1a4e8c8e664ad"
+source = "git+https://github.com/atomdrift-project/cleave.git#49039a0664cd08b9cd41162edf50987923f19af1"
 
 [[package]]
 name = "tap"
@@ -6546,7 +6546,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c0b1103ab6cd31d47da9e8fb94e1a4e8c8e664ad"
+source = "git+https://github.com/atomdrift-project/cleave.git#49039a0664cd08b9cd41162edf50987923f19af1"
 
 [[package]]
 name = "yara-x"

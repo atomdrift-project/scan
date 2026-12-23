@@ -2,6 +2,40 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.3.0 (2026-12-23)
+
+### Features
+
+- One hostile rule with `conf: 1.0` now blocks files up to 16 KB alone; larger files need corroboration.
+- Programs fed to interpreters through shell heredocs, here-strings and pipes are now analyzed in their own language.
+- Rules can find text hidden under unknown repeating XOR keys, using `key:` on encoded conditions.
+- Strings hidden by rotating, affine, xorshift and indexed XOR routines are now decoded from Windows binaries.
+- Base64 text XORed with a single byte is now decoded, whatever the byte.
+- JavaScript packed with Dean Edwards' Packer in base 36 or 62 is now unpacked, including inside web pages.
+- Web pages written through a rotating substitution alphabet are now decoded, and the scripts inside them analyzed.
+- NSIS installers that hide `System::Call` code loaders in a data file no longer get away with it.
+
+### Fixes
+
+- Breaking: an unusable `--llm` endpoint now exits 69 without scanning, instead of 1, which also means hostile.
+- Breaking: rules that state no `conf` now default to 0.7, not 1.0; certainty must be claimed explicitly.
+- Breaking: imported YARA rules hashing whole files or sections, and inline ones decoding in conditions, no longer run.
+- References in Firefox cache entries are no longer followed; the browser already made those downloads.
+- The progress estimate follows recent throughput, and a stalled scan now says how long nothing has finished.
+- Go ELF binaries with C code linked in now have their functions placed at the right addresses.
+- Compiled rules cached by an older engine are no longer reused after an upgrade.
+
+### Optimizations
+
+- Scanning one large file or archive now loads rules and models while reading it, not before.
+- A single file named on the command line is read and hashed once, not twice.
+- Large ZIP members are inflated ahead of the scan and hashed as they arrive, so analysis starts sooner.
+- Large ELF binaries now have their strings, structure and functions read in parallel.
+- Go ELF analysis trusts the function table in `pclntab`, instead of rediscovering every function the hard way.
+- Raw-content rules now search each file in one pass instead of six.
+- Syntax-tree queries now run only when a rule asks; the shared walk cost 5-20% more instructions.
+- Models with a million features load faster, because names are checked in order instead of looked up individually.
+
 ## 3.2.0 (2026-12-22)
 
 ### Security
