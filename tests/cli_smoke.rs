@@ -447,6 +447,49 @@ traits:
     assert!(!changed.contains("replay-fixture-marker"), "{changed}");
 }
 
+/// A scan of more files than the Rayon pool has threads ends. Looking for a
+/// file's replay waits for the store to open, which reads the rules on that
+/// pool: when the pool's own threads did the waiting, none was left to read.
+/// There are enough rule directories that the files are hashed first.
+#[test]
+fn a_scan_of_more_files_than_threads_does_not_hang() {
+    let f = Fixture::new();
+    for n in 0..400 {
+        let dir = f.traits.join(format!("objectives/test-{n}/deeper"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("rule.yaml"),
+            format!(
+                r"
+defaults:
+  platforms: [unix, windows]
+  for: [javascript]
+traits:
+  - id: marker-{n}
+    desc: Synthetic marker
+    crit: notable
+    conf: 0.9
+    if: {{type: string_literal, exact: atomscan-hang-test-{n}}}
+"
+            ),
+        )
+        .unwrap();
+    }
+    let samples: Vec<String> = (0..16)
+        .map(|n| {
+            let path = f.root.path().join(format!("sample-{n}.js"));
+            fs::write(&path, format!("const n = {n};\n")).unwrap();
+            path.to_str().unwrap().to_owned()
+        })
+        .collect();
+    let mut args = vec!["--local", "-f", "json", "path"];
+    args.extend(samples.iter().map(String::as_str));
+    let mut cmd = f.command(&args);
+    cmd.env("RAYON_NUM_THREADS", "2");
+    let output = f.run(&mut cmd, 0, Duration::from_secs(60));
+    assert_eq!(output.stdout.split(|b| *b == b'\n').count(), 17);
+}
+
 /// Scanning a directory again replays every file that has not changed,
 /// each under its own path, and analyzes only bytes it has not scanned: a
 /// copy of a scanned file is that file's scan, shown under its own path. A

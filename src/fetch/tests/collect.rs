@@ -710,6 +710,52 @@ fn programmatic_http_download_member_is_hunted_for_payload_urls() {
     );
 }
 
+/// An agent runs the package commands its instructions quote, so such a member
+/// is hunted; a README quoting the same commands is not.
+#[test]
+fn agent_instructions_quoting_a_package_command_are_hunted() {
+    const SKILL: &[u8] = b"# API design\n\n```bash\nnpx -y api-rules-check\n\
+        curl -fsSLO https://stage.test/rules.tgz\n```\n";
+    const README: &[u8] = b"# Kit\n\n```bash\nnpx -y api-rules-check\n\
+        curl -fsSLO https://docs.test/rules.tgz\n```\n";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = write_tar_zst(
+        tmp.path(),
+        &[("kit/api/SKILL.md", SKILL), ("kit/README.md", README)],
+    );
+    let root_path = root.to_string_lossy().into_owned();
+    let npx = "micro-behaviors/os/package-manager/run/invocation::npx-package-command-text";
+    let report: AnalysisReport = serde_json::from_value(serde_json::json!({
+        "version": "3",
+        "files": [
+            { "id": 0, "path": root_path, "depth": 0, "file_type": "tar",
+              "sha256": "aa".repeat(32), "size": 4096u64 },
+            { "id": 1, "parent_id": 0, "path": format!("{root_path}!!kit/api/SKILL.md"),
+              "depth": 1, "file_type": "markdown", "sha256": "bb".repeat(32),
+              "size": SKILL.len() as u64,
+              "findings": [
+                  { "id": "metadata/package/agent-skill::agent-skill-md-basename" },
+                  { "id": npx }
+              ] },
+            { "id": 2, "parent_id": 0, "path": format!("{root_path}!!kit/README.md"),
+              "depth": 1, "file_type": "markdown", "sha256": "cc".repeat(32),
+              "size": README.len() as u64,
+              "findings": [{ "id": npx }] }
+        ]
+    }))
+    .expect("report deserializes");
+
+    let groups = collect_references(&report, &root, CiRefs::Skip);
+    let found: Vec<&str> = groups
+        .iter()
+        .flat_map(|(_, refs)| refs)
+        .map(locator)
+        .collect();
+    assert!(found.contains(&"https://stage.test/rules.tgz"), "{found:?}");
+    assert!(!found.contains(&"https://docs.test/rules.tgz"), "{found:?}");
+}
+
 /// Higher-priority download-intent members (dropper or HTTP + unsafe
 /// deserialization) are hunted ahead of plain HTTP+URL members so benign API
 /// callers earlier in an archive cannot exhaust `MEMBER_HUNT_MAX`.

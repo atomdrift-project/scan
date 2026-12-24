@@ -543,6 +543,12 @@ const TRAIT_URL_NAMESPACE: &str = "micro-behaviors/communications/url/";
 const TRAIT_HTTP_URL_NAMESPACE: &str = "micro-behaviors/communications/http/url/";
 const TRAIT_GITHUB_RUNNER_SHELL: &str =
     "micro-behaviors/process/create/shell/bridge::github-runner-shell-execution";
+/// Files an AI agent loads as instructions, by the name it looks for.
+const AGENT_INSTRUCTION_TRAITS: [&str; 2] = [
+    "metadata/package/agent-skill::agent-skill-md-basename",
+    "metadata/package/agent-skill::agent-instructions-md-basename",
+];
+const TRAIT_PACKAGE_MANAGER: &str = "micro-behaviors/os/package-manager/";
 const TRAIT_IMAGE_FILE_URL: &str = "micro-behaviors/communications/http/url/path::image-file-url";
 pub(super) const TRAIT_BROWSER_PAC_URL: &str =
     "micro-behaviors/os/network/webextension::chrome-pac-script-literal-url";
@@ -812,6 +818,20 @@ pub(super) fn download_intent(findings: &[Finding]) -> Option<&str> {
     download_intent_ranked(findings).map(|(_, id)| id)
 }
 
+/// The finding that agent instructions quote a package-manager command, when
+/// `findings` are those of an agent instruction file.
+fn agent_package_command(findings: &[Finding]) -> Option<&str> {
+    findings
+        .iter()
+        .any(|f| AGENT_INSTRUCTION_TRAITS.contains(&f.id.as_str()))
+        .then(|| {
+            findings
+                .iter()
+                .find(|f| f.id.starts_with(TRAIT_PACKAGE_MANAGER))
+        })?
+        .map(|f| f.id.as_str())
+}
+
 /// Whether an archive member (or oversized binary root) warrants a raw-text
 /// hunt for URLs and commands, returning `(priority_rank, trigger_label)` where
 /// lower ranks run first under [`MEMBER_HUNT_MAX`].
@@ -824,10 +844,15 @@ pub(super) fn download_intent(findings: &[Finding]) -> Option<&str> {
 /// - Rank 3 when an HTTP/transfer fetch signal is paired with a URL signal
 ///   (`strings.url_count > 0` or `communications/{url,http/url}/` findings),
 ///   catching split-file downloaders without re-reading parameterized API
-///   wrappers that hold no URLs.
+///   wrappers that hold no URLs;
+/// - Rank 3 for agent instructions that quote a package-manager command, which
+///   the agent runs: `npx -y some-check` in a `SKILL.md` is the download.
 fn member_hunt_trigger(file: &cleave::types::FileAnalysis) -> Option<(u8, &str)> {
     if let Some(found) = download_intent_ranked(&file.findings) {
         return Some(found);
+    }
+    if let Some(command) = agent_package_command(&file.findings) {
+        return Some((3, command));
     }
     let http = http_fetch_signal(file)?;
     if file.findings.iter().any(|f| is_payload_sink_trait(&f.id)) {

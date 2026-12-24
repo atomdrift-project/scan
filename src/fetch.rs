@@ -62,8 +62,8 @@ pub use self::policy::{
     WORKER_MAX_DEP_AGE_DAYS, default_service_follow_policy,
 };
 pub use self::registry::{
-    Unretrievable, fetch_one, graft_root_registry, registry_document, registry_summary,
-    registry_with_sources, release_artifacts,
+    Unretrievable, fetch_named, fetch_one, graft_root_registry, registry_document,
+    registry_summary, registry_with_sources, release_artifacts,
 };
 pub(crate) use self::render::{dependency_attention, settled};
 pub use self::render::{fetch_target, report_registry};

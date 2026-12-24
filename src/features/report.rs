@@ -204,6 +204,25 @@ impl MemberInput<'_> {
 }
 
 impl ParsedReport {
+    /// The same single file as if it had arrived on its own rather than inside
+    /// an archive, or `None` when it did. Nothing about its content changes,
+    /// only where it was found.
+    pub(crate) fn unplaced(&self) -> Option<Self> {
+        let [file] = self.summaries.as_slice() else {
+            return None;
+        };
+        if file.depth == 0 && file.parent.is_none() {
+            return None;
+        }
+        let mut file = file.clone();
+        file.depth = 0;
+        file.parent = None;
+        Some(Self::from_summaries(
+            vec![file],
+            Some((&self.formula_str, self.sample_score)),
+        ))
+    }
+
     /// Whether this report describes exactly one verified zero-byte file.
     pub(crate) fn is_empty_file(&self) -> bool {
         matches!(self.summaries.as_slice(), [file] if file.content_is_empty)

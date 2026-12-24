@@ -100,8 +100,48 @@ pub(super) struct Hashed {
     /// Its replay, when one is kept and has not expired.
     pub(super) replay: Option<Replay>,
     /// The file as it was read to hash it, when its analysis can take that
-    /// read (see [`Replay::load`]).
+    /// read (see [`Hashed::of`]).
     pub(super) read: Option<cleave::file_io::FileRead>,
+}
+
+impl Hashed {
+    /// The file at `path`, hashed, its replay not looked for yet. `None` when
+    /// the file cannot be read.
+    ///
+    /// The one file a terminal scan names is analyzed by a call that can
+    /// take a read (`analyze_alone`), so it is read whole, as cleave reads
+    /// it, and the read is kept unless the file is replayed: hashed here and
+    /// read again there, a 25 MB archive spent 20 ms of every first scan on
+    /// its second hash. The digest stays with the bytes it is of.
+    fn of(path: &Path, role: Role, config: &ScanConfig) -> Option<Self> {
+        let kept = role == Role::Alone
+            && config.format() == OutputFormat::Terminal
+            && path
+                .metadata()
+                .is_ok_and(|file| file.len() <= KEPT_READ_MAX_BYTES);
+        let (sha256, read) = if kept {
+            let read = cleave::file_io::FileRead::open(path).ok()?;
+            (read.sha256().to_owned(), Some(read))
+        } else {
+            (crate::digest::sha256_file(path).ok()?, None)
+        };
+        Some(Self {
+            sha256,
+            replay: None,
+            read,
+        })
+    }
+
+    /// This file with its replay, if one answers. Its read is dropped then,
+    /// since nothing is left to analyze.
+    fn look_up(self, path: &Path, role: Role, config: &ScanConfig) -> Self {
+        let replay = Replay::find(&self.sha256, &path.display().to_string(), role, config);
+        Self {
+            read: self.read.filter(|_| replay.is_none()),
+            replay,
+            ..self
+        }
+    }
 }
 
 /// The longest file whose read is kept for its analysis. A longer one is
@@ -195,31 +235,9 @@ impl Replay {
     /// The file at `path`, hashed, with the replay of an earlier scan of
     /// its bytes as `role` under `config` if one is kept and has not expired.
     /// `None` when the file cannot be read.
-    ///
-    /// The one file a terminal scan names is analyzed by a call that can
-    /// take a read (`analyze_alone`), so it is read whole, as cleave reads
-    /// it, and the read is kept unless the file is replayed: hashed here and
-    /// read again there, a 25 MB archive spent 20 ms of every first scan on
-    /// its second hash. The digest stays with the bytes it is of.
-    pub(super) fn load(path: &Path, role: Role, config: &ScanConfig) -> Option<Hashed> {
-        let kept = role == Role::Alone
-            && config.format() == OutputFormat::Terminal
-            && path
-                .metadata()
-                .is_ok_and(|file| file.len() <= KEPT_READ_MAX_BYTES);
-        let (sha256, read) = if kept {
-            let read = cleave::file_io::FileRead::open(path).ok()?;
-            (read.sha256().to_owned(), Some(read))
-        } else {
-            (crate::digest::sha256_file(path).ok()?, None)
-        };
-        let replay = Self::find(&sha256, &path.display().to_string(), role, config);
-        let read = read.filter(|_| replay.is_none());
-        Some(Hashed {
-            sha256,
-            replay,
-            read,
-        })
+    #[cfg(test)]
+    fn load(path: &Path, role: Role, config: &ScanConfig) -> Option<Hashed> {
+        Some(Hashed::of(path, role, config)?.look_up(path, role, config))
     }
 
     /// The replay of an earlier scan of the bytes `sha256` as `role` under
@@ -295,11 +313,17 @@ impl Replay {
         )
     }
 
-    /// Each of `files` as [`Self::load`] finds it scanned as `role`, in their
-    /// order. Hashes several files at a time. A file
-    /// longer than `limit` bytes is not read when `limit` is not zero: cleave
-    /// leaves such a file unread in a walk, and hashing gigabytes to find
-    /// nothing kept for them would cost more than every replay saves.
+    /// Each of `files` hashed, with its replay as `role`, in their order.
+    /// `None` for a file that cannot be read. Hashes several files at a time.
+    /// A file longer than `limit` bytes is not read when `limit` is not zero:
+    /// cleave leaves such a file unread in a walk, and hashing gigabytes to
+    /// find nothing kept for them would cost more than every replay saves.
+    ///
+    /// The store is opened between the hashing and the lookups, on the calling
+    /// thread, which must not be a Rayon worker. Opening it reads the rules on
+    /// the Rayon pool, so workers that waited for the opening would leave it
+    /// no thread to finish on: a scan of as many files as the pool has threads
+    /// hung there.
     pub(super) fn load_each(
         files: &[PathBuf],
         role: Role,
@@ -307,12 +331,20 @@ impl Replay {
         config: &ScanConfig,
     ) -> Vec<Option<Hashed>> {
         use rayon::prelude::*;
-        files
+        let hashed: Vec<Option<Hashed>> = files
             .par_iter()
             .map(|path| {
                 let unread = limit > 0 && path.metadata().is_ok_and(|m| m.len() > limit);
-                (!unread).then(|| Self::load(path, role, config)).flatten()
+                (!unread).then(|| Hashed::of(path, role, config)).flatten()
             })
+            .collect();
+        if hashed.iter().any(Option::is_some) {
+            AnalysisCache::shared();
+        }
+        hashed
+            .into_par_iter()
+            .zip(files)
+            .map(|(hashed, path)| Some(hashed?.look_up(path, role, config)))
             .collect()
     }
 

@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
 use cleave::{AnalysisOptions, AnalysisReport};
 use fletch::fetch::{
-    BlobCache, CandidateSource, Coverage, Fetch, FetchError, FetchRecord, Fetched, Outcome,
-    RecordedSource, Request, fetch_ref,
+    BlobCache, CandidateSource, Coverage, Fetch, FetchError, FetchRecord, Fetched, HttpFetch,
+    Outcome, RecordedSource, Request, fetch_ref,
 };
 use fletch::{RefKind, RefLocator, Reference, Registry};
 
@@ -20,7 +20,9 @@ use super::render::{
     delivered_bytes, failure_detail, fetch_rows, fetch_target, gone_status, label, live,
 };
 use super::urls::{AsClient, BROWSER_USER_AGENT};
-use super::{Resources, SECS_PER_DAY, artifact_client, locator, shared_resources};
+use super::{
+    MAX_ARTIFACT_BYTES, Resources, SECS_PER_DAY, artifact_client, locator, shared_resources,
+};
 
 /// The artifact could not be retrieved: the registry refused it, the locator
 /// resolved to no URL, the transport failed, or the budget ran out. The typed
@@ -133,6 +135,8 @@ pub(super) fn fetch_one_record(
 impl std::fmt::Display for Unretrievable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let why = match &self.outcome {
+            // A refusal's reason is the only clue to what to change.
+            Outcome::Failed(error @ FetchError::Refused(_)) => error.to_string(),
             Outcome::Failed(error) if fetch_infrastructure_failure(error) => error.to_string(),
             Outcome::Failed(error) => failure_detail(error),
             Outcome::Unresolved(reason) => format!("unresolved ({reason:?})"),
@@ -156,16 +160,72 @@ pub fn fetch_one(
     progress: bool,
 ) -> anyhow::Result<(Vec<u8>, String, FetchRecord)> {
     let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    let net =
+        artifact_client(&res.cache).map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    fetch_through(net, &res.cache, locator, progress)
+}
+
+/// [`fetch_one`] for a locator the operator typed: the host it names may be at
+/// an internal address, as a self-hosted registry is, since asking for it by
+/// name is the permission. Every other host is held to public addresses,
+/// including those the named one redirects to (see [`HttpFetch::trusting`]).
+///
+/// Never for a locator out of a scanned file, a server request or a registry
+/// response, whose author is not the operator.
+pub fn fetch_named(
+    locator: RefLocator,
+    progress: bool,
+) -> anyhow::Result<(Vec<u8>, String, FetchRecord)> {
+    let Some(host) = named_host(&locator) else {
+        return fetch_one(locator, progress);
+    };
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    // Unlike the shared clients it does not remember a host that never
+    // answered: a VPN that was down a minute ago must not fail the next run.
+    let net = HttpFetch::trusting(&host)
+        .map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?
+        .with_max_bytes(MAX_ARTIFACT_BYTES);
+    tracing::debug!(host, "fetching from the host the operator named");
+    fetch_through(&net, &res.cache, locator, progress)
+}
+
+/// The host a locator names outright: a URL's own, or the one in the PURL
+/// qualifier its bytes are fetched from. `None` for a PURL that leaves the
+/// registry to its type.
+pub(super) fn named_host(locator: &RefLocator) -> Option<String> {
+    let parse = |url: &str| Some(reqwest::Url::parse(url).ok()?.host_str()?.to_owned());
+    match locator {
+        RefLocator::Url(url) => parse(url),
+        RefLocator::Purl(purl) => {
+            let purl = fletch::purl::Purl::parse(purl).ok()?;
+            let source = purl
+                .qualifier("download_url")
+                .or_else(|| purl.qualifier("repository_url"))?;
+            // A container repository is written without a scheme.
+            if source.contains("://") {
+                parse(source)
+            } else {
+                parse(&format!("https://{source}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fetch_through(
+    net: &HttpFetch,
+    cache: &BlobCache,
+    locator: RefLocator,
+    progress: bool,
+) -> anyhow::Result<(Vec<u8>, String, FetchRecord)> {
     let kind = match &locator {
         RefLocator::Purl(_) => RefKind::Dependency,
         RefLocator::Url(_) => RefKind::UrlFetch,
         RefLocator::Path(_) => RefKind::Local,
         _ => RefKind::Undefined,
     };
-    let net =
-        artifact_client(&res.cache).map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
     let reference = Reference::new(locator, kind, "cli", "");
-    let mut rec = fetch_one_record(&reference, net, &res.cache);
+    let mut rec = fetch_one_record(&reference, net, cache);
     // A kit answers only the device it targets, so a URL that refuses the
     // scanner is asked once more as a browser would.
     if let RefLocator::Url(url) = &reference.locator
@@ -181,7 +241,7 @@ pub fn fetch_one(
             malware_blocked: Mutex::default(),
             referer: None,
         };
-        rec = fetch_one_record(&reference, &browser, &res.cache);
+        rec = fetch_one_record(&reference, &browser, cache);
     }
     if progress {
         eprintln!(
@@ -198,8 +258,7 @@ pub fn fetch_one(
         }
         .into());
     }
-    let bytes = res
-        .cache
+    let bytes = cache
         .load(&rec.locator)
         .ok_or_else(|| anyhow::anyhow!("fetched content for {} not in cache", rec.locator))?;
     let name = payload_name(&rec);

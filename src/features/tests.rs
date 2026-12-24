@@ -284,6 +284,31 @@ fn member_metadata_is_independent_of_archive_depth() {
 }
 
 #[test]
+fn an_unplaced_member_is_the_same_file_outside_its_archive() {
+    let member: cleave::types::CompactFile = serde_json::from_value(serde_json::json!({
+        "id": 7, "parent": 1, "depth": 2, "sha": "member", "path": "skill.tgz!!scripts/init.js",
+        "type": "javascript", "size": 2048, "risk": 124, "mol": "O₂H₄",
+        "traits": [{"id": "objectives/execution::shell", "conf": 1.0, "crit": 4}]
+    }))
+    .expect("member fixture");
+    let spec = anchor_spec(vec!["objectives".into()], vec![], vec![], vec![]);
+    let needs = ExtractContext::new(&spec).raw_needs();
+    let placed = ParsedReport::from_compact_file(&member, needs);
+
+    let alone = placed
+        .unplaced()
+        .expect("a member has a reading of its own");
+    assert_eq!(alone.summaries[0].depth, 0);
+    assert_eq!(alone.summaries[0].parent, None);
+    assert_eq!(alone.formula_str, placed.formula_str);
+    assert_eq!(alone.sample_score, placed.sample_score);
+    assert_eq!(alone.summaries[0].findings, placed.summaries[0].findings);
+
+    // It is alone already, and so is not read a third time.
+    assert!(alone.unplaced().is_none());
+}
+
+#[test]
 fn archive_depths_are_relative_order_independent_and_cycle_safe() {
     let root = FileSummary {
         id: Some(10),

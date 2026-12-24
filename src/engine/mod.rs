@@ -603,6 +603,8 @@ pub fn prefetch_cleave_resources() {
         Ok(mapper) => {
             ensure_yara_engine_warmed(true);
             mapper.warm_indexes();
+            // Both are built, so nothing reads the rule text again.
+            cleave::release_rule_sources();
         }
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), "failed to load traits");
@@ -637,6 +639,7 @@ pub(crate) fn prefetch_cleave_resources_for_few_files() {
         Ok(mapper) => {
             ensure_yara_engine_warmed(true);
             mapper.warm_indexes_for_few_files();
+            cleave::release_rule_sources();
         }
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), "failed to load traits");

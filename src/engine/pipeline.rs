@@ -1423,9 +1423,7 @@ fn score_embedded_files(
                 Some((stored, reading)) => (key.map(|k| (k, stored.clone())), reading),
                 None => {
                     let parsed = input.parse(needs);
-                    let mut features = model.ctx().extract_from_parsed(&parsed);
-                    model.spec().standardize(&mut features);
-                    match model.predict_for_report_detailed(&ef.file_type, &features, &parsed) {
+                    match read_member(model, ef, &parsed) {
                         Ok(reading) => {
                             scored_anew.store(true, Ordering::Relaxed);
                             (key.map(|k| (k, Stored::new(&reading))), reading)
@@ -1497,6 +1495,40 @@ fn score_embedded_files(
         table.store(&remembered);
     }
     Ok(scored)
+}
+
+/// The model's reading of one archive member.
+///
+/// Models take how deep a file sits as evidence about it (those of feature ABI
+/// 20 and before), and learned that a nested one is likelier benign: a script
+/// convicted when it arrives alone could pass inside a tarball. Wrapping a file
+/// is its sender's choice, so where a rule found something severe the member is
+/// also read as if it had arrived alone, and the graver reading stands. A
+/// member with no such finding keeps its one reading: with nothing but
+/// placement to go on, the second only doubted images and web pages.
+fn read_member(
+    model: &Model,
+    file: &CompactFile,
+    parsed: &ParsedReport,
+) -> Result<(Decision, Vec<RouteScore>, Vec<SkippedRoute>)> {
+    let read = |parsed: &ParsedReport| {
+        let mut features = model.ctx().extract_from_parsed(parsed);
+        model.spec().standardize(&mut features);
+        model.predict_for_report_detailed(&file.file_type, &features, parsed)
+    };
+    let placed = read(parsed)?;
+    if ranked_findings(&file.findings, Criticality::Suspicious, 1).is_empty() {
+        return Ok(placed);
+    }
+    let Some(alone) = parsed.unplaced() else {
+        return Ok(placed);
+    };
+    let alone = read(&alone)?;
+    Ok(if decision_outranks(&alone.0, &placed.0) {
+        alone
+    } else {
+        placed
+    })
 }
 
 /// Why a member carries no model reading: the model failed on it. Marks the

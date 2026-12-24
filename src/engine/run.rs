@@ -236,7 +236,8 @@ impl Targets {
         // opened, not the fingerprint that is asked for: a lookup that
         // arrives early waits for the one opening, where cleave would let it
         // take the fingerprint a second time, and a 25 MB file is hashed in
-        // just the time the fingerprint takes.
+        // just the time the fingerprint takes. `load_each` does that waiting
+        // off the Rayon pool, which the fingerprint needs.
         std::thread::scope(|scope| {
             let store = std::thread::Builder::new()
                 .name("ruleset-version".into())
@@ -340,7 +341,7 @@ fn run_paths_with(
     // already took, and never about a walked file too large to analyze.
     let (mut named_shas, mut shas) = (HashMap::new(), HashMap::new());
     // The one file named, as it was read to hash it: its analysis takes the
-    // read (see [`Replay::load`]).
+    // read (see [`Hashed::of`]).
     let mut replays = replays;
     let mut read = replays
         .files

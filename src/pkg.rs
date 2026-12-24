@@ -4,7 +4,8 @@
 //! `url` takes a raw URL (`https://host/path`); `pkg` takes a package URL
 //! (`pkg:npm/left-pad@1.3.0`, `pkg:pypi/requests`, …), which fletch resolves to
 //! its download URL. Both share one fetch+scan path, differing only in how the
-//! locator is built. The fetch is cached and SSRF-guarded like every other fetch.
+//! locator is built. The fetch is cached and SSRF-guarded like every other fetch,
+//! except that the host the operator named may be internal.
 
 use anyhow::Result;
 use fletch::RefLocator;
@@ -94,7 +95,7 @@ fn run(locator: RefLocator, config: &ScanConfig) -> Result<ScanSummary> {
     // every registry-document call below, not only the common purl case.
     // Owned rather than borrowed: `registry_locator` may alias `locator`
     // itself (when `derived_purl` is `None`), and `locator` moves into
-    // `fetch_one` below before this is used again in the fetch-failure arm.
+    // `fetch_named` below before this is used again in the fetch-failure arm.
     let fallback_locator = crate::fetch::locator_str(registry_locator).to_owned();
     // Scan the registry's record in place of a release that has no bytes,
     // saying why; `None` when there is no record to scan.
@@ -144,7 +145,7 @@ fn run(locator: RefLocator, config: &ScanConfig) -> Result<ScanSummary> {
     // `fetch::age_gate`, which reads the process-wide handle. Removed versions
     // are still handled above (metadata-only scan), since there are no bytes to
     // fetch at all.
-    match crate::fetch::fetch_one(locator, progress) {
+    match crate::fetch::fetch_named(locator, progress) {
         Ok((bytes, name, rec)) => {
             // Display under the resolved URL when there is one (a PURL resolves to
             // its download URL); fall back to the locator itself.
