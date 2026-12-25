@@ -464,6 +464,13 @@ impl std::error::Error for StageError {
     }
 }
 
+/// Where cleave keeps the bytes of leaves for upload, one file per digest;
+/// [`crate::cache_cleanup`] drops them after a day. `None` when there is no
+/// cache directory, and no leaf is then kept.
+pub(crate) fn leaves_dir() -> Option<PathBuf> {
+    Some(crate::cache_dir()?.join("leaves"))
+}
+
 impl Uploader {
     /// Start a background uploader targeting `hopper_url`, tagging every result
     /// with `worker`. A failure to start — the thread will not spawn, or its
@@ -483,8 +490,8 @@ impl Uploader {
         }
         crate::hopper::configure(hopper_url);
         // Leaves exist in no file; cleave keeps their bytes here for upload.
-        if let Some(dir) = crate::cache_dir() {
-            cleave::leaves::set_sink(dir.join("leaves"));
+        if let Some(dir) = leaves_dir() {
+            cleave::leaves::set_sink(dir);
         }
         sweep_stale_staging();
         let (tx, jobs) = queue::channel::<Job>(UPLOAD_QUEUE_DEPTH);

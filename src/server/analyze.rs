@@ -27,7 +27,7 @@ pub(super) struct RequestFollow {
     pub(super) policy: crate::fetch::FetchPolicy,
     /// Replace a stored verdict rather than keep the first (`refresh=1`).
     pub(super) refresh: bool,
-    /// Analyze here whatever OpenHash holds (`force=1`, `fresh=1`, `refresh=1`).
+    /// Analyze here whatever OpenHash holds (`reanalyze=1`, `fresh=1`, `refresh=1`, `full=1`).
     /// It is still asked for its opinion of a flagged result, as the CLI asks.
     pub(super) force: bool,
 }

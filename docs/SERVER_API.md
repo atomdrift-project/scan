@@ -24,15 +24,18 @@ URLs are never sent. Start the server with `--local` to keep lookups on your net
     curl --data-binary @app.tgz http://127.0.0.1:49999/v1/analyze
 
 Send raw bytes with an optional `X-Filename` header, or send an empty body with
-`?purl=` or `?url=` (HTTP or HTTPS). Scan reuses known decisions, its own or OpenHash's, unless you pass `force=1`.
+`?purl=` or `?url=` (HTTP or HTTPS). Scan reuses known decisions, its own or OpenHash's, unless you pass `reanalyze=1`.
 As on the command line, OpenHash also gives a second opinion on anything flagged,
-even with `force=1`. Only `--local` turns that off.
+even with `reanalyze=1`. Only `--local` turns that off.
 
 Expect one JSON object or newline-delimited JSON (`application/x-ndjson`).
 Skip progress lines until you see `decision`. If the stream ends without one, retry.
 
-`full=1` forces analysis and returns the [full report](JSON.md#--format-json-full-the-full-result)
+`full=1` returns the [full report](JSON.md#--format-json-full-the-full-result)
 instead of a decision. Read from the line with `"v":8` through the end of the stream.
+Scan returns the report Hopper holds, and analyzes only when there is none; add
+`reanalyze=1` for a new analysis. `/v1/lookup?full=1` takes one artifact and never
+analyzes: without a stored report, it returns the decision.
 
 ## Schema
 

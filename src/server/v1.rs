@@ -21,8 +21,8 @@ use super::error::ApiError;
 use super::flight::{Artifact, Attachment, FlightKey, Known, Outcome};
 use super::input::sanitize_upload_filename;
 use super::locate::{
-    Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, stand_in, valid_http_url,
-    valid_upload_source_url,
+    Answer, Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, stand_in,
+    valid_http_url, valid_upload_source_url,
 };
 use crate::upload::Origin;
 
@@ -54,11 +54,11 @@ pub(super) struct V1Query {
     /// engine needs a way to say so, and without one the only way to force a
     /// re-analysis would be to have no verdict — which is not a state a caller
     /// can arrange. Meaningless to `/v1/lookup`, which never analyzes.
-    force: bool,
+    reanalyze: bool,
     /// Whether the caller wants the authoritative answer rather than the cheap
     /// one.
     ///
-    /// Distinct from [`Self::force`], which is about spending an analysis slot.
+    /// Distinct from [`Self::reanalyze`], which is about spending an analysis slot.
     /// This is about which layer may answer: the bloom filters are membership
     /// rebuilt on a schedule, so a caller who needs current truth — reading
     /// after a write, or checking whether a revocation has landed — must be able
@@ -81,8 +81,11 @@ pub(super) struct V1Query {
     /// Empty means use the deployment policy.
     follow: Vec<String>,
     /// Whether the caller wants the full result, the version 8 body that is
-    /// uploaded to hopper, rather than the decision (`/v1/analyze` only). Only
-    /// an analysis produces one, so it implies [`Self::force`].
+    /// uploaded to hopper, rather than the decision. It says how to answer, not
+    /// to analyze: a held verdict is answered with the full result hopper holds
+    /// for it, and `/v1/analyze` runs only when there is none, where
+    /// `/v1/lookup` answers with the decision. [`Self::reanalyze`] is how a caller
+    /// asks for a new one.
     full: bool,
 }
 
@@ -149,7 +152,8 @@ impl V1Query {
                 // burns an analysis slot. `fresh` follows the same rule, for
                 // the same reason: an ambiguous value must not silently change
                 // which layer answers.
-                "force" => q.force = affirmative(value.as_ref()),
+                // `force` is its older name.
+                "reanalyze" | "force" => q.reanalyze = affirmative(value.as_ref()),
                 "fresh" => q.fresh = affirmative(value.as_ref()),
                 // This is intentionally stricter than the older boolean
                 // spellings: `refresh=1` is the one public wire contract.
@@ -162,7 +166,6 @@ impl V1Query {
                 _ => {}
             }
         }
-        q.force |= q.full;
         q
     }
 
@@ -340,7 +343,9 @@ impl V1Analyze {
         let follow = RequestFollow {
             policy: v1_follow_policy(&q, state.config.fetch).map_err(|e| Box::new(e.response()))?,
             refresh: q.refresh,
-            force: q.force || q.fresh || q.refresh,
+            // An analysis run for a full result must be one: OpenHash's verdict
+            // on the bytes has no reports.
+            force: q.reanalyze || q.fresh || q.refresh || q.full,
         };
         let url = match q.url.as_slice() {
             [] => None,
@@ -644,12 +649,14 @@ async fn analyze_bytes(
     // these bytes, which is why the caller sent them, and `unavailable` means
     // we could not find out — turning either into an answer would report on
     // work never done.
-    if !req.q.force
+    if !req.q.reanalyze
         && !req.q.refresh
         && let Ok(key) = Key::parse(Some(&sha), None, None)
     {
         let (decided, source) = known(state, req, &key, Some(bytes.len() as u64)).await;
-        if decided.is_answerable() {
+        if decided.is_answerable()
+            && let Some(mut resp) = held_answer(state, req, &decided, source).await
+        {
             tracing::info!(
                 id = request_id,
                 sha256 = %sha,
@@ -663,7 +670,6 @@ async fn analyze_bytes(
             // the asynchronous uploader read them. Re-offer them, so a cached
             // answer can repair a missing hopper row without another analysis.
             repair(state, req, &filename, &sha, bytes);
-            let mut resp = answered(decided, source, req.elapsed_ms());
             resp.extensions_mut().insert(Subject::sha256(&sha));
             return resp;
         }
@@ -811,11 +817,14 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
     // The local index is already namespaced by the currently loaded traits
     // version. It is the cheapest and most reliable answer, and a refresh must
     // not turn a valid Scan-local result into a Hopper dependency merely to
-    // prove what Scan already knows.
+    // prove what Scan already knows. It holds no reports, so a full result
+    // comes from Hopper or an analysis.
     let key = sha.clone();
-    if let Some(verdict) = index_query(move |index| index.sha(&key)).await.flatten() {
+    if !req.q.full
+        && let Some(verdict) = index_query(move |index| index.sha(&key)).await.flatten()
+    {
         let mut resp = answered(
-            V1Decision::stored_with_policy(&verdict, None, req.budget),
+            &V1Decision::stored_with_policy(&verdict, None, req.budget),
             Source::Index,
             req.elapsed_ms(),
         );
@@ -853,14 +862,15 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
                 None,
                 req.budget.resolve(record.default_fpr),
             );
-            let mut resp = answered(decided, Source::from(source), req.elapsed_ms());
-            insert_follow(
-                resp.headers_mut(),
-                req.follow.policy.follow_name().as_deref(),
-            );
-            resp.extensions_mut().insert(Subject::sha256(&sha));
-            tracing::info!(id = request_id, sha256 = %sha, traits_version = ?record.traits_version, "refresh answered from Hopper at the current traits version");
-            return resp;
+            if let Some(mut resp) = held_answer(state, req, &decided, Source::from(source)).await {
+                insert_follow(
+                    resp.headers_mut(),
+                    req.follow.policy.follow_name().as_deref(),
+                );
+                resp.extensions_mut().insert(Subject::sha256(&sha));
+                tracing::info!(id = request_id, sha256 = %sha, traits_version = ?record.traits_version, "refresh answered from Hopper at the current traits version");
+                return resp;
+            }
         }
     }
 
@@ -908,20 +918,21 @@ async fn refresh(state: &Arc<AppState>, req: &V1Analyze) -> Response {
 /// still answer for it (see `analyze_purl`, whose rule this follows).
 async fn analyze_url(state: &Arc<AppState>, req: &V1Analyze, url: String) -> Response {
     let request_id = req.request_id;
-    if !req.q.force
+    if !req.q.reanalyze
         && !req.q.refresh
         && let Ok(key) = Key::parse(None, None, Some(&url))
     {
         let (decided, source) = known(state, req, &key, None).await;
         let decided = decided.with_url(Some(&url));
-        if decided.is_answerable() {
+        if decided.is_answerable()
+            && let Some(mut resp) = held_answer(state, req, &decided, source).await
+        {
             tracing::info!(
                 id = request_id,
                 url = %url,
                 ms = req.elapsed_ms(),
                 "--> POST /v1/analyze (answered from what we already knew; no slot spent)"
             );
-            let mut resp = answered(decided, source, req.elapsed_ms());
             resp.extensions_mut().insert(Subject::url(&url));
             return resp;
         }
@@ -978,13 +989,15 @@ async fn analyze_purl(
     // answer short-circuits: `unanalyzed` is the whole reason the caller is
     // here, and `unavailable` means we could not find out — turning that into
     // a refusal to work would make a corpus outage look like an answer.
-    if !req.q.force
+    if !req.q.reanalyze
         && !req.q.refresh
         && let Ok(key) = Key::parse(None, Some(&asked), None)
     {
         let (decided, source) = known(state, req, &key, None).await;
         let decided = decided.asked_about(Some(&asked));
-        if decided.is_answerable() {
+        if decided.is_answerable()
+            && let Some(mut resp) = held_answer(state, req, &decided, source).await
+        {
             tracing::info!(
                 id = request_id,
                 purl = %purl,
@@ -992,7 +1005,6 @@ async fn analyze_purl(
                 kind = if decided.is_verdict() { "verdict" } else { "derived" },
                 "--> POST /v1/analyze (answered from what we already knew; no slot spent)"
             );
-            let mut resp = answered(decided, source, req.elapsed_ms());
             resp.extensions_mut().insert(Subject::purl(&purl, None));
             return resp;
         }
@@ -1036,7 +1048,7 @@ async fn analyze_purl(
 /// `X-Scan-Follow`: the follow policy this server resolved for the request,
 /// the caller's narrowed by its own, so a caller can file the answer and a
 /// retry need not infer it. An analysis runs under it; a verdict already held
-/// may predate it, and `force=1` is how a caller rules that out.
+/// may predate it, and `reanalyze=1` is how a caller rules that out.
 fn insert_follow(headers: &mut HeaderMap, follow: Option<&str>) {
     if let Some(value) = follow.and_then(|name| HeaderValue::from_str(name).ok()) {
         headers.insert("X-Scan-Follow", value);
@@ -1054,8 +1066,41 @@ fn refused(req: &V1Analyze, refusal: &ApiError) -> Response {
     resp
 }
 
+/// A held verdict as the request wants it: the decision, or with `full=1` the
+/// full result hopper holds for the bytes it names, `None` when there is none
+/// and only an analysis can produce one.
+async fn held_answer(
+    state: &AppState,
+    req: &V1Analyze,
+    decided: &V1Decision,
+    source: Source,
+) -> Option<Response> {
+    if !req.q.full {
+        return Some(answered(decided, source, req.elapsed_ms()));
+    }
+    let fresh = req.q.fresh || req.q.refresh;
+    let mut resp = held_full(state, decided, fresh).await?;
+    resp.headers_mut()
+        .insert("X-Total-Ms", req.elapsed_ms().into());
+    Some(resp)
+}
+
+/// The full result hopper holds for the bytes `decided` is about.
+async fn held_full(state: &AppState, decided: &V1Decision, fresh: bool) -> Option<Response> {
+    let sha = decided.sha256.as_deref()?;
+    let (body, source) = state.corpus.as_ref()?.full_result(sha, fresh).await?;
+    let mut resp = body.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(crate::upload::RESULT_CONTENT_TYPE),
+    );
+    headers.insert("X-Scan-Source", Source::from(source).into());
+    Some(resp)
+}
+
 /// A decision answered without an analysis.
-fn answered(decided: V1Decision, source: Source, elapsed_ms: u64) -> Response {
+fn answered(decided: &V1Decision, source: Source, elapsed_ms: u64) -> Response {
     let mut resp = Json(decided).into_response();
     resp.headers_mut().insert("X-Total-Ms", elapsed_ms.into());
     resp.headers_mut().insert("X-Scan-Source", source.into());
@@ -1276,7 +1321,7 @@ fn outcome_response(
             resp
         }
         Outcome::Known(known) => answered(
-            named.known(known, framing.budget),
+            &named.known(known, framing.budget),
             Source::OpenHash,
             crate::duration_ms(framing.started.elapsed()),
         ),
@@ -1545,8 +1590,19 @@ pub(super) async fn v1_lookup(
         .budget()
         .and_then(|budget| Ok((Ask::parse(&q.sha256, &q.purl, &q.url)?, budget)));
     match asked {
+        Ok((Ask::Many(_), _)) if q.full => ApiError::bad_request(
+            "full_takes_one_artifact",
+            "full=1 returns one artifact's full result; name one per request.",
+        )
+        .response(),
         Ok((ask, budget)) => {
             let (answer, source) = ask.answer(state.corpus.as_ref(), budget, q.fresh).await;
+            if q.full
+                && let Answer::One(decided) = &answer
+                && let Some(resp) = held_full(&state, decided, q.fresh).await
+            {
+                return resp;
+            }
             let mut resp = Json(answer).into_response();
             resp.headers_mut().insert("X-Scan-Source", source.into());
             resp

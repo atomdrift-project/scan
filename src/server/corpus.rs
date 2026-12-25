@@ -40,6 +40,12 @@ const READ_RETRIES: usize = 2;
 /// `Retry-After` asks for: a caller is waiting on the far end of two hops.
 const READ_RETRY_BUDGET: Duration = Duration::from_millis(500);
 
+/// How long a full result may take: hopper rebuilds it from several tables.
+const FULL_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest full result read. Hopper keeps the reports in one to 32 MiB.
+const MAX_FULL_RESULT: usize = 64 * 1024 * 1024;
+
 /// How long a sample download may take: the bytes can run to the upload limit.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -208,6 +214,68 @@ impl Corpus {
             }
         }
         Err(SampleError::Unavailable(last))
+    }
+
+    /// The full result hopper holds for `sha`: the version 8 body a scan of
+    /// those bytes uploads. `None` when it holds none, or could not say: the
+    /// caller has the decision either way, so this is logged, never an outage.
+    /// `fresh` asks for the primary's, as in [`Self::known_with_source`].
+    pub(super) async fn full_result(
+        &self,
+        sha: &str,
+        fresh: bool,
+    ) -> Option<(bytes::Bytes, Option<CorpusSource>)> {
+        let query = if fresh { "?fresh=1" } else { "" };
+        for base in self.order_at(Instant::now()) {
+            let mut request = self
+                .client
+                .get(format!("{base}/v1/files/{sha}/result{query}"))
+                .timeout(FULL_RESULT_TIMEOUT);
+            if let Some(token) = crate::hopper::token() {
+                request = request.bearer_auth(token);
+            }
+            let mut response = match crate::http_debug::send_async(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(endpoint = %base, sha256 = %sha, %error, "full result request failed");
+                    self.note_at(base, !error.is_connect(), Instant::now());
+                    continue;
+                }
+            };
+            let status = response.status();
+            // Believed, as a lookup's 404 is. A hopper from before this route
+            // answers one too.
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return None;
+            }
+            if !status.is_success() {
+                tracing::warn!(endpoint = %base, sha256 = %sha, %status, "hopper refused a full result");
+                continue;
+            }
+            let source = hopper_source(&response);
+            let mut body = bytes::BytesMut::new();
+            let complete = loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if body.len() + chunk.len() > MAX_FULL_RESULT => {
+                        tracing::warn!(endpoint = %base, sha256 = %sha, limit = MAX_FULL_RESULT, "full result over the limit");
+                        break false;
+                    }
+                    Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                    Ok(None) => break true,
+                    Err(error) => {
+                        tracing::warn!(endpoint = %base, sha256 = %sha, %error, "full result could not be read");
+                        break false;
+                    }
+                }
+            };
+            if complete && full_result_names(&body, sha) {
+                return Some((body.freeze(), source));
+            }
+            if complete {
+                tracing::error!(endpoint = %base, sha256 = %sha, "hopper served a full result for other bytes, or a malformed one");
+            }
+        }
+        None
     }
 
     /// The addresses to try, in order.
@@ -425,6 +493,27 @@ impl super::locate::Corpus for Corpus {
     ) -> impl std::future::Future<Output = (Reached, Option<CorpusSource>)> + Send {
         self.known_with_source(sha, purl, fresh)
     }
+}
+
+/// Whether `body` starts as a version 8 result about `sha`: a header, then the
+/// line of the scanned artifact.
+fn full_result_names(body: &[u8], sha: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        v: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Artifact {
+        sha256: String,
+    }
+    let mut lines = body.split(|&b| b == b'\n');
+    let header = lines
+        .next()
+        .and_then(|line| serde_json::from_slice::<Header>(line).ok());
+    let artifact = lines
+        .next()
+        .and_then(|line| serde_json::from_slice::<Artifact>(line).ok());
+    header.is_some_and(|h| h.v == 8) && artifact.is_some_and(|a| a.sha256.eq_ignore_ascii_case(sha))
 }
 
 fn hopper_source(response: &reqwest::Response) -> Option<CorpusSource> {

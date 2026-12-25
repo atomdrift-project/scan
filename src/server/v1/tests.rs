@@ -347,20 +347,22 @@ fn only_an_affirmative_fresh_bypasses_the_filters() {
 
     // Independent of `force`, in both directions.
     let both = q("purl=pkg:npm/left-pad@1.3.0&fresh=1&force=0");
-    assert!(both.fresh && !both.force);
+    assert!(both.fresh && !both.reanalyze);
     let other = q("purl=pkg:npm/left-pad@1.3.0&fresh=0&force=1");
-    assert!(!other.fresh && other.force);
+    assert!(!other.fresh && other.reanalyze);
 }
 
-/// The full result is only ever an analysis's, so asking for it spends a
-/// slot as `force` does, on the same affirmative-only terms.
+/// Asking for the full result says how to answer; only `reanalyze` insists on an
+/// analysis.
 #[test]
-fn asking_for_the_full_result_forces_an_analysis() {
+fn asking_for_the_full_result_does_not_force_an_analysis() {
     let q = |raw| V1Query::parse(Some(raw));
     let full = q("purl=pkg:npm/left-pad@1.3.0&full=1");
-    assert!(full.full && full.force);
+    assert!(full.full && !full.reanalyze);
+    let both = q("purl=pkg:npm/left-pad@1.3.0&full=1&reanalyze=1");
+    assert!(both.full && both.reanalyze);
     let not = q("purl=pkg:npm/left-pad@1.3.0&full=0");
-    assert!(!not.full && !not.force);
+    assert!(!not.full && !not.reanalyze);
 }
 
 /// The header spelling is an alias, not an override: either opts in, and a
@@ -398,7 +400,10 @@ fn the_fresh_header_is_an_alias_that_only_opts_in() {
 /// analysis slot, so anything else leaves the cheap path in place.
 #[test]
 fn only_an_affirmative_force_spends_a_slot() {
-    let q = |raw| V1Query::parse(Some(raw)).force;
+    let q = |raw| V1Query::parse(Some(raw)).reanalyze;
+    assert!(q("purl=pkg:npm/left-pad@1.3.0&reanalyze=1"));
+    assert!(!q("purl=pkg:npm/left-pad@1.3.0&reanalyze=0"));
+    // The older name still works.
     assert!(q("purl=pkg:npm/left-pad@1.3.0&force=1"));
     assert!(q("purl=pkg:npm/left-pad@1.3.0&force=true"));
     assert!(q("purl=pkg:npm/left-pad@1.3.0&force=yes"));
@@ -1287,4 +1292,151 @@ fn a_decision_says_when_its_bytes_were_first_received() {
         "2026-11-02T10:00:00Z"
     );
     assert!(wire(&V1Decision::unanalyzed(Some(&"a".repeat(64)), None)).is_null());
+}
+
+/// A hopper that holds `sha`'s verdict, and its full result when `full` is
+/// given; `asked` logs each path and query it is sent.
+fn hopper_holding(
+    sha: &str,
+    full: Option<String>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+) -> anyhow::Result<String> {
+    let verdict = serde_json::json!({
+        "sha256": sha, "fires_at": 0, "engine_version": "corpus",
+        "analyzed_at": "2026-12-24T00:00:00Z", "findings": []
+    });
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        asked.lock().expect("log").push(uri.to_string());
+        let answer = match (uri.path().ends_with("/result"), &full) {
+            (true, Some(body)) => body.clone().into_response(),
+            (true, None) => StatusCode::NOT_FOUND.into_response(),
+            _ => Json(verdict.clone()).into_response(),
+        };
+        async move { answer }
+    });
+    // On a runtime of its own: the server's uploader is dropped after the
+    // test's runtime stops, and waits for hopper to answer what it last sent.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            axum::serve(tokio::net::TcpListener::from_std(listener)?, app).await
+        })
+    });
+    Ok(base)
+}
+
+/// A request as the router answers it: status, content type and body.
+async fn answer_to(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &'static str,
+) -> anyhow::Result<(StatusCode, String, String)> {
+    use tower::ServiceExt as _;
+    // The accept loop's part: the ACL refuses a request without its peer.
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 40_000));
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(axum::extract::ConnectInfo(peer))
+        .body(axum::body::Body::from(body))?;
+    let resp = router.clone().oneshot(request).await?;
+    let status = resp.status();
+    let kind = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+    Ok((status, kind, String::from_utf8(bytes.to_vec())?))
+}
+
+/// `full=1` says how to answer, not to analyze: a held verdict is answered
+/// with the full result hopper holds, on either route.
+#[tokio::test]
+async fn a_held_full_result_is_served_without_an_analysis() -> anyhow::Result<()> {
+    use super::super::ServerConfig;
+
+    let sample = "a held full result";
+    let sha = crate::digest::hex(&<sha2::Sha256 as sha2::Digest>::digest(sample));
+    let full = format!(
+        "{{\"v\":8,\"scan\":{{\"engine\":\"3.3.0\",\"ruleset\":\"r1\",\"at\":\"2026-12-24T00:00:00Z\"}},\"files\":1}}\n\
+         {{\"sha256\":\"{sha}\",\"size\":18,\"type\":\"text\"}}\n"
+    );
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hopper = hopper_holding(&sha, Some(full.clone()), Arc::clone(&asked))?;
+    let (router, _state) = super::super::assemble(ServerConfig {
+        hopper: Some(hopper),
+        ..ServerConfig::default()
+    })?;
+
+    for (method, uri, body) in [
+        ("GET", format!("/v1/lookup?sha256={sha}&full=1"), ""),
+        ("POST", "/v1/analyze?full=1".to_owned(), sample),
+    ] {
+        let (status, kind, served) = answer_to(&router, method, &uri, body).await?;
+        assert_eq!(status, StatusCode::OK, "{uri}: {served}");
+        assert_eq!(kind, "application/x-ndjson", "{uri}");
+        assert_eq!(served, full, "{uri}");
+    }
+
+    // A caller who asks for current truth gets the primary's.
+    answer_to(
+        &router,
+        "GET",
+        &format!("/v1/lookup?sha256={sha}&full=1&fresh=1"),
+        "",
+    )
+    .await?;
+    let asked = asked.lock().expect("log").clone();
+    assert_eq!(
+        asked.last().map(String::as_str),
+        Some(format!("/v1/files/{sha}/result?fresh=1").as_str()),
+        "{asked:?}"
+    );
+
+    let (status, _, body) = answer_to(
+        &router,
+        "GET",
+        &format!("/v1/lookup?sha256={sha}&sha256={}&full=1", "ab".repeat(32)),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("full_takes_one_artifact"), "{body}");
+    Ok(())
+}
+
+/// A lookup never analyzes, so without a full result it answers with the
+/// decision — and never with a result that is about other bytes.
+#[tokio::test]
+async fn a_full_lookup_falls_back_to_the_decision() -> anyhow::Result<()> {
+    use super::super::ServerConfig;
+
+    let sha = "e8".repeat(32);
+    let other = format!(
+        "{{\"v\":8,\"files\":1}}\n{{\"sha256\":\"{}\"}}\n",
+        "e9".repeat(32)
+    );
+    for full in [None, Some(other)] {
+        let hopper = hopper_holding(&sha, full, Arc::default())?;
+        let (router, _state) = super::super::assemble(ServerConfig {
+            hopper: Some(hopper),
+            ..ServerConfig::default()
+        })?;
+        let uri = format!("/v1/lookup?sha256={sha}&full=1");
+        let (status, kind, body) = answer_to(&router, "GET", &uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(kind, "application/json");
+        let decided: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(decided["sha256"], sha.as_str());
+        assert_eq!(decided["fires_at"], 0);
+    }
+    Ok(())
 }

@@ -5,10 +5,11 @@
 //! size budget. The whole thing runs on one detached thread that dies with the
 //! process — no daemon, no async runtime, no persistent index.
 //!
-//! The count ceiling is the one that usually binds: entries are small, so a
-//! byte budget alone lets a directory reach millions of files, which every
-//! filesystem tool handles badly and which makes the sweep meant to fix it
-//! progressively more expensive.
+//! The count ceiling keeps a directory of small entries from reaching millions
+//! of files, which every filesystem tool handles badly and which makes the sweep
+//! meant to fix it progressively more expensive. A directory bounded by age
+//! alone sets neither ceiling, and is then swept as it is read, holding no list
+//! of its entries.
 //!
 //! Two properties keep it cheap and safe:
 //! - A `.last-sweep` marker gates the walk, so the common case is a single
@@ -30,12 +31,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-/// Re-walk a cache at most this often; cheaper runs just read the marker.
-const SWEEP_INTERVAL: Duration = Duration::from_hours(24);
-/// Re-walk this soon after a sweep that never reported finishing. A sweep still
-/// running after this long can be joined by a second one, which costs a
-/// redundant walk but nothing else: eviction is a delete of an entry each
-/// process decided was oldest, and a failed delete is already ignored.
+/// Re-walk no later than this after a sweep that never reported finishing,
+/// however long the budget's own interval. A sweep still running after this long
+/// can be joined by a second one, which costs a redundant walk but nothing else:
+/// eviction is a delete of an entry each process decided was oldest, and a
+/// failed delete is already ignored.
 const RETRY_INTERVAL: Duration = Duration::from_hours(1);
 /// Marker file, written in the primary root: its mtime records when the last
 /// sweep started and its single byte whether that sweep finished.
@@ -71,6 +71,9 @@ pub(crate) struct Budget {
     /// Likewise for the entry count across all roots. Usually the binding
     /// ceiling; `max_bytes` bounds the case of a few very large entries.
     pub max_entries: usize,
+    /// Leave the caches alone for this long after a sweep that finished:
+    /// cheaper runs just read the marker.
+    pub interval: Duration,
 }
 
 /// One sweep in flight per process; a second [`spawn`] is a no-op until it ends.
@@ -115,10 +118,10 @@ pub(crate) fn spawn(mut budgets: Vec<Budget>) {
     }
 }
 
-/// Sweep `budgets` now and every `interval` thereafter, on one detached thread,
-/// for the life of the process. For daemons whose process never exits, so a
-/// startup-only sweep would never fire again. The daily marker keeps each wake
-/// cheap regardless of `interval`.
+/// Sweep `budgets` now and every `interval` thereafter, on one detached thread
+/// that yields to the analysis threads, for the life of the process. For daemons
+/// whose process never exits, so a startup-only sweep would never fire again. A
+/// wake sweeps only the budgets whose own [`Budget::interval`] has passed.
 pub(crate) fn spawn_periodic(mut budgets: Vec<Budget>, interval: Duration) {
     budgets.retain(|b| !b.roots.is_empty());
     if budgets.is_empty() {
@@ -127,6 +130,7 @@ pub(crate) fn spawn_periodic(mut budgets: Vec<Budget>, interval: Duration) {
     let started = std::thread::Builder::new()
         .name("cache-sweep".into())
         .spawn(move || {
+            crate::thread_priority::demote_current_thread();
             loop {
                 run_all(&budgets);
                 std::thread::sleep(interval);
@@ -156,7 +160,7 @@ fn run(b: &Budget) {
     let Some(primary) = b.roots.first().and_then(|r| trusted_dir(&r.path)) else {
         return;
     };
-    if !due(&primary) {
+    if !due(&primary, b.interval) {
         return;
     }
     // Mark the start (mtime = now) so a racing process sees a fresh marker and
@@ -165,27 +169,27 @@ fn run(b: &Budget) {
     let marker = primary.join(MARKER);
     write_marker(&marker, MARK_STARTED);
 
+    let started = SystemTime::now();
     let mut entries = Vec::new();
-    for r in &b.roots {
-        if let Some(path) = trusted_dir(&r.path) {
-            collect(&path, r.depth, &mut entries);
-        }
-    }
-
-    let now = SystemTime::now();
     let mut freed = 0u64;
     let mut removed = 0usize;
 
-    // Age pass: drop anything past the retention window outright.
-    entries.retain(|e| {
-        if now.duration_since(e.modified).unwrap_or_default() > b.max_age && remove(e) {
-            freed += e.bytes;
-            removed += 1;
-            false
-        } else {
-            true
+    // Age pass: drop anything past the retention window as the walk reaches it,
+    // and list the rest only for a ceiling to choose among.
+    let capped = b.max_bytes != u64::MAX || b.max_entries != usize::MAX;
+    for r in &b.roots {
+        if let Some(path) = trusted_dir(&r.path) {
+            walk(&path, r.depth, &mut |e| {
+                let age = started.duration_since(e.modified).unwrap_or_default();
+                if age > b.max_age && remove(&e) {
+                    freed += e.bytes;
+                    removed += 1;
+                } else if capped {
+                    entries.push(e);
+                }
+            });
         }
-    });
+    }
 
     // Count/size pass: over either ceiling, evict oldest first until under 90%
     // of both. Stopping at 90% rather than exactly at the cap keeps a cache
@@ -216,11 +220,12 @@ fn run(b: &Budget) {
     write_marker(&marker, MARK_DONE);
 
     if removed > 0 {
-        tracing::debug!(
+        tracing::info!(
             target: "cache_sweep",
             component = b.label,
             removed,
             freed_bytes = freed,
+            elapsed_ms = started.elapsed().unwrap_or_default().as_millis(),
             "swept cache"
         );
     }
@@ -337,11 +342,11 @@ fn write_marker(path: &Path, contents: &[u8]) {
     }
 }
 
-/// True unless this root was swept recently: within [`SWEEP_INTERVAL`] for a
-/// sweep that finished, or [`RETRY_INTERVAL`] for one that died with its
-/// process. A missing or unreadable marker counts as due, so a never-swept
-/// cache is handled on the first run.
-fn due(root: &Path) -> bool {
+/// True unless this root was swept recently: within `interval` for a sweep that
+/// finished, or at most [`RETRY_INTERVAL`] for one that died with its process.
+/// A missing or unreadable marker counts as due, so a never-swept cache is
+/// handled on the first run.
+fn due(root: &Path, interval: Duration) -> bool {
     let marker = root.join(MARKER);
     let Ok(started) = fs::symlink_metadata(&marker).and_then(|m| m.modified()) else {
         return true;
@@ -350,15 +355,16 @@ fn due(root: &Path) -> bool {
         return true; // marker dated in the future (clock skew): sweep now
     };
     let interval = match fs::read(&marker).as_deref() {
-        Ok(MARK_DONE) => SWEEP_INTERVAL,
-        _ => RETRY_INTERVAL,
+        Ok(MARK_DONE) => interval,
+        _ => interval.min(RETRY_INTERVAL),
     };
     elapsed >= interval
 }
 
-/// Gather the cache entries at `depth` below `root` into `out`. At `depth <= 1`
-/// each child is an entry; deeper, each directory child is descended into.
-fn collect(root: &Path, depth: u8, out: &mut Vec<Entry>) {
+/// Hand `visit` each cache entry at `depth` below `root`, which it may delete.
+/// At `depth <= 1` each child is an entry; deeper, each directory child is
+/// descended into.
+fn walk(root: &Path, depth: u8, visit: &mut impl FnMut(Entry)) {
     let Ok(rd) = fs::read_dir(root) else {
         return;
     };
@@ -372,10 +378,10 @@ fn collect(root: &Path, depth: u8, out: &mut Vec<Entry>) {
                 continue; // never evict our own marker
             }
             if let Some(entry) = stat_entry(path, ft.is_dir()) {
-                out.push(entry);
+                visit(entry);
             }
         } else if ft.is_dir() {
-            collect(&path, depth - 1, out);
+            walk(&path, depth - 1, visit);
         }
     }
 }
@@ -462,10 +468,42 @@ mod tests {
             max_age: day(30),
             max_bytes: u64::MAX,
             max_entries: usize::MAX,
+            interval: day(1),
         };
         run(&budget);
         assert!(!dir.join("old.json").exists(), "40-day entry evicted");
         assert!(dir.join("fresh.json").exists(), "1-day entry kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn age_alone_bounds_an_uncapped_root() {
+        let dir = scratch("uncapped");
+        for i in 0..500 {
+            write_aged(&dir.join(format!("old{i}")), 10, day(2));
+        }
+        write_aged(&dir.join("fresh"), 10, Duration::from_hours(23));
+        let budget = Budget {
+            label: "test",
+            roots: vec![Root {
+                path: dir.clone(),
+                depth: 1,
+            }],
+            max_age: day(1),
+            max_bytes: u64::MAX,
+            max_entries: usize::MAX,
+            interval: Duration::ZERO,
+        };
+        // A directory read while it is deleted from may skip entries on some
+        // filesystems; the next sweep takes those.
+        run(&budget);
+        run(&budget);
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [MARKER, "fresh"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -485,6 +523,7 @@ mod tests {
             max_age: day(3650), // age pass inert
             max_bytes: 1000,
             max_entries: usize::MAX,
+            interval: day(1),
         };
         run(&budget);
         // 2000 bytes → evict oldest until ≤ 900: remove e0(5d), e1(4d), e2(3d).
@@ -512,6 +551,7 @@ mod tests {
             max_age: day(30),
             max_bytes: u64::MAX,
             max_entries: usize::MAX,
+            interval: day(1),
         };
         run(&budget);
         assert!(!ver.join("a.zst").exists(), "aged grandchild evicted");
@@ -555,6 +595,7 @@ mod tests {
             max_age: day(3650),
             max_bytes: u64::MAX,
             max_entries: 10,
+            interval: day(1),
         });
         let kept: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -583,7 +624,11 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - two_hours)
             .unwrap();
-        assert!(!due(&dir), "completed sweep gates for SWEEP_INTERVAL");
+        assert!(!due(&dir, day(1)), "completed sweep gates for its interval");
+        assert!(
+            due(&dir, Duration::from_hours(1)),
+            "and no longer than that"
+        );
 
         // One that died mid-walk is retried instead: without this, a cache too
         // large to sweep inside one short-lived process is never swept at all.
@@ -595,7 +640,7 @@ mod tests {
             .set_modified(SystemTime::now() - two_hours)
             .unwrap();
         assert!(
-            due(&dir),
+            due(&dir, day(1)),
             "unfinished sweep is due again after RETRY_INTERVAL"
         );
 
@@ -618,6 +663,7 @@ mod tests {
             max_age: day(30),
             max_bytes: 0,
             max_entries: 0,
+            interval: day(1),
         });
         assert!(
             target.join("precious.txt").exists(),
@@ -639,6 +685,7 @@ mod tests {
             max_age: day(30),
             max_bytes: 0,
             max_entries: 0,
+            interval: day(1),
         }
     }
 
@@ -709,7 +756,7 @@ mod tests {
     #[test]
     fn marker_gates_and_survives() {
         let dir = scratch("gate");
-        assert!(due(&dir), "no marker ⇒ due");
+        assert!(due(&dir, day(1)), "no marker ⇒ due");
         let budget = Budget {
             label: "test",
             roots: vec![Root {
@@ -719,10 +766,11 @@ mod tests {
             max_age: day(30),
             max_bytes: u64::MAX,
             max_entries: usize::MAX,
+            interval: day(1),
         };
         run(&budget);
         assert!(dir.join(MARKER).exists(), "sweep writes the marker");
-        assert!(!due(&dir), "fresh marker ⇒ not due");
+        assert!(!due(&dir, day(1)), "fresh marker ⇒ not due");
         let _ = fs::remove_dir_all(&dir);
     }
 }
