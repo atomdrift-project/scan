@@ -2,6 +2,39 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.4.0 (2026-12-24)
+
+### Features
+
+- Patches and diffs are now taken apart, and each file they change is analyzed in its own language.
+- When a patch's original source is in the same package or beside it, the fully patched file is analyzed.
+- Commands in `SKILL.md` and other AI agent instructions are now followed, because agents run whatever they read.
+- Packages fetched with `npm pack`, npm exec, pip download, pip wheel or gem fetch are now followed too.
+- You can now scan a URL or package on your own internal server, simply by naming it.
+- Programs with their headers cut off are now recognized as shellcode, by the way their calls share targets.
+- JavaScript data flow is now traced through immediately invoked functions, and functions assigned to a `const`.
+- The server's `reanalyze=1` parameter demands a new analysis; the old name, force, still works.
+
+### Fixes
+
+- Breaking: server requests with `full=1` now return the report hopper already holds, and analyze only without one.
+- Scanning as many files as there are threads, or more, could hang forever; it no longer does.
+- A malicious script could pass as benign merely because it sat inside an archive; the graver reading now stands.
+- Extracted files kept for upload were never deleted, and could fill a disk; they now go after a day.
+- Servers now sweep their caches hourly instead of daily, so a busy one stays near its disk budget.
+- A refused download now says why, which is the only clue to what needs changing.
+
+### Optimizations
+
+- Large archives no longer wait on one slow file; the next batch starts while it finishes.
+- Large scripts analyzed at the same time now share a memory budget, so app bundles need less RAM.
+- Most compressed Apple disk images are now decoded on all cores, instead of leaving 7-Zip to use one.
+- Each `.tar.xz` file is now inflated once, instead of up to three times.
+- Functions in very large binaries are now found, named and matched on all cores.
+- Source code the parser cannot read is given up on early, instead of burning the whole time budget.
+- Rule text is freed once the rules are compiled, saving servers about 150 MB.
+- The scan cache now holds 262,144 entries instead of 16,384, so it can use the space it is allowed.
+
 ## 3.3.0 (2026-12-23)
 
 ### Features
