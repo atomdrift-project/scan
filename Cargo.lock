@@ -1836,6 +1836,7 @@ dependencies = [
  "tree-sitter-zig",
  "ts-parser-perl",
  "x509-cert",
+ "xz2",
  "zip",
  "zstd 0.14.6",
 ]
@@ -6541,6 +6542,7 @@ checksum = "7008a9d8ba97a7e47d9b2df63fcdb8dade303010c5a7cd5bf2469d4da6eba673"
 [[package]]
 name = "xz2"
 version = "0.1.7"
+source = "git+https://github.com/atomdrift-project/filefacts.git#76bb6a022e8ef99c868974f7636e18b887b9ff52"
 dependencies = [
  "liblzma",
 ]

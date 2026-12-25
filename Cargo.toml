@@ -1,8 +1,6 @@
 [workspace]
 # MSRV-aware: `cargo update` never selects a dependency newer than rust-version.
 resolver = "3"
-# Stand-in crates reached through `[patch]`, not members.
-exclude = ["vendor"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -293,6 +291,8 @@ tree-sitter-language = { git = "https://github.com/tstromberg/tree-sitter" }
 rust-fs-squashfs = { git = "https://github.com/tstromberg/rust-fs-squashfs", branch = "v0.4" }
 # Every `xz2` user (cleave, filefacts, unpack, fletch, apple-xar) gets the
 # maintained `liblzma` crate and its bundled xz 5.8, whose decoder is twice
-# as fast as the xz 5.2 that `xz2` 0.1.7 bundles: `vendor/xz2` re-exports it
-# under the old name. One build links one liblzma, so they move together.
-xz2 = { path = "vendor/xz2" }
+# as fast as the xz 5.2 that `xz2` 0.1.7 bundles: filefacts' `vendor/xz2`
+# re-exports it under the old name. One build links one liblzma, so they
+# move together. A git URL, not a path, so that update-deps can copy this
+# line into every sibling.
+xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
