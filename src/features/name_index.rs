@@ -1,7 +1,7 @@
 //! Name → position and position → slot tables, without a second copy of the
 //! names.
 
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use super::str_list::StrList;
@@ -53,7 +53,10 @@ impl NameIndex {
     /// The cell holding `name`, or the empty one where it would go.
     fn cell(&self, name: &str) -> usize {
         let mask = self.cells.len() - 1;
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(name);
+        // Not SipHash: the table is built and probed here alone, so the hash
+        // need only spread names, and a 10,400-member archive looks up
+        // millions of them per route.
+        let hash = rustc_hash::FxBuildHasher.hash_one(name);
         // The low half of the hash: more bits than any table has cells.
         let [a, b, c, d, ..] = hash.to_le_bytes();
         let mut cell = u32::from_le_bytes([a, b, c, d]) as usize & mask;

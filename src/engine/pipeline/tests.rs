@@ -123,7 +123,7 @@ fn security_held_dependency_at_high_index_elevates_parent() {
         &report,
         "parent.tgz",
         needs,
-        ParsedReport::from_compact_report(&report, needs, None),
+        &ParsedReport::from_compact_report(&report, needs, None),
         &model,
         None,
     )
@@ -189,7 +189,7 @@ fn cancellation_is_an_error_not_a_clean_member_table() {
             &report,
             "d.tgz",
             needs,
-            ParsedReport::from_compact_report(&report, needs, None),
+            &ParsedReport::from_compact_report(&report, needs, None),
             &model,
             Some(&cancelled)
         )
@@ -216,7 +216,7 @@ fn unchanged_members_reuse_their_scores_and_changed_ones_do_not() {
             report,
             "d.tgz",
             needs,
-            ParsedReport::from_compact_report(report, needs, None),
+            &ParsedReport::from_compact_report(report, needs, None),
             &model,
             None,
         )

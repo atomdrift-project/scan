@@ -40,6 +40,11 @@ pub(super) fn interpret(
     cpu_lease: Option<CpuLease>,
 ) -> Interpreted {
     let (label, model) = (req.label, req.model);
+    // Scoring is over; what follows until the result is stored shows under
+    // this name, and under `interpret` once an LLM is asked.
+    if let Some(p) = req.phase {
+        p.set("interpret+render");
+    }
     // A caller that gave a lease owns the tail: it posts the ML verdict now
     // and runs the LLM step from `pending` afterwards. Without an interpreter
     // of its own it still gets `pending`, gated on the default configuration,

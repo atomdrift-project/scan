@@ -317,6 +317,8 @@ fn run_paths_with(
     replays: Replays,
 ) -> Result<ScanSummary> {
     let mut session = Session::start(config, model, shap);
+    // Which file a slow scan is on, and at what stage, for whoever reads the log.
+    let _stall_notes = super::stall::StallNotes::start();
     session
         .tally
         .errors
@@ -343,7 +345,7 @@ fn run_paths_with(
     // The one file named, as it was read to hash it: its analysis takes the
     // read (see [`Hashed::of`]).
     let mut replays = replays;
-    let mut read = replays
+    let read = replays
         .files
         .first_mut()
         .and_then(Option::as_mut)
@@ -358,34 +360,94 @@ fn run_paths_with(
     // and the large files it leaves follow. Asking then costs the scan no
     // time, and every file answered for is an analysis saved.
     let (asked, unasked) = session.worth_asking(dir_files, &shas, limit);
-    if asked.is_empty() {
-        scan_partitioned(&session, &files, unasked, &shas, registry_map, alone, read)?;
-    } else {
-        // The files are hashed on threads of their own: every thread of the
-        // shared pool is analyzing by then, and digests left to it waited for
-        // the last of them, twenty seconds after the answers were wanted.
-        let judge = || {
-            let judge = || session.judge_remotely(asked.clone(), &shas, limit, Role::Found);
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(OPENHASH_HASHERS)
-                .thread_name(|i| format!("openhash-hash-{i}"))
-                .build()
-            {
-                Ok(hashers) => hashers.install(judge),
-                Err(_) => judge(),
-            }
-        };
-        std::thread::scope(|scope| {
-            let judged = std::thread::Builder::new()
-                .name("openhash-ask".into())
-                .spawn_scoped(scope, judge);
-            let read = read.take();
-            scan_partitioned(&session, &files, unasked, &shas, registry_map, alone, read)?;
-            let left = joined(judged, judge);
-            scan_partitioned(&session, &[], left, &shas, registry_map, alone, None)
-        })?;
-    }
+    // The specialists that will score the files are built beside their
+    // analysis: built at scoring, they are what the first file of each type
+    // then waits for, and the largest file of a tree is often the only one
+    // of its type and the last to finish. cleave names each file's type as
+    // it detects it and each archive member's as it meets it.
+    let (seen, types) = std::sync::mpsc::channel::<Option<String>>();
+    let over = seen.clone();
+    session.opts.member_types = Some(cleave::MemberTypes(Arc::new(move |file_type| {
+        // Nothing listens once the scan is over.
+        let _ = seen.send(Some(file_type.to_owned()));
+    })));
+    std::thread::scope(|scope| {
+        let warm = std::thread::Builder::new()
+            .name("route-warm".into())
+            .spawn_scoped(scope, move || warm_routes(model, &types));
+        if let Err(error) = warm {
+            tracing::debug!(%error, "no thread to build specialists on; they build at scoring");
+        }
+        let walked = (asked, unasked);
+        let scanned = scan_asked(&session, &files, walked, &shas, registry_map, alone, read);
+        // cleave may keep the options, and the sender in them, past the scan.
+        let _ = over.send(None);
+        scanned
+    })?;
     session.finish()
+}
+
+/// Build the specialists that score each type named on `types`, until `None`
+/// says the scan is over. The types waiting are built together, as scoring
+/// would build them; any the scan never named build there.
+fn warm_routes(model: &Model, types: &std::sync::mpsc::Receiver<Option<String>>) {
+    let mut built = HashSet::new();
+    while let Ok(Some(first)) = types.recv() {
+        let mut batch = vec![first];
+        let mut over = false;
+        for next in types.try_iter() {
+            match next {
+                Some(file_type) => batch.push(file_type),
+                None => over = true,
+            }
+        }
+        batch.retain(|file_type| built.insert(file_type.clone()));
+        model.warm(batch.iter().map(String::as_str));
+        if over {
+            break;
+        }
+    }
+}
+
+/// [`scan_partitioned`], with the walked files worth asking OpenHash about
+/// (the first of `walked`) left until it has answered.
+fn scan_asked(
+    session: &Session<'_>,
+    files: &[PathBuf],
+    walked: (Vec<PathBuf>, Vec<PathBuf>),
+    shas: &HashMap<PathBuf, String>,
+    registry_map: Option<&HashMap<String, RegistryProvenance>>,
+    alone: bool,
+    mut read: Option<cleave::file_io::FileRead>,
+) -> Result<()> {
+    let (asked, unasked) = walked;
+    if asked.is_empty() {
+        return scan_partitioned(session, files, unasked, shas, registry_map, alone, read);
+    }
+    let limit = analysis_options(session.config).max_scan_file_size;
+    // The files are hashed on threads of their own: every thread of the
+    // shared pool is analyzing by then, and digests left to it waited for
+    // the last of them, twenty seconds after the answers were wanted.
+    let judge = || {
+        let judge = || session.judge_remotely(asked.clone(), shas, limit, Role::Found);
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(OPENHASH_HASHERS)
+            .thread_name(|i| format!("openhash-hash-{i}"))
+            .build()
+        {
+            Ok(hashers) => hashers.install(judge),
+            Err(_) => judge(),
+        }
+    };
+    std::thread::scope(|scope| {
+        let judged = std::thread::Builder::new()
+            .name("openhash-ask".into())
+            .spawn_scoped(scope, judge);
+        let read = read.take();
+        scan_partitioned(session, files, unasked, shas, registry_map, alone, read)?;
+        let left = joined(judged, judge);
+        scan_partitioned(session, &[], left, shas, registry_map, alone, None)
+    })
 }
 
 /// Analyze the named files and the files found in named directories, and
@@ -508,11 +570,7 @@ fn scan_partitioned(
             files,
             alone && session.config.format() == OutputFormat::Terminal,
         ) {
-            record(
-                path,
-                analyze_alone(path, &session.opts, session.model, read),
-                true,
-            );
+            record(path, analyze_alone(path, &session.opts, read), true);
             return Ok(());
         }
         // The two batches differ in exactly one way: a file the operator
@@ -573,17 +631,14 @@ fn scan_partitioned(
 /// on screen. The spinner is gone before the result is recorded, so its fetch
 /// tree and final render own the terminal.
 ///
-/// The specialists that will score the file are built beside its analysis:
-/// built after it, they are the whole of what the scan then waits for. An
-/// archive's members are scored by their own types' specialists, so cleave
-/// names each member's type as it meets it, and those are built then too.
+/// The specialists that will score the file and its members are built beside
+/// its analysis, as for every scan (see `warm_routes`).
 ///
 /// `read` is the file as it was read to look for its replay, when it was:
 /// the analysis is then of those bytes, and the file is not read again.
 fn analyze_alone(
     path: &Path,
     opts: &AnalysisOptions,
-    model: &Model,
     read: Option<cleave::file_io::FileRead>,
 ) -> Result<AnalysisReport> {
     let label = path.file_name().map_or_else(
@@ -591,64 +646,20 @@ fn analyze_alone(
         |n| n.to_string_lossy().into_owned(),
     );
     let _spinner = Spinner::start(&label);
-    // Each member's type, then `None` when the analysis is over: cleave may
-    // keep the options, and the sender in them, past the call.
-    let (seen, types) = std::sync::mpsc::channel::<Option<String>>();
-    let over = seen.clone();
-    std::thread::scope(|scope| {
-        let warm = std::thread::Builder::new()
-            .name("route-warm".into())
-            .spawn_scoped(scope, move || {
-                match cleave::detect_file_type(path) {
-                    Ok(file_type) => model.warm([file_type.label()]),
-                    Err(error) => {
-                        tracing::debug!(path = %path.display(), %error, "file type not read; specialists build at scoring");
-                    }
-                }
-                // The types waiting are built together, as scoring would
-                // build them. Any left when the analysis ends build there.
-                let mut built = HashSet::new();
-                while let Ok(Some(first)) = types.recv() {
-                    let mut batch = vec![first];
-                    let mut over = false;
-                    for next in types.try_iter() {
-                        match next {
-                            Some(file_type) => batch.push(file_type),
-                            None => over = true,
-                        }
-                    }
-                    batch.retain(|file_type| built.insert(file_type.clone()));
-                    model.warm(batch.iter().map(String::as_str));
-                    if over {
-                        break;
-                    }
-                }
-            });
-        if let Err(error) = warm {
-            tracing::debug!(%error, "no thread to build specialists on; they build at scoring");
+    // The rules loaded beside the analysis, so one that fails for want of
+    // them is run again once they are healed, as a fetched artifact's is.
+    let opts = named_target_opts(opts);
+    let analyzed = match read {
+        Some(read) => cleave::analyze_file_read(path, read, &opts),
+        None => cleave::analyze_file(path, &opts),
+    };
+    let analyzed = match analyzed {
+        Err(_) if crate::traits_repo::try_recover_after_failure() => {
+            cleave::analyze_file(path, &opts)
         }
-        // The rules loaded beside the analysis, so one that fails for want
-        // of them is run again once they are healed, as a fetched artifact's is.
-        let opts = AnalysisOptions {
-            member_types: Some(cleave::MemberTypes(Arc::new(move |file_type| {
-                // Nothing listens once the analysis is over.
-                let _ = seen.send(Some(file_type.to_owned()));
-            }))),
-            ..named_target_opts(opts)
-        };
-        let analyzed = match read {
-            Some(read) => cleave::analyze_file_read(path, read, &opts),
-            None => cleave::analyze_file(path, &opts),
-        };
-        let analyzed = match analyzed {
-            Err(_) if crate::traits_repo::try_recover_after_failure() => {
-                cleave::analyze_file(path, &opts)
-            }
-            analyzed => analyzed,
-        };
-        let _ = over.send(None);
-        analyzed.with_context(|| format!("cleave analysis of {}", path.display()))
-    })
+        analyzed => analyzed,
+    };
+    analyzed.with_context(|| format!("cleave analysis of {}", path.display()))
 }
 
 /// Bytes fetched for `scan url` or `scan purl`, and where they came from.
@@ -1570,9 +1581,14 @@ impl Classifier<'_> {
     ) -> Result<(ScanResult, Option<String>)> {
         let config = self.config;
         let label = origin.path.display().to_string();
+        // The stage tracker of the file this thread is reporting, when a
+        // directory scan gave it one: classification is part of what the
+        // file is waiting for.
+        let tracker = cleave::PhaseTracker::current();
         let classified = classify_report(
             report,
             ClassifyRequest {
+                phase: tracker.as_ref(),
                 root_bytes,
                 response_fpr: config.response_fpr(self.model),
                 #[cfg(feature = "local-gui-canary")]

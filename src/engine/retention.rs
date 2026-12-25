@@ -165,6 +165,10 @@ pub(super) fn kept_members(
     kept
 }
 
+/// Fewest files let go for them to be freed on another thread: fewer are
+/// freed sooner than a thread is found for them.
+const FREED_APART_FILES: usize = 256;
+
 /// Post-classification retention rubric (operator policy): a
 /// stored report keeps a member node only when someone will plausibly read it
 /// again. A node survives when it is
@@ -212,7 +216,7 @@ pub(crate) fn apply_report_retention(report: &mut CompactReport, kept: &HashSet<
     let top3: HashSet<u32> = by_risk.iter().take(3).map(|&(id, _)| id).collect();
 
     let mut diagnostic_only = 0usize;
-    files.retain_mut(|f| {
+    let mut keeps = |f: &mut CompactFile| {
         let readable = if own.contains(&f.id) {
             kept.contains(&f.id)
         } else {
@@ -241,7 +245,21 @@ pub(crate) fn apply_report_retention(report: &mut CompactReport, kept: &HashSet<
             f.facts = cleave::types::CompactFacts::default();
         }
         budget
-    });
+    };
+    // The files let go are freed on a pool thread: nothing reads them again,
+    // and freeing most of a 10,400-member report's facts took 50 ms of the
+    // thread carrying its verdict to the output.
+    let mut gone = Vec::new();
+    for mut file in std::mem::take(files) {
+        if keeps(&mut file) {
+            files.push(file);
+        } else {
+            gone.push(file);
+        }
+    }
+    if gone.len() >= FREED_APART_FILES {
+        rayon::spawn(move || drop(gone));
+    }
     if diagnostic_only > MAX_DIAGNOSTIC_ONLY_NODES
         && let Some(root) = files.first()
     {

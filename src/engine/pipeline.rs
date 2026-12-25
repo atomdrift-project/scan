@@ -793,6 +793,55 @@ fn reference_lengths(edges: &[FetchRecord], report: &AnalysisReport) -> Vec<u64>
         .collect()
 }
 
+/// The model's reading of the root's own files.
+struct RootRead {
+    decision: Decision,
+    model_scores: Vec<RouteScore>,
+    skipped_models: Vec<SkippedRoute>,
+    reasons: Vec<Reason>,
+    /// How many of the general route's features are set, for the log.
+    nonzero: usize,
+}
+
+/// Read `parsed`, the root's own files, with every route its type reaches.
+///
+/// # Errors
+/// The general feature vector is not the model's length, or a route failed.
+fn read_root(
+    parsed: &ParsedReport,
+    req: &ClassifyRequest<'_>,
+    file_type: &str,
+) -> Result<RootRead> {
+    let model = req.model;
+    let (mut nonzero, mut reasons) = (0, Vec::new());
+    let general = || {
+        let mut features = model.ctx().extract_from_parsed(parsed);
+        nonzero = features.iter().filter(|&&v| v != 0.0).count();
+        let expected = model.spec().total_features();
+        if features.len() != expected {
+            bail!(
+                "feature vector length mismatch: got {} expected {} — model/feature_spec out of sync",
+                features.len(),
+                expected,
+            );
+        }
+        // SHAP explanations use raw (unstandardized) values, so explain
+        // first, then standardize in place for the prediction.
+        reasons = req.shap.map(|s| s.explain(&features)).unwrap_or_default();
+        model.spec().standardize(&mut features);
+        Ok(features)
+    };
+    let (decision, model_scores, skipped_models) =
+        model.predict_for_report_beside(file_type, general, parsed)?;
+    Ok(RootRead {
+        decision,
+        model_scores,
+        skipped_models,
+        reasons,
+        nonzero,
+    })
+}
+
 /// The model's verdict on the root and on every member, and what follows from
 /// them: the elevated decision, and the dependency verdicts to pin back onto
 /// the files that declared them.
@@ -816,7 +865,6 @@ struct Scored {
 
 fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     let (label, model) = (req.label, req.model);
-    let ctx = model.ctx();
     let compact = &prepared.compact;
     // Parse the report once with every optional raw input any route scoring
     // it reads, then share it across the root and embedded-file passes.
@@ -835,29 +883,43 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         &fixture_ids,
         root_for_scoring.as_deref(),
     );
-    let mut raw_features = ctx.extract_from_parsed(&parsed);
-    let nonzero = raw_features.iter().filter(|&&v| v != 0.0).count();
-    let expected = model.spec().total_features();
-    if raw_features.len() != expected {
-        bail!(
-            "feature vector length mismatch: got {} expected {} — model/feature_spec out of sync",
-            raw_features.len(),
-            expected,
-        );
-    }
-    // SHAP explanations use raw (unstandardized) values, so explain first, then
-    // standardize in place for `predict()`.
-    let reasons = req
-        .shap
-        .map(|s| s.explain(&raw_features))
-        .unwrap_or_default();
-    model.spec().standardize(&mut raw_features);
-
     // The cleave file_type drives ensemble routing.
     let root = compact.files.first();
     let file_type = root.map_or("unknown", |f| f.file_type.as_str());
-    let (mut decision, model_scores, skipped_models) =
-        model.predict_for_report_detailed(file_type, &raw_features, &parsed)?;
+    let cancelled = req.cancellation.map(Arc::as_ref);
+    let embedded = || score_embedded_files(compact, label, needs, &parsed, model, cancelled);
+    // Neither the root's reading nor its members' waits on the other, and
+    // over a report of many files each is long: one after the other they
+    // were 0.65 s of a 9,600-file APK's verdict. The members are read from
+    // a thread of their own, which waits on the pool and takes nothing
+    // from it.
+    let beside = parsed.file_count() >= Model::ROUTES_APART_FILES;
+    let (read, embedded) = if beside {
+        let (read, embedded) = std::thread::scope(|scope| {
+            let embedded = scope.spawn(embedded);
+            let read = read_root(&parsed, req, file_type);
+            let embedded = embedded
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (read, embedded)
+        });
+        (read?, embedded)
+    } else {
+        (read_root(&parsed, req, file_type)?, embedded())
+    };
+    // Nothing reads the parse again, and freeing a summary of every file at
+    // each depth took 0.2 s of the thread carrying a 10,400-member report
+    // to its verdict; a pool thread frees them.
+    if beside {
+        rayon::spawn(move || drop(parsed));
+    }
+    let RootRead {
+        mut decision,
+        model_scores,
+        skipped_models,
+        reasons,
+        nonzero,
+    } = read;
     let finding_counts = count_findings(compact);
     tracing::debug!(
         path = %label,
@@ -866,7 +928,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         probability = format!("{:.4}", decision.probability),
         threshold = format!("{:.4}", decision.threshold),
         features_nonzero = nonzero,
-        features_total = expected,
+        features_total = model.spec().total_features(),
         findings_hostile = finding_counts.hostile,
         findings_suspicious = finding_counts.suspicious,
         findings_notable = finding_counts.notable,
@@ -899,14 +961,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // parent. A count cap here would make the result depend on archive ordering
     // and permit a hostile tail member to evade elevation.
     let mut members = MemberEvals::new();
-    for ef in score_embedded_files(
-        compact,
-        label,
-        needs,
-        parsed,
-        model,
-        req.cancellation.map(Arc::as_ref),
-    )? {
+    for ef in embedded? {
         tracing::debug!(
             parent = %label,
             embedded_path = %ef.path,
@@ -1275,7 +1330,7 @@ fn classify_dependency(
         report,
         label,
         needs,
-        parsed,
+        &parsed,
         model,
         cancellation.map(Arc::as_ref),
     )?
@@ -1400,7 +1455,7 @@ fn score_embedded_files(
     report: &CompactReport,
     label: &str,
     needs: RawNeeds,
-    parent: ParsedReport,
+    parent: &ParsedReport,
     model: &Model,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<EmbeddedFile>> {
@@ -1410,7 +1465,7 @@ fn score_embedded_files(
     let table = ScoreTable::open(root_sha, model, needs);
     let scored_anew = AtomicBool::new(false);
     let (scored, remembered): (Vec<EmbeddedFile>, Vec<_>) = parent
-        .into_member_inputs(embedded_entries(report))
+        .member_inputs(embedded_entries(report))
         .into_par_iter()
         .filter_map(|input| {
             let ef = input.file;

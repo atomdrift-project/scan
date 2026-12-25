@@ -7,7 +7,7 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ pub(super) struct RawFinding {
 
 /// Select base paths before filtering against a model vocabulary, as in training.
 pub(super) fn ranked_ngram_paths(findings: &[RawFinding], limit: usize) -> Vec<&str> {
-    let mut scores: HashMap<&str, f64> = HashMap::new();
+    let mut scores: rustc_hash::FxHashMap<&str, f64> = rustc_hash::FxHashMap::default();
     for finding in findings {
         if finding.id.is_empty()
             || finding.conf.is_nan()
@@ -158,6 +158,13 @@ impl RawNeeds {
     }
 }
 
+/// Reports with fewer files than this are summarized on the calling thread.
+const PARALLEL_FILES: usize = 8;
+
+/// A report rebuilt at one trait-path depth: built once, by the first route
+/// to read that depth.
+pub(super) type DepthVariant = Arc<OnceLock<Arc<ParsedReport>>>;
+
 /// A report parsed into the route-independent summaries the feature writers read.
 ///
 /// Building this is the expensive part of extraction (per-file `FileSummary`
@@ -169,7 +176,7 @@ impl RawNeeds {
 pub struct ParsedReport {
     pub(super) trait_path_depth: usize,
     /// This parse rebuilt at other trait-path depths, built on first use.
-    pub(super) depth_variants: Mutex<HashMap<usize, Arc<ParsedReport>>>,
+    pub(super) depth_variants: Mutex<HashMap<usize, DepthVariant>>,
     pub(super) summaries: Vec<FileSummary>,
     pub(super) combined: Arc<FindingSummary>,
     pub(super) merged_metrics: Arc<MetricMap>,
@@ -187,7 +194,7 @@ pub struct ParsedReport {
 /// for individual scoring, deferring any missing summary until a cache miss.
 pub(crate) struct MemberInput<'a> {
     pub(crate) file: &'a cleave::types::CompactFile,
-    summary: Option<FileSummary>,
+    pub(super) summary: Option<&'a FileSummary>,
 }
 
 impl MemberInput<'_> {
@@ -195,6 +202,7 @@ impl MemberInput<'_> {
         let file = self.file;
         let summary = self
             .summary
+            .cloned()
             .unwrap_or_else(|| FileSummary::from_compact(file, needs));
         ParsedReport::from_summaries(
             vec![summary],
@@ -223,6 +231,12 @@ impl ParsedReport {
         ))
     }
 
+    /// How many files the report holds: what its feature extraction scales
+    /// with.
+    pub(crate) fn file_count(&self) -> usize {
+        self.summaries.len()
+    }
+
     /// Whether this report describes exactly one verified zero-byte file.
     pub(crate) fn is_empty_file(&self) -> bool {
         matches!(self.summaries.as_slice(), [file] if file.content_is_empty)
@@ -236,29 +250,67 @@ impl ParsedReport {
     /// both build it; the first insert wins. Blocking the second on the first
     /// instead would park a rayon worker on another's work.
     pub(super) fn at_trait_path_depth(&self, depth: usize) -> Arc<Self> {
-        let variants = || {
+        // The map is held only to find the depth's cell: routes scored side
+        // by side that read one depth wait for the one build of it, and the
+        // build of another depth goes on beside it.
+        let variant = Arc::clone(
             self.depth_variants
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-        };
-        if let Some(built) = variants().get(&depth) {
-            return Arc::clone(built);
-        }
-        let built = Arc::new(self.rebuild_at_trait_path_depth(depth));
-        Arc::clone(variants().entry(depth).or_insert(built))
+                .entry(depth)
+                .or_default(),
+        );
+        Arc::clone(variant.get_or_init(|| Arc::new(self.rebuild_at_trait_path_depth(depth))))
     }
 
     fn rebuild_at_trait_path_depth(&self, depth: usize) -> Self {
-        let mut summaries = self.summaries.clone();
-        for file in &mut summaries {
+        let at_depth = |file: &FileSummary| {
+            let mut file = file.clone();
             file.findings = Arc::new(summarize_findings_at_depth(&file.raw_findings, depth));
             file.risk.suspicious_category_breadth = file.findings.suspicious_category_breadth;
             file.risk.hostile_category_breadth = file.findings.hostile_category_breadth;
+            file
+        };
+        // Each file's clone and re-summary reads that file alone, so a large
+        // report fans them out: one worker took 0.3 s per depth over a
+        // 10,400-member APK, twice per scan (the general pass and its routes
+        // read different depths), with the container's verdict waiting on it.
+        //
+        // A caller outside the pool with a report this large is reading the
+        // container while the pool reads its members, and work handed to
+        // the pool from outside is the last it takes up: the rebuild then began only once the
+        // members were done, 0.2 s late on a 9,600-file APK. Such a caller
+        // fans out on threads of its own.
+        let summaries: Vec<FileSummary> = if self.summaries.len() < PARALLEL_FILES {
+            self.summaries.iter().map(at_depth).collect()
+        } else if self.summaries.len() >= crate::model::Model::ROUTES_APART_FILES
+            && rayon::current_thread_index().is_none()
+        {
+            map_apart(&self.summaries, at_depth)
+        } else {
+            self.summaries.par_iter().map(at_depth).collect()
+        };
+        // As `from_summaries`: a lone file is its own aggregate.
+        let combined = match summaries.as_slice() {
+            [file] => Arc::clone(&file.findings),
+            _ => Arc::new(summarize_report_summaries(&summaries)),
+        };
+        // Depth changes how a finding's path is cut and nothing else: metrics
+        // and technique codes read fields the cut leaves alone, so the default
+        // parse's stand for every depth.
+        Self {
+            trait_path_depth: depth,
+            depth_variants: Mutex::default(),
+            crit_tokens: crit_category_tokens(&combined),
+            summaries,
+            combined,
+            merged_metrics: Arc::clone(&self.merged_metrics),
+            formula_str: self.formula_str.clone(),
+            elements_str: self.elements_str.clone(),
+            sample_score: self.sample_score,
+            attack_codes: self.attack_codes.clone(),
+            mbc_codes: self.mbc_codes.clone(),
         }
-        let mut adjusted =
-            Self::from_summaries(summaries, Some((&self.formula_str, self.sample_score)));
-        adjusted.trait_path_depth = depth;
-        adjusted
     }
 
     /// Featurize a typed compact report.
@@ -294,18 +346,16 @@ impl ParsedReport {
         .parse(needs)
     }
 
-    /// Consume the parent after its last prediction. The parent summaries are
-    /// an ordered subsequence of the report, even after parallel extraction.
-    /// Match by node ID, since identical bytes can occur at several locations.
-    pub(crate) fn into_member_inputs<'a>(
-        self,
+    /// Each member with the parent's summary of it, to read on its own. The
+    /// parent is only borrowed, so the members are read beside the parent's
+    /// own routes, not after them. The parent summaries are an ordered
+    /// subsequence of the report, even after parallel extraction. Match by
+    /// node ID, since identical bytes can occur at several locations.
+    pub(crate) fn member_inputs<'a>(
+        &'a self,
         members: impl Iterator<Item = &'a cleave::types::CompactFile>,
     ) -> Vec<MemberInput<'a>> {
-        let mut summaries = self
-            .summaries
-            .into_iter()
-            .filter(|s| s.depth > 0)
-            .peekable();
+        let mut summaries = self.summaries.iter().filter(|s| s.depth > 0).peekable();
         members
             .map(|file| MemberInput {
                 file,
@@ -320,7 +370,7 @@ impl ParsedReport {
     pub fn from_compact_files(files: &[&cleave::types::CompactFile], needs: RawNeeds) -> Self {
         // Small warm-cache reports are cheaper to summarize serially than to fan
         // out into rayon jobs.
-        let file_summaries: Vec<FileSummary> = if files.len() < 8 {
+        let file_summaries: Vec<FileSummary> = if files.len() < PARALLEL_FILES {
             files
                 .iter()
                 .map(|&f| FileSummary::from_compact(f, needs))
@@ -879,6 +929,28 @@ fn summarize_report_summaries(summaries: &[FileSummary]) -> FindingSummary {
         combined.hostile_category_breadth,
     ) = category_breadth(&combined.sample_paths);
     combined
+}
+
+/// `f` of every item, in order, computed on a few threads of this call's
+/// own rather than the pool's.
+fn map_apart<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    const THREADS: usize = 16;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+    let part = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = items
+            .chunks(part)
+            .map(|chunk| scope.spawn(|| chunk.iter().map(&f).collect::<Vec<U>>()))
+            .collect();
+        let mut all = Vec::with_capacity(items.len());
+        for part in parts {
+            all.extend(
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        all
+    })
 }
 
 #[cfg(test)]

@@ -129,6 +129,7 @@
 //! load with an error: a silently ignored threshold table degrades every
 //! verdict.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -497,15 +498,38 @@ impl Model {
         general_features: &[f32],
         parsed: &ParsedReport,
     ) -> Result<(Decision, Vec<RouteScore>, Vec<SkippedRoute>)> {
+        self.predict_routed(file_type, || Ok(Cow::Borrowed(general_features)), parsed)
+    }
+
+    /// [`Self::predict_for_report_detailed`] for a caller yet to build the
+    /// general feature vector: `general` builds it, standardized, on this
+    /// thread. For a report of many files that is beside the specialists
+    /// reading theirs, not ahead of them.
+    pub(crate) fn predict_for_report_beside(
+        &self,
+        file_type: &str,
+        general: impl FnOnce() -> Result<Vec<f32>>,
+        parsed: &ParsedReport,
+    ) -> Result<(Decision, Vec<RouteScore>, Vec<SkippedRoute>)> {
+        self.predict_routed(file_type, || general().map(Cow::Owned), parsed)
+    }
+
+    fn predict_routed<'f>(
+        &self,
+        file_type: &str,
+        general: impl FnOnce() -> Result<Cow<'f, [f32]>>,
+        parsed: &ParsedReport,
+    ) -> Result<(Decision, Vec<RouteScore>, Vec<SkippedRoute>)> {
         // An empty file can acquire a type from its name and trigger a model
         // route without any content. Keep the caller's static trait floor.
         if parsed.is_empty_file() {
+            general()?;
             let level = self.active_level.map_or(Level::Manual, |_| Level::Clean);
             return Ok((self.benign_fallback(&[], level), Vec::new(), Vec::new()));
         }
         let policy = self.routes.policies.policy_for(file_type);
         let (route_probs, scores, mut skipped) =
-            self.score_routes(file_type, policy, general_features, parsed)?;
+            self.score_routes(file_type, policy, general, parsed)?;
         let decision = self.decide(file_type, policy, &route_probs, &mut skipped);
         Ok((decision, scores, skipped))
     }
@@ -514,11 +538,16 @@ impl Model {
     /// `(probabilities, RouteScore list, SkippedRoute list)` triple. The
     /// per-route `RouteScore.classification` uses the policy's per-route
     /// classifier when available, else the route's own thresholds.
-    fn score_routes(
+    /// Fewest files in a report for its specialist routes to be scored on
+    /// threads of their own: below it a route's features take less time than
+    /// starting a thread for them.
+    pub(crate) const ROUTES_APART_FILES: usize = 256;
+
+    fn score_routes<'f>(
         &self,
         file_type: &str,
         policy: Option<&RoutePolicy>,
-        general_features: &[f32],
+        general: impl FnOnce() -> Result<Cow<'f, [f32]>>,
         parsed: &ParsedReport,
     ) -> Result<(Vec<RouteProbability>, Vec<RouteScore>, Vec<SkippedRoute>)> {
         // Select specialists by ARCHIVE format, not compression: a `.tgz`
@@ -536,10 +565,11 @@ impl Model {
             None => own.map_or(Classification::Benign, |t| t.classify(score.probability)),
         };
         let score_general = || -> Result<Scored> {
+            let general_features = general()?;
             self.tables.ctx.validate_keyword_inputs(parsed)?;
             let score = RouteProbability::from_logit(
                 RouteId::GENERAL,
-                self.inner.predict_logit(general_features)?,
+                self.inner.predict_logit(&general_features)?,
             );
             Ok(Scored {
                 class: classify(&score, Some(&self.thresholds)),
@@ -560,19 +590,59 @@ impl Model {
             }))
         };
         // Files (including embedded members) already score in parallel. These
-        // three short route calls do not need another nested join: a rayon worker
+        // short route calls do not need another nested join: a rayon worker
         // waiting there can steal a long, unrelated archive task and delay the
         // otherwise completed file. Keep the same result and error ordering.
-        let general = score_general();
-        let group_score = score_specialist(group);
-        let filetype_score = score_specialist(filetype);
         let additional = self
             .routes
             .additional_policy_routes(file_type, &type_key, group_key);
-        let additional_scores = additional
-            .iter()
-            .map(|&entry| score_specialist(Some(entry)))
+        let specialists: Vec<Option<(RouteId, &Route)>> = [group, filetype]
+            .into_iter()
+            .chain(additional.iter().map(|&entry| Some(entry)))
+            .collect();
+        // A report of many files is another matter: each route walks every
+        // file's findings for its own vocabulary, and a 10,400-member APK's
+        // three specialists took 0.35 s one after another with the
+        // container's verdict waiting on them. Those run side by side, on
+        // threads of their own, which wait on nothing the pool holds and
+        // steal nothing from it, and the general route's features are built
+        // here meanwhile: one after the other they were 0.45 s of that APK.
+        let many = parsed.file_count() >= Self::ROUTES_APART_FILES
+            && specialists.iter().flatten().next().is_some();
+        let (general, mut specialist_scores): (_, Vec<Result<Option<Scored>>>) = if many {
+            std::thread::scope(|scope| {
+                let score_specialist = &score_specialist;
+                let running: Vec<_> = specialists
+                    .iter()
+                    .map(|&entry| scope.spawn(move || score_specialist(entry)))
+                    .collect();
+                let general = score_general();
+                let specialists = running
+                    .into_iter()
+                    .map(|route| {
+                        route
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect();
+                (general, specialists)
+            })
+        } else {
+            let general = score_general();
+            let specialists = specialists
+                .iter()
+                .map(|&entry| score_specialist(entry))
+                .collect();
+            (general, specialists)
+        };
+        // Errors surface in the order the routes were once scored in.
+        let additional_scores = specialist_scores
+            .split_off(2)
+            .into_iter()
             .collect::<Result<Vec<_>>>()?;
+        let mut pair = specialist_scores.into_iter();
+        let group_score = pair.next().unwrap_or(Ok(None));
+        let filetype_score = pair.next().unwrap_or(Ok(None));
 
         let mut route_probs = Vec::with_capacity(3);
         let mut scores = Vec::with_capacity(3);

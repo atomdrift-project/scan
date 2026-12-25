@@ -29,6 +29,7 @@ mod replay;
 mod retention;
 mod run;
 mod score_memo;
+mod stall;
 mod turns;
 mod v8;
 pub use v8::FprPolicy;

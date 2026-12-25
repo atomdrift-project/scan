@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use rustc_hash::FxHashMap;
+
 use super::name_index::{NameIndex, Slots};
 use super::report::{FileSummary, FindingSummary, ParsedReport, RawNeeds, ranked_ngram_paths};
 use super::spec::{FeatureSpec, KEY_METRICS, KeywordSource};
@@ -80,9 +82,9 @@ pub struct ExtractContext {
     pub(super) crit_tokens: HashSet<String>,
 
     // Optimized bigram/trigram lookups
-    pub(super) path_to_id: HashMap<String, u32>,
-    pub(super) bigram_id_lookup: HashMap<(u32, u32), usize>,
-    pub(super) trigram_id_lookup: HashMap<(u32, u32, u32), usize>,
+    pub(super) path_to_id: FxHashMap<String, u32>,
+    pub(super) bigram_id_lookup: FxHashMap<(u32, u32), usize>,
+    pub(super) trigram_id_lookup: FxHashMap<(u32, u32, u32), usize>,
 
     // Per-family map from vocab index -> the real `feature_names` slot for that
     // member, resolved by NAME in `new()`. `None` at a position means that vocab
@@ -577,23 +579,23 @@ impl ExtractContext {
 fn ngram_id_lookups(
     spec: &FeatureSpec,
 ) -> (
-    HashMap<String, u32>,
-    HashMap<(u32, u32), usize>,
-    HashMap<(u32, u32, u32), usize>,
+    FxHashMap<String, u32>,
+    FxHashMap<(u32, u32), usize>,
+    FxHashMap<(u32, u32, u32), usize>,
 ) {
-    let mut path_to_id: HashMap<String, u32> = HashMap::new();
+    let mut path_to_id: FxHashMap<String, u32> = FxHashMap::default();
     let mut id = |path: &str| {
         let next = u32::try_from(path_to_id.len()).unwrap_or(u32::MAX);
         *path_to_id.entry(path.to_owned()).or_insert(next)
     };
-    let mut bigrams = HashMap::new();
+    let mut bigrams = FxHashMap::default();
     for (i, bigram) in spec.bigram_vocab.iter().enumerate() {
         if let [a, b] = bigram.split(" + ").collect::<Vec<_>>()[..] {
             let (a, b) = (id(a), id(b));
             bigrams.insert((a.min(b), a.max(b)), i);
         }
     }
-    let mut trigrams = HashMap::new();
+    let mut trigrams = FxHashMap::default();
     for (i, trigram) in spec.trigram_vocab.iter().enumerate() {
         if let [a, b, c] = trigram.split(" + ").collect::<Vec<_>>()[..] {
             let mut ids = [id(a), id(b), id(c)];

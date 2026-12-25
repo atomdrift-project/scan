@@ -1,0 +1,24 @@
+# Stands in for the `xz2` crate through `[patch.crates-io]`, so that every
+# crate in a build that asks for `xz2` gets the maintained `liblzma` crate,
+# which `xz2` was forked into and whose API is the same.
+#
+# `xz2` 0.1.7 is the last release and bundles xz 5.2; `liblzma` bundles
+# xz 5.8, whose decoder is twice as fast on x86-64: a 34 MB `.tar.xz` of
+# 105 MB decoded in 0.62 s against 1.32 s. Both link `lzma`, so one build
+# cannot hold the two: a crate that moves to `liblzma` by name leaves no
+# room for one that still names `xz2` (as `apple-xar` does), and this
+# moves them all at once.
+[package]
+name = "xz2"
+version = "0.1.7"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The xz2 API, provided by the liblzma crate"
+publish = false
+
+[dependencies]
+liblzma = { version = "0.4.9", default-features = false }
+
+[features]
+# Build the bundled xz and link it statically, as `xz2`'s feature did.
+static = ["liblzma/static"]

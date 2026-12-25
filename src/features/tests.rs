@@ -564,15 +564,21 @@ fn individual_scoring_reuses_included_members_and_parses_gaps() {
         .collect();
     let needs = RawNeeds::all();
     let parent = ParsedReport::from_compact_files(&[&files[0], &files[1], &files[3]], needs);
-    let original = parent.summaries[2].raw_findings.as_ptr();
-    let inputs = parent.into_member_inputs(files.iter().skip(1));
+    let inputs = parent.member_inputs(files.iter().skip(1));
     assert_eq!(inputs.len(), 4);
     for input in inputs {
         let expected = ParsedReport::from_compact_file(input.file, needs);
+        // The parent's own summary of the member, where it has one.
+        let held = match input.file.id {
+            1 => Some(&parent.summaries[1]),
+            3 => Some(&parent.summaries[2]),
+            _ => None,
+        };
+        assert_eq!(
+            input.summary.map(std::ptr::from_ref),
+            held.map(std::ptr::from_ref)
+        );
         let actual = input.parse(needs);
-        if actual.summaries[0].id == Some(3) {
-            assert_eq!(actual.summaries[0].raw_findings.as_ptr(), original);
-        }
         assert_eq!(actual.summaries, expected.summaries);
         assert_eq!(actual.sample_score, expected.sample_score);
         assert_eq!(actual.formula_str, expected.formula_str);
