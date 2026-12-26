@@ -26,16 +26,11 @@ fn benign_verdict_leads_the_summary() {
     summary.total_files = 3;
     summary.benign = 3;
     assert!(summary_status_line(&summary).contains("3 files scanned, all graded benign"));
+    // Rules that matched do not change what a file graded benign is called.
     summary.static_flags = 1;
     let line = summary_status_line(&summary);
-    assert!(line.contains("1 with severe static findings"));
-    assert!(!line.contains("scanned") && !line.contains('\u{2713}'));
-    // A file a verdict already counts is not counted a second time for the
-    // findings that earned it.
-    summary.hostile = 1;
-    let line = strip_ansi(&summary_status_line(&summary));
     assert!(
-        line.contains("1 hostile") && !line.contains("severe"),
+        line.contains('\u{2713}') && line.contains("3 files scanned, all graded benign"),
         "{line}"
     );
 }

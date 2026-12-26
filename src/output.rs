@@ -1021,7 +1021,6 @@ pub(crate) fn summary_status_line(summary: &ScanSummary) -> String {
         suspicious,
         dual_use,
         errors,
-        static_flags,
         dependency_attention: crate::engine::DependencyAttention { flagged_candidates },
         ..
     } = *summary;
@@ -1033,7 +1032,7 @@ pub(crate) fn summary_status_line(summary: &ScanSummary) -> String {
     // A clean verdict leads the line whatever else the scan has to report. A
     // flagged dependency candidate swaps the ✓ for a warning mark but still
     // states the grade.
-    if hostile == 0 && suspicious == 0 && dual_use == 0 && errors == 0 && static_flags == 0 {
+    if hostile == 0 && suspicious == 0 && dual_use == 0 && errors == 0 {
         let verdict = match total_files {
             1 => "1 file scanned, graded benign".to_string(),
             n => format!("{} files scanned, all graded benign", with_commas(n.into())),
@@ -1060,23 +1059,11 @@ pub(crate) fn summary_status_line(summary: &ScanSummary) -> String {
         plural(total_files)
     );
     let mut parts = vec![ink.fg(p.dim, &files), ink.fg(p.dim, &elapsed)];
-    // Severe findings are counted whatever the grade, so a file a verdict
-    // already counts is in both: the count is news only when no verdict is.
-    let severe = if hostile + suspicious + dual_use == 0 {
-        static_flags
-    } else {
-        0
-    };
     for (n, color, text) in [
         (hostile, p.hostile, format!("{hostile} hostile")),
         (suspicious, p.suspicious, format!("{suspicious} suspicious")),
         (dual_use, p.dual_use, format!("{dual_use} dual-use")),
         (errors, p.header_path, format!("{errors} errors")),
-        (
-            severe,
-            p.warning,
-            format!("{severe} with severe static findings"),
-        ),
         (flagged_candidates, p.warning, candidates),
     ] {
         if n > 0 {
