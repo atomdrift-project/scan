@@ -93,9 +93,6 @@ All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions foll
 - Models with a million features load faster, because names are checked in order instead of looked up individually.
 
 ## 3.2.0 (2026-12-22)
-w 
-
-
 
 ### Security
 
