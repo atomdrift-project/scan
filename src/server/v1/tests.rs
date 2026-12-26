@@ -1387,17 +1387,19 @@ async fn a_held_full_result_is_served_without_an_analysis() -> anyhow::Result<()
     }
 
     // A caller who asks for current truth gets the primary's.
-    answer_to(
+    let (status, _, served) = answer_to(
         &router,
         "GET",
         &format!("/v1/lookup?sha256={sha}&full=1&fresh=1"),
         "",
     )
     .await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(served, full);
+    // Background intake from the analyze request can arrive at any point.
     let asked = asked.lock().expect("log").clone();
-    assert_eq!(
-        asked.last().map(String::as_str),
-        Some(format!("/v1/files/{sha}/result?fresh=1").as_str()),
+    assert!(
+        asked.contains(&format!("/v1/files/{sha}/result?fresh=1")),
         "{asked:?}"
     );
 
