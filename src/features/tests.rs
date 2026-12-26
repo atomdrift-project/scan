@@ -671,7 +671,7 @@ fn file_symbols_picks_up_targets_and_members() {
         "symbols are sorted for the n-gram writers"
     );
     assert_eq!(
-        FileSummary::from_compact(&file, RawNeeds::all()).symbols,
+        *FileSummary::from_compact(&file, RawNeeds::all()).symbols,
         syms
     );
 
@@ -949,15 +949,17 @@ fn ngram_writes_match_vocab_membership_on_both_probe_paths() {
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
         ] {
             let summary = FileSummary {
-                raw_findings: fired
-                    .iter()
-                    .map(|&i| RawFinding {
-                        id: format!("p{i}::rule"),
-                        conf: 1.0,
-                        crit: CRIT_NOTABLE,
-                        ..RawFinding::default()
-                    })
-                    .collect(),
+                raw_findings: Arc::new(
+                    fired
+                        .iter()
+                        .map(|&i| RawFinding {
+                            id: format!("p{i}::rule"),
+                            conf: 1.0,
+                            crit: CRIT_NOTABLE,
+                            ..RawFinding::default()
+                        })
+                        .collect(),
+                ),
                 ..FileSummary::default()
             };
             let mut got = vec![0.0f32; spec.total_features];
@@ -985,6 +987,42 @@ fn ngram_writes_match_vocab_membership_on_both_probe_paths() {
                 spec.bigram_vocab.len()
             );
         }
+
+        // A report large enough for its files to be ranked in runs apart
+        // marks what its files mark one by one.
+        let file = |n: usize| FileSummary {
+            raw_findings: Arc::new(
+                (0..10)
+                    .filter(|i| n % 10 == *i || (n / 10) % 10 == *i)
+                    .map(|i| RawFinding {
+                        id: format!("p{i}::rule"),
+                        conf: 1.0,
+                        crit: CRIT_NOTABLE,
+                        ..RawFinding::default()
+                    })
+                    .collect(),
+            ),
+            ..FileSummary::default()
+        };
+        let many: Vec<FileSummary> = (0..super::report::APART_FILES * 2 + 3).map(file).collect();
+        let marks = |files: &[FileSummary]| {
+            let mut got = vec![0.0f32; spec.total_features];
+            let w = &mut FeatureWriter {
+                vec: &mut got,
+                lookup: &ctx.absolute_lookup,
+            };
+            ctx.write_bigram_features(files, w, &ctx.bigram_slots);
+            ctx.write_trigram_features(files, w);
+            got
+        };
+        let mut one_by_one = vec![0.0f32; spec.total_features];
+        for file in &many {
+            for (all, own) in one_by_one.iter_mut().zip(marks(std::slice::from_ref(file))) {
+                *all = all.max(own);
+            }
+        }
+        assert!(one_by_one.contains(&1.0) && one_by_one.contains(&0.0));
+        assert_eq!(marks(&many), one_by_one);
     }
 }
 

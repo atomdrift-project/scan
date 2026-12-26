@@ -55,7 +55,7 @@ pub(super) fn write_optional_finding_features(parsed: &ParsedReport, w: &mut Fea
         let values: Vec<f64> = parsed
             .summaries
             .iter()
-            .flat_map(|s| &s.raw_findings)
+            .flat_map(|s| s.raw_findings.iter())
             .filter(|f| !f.id.is_empty() && f.conf >= MIN_CONFIDENCE)
             .map(|f| f.conf)
             .collect();
@@ -82,7 +82,7 @@ pub(super) fn write_optional_finding_features(parsed: &ParsedReport, w: &mut Fea
         let mut ids: Vec<&str> = parsed
             .summaries
             .iter()
-            .flat_map(|s| &s.raw_findings)
+            .flat_map(|s| s.raw_findings.iter())
             .map(|f| f.id.as_str())
             .filter(|s| !s.is_empty())
             .collect();
@@ -115,7 +115,7 @@ pub(super) fn write_optional_finding_features(parsed: &ParsedReport, w: &mut Fea
             "objectives/execution/interpreter/eval",
             "objectives/execution/lure/document",
         ];
-        for finding in parsed.summaries.iter().flat_map(|s| &s.raw_findings) {
+        for finding in parsed.summaries.iter().flat_map(|s| s.raw_findings.iter()) {
             if let Some(index) = prefixes.iter().position(|p| finding.id.starts_with(p)) {
                 counts[index] += 1;
             }
@@ -147,7 +147,7 @@ fn lexical_distance(a: &str, b: &str) -> usize {
 }
 
 pub(super) fn write_aggregate_features(parsed: &ParsedReport, w: &mut FeatureWriter<'_>) {
-    let summary = &parsed.combined;
+    let summary = parsed.combined();
     let summaries = parsed.summaries.as_slice();
     let breadth = PathBreadth::new(summary);
     write_breadth_features(summary, &breadth, w);

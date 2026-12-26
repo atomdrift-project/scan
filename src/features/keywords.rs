@@ -65,6 +65,31 @@ impl FileKeywords {
             .map(String::as_str)
     }
 
+    /// The words of all of `files` as one file's, and the first of their
+    /// findings with a blank description.
+    pub(super) fn pooled<'a>(files: impl IntoIterator<Item = &'a Self>) -> Self {
+        // A word already held costs no allocation.
+        fn add(into: &mut HashSet<String>, from: &HashSet<String>) {
+            for word in from {
+                if !into.contains(word) {
+                    into.insert(word.clone());
+                }
+            }
+        }
+        let mut all = Self::default();
+        for file in files {
+            add(&mut all.ids, &file.ids);
+            add(&mut all.descriptions, &file.descriptions);
+            add(&mut all.full_ids, &file.full_ids);
+            add(&mut all.context, &file.context);
+            if all.missing_description.is_none() {
+                all.missing_description
+                    .clone_from(&file.missing_description);
+            }
+        }
+        all
+    }
+
     /// Whether a finding that passed the confidence gate has a blank description.
     #[must_use]
     pub const fn misses_description(&self) -> bool {
@@ -154,9 +179,13 @@ impl ExtractContext {
         parsed: &ParsedReport,
         writer: &mut FeatureWriter<'_>,
     ) {
+        if self.keyword_slots.is_empty() {
+            return;
+        }
+        let pools = parsed.keywords();
         for (source, (words, slots)) in &self.keyword_slots {
-            for summary in &parsed.summaries {
-                for word in summary.keywords.words(*source) {
+            for pool in pools {
+                for word in pool.words(*source) {
                     if let Some(slot) = words.get(word).and_then(|member| slots.get(member)) {
                         writer.set_slot(slot, 1.0);
                     }

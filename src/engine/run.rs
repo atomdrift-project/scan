@@ -151,12 +151,28 @@ pub fn run_paths(
 /// The one file a terminal scan analyzes under a spinner is read, hashed and
 /// unpacked by one call before it asks for a rule (see [`analyze_alone`]), so
 /// its rules only start loading here and load beside all of that: waiting
-/// for them first added their ~150 ms to the scan of a large archive. Any
-/// other scan fans out, and has them built before its workers start.
+/// for them first added their ~150 ms to the scan of a large archive.
+///
+/// A scan of a tree with no banner to print starts its rules here too, with
+/// the indexes its workers share, and YARA loads beside them: its files are
+/// hashed, read and parsed meanwhile, and each worker waits at its first use
+/// of a rule. Loaded first, the three took 0.5 s one after another before a
+/// file was opened. Rules that fail to load are repaired where the workers
+/// wait (see `traits_repo::rules_repair`).
+///
+/// Any other scan has them built before its workers start: its banner
+/// counts them, or it is of a few files whose types choose its indexes.
 fn ready_rules(paths: &[PathBuf], alone: bool, config: &ScanConfig) {
-    if alone && config.format() == OutputFormat::Terminal {
+    let terminal = config.format() == OutputFormat::Terminal;
+    if alone && terminal {
         cleave::preload_rules(&analysis_options(config));
         ensure_yara_engine_warmed(true);
+    } else if !terminal && !super::few_files(paths) {
+        cleave::preload_rules_for_scan(&analysis_options(config));
+        ensure_yara_engine_warmed(true);
+        // The rule loader releases the rule text too: whichever of the two
+        // finishes last finds it idle.
+        cleave::release_rule_sources();
     } else {
         prefetch_cleave_resources_for(paths);
     }
@@ -869,6 +885,7 @@ fn analysis_options(config: &ScanConfig) -> AnalysisOptions {
     let mut opts = AnalysisOptions {
         compact_members: true,
         slow_rule_ms: config.slow_rule_ms(),
+        rules_repair: Some(crate::traits_repo::rules_repair()),
         ..Default::default()
     };
     add_zip_passwords(&mut opts, config.zip_passwords());

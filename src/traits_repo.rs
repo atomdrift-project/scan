@@ -186,6 +186,15 @@ pub(crate) fn load_mapper() -> Result<Arc<cleave::CapabilityMapper>> {
     load_engine(&opts).map(|engine| Arc::clone(engine.rules()))
 }
 
+/// What cleave does about installed traits that do not load, for a scan
+/// whose traits load beside its first files: the quiet update a scan that
+/// loads them first tries, once per process (see [`load_mapper`]).
+pub(crate) fn rules_repair() -> cleave::RulesRepair {
+    cleave::RulesRepair(Arc::new(|error: &str| {
+        matches!(try_quiet_update(&anyhow::anyhow!("{error}")), Some(Ok(())))
+    }))
+}
+
 /// After a cleave analysis fails on a path that did not prefetch traits, check
 /// whether traits failed to load and can be healed by a quiet auto-update.
 ///

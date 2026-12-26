@@ -12,7 +12,7 @@ use super::names::{
     EXPECTED_GHOSTS, FORMAT_FEATURE_NAMES, FORMAT_GROUPS, GAP_FEATURE_NAMES,
     INTENT_GAP_FEATURE_NAMES, MISSING_FEATURE_NAMES,
 };
-use super::report::{FileSummary, FindingSummary, metric_fields};
+use super::report::{APART_FILES, FileSummary, FindingSummary, metric_fields, runs_apart};
 use super::spec::{INTENT_GAP_CATEGORIES, KEY_METRICS, LOGIC_GAP_CATEGORIES};
 use super::write::{TRIPLE_SPAN, capped_triples};
 use super::{CRIT_NOTABLE, CRIT_SUSPICIOUS, FeatureWriter, trait_path};
@@ -336,18 +336,16 @@ pub(super) fn write_logic_gap_features(
         ),
     ];
 
-    let mut all_imports: HashSet<&str> = HashSet::new();
-    for s in summaries {
-        for imp in &s.imports {
-            all_imports.insert(imp.as_str());
-        }
-    }
+    // Whether any file imports `name`. Each category asks after a handful of
+    // names; pooling every file's imports to answer them hashed all of a
+    // 10,400-member archive's, once for each route.
+    let imported = |name: &str| summaries.iter().any(|s| s.imports.contains(name));
 
     for (target_cat, name) in LOGIC_GAP_CATEGORIES.iter().zip(GAP_FEATURE_NAMES.iter()) {
         if let Some((_, imports_set, traits_set)) =
             logic_gaps.iter().find(|(c, _, _)| c == target_cat)
         {
-            let has_import = imports_set.iter().any(|imp| all_imports.contains(*imp));
+            let has_import = imports_set.iter().any(|imp| imported(imp));
             let has_behavior = summary.sample_paths.iter().any(|(path, &max_ord)| {
                 max_ord >= CRIT_NOTABLE && traits_set.iter().any(|t| path.starts_with(t))
             });
@@ -440,18 +438,47 @@ pub(super) fn write_external_summary_features(summary: &FindingSummary, w: &mut 
 
 pub(super) type MetricMap = HashMap<String, HashMap<String, f64>>;
 
+/// The greatest value of each metric among `summaries`.
 pub(super) fn merge_metric_summaries(summaries: &[FileSummary]) -> MetricMap {
-    let mut merged: MetricMap = HashMap::new();
-    for s in summaries {
-        for (group, fields) in s.metrics.iter() {
-            let group_map = merged.entry(group.clone()).or_default();
-            for (fname, &val) in fields {
-                let e = group_map.entry(fname.clone()).or_insert(f64::NEG_INFINITY);
-                *e = f64::max(*e, val);
+    let in_order = |files: &[FileSummary]| {
+        let mut merged = MetricMap::new();
+        for file in files {
+            raise_metrics(&mut merged, &file.metrics);
+        }
+        merged
+    };
+    // A maximum is the same whatever runs it is taken in, and the thread
+    // parsing a large report is the one its verdict waits for: 40 ms of a
+    // 9,600-member APK's went here.
+    let mut runs = runs_apart(summaries, APART_FILES, in_order).into_iter();
+    let mut merged = runs.next().unwrap_or_default();
+    for run in runs {
+        raise_metrics(&mut merged, &run);
+    }
+    merged
+}
+
+/// Raise each of `merged`'s metrics to the greater of it and `more`'s.
+///
+/// A name is copied the first time it is met and looked up after that: a
+/// 10,400-file report names the same few dozen metrics in every file, and
+/// `entry` took an owned copy of each name for each file.
+pub(super) fn raise_metrics(merged: &mut MetricMap, more: &MetricMap) {
+    for (group, fields) in more {
+        if !merged.contains_key(group) {
+            merged.insert(group.clone(), HashMap::new());
+        }
+        let Some(group_map) = merged.get_mut(group) else {
+            continue;
+        };
+        for (fname, &val) in fields {
+            if let Some(max) = group_map.get_mut(fname) {
+                *max = f64::max(*max, val);
+            } else {
+                group_map.insert(fname.clone(), f64::max(f64::NEG_INFINITY, val));
             }
         }
     }
-    merged
 }
 
 /// G7: structure.

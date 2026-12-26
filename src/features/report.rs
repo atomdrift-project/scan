@@ -89,17 +89,21 @@ pub(super) struct FileSummary {
     pub(super) metrics: Arc<MetricMap>,
     pub(super) findings: Arc<FindingSummary>,
     pub(super) risk: FileRiskStats,
+    // What follows is read from the file once and never changed, and a
+    // summary is copied for every depth a route reads and again to score the
+    // file on its own, so the copies share it. Copied whole, a 10,400-member
+    // APK's summaries were most of each depth's rebuild.
     /// Import tokens (`name` and `lib!name`) for the logic-gap features.
-    pub(super) imports: HashSet<String>,
+    pub(super) imports: Arc<HashSet<String>>,
     /// Full `kv:` feature names from the metrics block. Empty unless a route
     /// reads the `kv:` family.
-    pub(super) kv_tokens: Vec<String>,
+    pub(super) kv_tokens: Arc<Vec<String>>,
     /// Normalized import/export/function/AST symbols, sorted and unique.
     /// Empty unless a route reads the `symbol:` family.
-    pub(super) symbols: Vec<String>,
+    pub(super) symbols: Arc<Vec<String>>,
     /// Findings reduced to the fields used for cross-file aggregation.
-    pub(super) raw_findings: Vec<RawFinding>,
-    pub(super) keywords: FileKeywords,
+    pub(super) raw_findings: Arc<Vec<RawFinding>>,
+    pub(super) keywords: Arc<FileKeywords>,
 }
 
 /// Which optional feature families are active for this route, so
@@ -178,16 +182,25 @@ pub struct ParsedReport {
     /// This parse rebuilt at other trait-path depths, built on first use.
     pub(super) depth_variants: Mutex<HashMap<usize, DepthVariant>>,
     pub(super) summaries: Vec<FileSummary>,
-    pub(super) combined: Arc<FindingSummary>,
+    /// See [`Self::combined`].
+    aggregate: OnceLock<Aggregate>,
+    /// See [`Self::keywords`]. Shared with this parse at other depths.
+    keywords: Arc<OnceLock<Vec<Arc<FileKeywords>>>>,
     pub(super) merged_metrics: Arc<MetricMap>,
     pub(super) formula_str: String,
     pub(super) elements_str: String,
     pub(super) sample_score: i64,
-    /// Sorted `tier:category[/sub]` tokens for the `crit:` n-grams.
-    pub(super) crit_tokens: Vec<String>,
     /// Distinct ATT&CK technique and MBC behavior codes, sorted.
     pub(super) attack_codes: Vec<String>,
     pub(super) mbc_codes: Vec<String>,
+}
+
+/// What a parse's files add up to at its trait-path depth.
+#[derive(Debug)]
+struct Aggregate {
+    combined: Arc<FindingSummary>,
+    /// Sorted `tier:category[/sub]` tokens for the `crit:` n-grams.
+    crit_tokens: Vec<String>,
 }
 
 /// The parent pass may omit a fixture or fetched payload. Keep every member
@@ -229,6 +242,63 @@ impl ParsedReport {
             vec![file],
             Some((&self.formula_str, self.sample_score)),
         ))
+    }
+
+    /// Every file's findings as one summary, at this parse's depth.
+    ///
+    /// Built by the first route to read it. The shared parse is at one depth
+    /// and each route reads its own, so a report all of whose routes read
+    /// other depths never reads this one: a 10,400-member APK's general,
+    /// archive and APK routes read depths 4, 4 and 5, and the depth-3
+    /// summary built with the parse was 60 ms that nothing read, on the
+    /// thread carrying the file to its verdict.
+    pub(super) fn combined(&self) -> &Arc<FindingSummary> {
+        &self.aggregate().combined
+    }
+
+    /// Sorted `tier:category[/sub]` tokens for the `crit:` n-grams.
+    pub(super) fn crit_tokens(&self) -> &[String] {
+        &self.aggregate().crit_tokens
+    }
+
+    /// The words of every file, in a few pools when the files are many. A
+    /// keyword feature is set by its word in any file, so these are all that
+    /// the routes' keyword features read.
+    ///
+    /// Pooled by the first route to read them, for every depth of this
+    /// parse: depth changes no word. Each route looked up every word of
+    /// every file in its own vocabulary, 55 ms apiece over a 9,600-member
+    /// APK, most of them words it had looked up for another member. The
+    /// pools are not merged into one: that is every word hashed again, on
+    /// the one thread the routes wait for.
+    pub(super) fn keywords(&self) -> &[Arc<FileKeywords>] {
+        self.keywords.get_or_init(|| {
+            let files = self.summaries.as_slice();
+            if files.len() < APART_FILES {
+                return files.iter().map(|f| Arc::clone(&f.keywords)).collect();
+            }
+            let pooled =
+                |run: &[FileSummary]| FileKeywords::pooled(run.iter().map(|f| &*f.keywords));
+            runs_apart(files, APART_FILES, pooled)
+                .into_iter()
+                .map(Arc::new)
+                .collect()
+        })
+    }
+
+    fn aggregate(&self) -> &Aggregate {
+        self.aggregate.get_or_init(|| {
+            // A lone file is its own aggregate: its ID sets are already
+            // deduplicated and each of its paths is its own maximum.
+            let combined = match self.summaries.as_slice() {
+                [file] => Arc::clone(&file.findings),
+                _ => Arc::new(summarize_report_summaries(&self.summaries)),
+            };
+            Aggregate {
+                crit_tokens: crit_category_tokens(&combined),
+                combined,
+            }
+        })
     }
 
     /// How many files the report holds: what its feature extraction scales
@@ -290,20 +360,15 @@ impl ParsedReport {
         } else {
             self.summaries.par_iter().map(at_depth).collect()
         };
-        // As `from_summaries`: a lone file is its own aggregate.
-        let combined = match summaries.as_slice() {
-            [file] => Arc::clone(&file.findings),
-            _ => Arc::new(summarize_report_summaries(&summaries)),
-        };
         // Depth changes how a finding's path is cut and nothing else: metrics
         // and technique codes read fields the cut leaves alone, so the default
         // parse's stand for every depth.
         Self {
             trait_path_depth: depth,
             depth_variants: Mutex::default(),
-            crit_tokens: crit_category_tokens(&combined),
             summaries,
-            combined,
+            aggregate: OnceLock::new(),
+            keywords: Arc::clone(&self.keywords),
             merged_metrics: Arc::clone(&self.merged_metrics),
             formula_str: self.formula_str.clone(),
             elements_str: self.elements_str.clone(),
@@ -408,21 +473,17 @@ impl ParsedReport {
             },
         );
 
-        // Every member is also a one-file report. Its ID sets are already
-        // deduplicated and each metric is its own maximum.
-        let (combined, merged_metrics) = match summaries.as_slice() {
-            [file] => (Arc::clone(&file.findings), Arc::clone(&file.metrics)),
-            _ => (
-                Arc::new(summarize_report_summaries(&summaries)),
-                Arc::new(merge_metric_summaries(&summaries)),
-            ),
+        // Every member is also a one-file report, each of whose metrics is
+        // its own maximum.
+        let merged_metrics = match summaries.as_slice() {
+            [file] => Arc::clone(&file.metrics),
+            _ => Arc::new(merge_metric_summaries(&summaries)),
         };
-        let crit_tokens = crit_category_tokens(&combined);
         let mut attack_codes: HashSet<&str> = HashSet::new();
         let mut mbc_codes: HashSet<&str> = HashSet::new();
         // An empty code is no code: collimator skips it, so counting it here would
         // put one technique or behavior more in every count than the model trained on.
-        for finding in summaries.iter().flat_map(|s| &s.raw_findings) {
+        for finding in summaries.iter().flat_map(|s| s.raw_findings.iter()) {
             if let Some(a) = finding.atk.as_deref().filter(|a| !a.is_empty()) {
                 attack_codes.insert(a);
             }
@@ -441,12 +502,12 @@ impl ParsedReport {
             trait_path_depth: BASE_TRAIT_PATH_DEPTH,
             depth_variants: Mutex::default(),
             summaries,
-            combined,
+            aggregate: OnceLock::new(),
+            keywords: Arc::default(),
             merged_metrics,
             formula_str,
             elements_str,
             sample_score,
-            crit_tokens,
             attack_codes,
             mbc_codes,
         }
@@ -515,7 +576,7 @@ impl FileDocument {
 
     /// The file's keyword words, for every source.
     #[must_use]
-    pub const fn keywords(&self) -> &FileKeywords {
+    pub fn keywords(&self) -> &FileKeywords {
         &self.summary.keywords
     }
 
@@ -629,7 +690,7 @@ impl FileSummary {
             .collect();
 
         Self {
-            keywords: keywords::file_keywords(file, needs),
+            keywords: Arc::new(keywords::file_keywords(file, needs)),
             id: Some(file.id),
             parent: file.parent,
             depth: file.depth,
@@ -650,18 +711,18 @@ impl FileSummary {
             metrics: Arc::new(metrics),
             findings: Arc::new(findings),
             risk,
-            imports,
-            kv_tokens: if needs.kv {
+            imports: Arc::new(imports),
+            kv_tokens: Arc::new(if needs.kv {
                 kv_tokens_with_options(metrics_value, needs.kv_shape, needs.kv_split)
             } else {
                 Vec::new()
-            },
-            symbols: if needs.symbol {
+            }),
+            symbols: Arc::new(if needs.symbol {
                 file_symbols(facts)
             } else {
                 Vec::new()
-            },
-            raw_findings,
+            }),
+            raw_findings: Arc::new(raw_findings),
         }
     }
 }
@@ -866,90 +927,140 @@ pub(super) fn category_breadth(sample_paths: &HashMap<String, u32>) -> (usize, u
     (susp_cats.len(), host_cats.len())
 }
 
-fn summarize_report_summaries(summaries: &[FileSummary]) -> FindingSummary {
-    let mut combined = FindingSummary::default();
+/// What a run of a report's files adds up to. How many distinct IDs they
+/// hold is known only of all the files together, so those are kept as sets
+/// until [`Tally::finish`].
+///
+/// The IDs borrow from the files: one `String` per qualifying finding per
+/// criticality tier is not allocated.
+#[derive(Default)]
+struct Tally<'a> {
+    combined: FindingSummary,
+    suspicious_ids: HashSet<&'a str>,
+    hostile_ids: HashSet<&'a str>,
+}
 
-    // Deduplicate unique IDs across all files, as training does in a second
-    // pass over every finding. The finding IDs borrow from `summaries` for the lifetime of this function,
-    // so the sets hold `&str` — matching `summarize_findings`'s shape — and
-    // avoid one `String` allocation per qualifying finding per criticality
-    // tier.
-    let mut suspicious_ids: HashSet<&str> = HashSet::new();
-    let mut hostile_ids: HashSet<&str> = HashSet::new();
-
-    for s in summaries {
-        let fs = &s.findings;
-        combined.filtered_finding_count += fs.filtered_finding_count;
-        combined.notable_finding_count += fs.notable_finding_count;
-        combined.suspicious_finding_count += fs.suspicious_finding_count;
-        combined.hostile_finding_count += fs.hostile_finding_count;
-        combined.third_party_count += fs.third_party_count;
-        combined.well_known_hostile += fs.well_known_hostile;
-        combined.well_known_suspicious += fs.well_known_suspicious;
-        combined.third_party_max_crit = combined.third_party_max_crit.max(fs.third_party_max_crit);
-        combined.well_known_max_crit = combined.well_known_max_crit.max(fs.well_known_max_crit);
-        combined.has_yara |= fs.has_yara;
-
-        for (path, &max_ord) in &fs.sample_paths {
-            raise(&mut combined.sample_paths, path, max_ord, u32::max);
-        }
-        for (path, &conf) in &fs.path_confidences {
-            raise(&mut combined.path_confidences, path, conf, f64::max);
-        }
-        for (path, &score) in &fs.path_scores {
-            raise(&mut combined.path_scores, path, score, f64::max);
-        }
-        combined
-            .finding_confidences
-            .extend(fs.finding_confidences.iter().copied());
-
-        // Re-scan raw findings to deduplicate unique IDs across files.
-        for finding in &s.raw_findings {
-            let fid = finding.id.as_str();
-            if fid.is_empty() {
-                continue;
-            }
-            if finding.conf < MIN_CONFIDENCE {
-                continue;
-            }
-            let crit = finding.crit;
-            if crit >= CRIT_SUSPICIOUS {
-                suspicious_ids.insert(fid);
-            }
-            if crit >= CRIT_HOSTILE {
-                hostile_ids.insert(fid);
+impl<'a> Tally<'a> {
+    fn of(files: &'a [FileSummary]) -> Self {
+        let mut tally = Self::default();
+        for file in files {
+            tally.add(&file.findings);
+            // Re-scan raw findings to deduplicate unique IDs across files,
+            // as training does in a second pass over every finding.
+            for finding in file.raw_findings.iter() {
+                let fid = finding.id.as_str();
+                if fid.is_empty() || finding.conf < MIN_CONFIDENCE {
+                    continue;
+                }
+                if finding.crit >= CRIT_SUSPICIOUS {
+                    tally.suspicious_ids.insert(fid);
+                }
+                if finding.crit >= CRIT_HOSTILE {
+                    tally.hostile_ids.insert(fid);
+                }
             }
         }
+        tally
     }
 
-    combined.unique_suspicious_ids = suspicious_ids.len();
-    combined.unique_hostile_ids = hostile_ids.len();
-    (
-        combined.suspicious_category_breadth,
-        combined.hostile_category_breadth,
-    ) = category_breadth(&combined.sample_paths);
-    combined
+    /// Add what one file's findings, or a later run's, come to.
+    fn add(&mut self, more: &FindingSummary) {
+        let all = &mut self.combined;
+        all.filtered_finding_count += more.filtered_finding_count;
+        all.notable_finding_count += more.notable_finding_count;
+        all.suspicious_finding_count += more.suspicious_finding_count;
+        all.hostile_finding_count += more.hostile_finding_count;
+        all.third_party_count += more.third_party_count;
+        all.well_known_hostile += more.well_known_hostile;
+        all.well_known_suspicious += more.well_known_suspicious;
+        all.third_party_max_crit = all.third_party_max_crit.max(more.third_party_max_crit);
+        all.well_known_max_crit = all.well_known_max_crit.max(more.well_known_max_crit);
+        all.has_yara |= more.has_yara;
+        for (path, &max_ord) in &more.sample_paths {
+            raise(&mut all.sample_paths, path, max_ord, u32::max);
+        }
+        for (path, &conf) in &more.path_confidences {
+            raise(&mut all.path_confidences, path, conf, f64::max);
+        }
+        for (path, &score) in &more.path_scores {
+            raise(&mut all.path_scores, path, score, f64::max);
+        }
+        all.finding_confidences
+            .extend(more.finding_confidences.iter().copied());
+    }
+
+    /// Add the tally of the files that follow these.
+    fn append(&mut self, later: Self) {
+        self.add(&later.combined);
+        self.suspicious_ids.extend(later.suspicious_ids);
+        self.hostile_ids.extend(later.hostile_ids);
+    }
+
+    fn finish(self) -> FindingSummary {
+        let mut combined = self.combined;
+        combined.unique_suspicious_ids = self.suspicious_ids.len();
+        combined.unique_hostile_ids = self.hostile_ids.len();
+        (
+            combined.suspicious_category_breadth,
+            combined.hostile_category_breadth,
+        ) = category_breadth(&combined.sample_paths);
+        combined
+    }
+}
+
+/// Fewest files to a run of a report's files summed beside its other runs
+/// (see [`runs_apart`]): as many as put a report's routes on threads of
+/// their own. A shorter run is summed sooner than a thread starts.
+pub(super) const APART_FILES: usize = crate::model::Model::ROUTES_APART_FILES;
+
+fn summarize_report_summaries(summaries: &[FileSummary]) -> FindingSummary {
+    // The first route to read a depth builds this with the others waiting
+    // for it and the file's verdict for them: one thread took 60 ms over a
+    // 9,600-member APK. Every sum, maximum and set here comes out the same
+    // whatever runs it is taken in, and the confidences keep the files'
+    // order.
+    let mut runs = runs_apart(summaries, APART_FILES, Tally::of).into_iter();
+    let mut all = runs.next().unwrap_or_default();
+    for run in runs {
+        all.append(run);
+    }
+    all.finish()
 }
 
 /// `f` of every item, in order, computed on a few threads of this call's
 /// own rather than the pool's.
 fn map_apart<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let run = |run: &[T]| run.iter().map(&f).collect::<Vec<U>>();
+    let mut all = Vec::with_capacity(items.len());
+    all.extend(runs_apart(items, 1, run).into_iter().flatten());
+    all
+}
+
+/// `f` of each of a few runs of `items`, in order, each on a thread of this
+/// call's own rather than the pool's. A run is at least `least` items long
+/// unless it is the last, and a lone run is `f`'s here.
+pub(super) fn runs_apart<'a, T: Sync, U: Send>(
+    items: &'a [T],
+    least: usize,
+    f: impl Fn(&'a [T]) -> U + Sync,
+) -> Vec<U> {
     const THREADS: usize = 16;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
-    let part = items.len().div_ceil(threads).max(1);
+    let run = items.len().div_ceil(threads).max(least).max(1);
+    if items.len() <= run {
+        return vec![f(items)];
+    }
     std::thread::scope(|scope| {
-        let parts: Vec<_> = items
-            .chunks(part)
-            .map(|chunk| scope.spawn(|| chunk.iter().map(&f).collect::<Vec<U>>()))
+        let runs: Vec<_> = items
+            .chunks(run)
+            .map(|run| scope.spawn(|| f(run)))
             .collect();
-        let mut all = Vec::with_capacity(items.len());
-        for part in parts {
-            all.extend(
-                part.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            );
-        }
-        all
+        runs.into_iter()
+            .map(|run| {
+                run.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
     })
 }
 
@@ -975,7 +1086,7 @@ mod tests {
         for parsed in [&report, &deep] {
             assert!(!parsed.merged_metrics.is_empty());
             assert_eq!(
-                *parsed.combined,
+                **parsed.combined(),
                 summarize_report_summaries(&parsed.summaries)
             );
             assert_eq!(
@@ -983,5 +1094,59 @@ mod tests {
                 merge_metric_summaries(&parsed.summaries)
             );
         }
+    }
+
+    /// A report large enough to be summed in runs side by side comes to
+    /// what its files sum to one after another, and its pooled keywords to
+    /// every file's.
+    #[test]
+    fn a_large_report_sums_in_runs_as_it_does_in_order() {
+        let files: Vec<cleave::types::CompactFile> = (0..APART_FILES * 3 + 7)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": i, "sha": format!("sha{i}"), "path": format!("member{i}"),
+                    "type": "go", "size": 1,
+                    "facts": {"metrics": {"binary": {"overall_entropy": (i * 37 % 800) as f64 / 100.0},
+                                          format!("group{}", i % 3): {"count": i}}},
+                    "traits": [
+                        {"id": format!("a/b{}/c::shared", i % 5), "crit": 3 + i % 3,
+                         "conf": 0.66 + (i % 30) as f64 / 100.0, "desc": format!("word{} common", i % 11)},
+                        {"id": format!("x/y/z::only{i}"), "crit": 5, "conf": 0.9, "desc": "rare"},
+                        {"id": "third_party/yara::z", "crit": 4 + i % 2, "conf": 0.7 + (i % 7) as f64 / 100.0}
+                    ]
+                }))
+                .expect("compact fixture")
+            })
+            .collect();
+        let files: Vec<&cleave::types::CompactFile> = files.iter().collect();
+        let report = ParsedReport::from_compact_files(&files, RawNeeds::all());
+        assert!(report.summaries.len() >= APART_FILES);
+
+        let in_order = Tally::of(&report.summaries).finish();
+        assert!(in_order.unique_hostile_ids > APART_FILES);
+        assert_eq!(summarize_report_summaries(&report.summaries), in_order);
+        assert_eq!(**report.combined(), in_order);
+
+        let mut metrics = MetricMap::new();
+        for file in &report.summaries {
+            super::super::structure::raise_metrics(&mut metrics, &file.metrics);
+        }
+        assert!(metrics.len() >= 4);
+        assert_eq!(*report.merged_metrics, metrics);
+
+        fn words<'a>(pools: impl Iterator<Item = &'a FileKeywords>) -> Vec<&'a str> {
+            let described = super::super::spec::KeywordSource::Description;
+            let mut words: Vec<&str> = pools.flat_map(|pool| pool.words(described)).collect();
+            words.sort_unstable();
+            words.dedup();
+            words
+        }
+        let every_file = words(report.summaries.iter().map(|f| &*f.keywords));
+        assert!(every_file.len() > 11);
+        let pools = report.keywords();
+        assert_eq!(pools.len(), 4, "a pool to each run of {APART_FILES} files");
+        assert_eq!(words(pools.iter().map(|pool| &**pool)), every_file);
+        let deep = report.at_trait_path_depth(4);
+        assert!(std::ptr::eq(deep.keywords(), pools));
     }
 }

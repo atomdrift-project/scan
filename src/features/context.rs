@@ -12,7 +12,10 @@ use std::fmt::Write as _;
 use rustc_hash::FxHashMap;
 
 use super::name_index::{NameIndex, Slots};
-use super::report::{FileSummary, FindingSummary, ParsedReport, RawNeeds, ranked_ngram_paths};
+use super::report::{
+    APART_FILES, FileSummary, FindingSummary, ParsedReport, RawNeeds, ranked_ngram_paths,
+    runs_apart,
+};
 use super::spec::{FeatureSpec, KEY_METRICS, KeywordSource};
 use super::str_list::StrList;
 use super::structure::{
@@ -248,7 +251,7 @@ impl ExtractContext {
     /// layout order.
     fn write_features(&self, parsed: &ParsedReport, vec: &mut [f32]) {
         let summaries = parsed.summaries.as_slice();
-        let combined = &parsed.combined;
+        let combined = parsed.combined();
         let w = &mut FeatureWriter {
             vec,
             lookup: &self.absolute_lookup,
@@ -263,7 +266,7 @@ impl ExtractContext {
         // Only tokens the vocabularies name: any other forms no feature, and
         // left in, it would count toward the n-gram size caps.
         let crit: Vec<&str> = parsed
-            .crit_tokens
+            .crit_tokens()
             .iter()
             .map(String::as_str)
             .filter(|t| self.crit_tokens.contains(*t))
@@ -321,10 +324,19 @@ impl ExtractContext {
         }
         write_silent_packer_signal(summaries, combined.filtered_finding_count, w);
         if self.kv {
-            for s in summaries {
-                for token in &s.kv_tokens {
-                    w.set_token(token, 1.0);
-                }
+            // Few of a file's tokens are features of the route, and finding
+            // that out is a probe into a table no cache holds: a 10,400-member
+            // archive's were a third of the time a route took to read it. The
+            // probes only read, so a large report's are made in runs apart.
+            let lookup = w.lookup;
+            let slots = runs_apart(summaries, APART_FILES, |run| {
+                run.iter()
+                    .flat_map(|s| s.kv_tokens.iter())
+                    .filter_map(|token| lookup.get(token))
+                    .collect::<Vec<usize>>()
+            });
+            for slot in slots.into_iter().flatten() {
+                w.set_slot(slot, 1.0);
             }
         }
         if self.symbols {
@@ -410,7 +422,7 @@ impl ExtractContext {
     /// rare elements: the families read off the primary file's formula and
     /// risk score.
     fn write_formula_features(&self, parsed: &ParsedReport, w: &mut FeatureWriter<'_>) {
-        let combined = &parsed.combined;
+        let combined = parsed.combined();
         let formula_str = parsed.formula_str.as_str();
         let elements_str = parsed.elements_str.as_str();
         let sample_score = parsed.sample_score;
@@ -491,8 +503,7 @@ impl ExtractContext {
         w: &mut FeatureWriter<'_>,
         slots: &Slots,
     ) {
-        for s in summaries {
-            let ids = self.sorted_path_ids(s, 512);
+        for ids in self.all_sorted_path_ids(summaries, 512) {
             let n = ids.len();
             let mut mark = |idx: usize| {
                 if let Some(slot) = slots.get(idx) {
@@ -533,14 +544,28 @@ impl ExtractContext {
         ids
     }
 
+    /// [`Self::sorted_path_ids`] of each file, in order. Ranking a file's
+    /// paths reads its findings alone, so a large report's files are ranked
+    /// in runs apart.
+    fn all_sorted_path_ids(&self, summaries: &[FileSummary], rank_limit: usize) -> Vec<Vec<u32>> {
+        let ranked = |run: &[FileSummary]| -> Vec<Vec<u32>> {
+            run.iter()
+                .map(|s| self.sorted_path_ids(s, rank_limit))
+                .collect()
+        };
+        runs_apart(summaries, APART_FILES, ranked)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     /// Path-triple features, as [`Self::write_bigram_features`].
     pub(super) fn write_trigram_features(
         &self,
         summaries: &[FileSummary],
         w: &mut FeatureWriter<'_>,
     ) {
-        for s in summaries {
-            let ids = self.sorted_path_ids(s, 128);
+        for ids in self.all_sorted_path_ids(summaries, 128) {
             let n = ids.len();
             let mut mark = |idx: usize| {
                 if let Some(slot) = self.trigram_slots.get(idx) {

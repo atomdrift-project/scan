@@ -646,7 +646,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     } else {
         Vec::new()
     };
-    report.finalize();
+    report.finalize_moving_filefacts();
     // The sha256s of the sample's own files, captured before fetching grafts any
     // external payload onto report.files. The sample's own verdict is featurized
     // from these alone: fetched content is external — reached via a reference —

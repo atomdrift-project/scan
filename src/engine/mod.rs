@@ -619,13 +619,18 @@ pub fn prefetch_cleave_resources() {
 /// the same file types at once that building each index once up front wins.
 const FEW_FILES: usize = 4;
 
+/// Whether a scan of `paths` is of a few named files.
+pub(crate) fn few_files(paths: &[std::path::PathBuf]) -> bool {
+    paths.len() <= FEW_FILES && paths.iter().all(|path| path.is_file())
+}
+
 /// [`prefetch_cleave_resources`] for a scan of `paths`. A scan of a few
 /// named files leaves cleave's fan-out indexes to their first use: such a
 /// scan meets one or two file types, and an index over just their traits
 /// builds faster than the one over every trait that a fan-out's workers
 /// share. Anything else (a directory, a large batch) builds the shared ones.
 pub fn prefetch_cleave_resources_for(paths: &[std::path::PathBuf]) {
-    if paths.len() <= FEW_FILES && paths.iter().all(|path| path.is_file()) {
+    if few_files(paths) {
         prefetch_cleave_resources_for_few_files();
     } else {
         prefetch_cleave_resources();
