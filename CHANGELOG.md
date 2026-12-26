@@ -2,6 +2,22 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.4.1 (2026-12-25)
+
+### Features
+
+- Files changed by one patch are now judged together, so an attack split between them is seen whole.
+
+### Fixes
+
+- Findings on a whole patched file must now rest on added lines; the patch was blamed for the original's code.
+- Archives on busy shared hosts were analyzed one member at a time; a 76 second scan now takes 5.5.
+
+### Optimizations
+
+- Directory scans with machine-readable output now read files while rules load, starting about half a second sooner.
+- A few dozen stray asterisks in C source could stall a scan for billions of steps; it is linear now.
+
 ## 3.4.0 (2026-12-24)
 
 ### Features
