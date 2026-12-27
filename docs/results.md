@@ -39,6 +39,33 @@ or [JSON fields](JSON.md#--format-json-the-decision).
 A symbol in place of the percentage means [OpenHash](privacy.md#atomdrift-openhash)
 confirmed or reviewed the verdict (`✓`), raised it (`↑`), or lowered it (`↓`).
 
+## Browsing many results
+
+A scan of a large tree can flag more files than fit on a screen. Add `--tui`
+to watch them arrive in a full-screen list instead (macOS and Linux):
+
+```bash
+atomscan ~/Downloads --tui
+```
+
+The top of the screen lists each flagged file as it is found; below it is the
+selected file's card, exactly as the normal output prints it.
+
+<img src="media/tui.png" alt="The --tui results browser: a list of flagged files above the selected file's card" width="760">
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` (or `k` `j`) | Select a file |
+| `PgUp` `PgDn` | Scroll the card |
+| `f` | Show all, only hostile, or only suspicious files |
+| `c` | Copy the selected file's SHA-256 |
+| `q` | Leave once the scan is done; while it runs, press twice to stop it |
+
+When you leave, everything the normal output would have shown is printed to
+the terminal, so your scrollback ends up the same and the exit code is the
+same. `--tui` needs an interactive terminal, the default output format, and
+more than one file; otherwise atomscan says so and shows the normal output.
+
 ## When a file is flagged
 
 1. **Don't run it.** Check the highlighted code and where the file came from.

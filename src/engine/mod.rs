@@ -66,6 +66,9 @@ pub(crate) use self::pipeline::{
 #[doc(hidden)]
 pub use self::pipeline::{CpuLease, apply_pending_interpretation};
 pub use self::progress::LogWriter;
+/// Only the `--tui` browser (unix) shows the fetch note outside a bar.
+#[cfg(unix)]
+pub(crate) use self::progress::external_fetch_note;
 pub(crate) use self::progress::{
     PROGRESS_TICK, Progress, SPINNER, bar_active, external_fetch_finished, external_fetch_started,
     format_eta, print_above_bar,
@@ -153,6 +156,8 @@ pub struct ScanConfig {
     bloom: Option<Arc<Lookup>>,
     sidecars: bool,
     members: Members,
+    /// `--tui`: show the scan in the results browser; see [`Self::with_tui`].
+    tui: bool,
 }
 
 /// Which archive members a full result names.
@@ -202,6 +207,9 @@ impl ScanConfig {
             bloom,
             sidecars,
             members,
+            // Where results are shown, never what they are: the browser shows
+            // the same cards, so a replay kept by either run serves both.
+            tui: _,
         } = self;
         format!(
             "{model_dir:?}|{format:?}|{thresholds:?}|{filter:?}|{slow_rule_ms}|{extra}|{level:?}|{lookup_policy:?}|\
@@ -257,6 +265,7 @@ impl ScanConfig {
             bloom: None,
             sidecars: false,
             members: Members::Kept,
+            tui: false,
         })
     }
 
@@ -506,6 +515,21 @@ impl ScanConfig {
     /// OpenHash is then asked for its second opinion alone.
     pub(crate) fn takes_remote_answers(&self) -> bool {
         crate::remote::asking() && self.format() != crate::OutputFormat::JsonFull
+    }
+
+    /// Show a multi-file terminal scan in the interactive results browser
+    /// (`--tui`) instead of the streaming output. The caller has already
+    /// checked that the browser can open here.
+    #[must_use]
+    pub const fn with_tui(mut self, on: bool) -> Self {
+        self.tui = on;
+        self
+    }
+
+    /// Whether the results browser was asked for; see [`Self::with_tui`].
+    #[must_use]
+    pub const fn tui(&self) -> bool {
+        self.tui
     }
 
     /// The scan execution mode (defaults to [`crate::Mode::Slow`]).
@@ -766,6 +790,14 @@ pub fn render_saved_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--tui` reaches the scan through the config; off unless asked for.
+    #[test]
+    fn scan_config_carries_tui() {
+        let config = ScanConfig::new("/tmp/models", OutputFormat::Terminal, None).expect("config");
+        assert!(!config.tui());
+        assert!(config.with_tui(true).tui());
+    }
 
     /// A member is named by its path inside its container; an anonymous leaf
     /// of the artifact itself by its own step, never the local path the

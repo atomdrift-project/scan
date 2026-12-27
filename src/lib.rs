@@ -43,6 +43,9 @@ mod interrupt;
 mod retry;
 pub(crate) mod thread_priority;
 mod transfer;
+/// The `--tui` results browser.
+#[cfg(unix)]
+pub(crate) mod tui;
 
 // Everything below is public only because the `atomscan` binary, the
 // integration tests and the Atomdrift daemons built on this crate link it.
