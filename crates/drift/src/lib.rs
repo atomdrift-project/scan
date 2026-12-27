@@ -246,7 +246,7 @@ impl<'a> Change<'a> {
         new: Side<'a>,
         options: &'a AnalysisOptions,
         old_report: &AnalysisReport,
-        new_report: &AnalysisReport,
+        new_report: cleave::diff::DiffInput,
     ) -> Result<Self> {
         let compared = cleave::diff::diff_reports(
             (old.path, old_report),
@@ -299,6 +299,17 @@ impl<'a> Change<'a> {
         for section in self.sections()? {
             out.write_all(&section.text)?;
         }
+        Ok(())
+    }
+
+    /// Write the same unified patch without retaining its sections or computing interdiffs.
+    ///
+    /// # Errors
+    /// When a side cannot be read or the writer fails.
+    pub fn stream_patch(&self, out: impl Write) -> Result<()> {
+        let mut out = std::io::BufWriter::new(out);
+        patch::write(self.old.path, self.new.path, self.compared(), &mut out)?;
+        out.flush()?;
         Ok(())
     }
 

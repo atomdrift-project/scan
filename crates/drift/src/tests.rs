@@ -372,6 +372,13 @@ fn the_patch_covers_files_the_rules_ignore() {
     let paths: Vec<&str> = sections.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, ["pkg/changelog", "pkg/fresh", "pkg/gone"]);
     assert!(sections.iter().all(|s| s.shown));
+    let mut streamed = Vec::new();
+    super::patch::write(&old, &new, &compared, &mut streamed).unwrap();
+    let buffered: Vec<u8> = sections
+        .iter()
+        .flat_map(|s| s.text.iter().copied())
+        .collect();
+    assert_eq!(streamed, buffered);
     let text = String::from_utf8_lossy(&sections[0].text);
     assert!(text.ends_with("@@ -1 +1,2 @@\n+two\n one\n"), "{text}");
 }

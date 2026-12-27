@@ -42,8 +42,8 @@ pub struct Analysis<'a> {
     /// Build the version 8 body a hopper renewal sends.
     pub upload: bool,
     pub cpu_lease: Option<CpuLease>,
-    /// Keep the raw, pre-classification analysis for a release comparison.
-    pub retain_report: Option<&'a mut Option<cleave::AnalysisReport>>,
+    /// Keep the fields a release comparison needs from the raw analysis.
+    pub retain_diff: Option<&'a mut Option<cleave::diff::DiffInput>>,
     /// Queue work nobody is waiting on: it takes no big-whale slot, so it is
     /// never refused with [`WhaleSlotBusy`]. A server leaves this unset, and
     /// its router answers a refusal by trying another host. Nothing reroutes
@@ -75,7 +75,7 @@ impl<'a> Analysis<'a> {
             deps_for_upload: false,
             upload: false,
             cpu_lease: None,
-            retain_report: None,
+            retain_diff: None,
             background: false,
         }
     }
@@ -227,8 +227,8 @@ fn finish(
         anyhow::bail!("analysis cancelled");
     }
     analysis.mark("classify:report");
-    if let Some(retained) = analysis.retain_report {
-        *retained = Some(report.clone());
+    if let Some(retained) = analysis.retain_diff {
+        *retained = Some(cleave::diff::DiffInput::from_report(&report));
     }
     let r = analysis.resources;
     let cr = crate::engine::classify_report(

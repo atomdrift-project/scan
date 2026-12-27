@@ -101,7 +101,7 @@ pub(crate) fn changes(
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
-        archive.append_data(&mut header, &name, bytes.as_slice())?;
+        archive.append_data(&mut header, &name, bytes.as_ref())?;
         members += 1;
     }
     archive.finish()?;

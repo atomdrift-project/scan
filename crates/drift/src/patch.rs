@@ -3,7 +3,9 @@
 //! For a person to read. The findings are not made from it, so a file that
 //! cannot be shown here is named and never silently left out.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,8 +43,43 @@ pub(crate) fn sections(
     compared: &cleave::AnalysisReport,
 ) -> Result<Vec<Section>> {
     let mut out = Vec::new();
+    visit(old, new, compared, |name, before, after| {
+        let mut text = Vec::new();
+        let mut patched = Vec::new();
+        let shown = changed(name, before, after, &mut text, Some(&mut patched))?;
+        if !text.is_empty() {
+            out.push(Section {
+                path: name.to_owned(),
+                text,
+                shown,
+                patched,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn write(
+    old: &Path,
+    new: &Path,
+    compared: &cleave::AnalysisReport,
+    out: &mut impl Write,
+) -> Result<()> {
+    visit(old, new, compared, |name, before, after| {
+        changed(name, before, after, out, None)?;
+        Ok(())
+    })
+}
+
+fn visit(
+    old: &Path,
+    new: &Path,
+    compared: &cleave::AnalysisReport,
+    mut emit: impl FnMut(&str, Option<Content<'_>>, Option<Content<'_>>) -> io::Result<()>,
+) -> Result<()> {
     let Some(diff) = &compared.diff else {
-        return Ok(out);
+        return Ok(());
     };
     let (old, new) = readers(old, new)?;
     let (before, after) = (old.paths(), new.paths());
@@ -52,11 +89,6 @@ pub(crate) fn sections(
         if file.status == FileStatus::Unchanged || file.path.contains(DECODED) {
             continue;
         }
-        let there = |status| file.status != status;
-        let pair = (
-            there(FileStatus::Added).then(|| old.read(&file.path)),
-            there(FileStatus::Removed).then(|| new.read(&file.path)),
-        );
         seen.insert(&file.path);
         let name = crate::shown_path(&file.path);
         // A file found inside another that is text is shown by that one.
@@ -68,43 +100,53 @@ pub(crate) fn sections(
         {
             continue;
         }
-        out.extend(changed(&name, pair.0.transpose()?, pair.1.transpose()?));
+        let there = |status| file.status != status;
+        let pair = (
+            there(FileStatus::Added).then(|| old.read(&file.path)),
+            there(FileStatus::Removed).then(|| new.read(&file.path)),
+        );
+        let name = if name.is_empty() { "artifact" } else { &name };
+        emit(name, pair.0.transpose()?, pair.1.transpose()?)?;
     }
     for path in before.union(&after).filter(|path| !seen.contains(path)) {
+        if before.contains(path) && after.contains(path) && old.same_member(path, &new) {
+            continue;
+        }
         let there = |side: &BTreeSet<String>| side.contains(path);
         let a = there(&before).then(|| old.read(path)).transpose()?;
         let b = there(&after).then(|| new.read(path)).transpose()?;
-        out.extend(changed(&crate::shown_path(path), a, b));
+        let name = crate::shown_path(path);
+        let name = if name.is_empty() { "artifact" } else { &name };
+        emit(name, a, b)?;
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The section of one file, or `None` when it is the same on both sides or an
-/// archive, which is shown by its members.
-fn changed(name: &str, before: Option<Content>, after: Option<Content>) -> Option<Section> {
-    let name = if name.is_empty() { "artifact" } else { name };
-    let mut text = Vec::new();
-    let mut patched = Vec::new();
-    let shown = match (before, after) {
-        (Some(Content::Archive), _) | (_, Some(Content::Archive)) => return None,
+/// Render the unified diff for one file. Interdiffs are only needed for
+/// interpretation, where a change to a patch is shown by its target files.
+fn changed(
+    name: &str,
+    before: Option<Content<'_>>,
+    after: Option<Content<'_>>,
+    out: &mut impl Write,
+    patched: Option<&mut Vec<Section>>,
+) -> io::Result<bool> {
+    match (before, after) {
+        (Some(Content::Archive), _) | (_, Some(Content::Archive)) => Ok(false),
         (Some(Content::Unreadable), _) | (_, Some(Content::Unreadable)) => {
-            text.extend_from_slice(format!("Not shown: {name}\n").as_bytes());
-            false
+            writeln!(out, "Not shown: {name}")?;
+            Ok(false)
         }
         (before, after) => {
             let (before, after) = (before.and_then(bytes), after.and_then(bytes));
-            if is_patch(name) {
-                patched = patched_files(name, before.as_deref(), after.as_deref());
+            if let Some(patched) = patched
+                && is_patch(name)
+            {
+                *patched = patched_files(name, before.as_deref(), after.as_deref());
             }
-            section(name, before, after, &mut text)
+            section(name, before.as_deref(), after.as_deref(), out)
         }
-    };
-    (!text.is_empty()).then(|| Section {
-        path: name.to_owned(),
-        text,
-        shown,
-        patched,
-    })
+    }
 }
 
 fn is_patch(name: &str) -> bool {
@@ -133,14 +175,14 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
 }
 
 /// What a path in a diff holds on one side.
-pub(crate) enum Content {
-    Bytes(Vec<u8>),
+pub(crate) enum Content<'a> {
+    Bytes(Cow<'a, [u8]>),
     Archive,
     /// In an archive this cannot open, or nested inside another.
     Unreadable,
 }
 
-fn bytes(content: Content) -> Option<Vec<u8>> {
+fn bytes(content: Content<'_>) -> Option<Cow<'_, [u8]>> {
     match content {
         Content::Bytes(bytes) => Some(bytes),
         Content::Archive | Content::Unreadable => None,
@@ -149,7 +191,12 @@ fn bytes(content: Content) -> Option<Vec<u8>> {
 
 /// One file's part of the patch, and whether it is text that shows the
 /// change. An absent side is `/dev/null`.
-fn section(name: &str, old: Option<Vec<u8>>, new: Option<Vec<u8>>, out: &mut Vec<u8>) -> bool {
+fn section(
+    name: &str,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    out: &mut impl Write,
+) -> io::Result<bool> {
     let label = |side: &str, there: bool| {
         if there {
             format!("{side}/{name}")
@@ -160,24 +207,20 @@ fn section(name: &str, old: Option<Vec<u8>>, new: Option<Vec<u8>>, out: &mut Vec
     let labels = (label("a", old.is_some()), label("b", new.is_some()));
     let (old, new) = (old.unwrap_or_default(), new.unwrap_or_default());
     if old == new {
-        return false;
+        return Ok(false);
     }
-    if is_binary(&old) || is_binary(&new) {
-        out.extend_from_slice(
-            format!("Binary files {} and {} differ\n", labels.0, labels.1).as_bytes(),
-        );
-        return false;
+    if is_binary(old) || is_binary(new) {
+        writeln!(out, "Binary files {} and {} differ", labels.0, labels.1)?;
+        return Ok(false);
     }
     let diff = similar::TextDiff::configure()
         .timeout(PATIENCE)
-        .diff_lines(old.as_slice(), new.as_slice());
-    // Writing to a Vec cannot fail.
-    let _ = diff
-        .unified_diff()
+        .diff_lines(old, new);
+    diff.unified_diff()
         .context_radius(3)
         .header(&labels.0, &labels.1)
-        .to_writer(out);
-    true
+        .to_writer(out)?;
+    Ok(true)
 }
 
 /// As `git` decides it: a NUL near the start.
@@ -204,7 +247,8 @@ struct Opened {
 /// name holds the version by one name on both sides, so neither side can be
 /// read by its paths without knowing the other.
 pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, Reader<'a>)> {
-    let (mut old, mut new) = (Reader::open(old)?, Reader::open(new)?);
+    let mut old = Reader::open(old, None)?;
+    let mut new = Reader::open(new, Some(&old))?;
     for (file, a) in &mut old.archives {
         let Some(b) = new.archives.get_mut(file) else {
             continue;
@@ -229,7 +273,7 @@ pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, R
 }
 
 impl<'a> Reader<'a> {
-    fn open(root: &'a Path) -> Result<Self> {
+    fn open(root: &'a Path, baseline: Option<&Self>) -> Result<Self> {
         let mut side = Self {
             root,
             files: Vec::new(),
@@ -240,7 +284,12 @@ impl<'a> Reader<'a> {
                 Ok(inside) if inside != Path::new("") => inside.to_string_lossy().into_owned(),
                 _ => ROOT.to_owned(),
             };
-            if let Some(members) = ArchiveMembers::open(&on_disk)? {
+            let previous = baseline.and_then(|side| side.archives.get(&file));
+            let members = match previous {
+                Some(archive) => ArchiveMembers::open_comparing(&on_disk, &archive.members)?,
+                None => ArchiveMembers::open(&on_disk)?,
+            };
+            if let Some(members) = members {
                 let names = (members.names().into_iter())
                     .filter(|name| !name.ends_with('/') && !name.contains('!'))
                     .map(|name| (name.clone(), name))
@@ -253,7 +302,7 @@ impl<'a> Reader<'a> {
         Ok(side)
     }
 
-    pub(crate) fn read(&self, path: &str) -> Result<Content> {
+    pub(crate) fn read(&self, path: &str) -> Result<Content<'_>> {
         let (file, member) = split(path);
         let Some(member) = member else {
             let on_disk = if file == ROOT {
@@ -264,7 +313,7 @@ impl<'a> Reader<'a> {
             if cleave::detect_file_type(&on_disk).is_ok_and(|kind| kind.is_archive()) {
                 return Ok(Content::Archive);
             }
-            return Ok(Content::Bytes(std::fs::read(&on_disk)?));
+            return Ok(Content::Bytes(Cow::Owned(std::fs::read(&on_disk)?)));
         };
         let Some(opened) = self.archives.get(file) else {
             return Ok(Content::Unreadable);
@@ -274,8 +323,25 @@ impl<'a> Reader<'a> {
         };
         Ok(opened
             .members
-            .member(name)?
+            .member_view(name)?
             .map_or(Content::Unreadable, Content::Bytes))
+    }
+
+    fn same_member(&self, path: &str, other: &Self) -> bool {
+        let (file, Some(member)) = split(path) else {
+            return false;
+        };
+        let (Some(before), Some(after)) = (self.archives.get(file), other.archives.get(file))
+        else {
+            return false;
+        };
+        let (Some(old_name), Some(new_name)) = (before.names.get(member), after.names.get(member))
+        else {
+            return false;
+        };
+        before
+            .members
+            .same_member(old_name, &after.members, new_name)
     }
 
     /// Every file and member of this side, by the path a diff gives it.
@@ -310,12 +376,7 @@ mod tests {
 
     fn patch(old: Option<&[u8]>, new: Option<&[u8]>) -> String {
         let mut out = Vec::new();
-        section(
-            "a.js",
-            old.map(<[u8]>::to_vec),
-            new.map(<[u8]>::to_vec),
-            &mut out,
-        );
+        section("a.js", old, new, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 

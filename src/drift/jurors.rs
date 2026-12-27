@@ -59,7 +59,12 @@ pub fn record_measured(
     };
     let model = &analysis.resources.model;
     let mut hash = Sha256::new();
-    change.write_patch(crate::digest::Hashing(&mut hash))?;
+    let writer = crate::digest::Hashing(&mut hash);
+    if analysis.resources.interpret.is_some() {
+        change.write_patch(writer)?;
+    } else {
+        change.stream_patch(writer)?;
+    }
     let patch = crate::digest::hex(&hash.finalize());
 
     let diff_findings = diff_findings(change.compared());
