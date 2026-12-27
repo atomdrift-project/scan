@@ -42,6 +42,8 @@ pub struct Analysis<'a> {
     /// Build the version 8 body a hopper renewal sends.
     pub upload: bool,
     pub cpu_lease: Option<CpuLease>,
+    /// Keep the raw, pre-classification analysis for a release comparison.
+    pub retain_report: Option<&'a mut Option<cleave::AnalysisReport>>,
     /// Queue work nobody is waiting on: it takes no big-whale slot, so it is
     /// never refused with [`WhaleSlotBusy`]. A server leaves this unset, and
     /// its router answers a refusal by trying another host. Nothing reroutes
@@ -73,6 +75,7 @@ impl<'a> Analysis<'a> {
             deps_for_upload: false,
             upload: false,
             cpu_lease: None,
+            retain_report: None,
             background: false,
         }
     }
@@ -83,7 +86,7 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    pub(crate) fn options(&self) -> cleave::AnalysisOptions {
+    pub fn options(&self) -> cleave::AnalysisOptions {
         // Part of cleave's analysis cache key, not only a retention setting:
         // every daemon analysis must set it the same way, or the first one
         // caches under a different key than the rest.
@@ -109,11 +112,31 @@ pub(crate) const ANALYSIS_CONTEXT: &str = "cleave analysis of ";
 /// An upload is staged to disk and analyzed from there, so it takes the same
 /// whale lane its size would take in memory.
 pub fn classify_file(path: &Path, analysis: Analysis<'_>) -> Result<ScanResult> {
+    let report = analyze_file(path, &analysis)?;
+    classify_analyzed_file(path, report, analysis)
+}
+
+/// Run the normal file analysis without classifying the resulting report.
+///
+/// # Errors
+/// When the file cannot be read or analyzed.
+pub fn analyze_file(path: &Path, analysis: &Analysis<'_>) -> Result<cleave::AnalysisReport> {
     analysis.mark("cleave:init");
     let len = std::fs::metadata(path)
         .with_context(|| format!("{ANALYSIS_CONTEXT}{}", analysis.label))?
         .len();
-    let report = on_lane(len, &analysis, |opts| cleave::analyze_file(path, opts))?;
+    on_lane(len, analysis, |opts| cleave::analyze_file(path, opts))
+}
+
+/// Classify a report produced by [analyze_file] for the same input.
+///
+/// # Errors
+/// When model inference fails or the analysis is cancelled.
+pub fn classify_analyzed_file(
+    path: &Path,
+    report: cleave::AnalysisReport,
+    analysis: Analysis<'_>,
+) -> Result<ScanResult> {
     finish(report, analysis, Some(path), None)
 }
 
@@ -204,6 +227,9 @@ fn finish(
         anyhow::bail!("analysis cancelled");
     }
     analysis.mark("classify:report");
+    if let Some(retained) = analysis.retain_report {
+        *retained = Some(report.clone());
+    }
     let r = analysis.resources;
     let cr = crate::engine::classify_report(
         report,

@@ -233,18 +233,47 @@ impl<'a> Change<'a> {
     /// # Errors
     /// When a side does not exist or cannot be analyzed.
     pub fn measure(old: Side<'a>, new: Side<'a>, options: &'a AnalysisOptions) -> Result<Self> {
-        let mut compared = diff_paths(old.path, new.path, options, ScopeMask::all(), 0)?;
+        let compared = diff_paths(old.path, new.path, options, ScopeMask::all(), 0)?;
+        Ok(Self::from_comparison(old, new, options, compared))
+    }
+
+    /// Compare the original file reports the scanner already computed.
+    ///
+    /// # Errors
+    /// When the comparison rules cannot be loaded.
+    pub fn from_reports(
+        old: Side<'a>,
+        new: Side<'a>,
+        options: &'a AnalysisOptions,
+        old_report: &AnalysisReport,
+        new_report: &AnalysisReport,
+    ) -> Result<Self> {
+        let compared = cleave::diff::diff_reports(
+            (old.path, old_report),
+            (new.path, new_report),
+            ScopeMask::all(),
+            0,
+        )?;
+        Ok(Self::from_comparison(old, new, options, compared))
+    }
+
+    fn from_comparison(
+        old: Side<'a>,
+        new: Side<'a>,
+        options: &'a AnalysisOptions,
+        mut compared: AnalysisReport,
+    ) -> Self {
         // The sides were read from wherever they are kept; say what was asked.
         if let Some(diff) = &mut compared.diff {
             (diff.old_root, diff.new_root) = (old.name.to_owned(), new.name.to_owned());
         }
-        Ok(Self {
+        Self {
             old,
             new,
             options,
             compared,
             sections: OnceLock::new(),
-        })
+        }
     }
 
     /// cleave's own report of what differs.

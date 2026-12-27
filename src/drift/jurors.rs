@@ -30,17 +30,34 @@ const MAX_REASON_BYTES: usize = 96;
 pub fn record(
     old: Side<'_>,
     new: Side<'_>,
+    analysis: Analysis<'_>,
+    doc: &mut UploadDoc,
+) -> Result<()> {
+    if doc.verdict().is_none() {
+        return Ok(());
+    }
+    let options = analysis.options();
+    let base = crate::digest::sha256_file(old.path)?;
+    let size = std::fs::metadata(new.path)?.len();
+    let change = Change::measure(old, new, &options)?;
+    record_measured(&change, &base, size, analysis, doc)
+}
+
+/// Record an already measured comparison in the current release's upload.
+///
+/// # Errors
+/// When the patch or upload opinion cannot be built.
+pub fn record_measured(
+    change: &Change<'_>,
+    base: &str,
+    size: u64,
     mut analysis: Analysis<'_>,
     doc: &mut UploadDoc,
 ) -> Result<()> {
     let Some(decision) = doc.verdict() else {
         return Ok(());
     };
-    let base = crate::digest::sha256_file(old.path)?;
-    let size = std::fs::metadata(new.path)?.len();
-    let options = analysis.options();
     let model = &analysis.resources.model;
-    let change = Change::measure(old, new, &options)?;
     let mut hash = Sha256::new();
     change.write_patch(crate::digest::Hashing(&mut hash))?;
     let patch = crate::digest::hex(&hash.finalize());
@@ -71,7 +88,7 @@ pub fn record(
     if let Some(cfg) = &analysis.resources.interpret {
         let judge = Judge {
             model,
-            options: &options,
+            options: &analysis.options(),
             fetch: analysis.follow,
             response_fpr: None,
             zip_passwords: analysis.resources.zip_passwords.as_slice(),

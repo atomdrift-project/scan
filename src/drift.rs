@@ -8,12 +8,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ::drift::{Change, Report, Verdict};
+use ::drift::{Report, Verdict};
 use anyhow::{Context as _, Result};
 use fletch::RefLocator;
 use serde::Serialize;
 
-pub use ::drift::{Side, Traits};
+pub use ::drift::{Change, Side, Traits};
 
 use crate::engine::{ClassifyRequest, ScanConfig, analysis_options, classify_report};
 use crate::interpret::{InterpretConfig, LlmCaller, chat_with_caller};
@@ -28,7 +28,7 @@ mod references;
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 
-pub use jurors::record;
+pub use jurors::{record, record_measured};
 
 /// The longest reply asked of a model.
 const REPLY_TOKENS: u32 = 4096;
