@@ -518,7 +518,7 @@ impl FloorDecision {
 /// boundaries used by ordinary and interpreted verdicts, so a level-only
 /// downstream consumer cannot reinterpret the override as another class.
 #[must_use]
-fn trait_floor(
+pub(crate) fn trait_floor(
     findings: &[CompactTrait],
     model: Decision,
     active_level: Option<u16>,

@@ -30,7 +30,9 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result};
 use cleave::diff::{ScopeMask, diff_paths};
@@ -213,6 +215,7 @@ pub struct Change<'a> {
     new: Side<'a>,
     options: &'a AnalysisOptions,
     compared: AnalysisReport,
+    sections: OnceLock<Vec<patch::Section>>,
 }
 
 /// Everything found in what a release added, worst first.
@@ -240,6 +243,7 @@ impl<'a> Change<'a> {
             new,
             options,
             compared,
+            sections: OnceLock::new(),
         })
     }
 
@@ -254,12 +258,27 @@ impl<'a> Change<'a> {
     /// # Errors
     /// When a side can no longer be read.
     pub fn patch(&self) -> Result<Vec<u8>> {
-        let sections = self.sections()?;
-        Ok(sections.into_iter().flat_map(|s| s.text).collect())
+        let mut patch = Vec::new();
+        self.write_patch(&mut patch)?;
+        Ok(patch)
     }
 
-    fn sections(&self) -> Result<Vec<patch::Section>> {
-        patch::sections(self.old.path, self.new.path, self.compared())
+    /// Write the unified diff one file at a time.
+    /// # Errors
+    /// When a side cannot be read or the writer fails.
+    pub fn write_patch(&self, mut out: impl Write) -> Result<()> {
+        for section in self.sections()? {
+            out.write_all(&section.text)?;
+        }
+        Ok(())
+    }
+
+    fn sections(&self) -> Result<&[patch::Section]> {
+        if let Some(sections) = self.sections.get() {
+            return Ok(sections);
+        }
+        let sections = patch::sections(self.old.path, self.new.path, self.compared())?;
+        Ok(self.sections.get_or_init(|| sections))
     }
 
     /// What the release brought: the findings of what it added, what the rules
@@ -339,6 +358,27 @@ impl<'a> Change<'a> {
         Ok(llm::transcript(self.question(&findings.all)?))
     }
 
+    /// Ask an interpreter about the change, without grading either side.
+    /// # Errors
+    /// As [`Self::patch`].
+    pub fn consult(
+        &self,
+        findings: &Findings,
+        ask: impl Fn(&str, &str) -> Result<String>,
+    ) -> Result<Option<Answer>> {
+        self.ask(&findings.all, ask)
+    }
+
+    fn ask(
+        &self,
+        findings: &[Found],
+        ask: impl Fn(&str, &str) -> Result<String>,
+    ) -> Result<Option<Answer>> {
+        Ok(self
+            .question(findings)?
+            .map(|question| llm::ask(&question, ask)))
+    }
+
     fn question(&self, findings: &[Found]) -> Result<Option<String>> {
         let Some(diff) = &self.compared().diff else {
             return Ok(None);
@@ -348,7 +388,7 @@ impl<'a> Change<'a> {
             names,
             &diff.files,
             findings,
-            &self.sections()?,
+            self.sections()?,
         ))
     }
 }
@@ -505,9 +545,7 @@ impl<'a> Report<'a> {
         change: &Change<'_>,
         ask: impl Fn(&str, &str) -> Result<String>,
     ) -> Result<()> {
-        self.llm = change
-            .question(&self.findings)?
-            .map(|question| llm::ask(&question, ask));
+        self.llm = change.ask(&self.findings, ask)?;
         if self.llm.as_ref().is_some_and(Answer::alarmed) {
             self.verdict = self.verdict.max(Verdict::Suspicious);
         }

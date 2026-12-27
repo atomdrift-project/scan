@@ -8,24 +8,27 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ::drift::{Change, Report, Side, Verdict};
+use ::drift::{Change, Report, Verdict};
 use anyhow::{Context as _, Result};
 use fletch::RefLocator;
 use serde::Serialize;
 
-pub use ::drift::Traits;
+pub use ::drift::{Side, Traits};
 
 use crate::engine::{ClassifyRequest, ScanConfig, analysis_options, classify_report};
-use crate::interpret::InterpretConfig;
+use crate::interpret::{InterpretConfig, LlmCaller, chat_with_caller};
 use crate::model::Model;
 use crate::output::Ink;
 use crate::{Classification, OutputFormat, ScanSummary};
 
 mod card;
+mod jurors;
 mod references;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
+
+pub use jurors::record;
 
 /// The longest reply asked of a model.
 const REPLY_TOKENS: u32 = 4096;
@@ -116,7 +119,9 @@ pub fn run(
     let judge = Judge {
         model: &model,
         options: &options,
-        config,
+        fetch: config.fetch_policy(),
+        response_fpr: config.response_fpr(&model),
+        zip_passwords: config.zip_passwords(),
     };
     let findings = change.findings(&judge, testing.traits)?;
     if testing.prompt {
@@ -125,7 +130,9 @@ pub fn run(
     }
     let mut report = change.judge(&judge, findings)?;
     if let Some(cfg) = config.interpret() {
-        report.consult(&change, |system, question| ask(cfg, system, question))?;
+        report.consult(&change, |system, question| {
+            ask(cfg, system, question, LlmCaller::Foreground)
+        })?;
     }
     match config.format() {
         OutputFormat::Json => writeln!(out, "{}", serde_json::to_string(&report)?)?,
@@ -169,13 +176,13 @@ fn options(config: &ScanConfig) -> cleave::AnalysisOptions {
 }
 
 /// Put `question` to the configured model.
-fn ask(cfg: &InterpretConfig, system: &str, question: &str) -> Result<String> {
+fn ask(cfg: &InterpretConfig, system: &str, question: &str, caller: LlmCaller) -> Result<String> {
     if !cfg.thinks() {
-        return crate::interpret::chat(cfg, system, question, REPLY_TOKENS);
+        return chat_with_caller(cfg, system, question, REPLY_TOKENS, caller);
     }
     let mut cfg = cfg.clone();
     cfg.timeout = cfg.timeout.max(THINKING_TIMEOUT);
-    crate::interpret::chat(&cfg, system, question, THINKING_TOKENS)
+    chat_with_caller(&cfg, system, question, THINKING_TOKENS, caller)
 }
 
 const fn classification(verdict: Verdict) -> Classification {
@@ -198,7 +205,9 @@ const fn verdict(class: Classification) -> Verdict {
 struct Judge<'a> {
     model: &'a Model,
     options: &'a cleave::AnalysisOptions,
-    config: &'a ScanConfig,
+    fetch: crate::fetch::FetchPolicy,
+    response_fpr: Option<u16>,
+    zip_passwords: &'a [String],
 }
 
 impl ::drift::Scanner for Judge<'_> {
@@ -211,8 +220,8 @@ impl ::drift::Scanner for Judge<'_> {
         let graded = classify_report(
             report,
             ClassifyRequest {
-                response_fpr: self.config.response_fpr(self.model),
-                zip_passwords: self.config.zip_passwords(),
+                response_fpr: self.response_fpr,
+                zip_passwords: self.zip_passwords,
                 ..ClassifyRequest::new(&label, file, self.model)
             },
         )?
@@ -224,7 +233,7 @@ impl ::drift::Scanner for Judge<'_> {
     }
 
     fn follow(&self, old: &Path, new: &Path) -> Result<::drift::References> {
-        references::added(old, new, self.options, self.model, self.config)
+        references::added(old, new, self)
     }
 }
 

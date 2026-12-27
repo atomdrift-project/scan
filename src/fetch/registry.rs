@@ -165,6 +165,42 @@ pub fn fetch_one(
     fetch_through(net, &res.cache, locator, progress)
 }
 
+/// Fetch an artifact and read its cached body as a stream using the public-only
+/// transport. The callback receives its resolved filename and provenance.
+/// # Errors
+/// When the artifact cannot be fetched, the cached body is invalid, or the
+/// callback fails.
+pub fn fetch_with<T>(
+    locator: RefLocator,
+    read: impl FnOnce(&str, &FetchRecord, &mut dyn std::io::Read) -> std::io::Result<T>,
+) -> anyhow::Result<T> {
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    let net =
+        artifact_client(&res.cache).map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    let record = retrieve(net, &res.cache, locator, false)?;
+    let name = payload_name(&record);
+    let mut error = None;
+    res.cache
+        .load_with(&record.locator, |body| {
+            read(&name, &record, body).map_err(|err| {
+                let why = std::io::Error::new(err.kind(), err.to_string());
+                error = Some(err);
+                why
+            })
+        })
+        .ok_or_else(|| {
+            error.map_or_else(
+                || {
+                    anyhow::anyhow!(
+                        "fetched content for {} missing or invalid in cache",
+                        record.locator
+                    )
+                },
+                anyhow::Error::from,
+            )
+        })
+}
+
 /// [`fetch_one`] for a locator the operator typed: the host it names may be at
 /// an internal address, as a self-hosted registry is, since asking for it by
 /// name is the permission. Every other host is held to public addresses,
@@ -218,6 +254,20 @@ fn fetch_through(
     locator: RefLocator,
     progress: bool,
 ) -> anyhow::Result<(Vec<u8>, String, FetchRecord)> {
+    let rec = retrieve(net, cache, locator, progress)?;
+    let bytes = cache
+        .load(&rec.locator)
+        .ok_or_else(|| anyhow::anyhow!("fetched content for {} not in cache", rec.locator))?;
+    let name = payload_name(&rec);
+    Ok((bytes, name, rec))
+}
+
+fn retrieve(
+    net: &HttpFetch,
+    cache: &BlobCache,
+    locator: RefLocator,
+    progress: bool,
+) -> anyhow::Result<FetchRecord> {
     let kind = match &locator {
         RefLocator::Purl(_) => RefKind::Dependency,
         RefLocator::Url(_) => RefKind::UrlFetch,
@@ -258,11 +308,7 @@ fn fetch_through(
         }
         .into());
     }
-    let bytes = cache
-        .load(&rec.locator)
-        .ok_or_else(|| anyhow::anyhow!("fetched content for {} not in cache", rec.locator))?;
-    let name = payload_name(&rec);
-    Ok((bytes, name, rec))
+    Ok(rec)
 }
 
 /// Every artifact the registry publishes for `purl`'s release, the one

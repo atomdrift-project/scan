@@ -48,6 +48,7 @@ pub use self::v8::Stamp as UploadStamp;
 #[cfg(test)]
 pub(crate) use self::v8::fixture_result;
 pub use self::v8::{Juror, OpinionError, Scanner, UploadDoc};
+pub(crate) use self::verdict::trait_floor;
 pub use self::verdict::{
     FloorArm, FloorDecision, level_confidence, level_confidence_for, synthesized_level,
 };

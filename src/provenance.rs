@@ -24,7 +24,8 @@ const SCHEMA_VERSION: &str = "1.0";
 const MAX_RAW_BYTES: usize = 256 << 10;
 
 /// Recover the coordinate of the bytes identified by a saved Hopper sidecar.
-pub(crate) fn artifact_purl(document: &[u8], sha: &str) -> Option<fletch::purl::Purl> {
+#[must_use]
+pub fn artifact_purl(document: &[u8], sha: &str) -> Option<fletch::purl::Purl> {
     #[derive(Deserialize)]
     struct Sidecar {
         artifact: Artifact,

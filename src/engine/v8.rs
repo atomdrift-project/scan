@@ -333,10 +333,9 @@ pub enum Juror {
     Floor,
     /// Scan's per-file interpreter.
     Llm,
-    /// isomer's deterministic reading of a release against an earlier one:
-    /// its rubric, before any interpreter.
+    /// The trait floor over findings from rules about the difference.
     DriftHeuristic,
-    /// isomer's interpreter of that difference.
+    /// The interpreter of that difference.
     DriftLlm,
     /// Atomdrift OpenHash, when its juror moved scan's verdict. Only ever in a
     /// document as it is shown: hopper is where OpenHash's verdicts come from,
@@ -485,6 +484,12 @@ pub struct Stamp<'a> {
 }
 
 impl UploadDoc {
+    /// The ruleset that produced the artifact's uploaded verdict.
+    #[must_use]
+    pub fn ruleset(&self) -> &str {
+        &self.ruleset
+    }
+
     pub(crate) const fn fpr_policy(&self) -> Option<FprPolicy> {
         self.fpr_policy
     }

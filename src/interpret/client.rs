@@ -10,7 +10,7 @@ use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 
-use super::breaker::{Admit, BREAKER_COOLDOWN, BREAKER_TRIP_AFTER, BREAKERS, Breakers};
+use super::breaker::{Admit, BREAKER_COOLDOWN, BREAKER_TRIP_AFTER, BREAKERS, Breakers, IN_FLIGHT};
 use super::provider::{Effort, split_effort};
 use super::{
     Attempt, HIGH_EFFORT_MIN_TIMEOUT_SECS, HOSTED_MIN_TIMEOUT_SECS, InterpretConfig,
@@ -286,6 +286,26 @@ pub fn chat(
     max_tokens: u32,
 ) -> anyhow::Result<String> {
     chat_raw(cfg, system, user, max_tokens, 0)
+        .map(|(content, _)| content)
+        .map_err(CallError::into_inner)
+}
+
+pub(crate) fn chat_with_caller(
+    cfg: &InterpretConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    caller: LlmCaller,
+) -> Result<String> {
+    let _permit = IN_FLIGHT
+        .acquire(
+            cfg.max_concurrency,
+            cfg.background_concurrency,
+            caller,
+            cfg.timeout,
+        )
+        .context("LLM saturated: no request slot came free")?;
+    chat_raw(cfg, system, user, max_tokens, caller.priority(user.len()))
         .map(|(content, _)| content)
         .map_err(CallError::into_inner)
 }

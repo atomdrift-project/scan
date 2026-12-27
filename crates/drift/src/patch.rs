@@ -20,6 +20,7 @@ pub(crate) const DECODED: &str = "##";
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 
 /// One file's part of the patch, by its path as a reader knows it.
+#[derive(Debug)]
 pub(crate) struct Section {
     pub(crate) path: String,
     pub(crate) text: Vec<u8>,

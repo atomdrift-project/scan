@@ -46,6 +46,7 @@ mod provider;
 
 pub use self::blend::{Failed, Graded, Interpretation, LevelContext, LlmGrade, MlVerdict};
 pub(crate) use self::client::cache_base;
+pub(crate) use self::client::chat_with_caller;
 pub(crate) use self::client::resolve_model;
 pub use self::client::{chat, discover_model, grade_render};
 pub use self::gate::{

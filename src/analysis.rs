@@ -83,7 +83,7 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    fn options(&self) -> cleave::AnalysisOptions {
+    pub(crate) fn options(&self) -> cleave::AnalysisOptions {
         // Part of cleave's analysis cache key, not only a retention setting:
         // every daemon analysis must set it the same way, or the first one
         // caches under a different key than the rest.

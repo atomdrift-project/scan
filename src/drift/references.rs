@@ -17,31 +17,26 @@ use rayon::prelude::*;
 use ::drift::{About, Found, MEMBER, References, Unjudged, files};
 
 use crate::Classification;
-use crate::engine::{FollowedReference, ScanConfig, follow_and_grade};
+use crate::engine::{FollowedReference, follow_and_grade};
 use crate::fetch::{FetchPolicy, Follow, referenced};
-use crate::model::Model;
+
+use super::Judge;
 
 /// Follow what `new` refers to and `old` does not.
-pub(super) fn added(
-    old: &Path,
-    new: &Path,
-    options: &cleave::AnalysisOptions,
-    model: &Model,
-    config: &ScanConfig,
-) -> Result<References> {
+pub(super) fn added(old: &Path, new: &Path, judge: &Judge<'_>) -> Result<References> {
     // A scan leaves a dependency older than a week to its registry record, to
     // bound the cost. A release adds few (17 at most in 1,368 ordinary
     // updates), and event-stream's had been public for weeks.
     let policy = FetchPolicy {
         max_dep_age_days: 0,
-        ..config.fetch_policy()
+        ..judge.fetch
     };
     let mut references = References::default();
     if !policy.enabled() {
         return Ok(references);
     }
     let analyzed = |file: &Path| -> Result<cleave::AnalysisReport> {
-        let mut report = cleave::analyze_file(file, options)
+        let mut report = cleave::analyze_file(file, judge.options)
             .with_context(|| format!("reading the references of {}", file.display()))?;
         report.finalize_moving_filefacts();
         Ok(report)
@@ -66,11 +61,11 @@ pub(super) fn added(
                 policy,
                 progress: false,
                 capture_deps: true,
-                zip_passwords: config.zip_passwords(),
-                cancellation: options.cancellation.as_ref(),
+                zip_passwords: judge.zip_passwords,
+                cancellation: judge.options.cancellation.as_ref(),
                 known: Some(&known),
             },
-            model,
+            judge.model,
         )?;
         known.extend(refers);
         let name = file.strip_prefix(new).unwrap_or(&file).to_string_lossy();
