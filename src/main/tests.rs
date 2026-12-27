@@ -1177,3 +1177,26 @@ fn the_shorthand_skips_flag_values() -> Result<()> {
     }
     Ok(())
 }
+
+/// What a release added outranks what was there before it.
+#[test]
+fn a_comparison_exits_on_new_findings_before_existing_ones() {
+    use scan::Classification::{Benign, Hostile, Suspicious};
+    let status = |new, existing| {
+        let one_if = |of| u32::from(new == of);
+        super::drift_status(&scan::drift::Outcome {
+            summary: scan::ScanSummary {
+                total_files: 1,
+                hostile: one_if(Hostile),
+                suspicious: one_if(Suspicious),
+                ..scan::ScanSummary::default()
+            },
+            existing,
+        })
+    };
+    assert_eq!(status(Benign, Benign), 0);
+    assert_eq!(status(Benign, Hostile), 5);
+    assert_eq!(status(Benign, Suspicious), 6);
+    assert_eq!(status(Hostile, Hostile), 1);
+    assert_eq!(status(Suspicious, Hostile), 2);
+}

@@ -1,0 +1,372 @@
+//! `atomscan drift OLD NEW`: judge what changed between two releases.
+//!
+//! The judging is the [`drift`](::drift) crate's. This finds and fetches the
+//! two sides, lends the crate this scanner's model, rules and `--follow`, puts its question to the `--llm`, and prints the answer.
+
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ::drift::{Change, Report, Side, Verdict};
+use anyhow::{Context as _, Result};
+use fletch::RefLocator;
+use serde::Serialize;
+
+pub use ::drift::Traits;
+
+use crate::engine::{ClassifyRequest, ScanConfig, analysis_options, classify_report};
+use crate::interpret::InterpretConfig;
+use crate::model::Model;
+use crate::output::Ink;
+use crate::{Classification, OutputFormat, ScanSummary};
+
+mod card;
+mod references;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests;
+
+/// The longest reply asked of a model.
+const REPLY_TOKENS: u32 = 4096;
+/// The same for a model that thinks first, which is charged to it, and how
+/// long to wait for one. Reading a release through took up to 18,000 tokens
+/// and 141 seconds, where a scan's question takes a few hundred.
+const THINKING_TOKENS: u32 = 32 * 1024;
+const THINKING_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What `drift` can be asked to do to test its judges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Testing {
+    /// What to make of the findings.
+    pub traits: Traits,
+    /// Print what the LLM would be sent, in place of a verdict.
+    pub prompt: bool,
+}
+
+/// How a comparison came out.
+#[derive(Debug)]
+pub struct Outcome {
+    /// What the release added, as the scan of one artifact.
+    pub summary: ScanSummary,
+    /// The worst of what it still has that the older one had too.
+    pub existing: Classification,
+}
+
+/// `json-full`: cleave's report of the change, and what was made of it.
+#[derive(Serialize)]
+struct Full<'a> {
+    #[serde(flatten)]
+    compared: &'a cleave::AnalysisReport,
+    drift: &'a Report<'a>,
+}
+
+/// Compare `old` with `new` and print what the release brought, writing the
+/// changed text to `patch` when one is named. Each side is a path, a URL or a
+/// package URL; without `old`, it is the release before `new`.
+///
+/// # Errors
+/// When a side cannot be found, fetched or analyzed, or the patch written.
+pub fn run(
+    old: Option<&str>,
+    new: &str,
+    patch: Option<&Path>,
+    testing: &Testing,
+    offline: bool,
+    config: &ScanConfig,
+) -> Result<Outcome> {
+    anyhow::ensure!(
+        matches!(
+            config.format(),
+            OutputFormat::Terminal | OutputFormat::Json | OutputFormat::JsonFull
+        ),
+        "drift prints terminal, json or json-full"
+    );
+    let started = std::time::Instant::now();
+    let progress = matches!(config.format(), OutputFormat::Terminal);
+    let old = match old {
+        Some(old) => old.to_owned(),
+        None => previous(new, offline)?,
+    };
+    let old = old.as_str();
+    let before = Fetched::resolve(old, offline, progress).with_context(|| format!("old: {old}"))?;
+    let after = Fetched::resolve(new, offline, progress).with_context(|| format!("new: {new}"))?;
+
+    // Both sides fan out across the pool, so what they share is built first.
+    crate::engine::prefetch_cleave_resources_for_few_files();
+    let options = options(config);
+    let change = Change::measure(
+        Side {
+            name: old,
+            path: &before.path,
+        },
+        Side {
+            name: new,
+            path: &after.path,
+        },
+        &options,
+    )?;
+    if let Some(file) = patch {
+        std::fs::write(file, change.patch()?)
+            .with_context(|| format!("writing {}", file.display()))?;
+    }
+    let mut out = std::io::stdout();
+
+    let model = crate::models_repo::load(config.model_dir(), config.thresholds(), config.level())?;
+    let judge = Judge {
+        model: &model,
+        options: &options,
+        config,
+    };
+    let findings = change.findings(&judge, testing.traits)?;
+    if testing.prompt {
+        out.write_all(change.transcript(&findings)?.as_bytes())?;
+        return Ok(Outcome::nothing());
+    }
+    let mut report = change.judge(&judge, findings)?;
+    if let Some(cfg) = config.interpret() {
+        report.consult(&change, |system, question| ask(cfg, system, question))?;
+    }
+    match config.format() {
+        OutputFormat::Json => writeln!(out, "{}", serde_json::to_string(&report)?)?,
+        OutputFormat::JsonFull => {
+            let full = Full {
+                compared: change.compared(),
+                drift: &report,
+            };
+            writeln!(out, "{}", serde_json::to_string(&full)?)?;
+        }
+        _ => out.write_all(card::render(&report, Ink::stdout()).as_bytes())?,
+    }
+    let one_if = |of| u32::from(report.verdict == of);
+    Ok(Outcome {
+        summary: ScanSummary {
+            total_files: 1,
+            hostile: one_if(Verdict::Hostile),
+            suspicious: one_if(Verdict::Suspicious),
+            benign: one_if(Verdict::Benign),
+            duration_ms: crate::duration_ms(started.elapsed()),
+            ..ScanSummary::default()
+        },
+        existing: classification(report.existing_verdict),
+    })
+}
+
+impl Outcome {
+    /// A test that judged nothing.
+    fn nothing() -> Self {
+        Self {
+            summary: ScanSummary::default(),
+            existing: Classification::Benign,
+        }
+    }
+}
+
+fn options(config: &ScanConfig) -> cleave::AnalysisOptions {
+    let mut options = analysis_options(config);
+    options.cancellation = Some(crate::interrupt::arm("Interrupted"));
+    options
+}
+
+/// Put `question` to the configured model.
+fn ask(cfg: &InterpretConfig, system: &str, question: &str) -> Result<String> {
+    if !cfg.thinks() {
+        return crate::interpret::chat(cfg, system, question, REPLY_TOKENS);
+    }
+    let mut cfg = cfg.clone();
+    cfg.timeout = cfg.timeout.max(THINKING_TIMEOUT);
+    crate::interpret::chat(&cfg, system, question, THINKING_TOKENS)
+}
+
+const fn classification(verdict: Verdict) -> Classification {
+    match verdict {
+        Verdict::Benign => Classification::Benign,
+        Verdict::Suspicious => Classification::Suspicious,
+        Verdict::Hostile => Classification::Hostile,
+    }
+}
+
+const fn verdict(class: Classification) -> Verdict {
+    match class {
+        Classification::Benign => Verdict::Benign,
+        Classification::Suspicious => Verdict::Suspicious,
+        Classification::Hostile => Verdict::Hostile,
+    }
+}
+
+/// This scanner, as the comparison asks things of it.
+struct Judge<'a> {
+    model: &'a Model,
+    options: &'a cleave::AnalysisOptions,
+    config: &'a ScanConfig,
+}
+
+impl ::drift::Scanner for Judge<'_> {
+    /// The model, the trait floor and OpenHash at the sensitivity asked for,
+    /// by the call every scan makes. What a side refers to is not part of its
+    /// grade: only new references are followed, and each is a finding of its
+    /// own.
+    fn grade(&self, file: &Path, report: cleave::AnalysisReport) -> Result<::drift::Score> {
+        let label = file.display().to_string();
+        let graded = classify_report(
+            report,
+            ClassifyRequest {
+                response_fpr: self.config.response_fpr(self.model),
+                zip_passwords: self.config.zip_passwords(),
+                ..ClassifyRequest::new(&label, file, self.model)
+            },
+        )?
+        .into_scan_result(label.clone(), self.model, false);
+        Ok(::drift::Score {
+            verdict: verdict(graded.response_class()),
+            probability: graded.probability,
+        })
+    }
+
+    fn follow(&self, old: &Path, new: &Path) -> Result<::drift::References> {
+        references::added(old, new, self.options, self.model, self.config)
+    }
+}
+
+/// The release before the package `new` names.
+fn previous(new: &str, offline: bool) -> Result<String> {
+    let RefLocator::Purl(purl) = locator(new)? else {
+        anyhow::bail!("name the older release too: a URL does not say what came before it");
+    };
+    anyhow::ensure!(
+        !Path::new(new).exists(),
+        "name the older release too: a file does not say what came before it"
+    );
+    anyhow::ensure!(
+        !offline,
+        "finding the release before {new} needs the network, which --offline forbids"
+    );
+    let previous = crate::fetch::previous_version(&purl)
+        .with_context(|| format!("no way to tell which release came before {purl}; name it too"))?
+        .with_context(|| format!("{purl} has no earlier release to compare with"))?;
+    tracing::info!(new = purl, previous, "comparing with the release before");
+    Ok(previous)
+}
+
+/// One side of the comparison, on disk.
+struct Fetched {
+    path: PathBuf,
+    /// Holds a fetched side for as long as it is read.
+    _fetched: Option<tempfile::TempDir>,
+}
+
+impl Fetched {
+    /// What `target` names: a path that exists, else a URL, else a package.
+    fn resolve(target: &str, offline: bool, progress: bool) -> Result<Self> {
+        let path = Path::new(target);
+        if path.exists() {
+            return Ok(Self {
+                path: path.to_path_buf(),
+                _fetched: None,
+            });
+        }
+        let locator = locator(target)?;
+        anyhow::ensure!(
+            !offline,
+            "fetching it needs the network, which --offline forbids"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix("atomscan-drift-")
+            .tempdir()?;
+        if let RefLocator::Purl(purl) = &locator
+            && debian_release(purl)
+        {
+            fetch_debian(purl, dir.path(), progress)?;
+            return Ok(Self {
+                path: dir.path().to_path_buf(),
+                _fetched: Some(dir),
+            });
+        }
+        let (bytes, name, _) = crate::fetch::fetch_named(locator, progress)?;
+        // Kept under its own name, which says its type and often its version.
+        // The name came from the far side, so only its last component is used.
+        let name = Path::new(&name).file_name().unwrap_or("artifact".as_ref());
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes)?;
+        Ok(Self {
+            path,
+            _fetched: Some(dir),
+        })
+    }
+}
+
+/// Whether `purl` names a whole Debian release, and not one file of it.
+fn debian_release(purl: &str) -> bool {
+    fletch::purl::Purl::parse(purl).is_ok_and(|purl| {
+        purl.typ() == "deb"
+            && ["arch", "file_name", "download_url"]
+                .iter()
+                .all(|selector| purl.qualifier(selector).is_none())
+    })
+}
+
+/// Fetch a Debian release into `dir`: its source, which shows what was meant
+/// to change, and the package built from it, which is what people install.
+/// Neither stands in for the other: a build can hold what its source does not.
+fn fetch_debian(purl: &str, dir: &Path, progress: bool) -> Result<()> {
+    let matrix = crate::fetch::release_artifacts(purl)?;
+    let mut kinds = BTreeSet::new();
+    for file in &matrix.candidates {
+        let source = file.qualifiers.get("arch").is_some_and(|a| a == "source");
+        // The .dsc only lists the other files, and signatures sign them.
+        let listing = [".dsc", ".asc"]
+            .iter()
+            .any(|end| file.file_name.ends_with(end));
+        if listing || !(source || file.preferred) {
+            continue;
+        }
+        let Some(artifact) = &file.artifact_purl else {
+            continue;
+        };
+        let (bytes, ..) = crate::fetch::fetch_named(RefLocator::Purl(artifact.clone()), progress)?;
+        let kind = if source { "source" } else { "package" };
+        std::fs::create_dir_all(dir.join(kind))?;
+        let name = unversioned(&file.file_name);
+        // fletch vets the name; only its last component is used all the same.
+        let name = Path::new(&name).file_name().unwrap_or("artifact".as_ref());
+        std::fs::write(dir.join(kind).join(name), bytes)?;
+        kinds.insert(kind);
+    }
+    anyhow::ensure!(
+        !kinds.is_empty(),
+        "Debian's archive has no files for {purl}"
+    );
+    if kinds.len() == 1 {
+        tracing::warn!(purl, found = ?kinds, "only one of source and built package could be compared");
+    }
+    Ok(())
+}
+
+/// A Debian file's name without its version, so that the two releases' files
+/// pair up: `anacron_2.3-46.debian.tar.xz` is `anacron.debian.tar.xz`.
+fn unversioned(name: &str) -> String {
+    let Some((package, rest)) = name.split_once('_') else {
+        return name.to_owned();
+    };
+    [".orig", ".debian.tar.", ".diff.gz", ".tar.", "_"]
+        .iter()
+        .filter_map(|part| rest.find(part))
+        .min()
+        .and_then(|at| rest.get(at..))
+        .map_or_else(|| name.to_owned(), |rest| format!("{package}{rest}"))
+}
+
+/// The remote thing `target` names.
+fn locator(target: &str) -> Result<RefLocator> {
+    if target.contains("://") {
+        return Ok(RefLocator::Url(target.to_owned()));
+    }
+    let purl = if target.starts_with("pkg:") {
+        target.to_owned()
+    } else {
+        format!("pkg:{target}")
+    };
+    fletch::purl::normalize(&purl)
+        .map(RefLocator::Purl)
+        .context("no such file, and not a URL or a package (such as npm/left-pad@1.3.0)")
+}

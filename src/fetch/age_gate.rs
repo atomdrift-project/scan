@@ -444,6 +444,38 @@ pub(super) fn age_gate(
     (keep, registries, settled)
 }
 
+/// How many of a gated group's references ask for a release their registry
+/// withdrew as malware.
+///
+/// npm replaces such a package with a placeholder, `0.0.1-security`, which
+/// satisfies no ordinary range: the reference then resolves to nothing, so the
+/// package itself is asked about. One that asks for the placeholder is not
+/// counted. That installs an inert stub, and harmless packages do it by
+/// mistake (`"fs": "0.0.1-security"`).
+pub(super) fn withdrawn(kept: &[Reference], registries: &[Gated], res: &Resources) -> u64 {
+    let exact = registries
+        .iter()
+        .filter(|gated| {
+            gated.record.security_hold == Some(true) && gated.record.version_removed != Some(false)
+        })
+        .count();
+    let ranges = kept
+        .iter()
+        .filter_map(|r| {
+            // Any other qualifier names a registry of its own.
+            let (package, qualifiers) = locator(r).split_once('?')?;
+            let bare = qualifiers.starts_with("version_requirement=") && !qualifiers.contains('&');
+            bare.then(|| RefLocator::Purl(package.to_owned()))
+        })
+        .take(MAX_REGISTRY_LOOKUPS)
+        .filter(|package| {
+            fletch::registry::lookup(package, &*res.net, &res.cache)
+                .is_ok_and(|record| record.security_hold == Some(true))
+        })
+        .count();
+    (exact + ranges) as u64
+}
+
 /// Pin each declared range to the exact release it resolves to, so a
 /// manifest range is never age-gated by today's unrelated latest release.
 /// Resolution may ask a registry, so the references resolve concurrently, in

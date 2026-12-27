@@ -1,0 +1,652 @@
+//! What did a release change, and is it any good?
+//!
+//! A scan asks what an artifact is. This asks what a release brought: cleave
+//! compares the two sides ([`cleave::diff::diff_paths`]), and the verdict is the
+//! worst thing the newer one gained, by its own findings or by what the rules
+//! found in the difference. What both sides have is not the release's
+//! doing: it is told apart, and never raises the verdict. What the newer side
+//! no longer has is not counted at all.
+//!
+//! Both sides are also graded as a scan grades them (`grade`). A file that
+//! grades clearly worse than it did is news; one that grades as badly as
+//! before is not. Each file is held against its own older self, so that an old
+//! problem in one cannot hide a new one in another.
+//!
+//! Something hostile convicts on its own. Anything less takes two signals
+//! that agree ([`Change::judge`]): ordinary releases gain one suspicious
+//! behavior, or drift across the model's line, often enough that either alone
+//! is noise.
+//!
+//! A language model can be asked what went undocumented ([`Report::consult`]).
+//! It can raise a verdict to suspicious, and never lower one.
+//!
+//! The crate knows no scanner, network or terminal. Whoever runs a comparison
+//! brings the two sides on disk and a [`Scanner`]:
+//!
+//! ```ignore
+//! let change = Change::measure(old, new, &options)?;
+//! let findings = change.findings(&scanner, Traits::Kept)?;
+//! let report = change.judge(&scanner, findings)?;
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+use cleave::diff::{ScopeMask, diff_paths};
+use cleave::types::FileStatus;
+use cleave::{AnalysisOptions, AnalysisReport, Criticality, DiffReportV1, DiffSummary, Release};
+use serde::Serialize;
+
+mod grade;
+mod interdiff;
+mod llm;
+mod patch;
+#[cfg(test)]
+mod tests;
+
+pub use grade::files;
+pub use llm::{Answer, Opinion, Undocumented};
+
+/// What the root of an archive is called in a diff.
+const ROOT: &str = "<root>";
+/// Separates an archive from its member in a path.
+pub const MEMBER: &str = "!!";
+/// How far the model's log-odds must climb to count: twenty times the odds.
+///
+/// Measured on 2026-12-26 over 3,619 pairs of known incidents and 1,369
+/// ordinary npm and PyPI updates. Where the evidence was weak, every attack
+/// but one climbed 3.9 or more, and no ordinary update that a lone rule about
+/// change had flagged climbed past 2.1.
+const CLIMB: f64 = 3.0;
+/// A score with no room left to climb. Any rise from here counts.
+const HIGH: f32 = 0.9;
+
+/// How bad something is, the least bad first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Nothing says otherwise.
+    #[default]
+    Benign,
+    /// Worth a look.
+    Suspicious,
+    /// Malicious.
+    Hostile,
+}
+
+impl Verdict {
+    /// Its name, in lower case.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Benign => "benign",
+            Self::Suspicious => "suspicious",
+            Self::Hostile => "hostile",
+        }
+    }
+}
+
+/// What a comparison asks of the scanner it runs in.
+pub trait Scanner: Sync {
+    /// Grade `report`, the analysis of `file`, as a scan of it does.
+    ///
+    /// # Errors
+    /// When it cannot be graded.
+    fn grade(&self, file: &Path, report: AnalysisReport) -> Result<Score>;
+
+    /// Follow what the files under `new` refer to and those under `old` do
+    /// not.
+    ///
+    /// # Errors
+    /// When either side cannot be read. A reference that cannot be followed
+    /// is [`References::unjudged`].
+    fn follow(&self, old: &Path, new: &Path) -> Result<References>;
+}
+
+/// A scan's grade.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Score {
+    /// Its word for it.
+    pub verdict: Verdict,
+    /// Its model's probability.
+    pub probability: f32,
+}
+
+/// What came of following the release's new references.
+#[derive(Debug, Default)]
+pub struct References {
+    /// The ones that scan as suspicious or hostile, and what following them
+    /// showed of the files that refer to them.
+    pub found: Vec<Found>,
+    /// How many were graded, whatever the grade.
+    pub judged: usize,
+    /// The ones nothing can be said about.
+    pub unjudged: Vec<Unjudged>,
+}
+
+/// A new reference nothing can be said about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unjudged {
+    /// Where it leads.
+    pub locator: String,
+    /// Why nothing is known of it.
+    pub reason: String,
+}
+
+/// One finding of the newer side.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Found {
+    /// The rule's id, or where a reference leads.
+    pub id: String,
+    /// What it says.
+    pub desc: String,
+    /// How bad that is.
+    pub crit: Criticality,
+    /// How sure, 0 to 1.
+    pub conf: f32,
+    /// The file it is about, or empty for the artifact itself.
+    pub path: String,
+    /// What kind of thing it is about.
+    pub about: About,
+}
+
+/// What a finding is about, the least telling first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum About {
+    /// A file, by an ordinary rule.
+    File,
+    /// Something the release newly refers to, by a scan of it. The finding's
+    /// `id` is where it is.
+    Reference,
+    /// The change itself, by a rule written about change.
+    Change,
+}
+
+/// What to make of the rules' findings. Anything but `Kept` is a test, of how
+/// the model and the LLM judge a release without the rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Traits {
+    /// They stand.
+    #[default]
+    Kept,
+    /// The suspicious and hostile ones count as notable: what they say is still
+    /// there to be read.
+    Downgraded,
+    /// All left out, the notable too, whose words can give the answer away.
+    Dropped,
+}
+
+impl Traits {
+    fn is_kept(&self) -> bool {
+        *self == Self::Kept
+    }
+
+    /// Hold `findings` to this, `crit` being where one says how bad it is.
+    fn apply<T>(self, findings: &mut Vec<T>, crit: impl Fn(&mut T) -> &mut Criticality) {
+        findings.retain_mut(|finding| {
+            let crit = crit(finding);
+            if self == Self::Downgraded {
+                *crit = (*crit).min(Criticality::Notable);
+            }
+            self != Self::Dropped
+        });
+    }
+}
+
+/// One side of a comparison.
+#[derive(Debug, Clone, Copy)]
+pub struct Side<'a> {
+    /// What to call it: a package, a URL or a path.
+    pub name: &'a str,
+    /// Where it is: a file or a directory.
+    pub path: &'a Path,
+}
+
+/// What a release changed: two versions of something, measured against each
+/// other.
+#[derive(Debug)]
+pub struct Change<'a> {
+    old: Side<'a>,
+    new: Side<'a>,
+    options: &'a AnalysisOptions,
+    compared: AnalysisReport,
+}
+
+/// Everything found in what a release added, worst first.
+#[derive(Debug)]
+pub struct Findings {
+    traits: Traits,
+    all: Vec<Found>,
+    judged: usize,
+    unjudged: Vec<Unjudged>,
+}
+
+impl<'a> Change<'a> {
+    /// Compare `old` with `new`, analyzing both with `options`.
+    ///
+    /// # Errors
+    /// When a side does not exist or cannot be analyzed.
+    pub fn measure(old: Side<'a>, new: Side<'a>, options: &'a AnalysisOptions) -> Result<Self> {
+        let mut compared = diff_paths(old.path, new.path, options, ScopeMask::all(), 0)?;
+        // The sides were read from wherever they are kept; say what was asked.
+        if let Some(diff) = &mut compared.diff {
+            (diff.old_root, diff.new_root) = (old.name.to_owned(), new.name.to_owned());
+        }
+        Ok(Self {
+            old,
+            new,
+            options,
+            compared,
+        })
+    }
+
+    /// cleave's own report of what differs.
+    #[must_use]
+    pub fn compared(&self) -> &AnalysisReport {
+        &self.compared
+    }
+
+    /// The changed text, as one unified diff.
+    ///
+    /// # Errors
+    /// When a side can no longer be read.
+    pub fn patch(&self) -> Result<Vec<u8>> {
+        let sections = self.sections()?;
+        Ok(sections.into_iter().flat_map(|s| s.text).collect())
+    }
+
+    fn sections(&self) -> Result<Vec<patch::Section>> {
+        patch::sections(self.old.path, self.new.path, self.compared())
+    }
+
+    /// What the release brought: the findings of what it added, what the rules
+    /// about change say of it, and what it newly refers to.
+    ///
+    /// # Errors
+    /// When `scanner` cannot follow references.
+    pub fn findings(&self, scanner: &dyn Scanner, traits: Traits) -> Result<Findings> {
+        let references = scanner.follow(self.old.path, self.new.path)?;
+        let mut all = gained(&self.compared);
+        all.extend(references.found);
+        traits.apply(&mut all, |f| &mut f.crit);
+        all.sort_by(worst_first);
+        Ok(Findings {
+            traits,
+            all,
+            judged: references.judged,
+            unjudged: references.unjudged,
+        })
+    }
+
+    /// The verdict on the release, given its `findings`.
+    ///
+    /// - A hostile finding decides.
+    /// - A suspicious one counts when something agrees with it: a finding of
+    ///   another kind ([`About`]), or a score that climbed, for a file or for
+    ///   the changes alone.
+    /// - A score that climbed with no such finding is suspicious at most.
+    ///   Nothing it says can be shown to a reader.
+    ///
+    /// # Errors
+    /// When `scanner` cannot grade a side.
+    pub fn judge(&self, scanner: &dyn Scanner, findings: Findings) -> Result<Report<'a>> {
+        let grade = |side: Side<'_>| grade::side(side.path, findings.traits, self.options, scanner);
+        let (before, after) = (grade(self.old)?, grade(self.new)?);
+        let changes = if undecided(&findings.all, &before, &after) {
+            grade::changes(
+                (self.old.path, self.new.path),
+                self.compared(),
+                findings.traits,
+                self.options,
+                scanner,
+            )?
+        } else {
+            None
+        };
+        let report = Report::of(
+            (self.old.name, self.new.name),
+            &self.compared,
+            findings,
+            (&before, &after),
+            changes.as_ref(),
+        )?;
+        tracing::info!(
+            old = self.old.name,
+            new = self.new.name,
+            verdict = report.verdict.as_str(),
+            existing = report.existing_verdict.as_str(),
+            unit = %report.release.unit,
+            changed = report.files.changed,
+            added = report.files.added,
+            removed = report.files.removed,
+            gained = report.findings.len(),
+            old_probability = report.old_grade.probability,
+            new_probability = report.new_grade.probability,
+            changes_probability = report.changes_grade.map(|grade| grade.probability),
+            "release compared"
+        );
+        Ok(report)
+    }
+
+    /// What [`Report::consult`] would send, for a person to read.
+    ///
+    /// # Errors
+    /// As [`Self::patch`].
+    pub fn transcript(&self, findings: &Findings) -> Result<String> {
+        Ok(llm::transcript(self.question(&findings.all)?))
+    }
+
+    fn question(&self, findings: &[Found]) -> Result<Option<String>> {
+        let Some(diff) = &self.compared().diff else {
+            return Ok(None);
+        };
+        let names = (self.old.name, self.new.name);
+        Ok(llm::question(
+            names,
+            &diff.files,
+            findings,
+            &self.sections()?,
+        ))
+    }
+}
+
+/// What the release brought, worst first.
+#[derive(Debug, Serialize)]
+pub struct Report<'a> {
+    /// The older side, as it was asked for.
+    pub old: &'a str,
+    /// The newer side.
+    pub new: &'a str,
+    /// What the release added.
+    pub verdict: Verdict,
+    /// How it still grades for what the older one had too.
+    pub existing_verdict: Verdict,
+    /// What a scan of the older side alone says of its worst file.
+    pub old_grade: Score,
+    /// The same of the newer side.
+    pub new_grade: Score,
+    /// What a scan says of the added and changed files alone. Asked only when
+    /// the verdict turns on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes_grade: Option<Score>,
+    /// How large a change the two sides say this is.
+    pub release: Release,
+    /// What a test did to the findings.
+    #[serde(skip_serializing_if = "Traits::is_kept")]
+    pub traits: Traits,
+    /// How many new references were followed and graded.
+    pub references: usize,
+    /// The new references that could not be.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unjudged: Vec<Unjudged>,
+    /// What the LLM made of the change, when one was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm: Option<Answer>,
+    /// How many files it touched.
+    pub files: Files,
+    /// What the release added.
+    pub findings: Vec<Found>,
+    /// The suspicious and hostile findings both sides have.
+    pub existing: Vec<Found>,
+}
+
+/// How many files the release touched, and left alone.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Files {
+    /// Only the newer side has them.
+    pub added: u32,
+    /// Only the older side has them.
+    pub removed: u32,
+    /// Both have them, and they differ.
+    pub changed: u32,
+    /// Both have them alike.
+    pub unchanged: u32,
+}
+
+impl Files {
+    /// cleave's counts, less the archive itself when its members are counted.
+    fn of(diff: &DiffReportV1) -> Self {
+        let DiffSummary {
+            files_added: added,
+            files_removed: removed,
+            files_changed: changed,
+            files_unchanged: unchanged,
+            ..
+        } = diff.summary;
+        let root = diff.files.iter().find(|file| file.path == ROOT);
+        let opened = diff.files.iter().any(|file| {
+            file.path
+                .strip_prefix(ROOT)
+                .is_some_and(|rest| !rest.is_empty())
+        });
+        let itself = u32::from(opened && root.is_some_and(|r| r.status == FileStatus::Changed));
+        Self {
+            added,
+            removed,
+            changed: changed.saturating_sub(itself),
+            unchanged,
+        }
+    }
+}
+
+impl<'a> Report<'a> {
+    /// `before` and `after` are each side's own grades, and `changes` that of
+    /// what the newer one added and changed, when it was asked for. See
+    /// [`Change::judge`].
+    fn of(
+        (old, new): (&'a str, &'a str),
+        compared: &AnalysisReport,
+        findings: Findings,
+        (before, after): (&grade::Side, &grade::Side),
+        changes: Option<&grade::Grade>,
+    ) -> Result<Self> {
+        let diff = compared.diff.as_ref().context("cleave compared nothing")?;
+        let Findings {
+            traits,
+            all: findings,
+            judged,
+            unjudged,
+        } = findings;
+        let (risen, existing_verdict) = grades(before, after);
+        let had: BTreeSet<&String> = before
+            .values()
+            .flat_map(|file| file.severe.keys())
+            .collect();
+        // Both sides have it, and no file gained it anew.
+        let kept: BTreeMap<&String, &Found> = after
+            .values()
+            .flat_map(|file| &file.severe)
+            .filter(|(id, _)| had.contains(id) && !findings.iter().any(|f| f.id == **id))
+            .collect();
+        let mut existing: Vec<Found> = kept.into_values().cloned().collect();
+        existing.sort_by(worst_first);
+        let (old_grade, new_grade) = (grade::worst(before), grade::worst(after));
+        let agreed = || {
+            seconded(&findings, before, after)
+                || changes.is_some_and(|c| climbed(old_grade.probability, c.score.probability))
+        };
+        let verdict = match worst(&findings) {
+            Verdict::Suspicious if agreed() => risen.max(Verdict::Suspicious),
+            Verdict::Hostile => Verdict::Hostile,
+            _ => risen.min(Verdict::Suspicious),
+        };
+        Ok(Self {
+            old,
+            new,
+            verdict,
+            existing_verdict,
+            old_grade,
+            new_grade,
+            changes_grade: changes.map(|grade| grade.score),
+            release: diff.release,
+            traits,
+            references: judged,
+            unjudged,
+            llm: None,
+            files: Files::of(diff),
+            findings,
+            existing,
+        })
+    }
+
+    /// Have a language model compare what the publisher says of `change`,
+    /// which this report is on, with what it did. `ask` puts a question to it
+    /// under a system prompt. An alarmed answer raises the verdict to
+    /// suspicious.
+    ///
+    /// # Errors
+    /// As [`Change::patch`]. A model that does not answer is no error: the
+    /// verdict stands without it, and `llm` says so.
+    pub fn consult(
+        &mut self,
+        change: &Change<'_>,
+        ask: impl Fn(&str, &str) -> Result<String>,
+    ) -> Result<()> {
+        self.llm = change
+            .question(&self.findings)?
+            .map(|question| llm::ask(&question, ask));
+        if self.llm.as_ref().is_some_and(Answer::alarmed) {
+            self.verdict = self.verdict.max(Verdict::Suspicious);
+        }
+        Ok(())
+    }
+
+    /// The worst thing found in what the release added, whether or not
+    /// anything agreed with it.
+    #[must_use]
+    pub fn worst_finding(&self) -> Verdict {
+        worst(&self.findings)
+    }
+}
+
+/// The verdict of `findings`, which are worst first.
+fn worst(findings: &[Found]) -> Verdict {
+    match findings.first().map(|finding| finding.crit) {
+        Some(Criticality::Hostile) => Verdict::Hostile,
+        Some(Criticality::Suspicious) => Verdict::Suspicious,
+        _ => Verdict::Benign,
+    }
+}
+
+/// Whether the odds of `new` are far enough above those of `old` to be news.
+fn climbed(old: f32, new: f32) -> bool {
+    let log_odds = |p: f32| {
+        let p = f64::from(p).clamp(1e-6, 1.0 - 1e-6);
+        (p / (1.0 - p)).ln()
+    };
+    new > old && (old >= HIGH || log_odds(new) - log_odds(old) >= CLIMB)
+}
+
+/// Whether a second signal already stands behind a suspicious finding: one of
+/// another kind, or a file whose score climbed.
+fn seconded(findings: &[Found], before: &grade::Side, after: &grade::Side) -> bool {
+    let kinds: BTreeSet<About> = findings
+        .iter()
+        .filter(|f| f.crit == Criticality::Suspicious)
+        .map(|f| f.about)
+        .collect();
+    kinds.len() > 1
+        || after.iter().any(|(path, new)| {
+            before
+                .get(path)
+                .is_some_and(|old| climbed(old.score.probability, new.score.probability))
+        })
+}
+
+/// Whether the verdict turns on how the changes grade by themselves.
+fn undecided(findings: &[Found], before: &grade::Side, after: &grade::Side) -> bool {
+    worst(findings) == Verdict::Suspicious && !seconded(findings, before, after)
+}
+
+/// The worst grade a file rose to, and the worst one it already had.
+///
+/// A rise is a worse grade and a score that climbed. The grade is calibrated
+/// for each kind of file, so it alone can worsen while the score falls, when a
+/// project starts to ship a wheel in place of a source archive. A file with no
+/// older self rose to whatever it is.
+fn grades(before: &grade::Side, after: &grade::Side) -> (Verdict, Verdict) {
+    let mut worst = (Verdict::Benign, Verdict::Benign);
+    for (path, new) in after {
+        let new = new.score;
+        let (side, verdict) = match before.get(path).map(|old| old.score) {
+            Some(old) if new.verdict <= old.verdict => (&mut worst.1, new.verdict),
+            Some(old) if !climbed(old.probability, new.probability) => (&mut worst.1, old.verdict),
+            _ => (&mut worst.0, new.verdict),
+        };
+        *side = (*side).max(verdict);
+    }
+    worst
+}
+
+/// Every finding the release brought and everything the rules found in the
+/// difference, worst first, each once: under the file it is about when an archive
+/// reports it too. A finding that only moved, lost by one file and gained by
+/// another, is not new.
+fn gained(compared: &AnalysisReport) -> Vec<Found> {
+    let Some(diff) = &compared.diff else {
+        return Vec::new();
+    };
+    let lost: BTreeSet<&str> = diff
+        .files
+        .iter()
+        .filter(|file| file.path != ROOT)
+        .filter_map(|file| file.scopes.traits.as_ref())
+        .flat_map(|traits| traits.removed.iter().map(|t| t.id.as_str()))
+        .collect();
+    let own = diff.files.iter().flat_map(|file| {
+        file.scopes
+            .traits
+            .iter()
+            .flat_map(|traits| &traits.added)
+            .filter(|t| t.crit >= Criticality::Notable && !lost.contains(t.id.as_str()))
+            .map(|t| Found {
+                id: t.id.clone(),
+                desc: t.desc.clone(),
+                crit: t.crit,
+                conf: t.conf,
+                path: shown_path(&file.path),
+                about: About::File,
+            })
+    });
+    let about_the_change = diff.files.iter().flat_map(|file| {
+        file.findings.iter().map(|finding| Found {
+            id: finding.id.to_string(),
+            desc: finding.desc.to_string(),
+            crit: finding.crit,
+            conf: finding.conf,
+            path: shown_path(&file.path),
+            about: About::Change,
+        })
+    });
+    let mut findings: BTreeMap<String, Found> = BTreeMap::new();
+    for finding in about_the_change.chain(own) {
+        match findings.get_mut(&finding.id) {
+            // The first file by path wins, and any file over the archive.
+            Some(kept) if kept.path.is_empty() && !finding.path.is_empty() => *kept = finding,
+            Some(_) => {}
+            None => {
+                findings.insert(finding.id.clone(), finding);
+            }
+        }
+    }
+    let mut findings: Vec<Found> = findings.into_values().collect();
+    findings.sort_by(worst_first);
+    findings
+}
+
+/// Worst first, and of equals the most telling.
+fn worst_first(a: &Found, b: &Found) -> std::cmp::Ordering {
+    (b.crit, b.about)
+        .cmp(&(a.crit, a.about))
+        .then(b.conf.total_cmp(&a.conf))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// A file's path as a reader knows it: empty for the artifact itself.
+fn shown_path(path: &str) -> String {
+    let path = path.strip_prefix(ROOT).unwrap_or(path);
+    path.trim_start_matches('!').to_owned()
+}

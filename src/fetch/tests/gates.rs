@@ -120,6 +120,57 @@ fn a_self_dated_pseudo_version_is_handed_back_with_why() {
     assert!(why.contains("pseudo-version"), "{why}");
 }
 
+/// npm swaps a package it took down for a `0.0.1-security` placeholder. Asking
+/// for what was there before is the mark of its victim; asking for the
+/// placeholder is a harmless mistake, and an ordinary package may have a
+/// placeholder among its releases.
+#[test]
+fn only_a_release_withdrawn_as_malware_is_counted() {
+    let held = |name: &str| {
+        format!(
+            r#"{{"name":"{name}","description":"security holding package",
+                "dist-tags":{{"latest":"0.0.1-security"}},
+                "time":{{"0.0.1-security":"2018-11-29T16:56:02.951Z"}},
+                "versions":{{"0.0.1-security":{{"description":"security holding package"}}}}}}"#
+        )
+    };
+    let live = r#"{"name":"tslib","description":"Runtime library",
+        "dist-tags":{"latest":"2.8.1"},
+        "time":{"0.0.1-security":"2016-01-01T00:00:00.000Z","2.8.1":"2024-10-31T00:00:00.000Z"},
+        "versions":{"0.0.1-security":{},"2.8.1":{}}}"#;
+    let res = Resources {
+        net: Box::new(
+            fletch::fetch::Fixtures::default()
+                .with(
+                    "https://registry.npmjs.org/flatmap-stream",
+                    held("flatmap-stream").as_bytes(),
+                )
+                .with("https://registry.npmjs.org/fs", held("fs").as_bytes())
+                .with("https://registry.npmjs.org/tslib", live.as_bytes()),
+        ),
+        cache: super::offline::cache(),
+    };
+    let policy = FetchPolicy::parse_follow("dependencies").unwrap();
+    for (purl, expected) in [
+        ("pkg:npm/flatmap-stream?version_requirement=%5E0.1.0", 1),
+        ("pkg:npm/flatmap-stream@0.1.1", 1),
+        ("pkg:npm/fs@0.0.1-security", 0),
+        ("pkg:npm/fs?version_requirement=%5E0.0.1-security", 0),
+        ("pkg:npm/tslib?version_requirement=%5E2.0.0", 0),
+        ("pkg:npm/tslib?version_requirement=%5E9.0.0", 0),
+        ("pkg:npm/never-published?version_requirement=%5E1.0.0", 0),
+    ] {
+        let refs = vec![Reference::new(
+            RefLocator::Purl(purl.into()),
+            RefKind::Dependency,
+            "package.json",
+            "dependencies",
+        )];
+        let (kept, gated, _) = age_gate(refs, &policy, &res, crate::civil::now_secs(), None);
+        assert_eq!(withdrawn(&kept, &gated, &res), expected, "{purl}");
+    }
+}
+
 #[test]
 fn resolved_purl_pairs_registry_version_onto_range_declarations() {
     let dep = |locator: &str| {

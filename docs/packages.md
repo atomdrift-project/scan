@@ -29,6 +29,74 @@ atomscan url https://example.com/install.sh
 If you were about to pipe that URL into a shell, scan it first. atomscan
 fetches the bytes and judges them; nothing is executed.
 
+## Compare two releases
+
+```bash
+atomscan drift npm/left-pad@1.3.0
+atomscan drift npm/left-pad@1.1.0 npm/left-pad@1.3.0
+```
+
+A hijacked package is usually yesterday's package plus a few lines. `drift`
+judges only what the newer release added, so you can check an upgrade before
+you take it.
+
+Name one package and it is held against the release before it. Name two and the
+older comes first; each can then be a package, a URL, a file or a directory.
+
+The release before is the next lower version its registry still offers. A final
+release is not held against a prerelease. This works for npm, PyPI, Cargo,
+RubyGems, Go, Maven, NuGet, Composer, Open VSX and Debian. It asks the
+registry only, so it works with `--local`.
+
+A Debian release is compared twice over: its source package and its built
+`.deb`. Add `?arch=source` or `?arch=arm64` to compare just one.
+
+| Exit | What the newer release did |
+| --- | --- |
+| `1` | Added something hostile |
+| `2` | Added something suspicious |
+| `5` | Added neither, but scans as hostile, as the older one did |
+| `6` | Added neither, but scans as suspicious, as the older one did |
+| `0` | None of these. Anything bad it removed is not counted. |
+
+Errors exit as [a scan's](INTEGRATION.md#gate-on-the-exit-code) do.
+
+`drift` is experimental: its verdicts, options and JSON may change between
+releases.
+
+Add `--patch FILE` to save the changed text as a unified diff. Changed
+binaries, and text inside a `.deb`, are named in it and not shown.
+
+Both releases are graded as a scan grades them, with the same models and the
+same sensitivity. References the newer release adds are
+[followed](#following-references) and judged as part of what it added.
+
+A release that starts to depend on a package npm withdrew as malware is hostile,
+whatever else it changed. An ordinary scan says the same.
+
+One new hostile finding makes a release hostile. Anything weaker needs a second
+signal that agrees, because ordinary releases often gain one suspicious
+behavior. A suspicious finding counts when:
+
+- there is one about a file and another about the change itself, or
+- the model's score climbed to at least 20 times the old odds, for the whole
+  release or for the added and changed files scored on their own.
+
+A climb in the score with no such finding makes a release suspicious at most. A
+finding with nothing to second it is still listed, under a benign verdict.
+
+With [`--llm`](LLM.md), a model also reads the change beside the changelog and
+says what the changelog leaves out. It is sent the findings, the lines added to
+the changelog, and up to 96 KB of the diff, riskiest files first. An alarm from
+it makes a release suspicious at most. It never lowers a verdict, and if it
+can't answer, the verdict stands without it.
+
+To see what the model and the LLM make of a release without our rules, add
+`--test-trait-downgrades`, which counts every suspicious and hostile finding as
+notable, or `--test-trait-drops`, which leaves every finding out. These are for testing:
+the verdict and exit code change with them. `--test-prompt` prints what the LLM
+would be sent, without asking it, and needs no `--llm`.
+
 ## Scan a project
 
 ```bash

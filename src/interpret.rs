@@ -249,6 +249,15 @@ pub struct InterpretConfig {
     pub fallbacks: Vec<LlmEndpoint>,
 }
 
+impl InterpretConfig {
+    /// Whether any model in the chain was given an effort, and so will think.
+    pub(crate) fn thinks(&self) -> bool {
+        std::iter::once(&self.model)
+            .chain(self.fallbacks.iter().map(|endpoint| &endpoint.model))
+            .any(|model| provider::split_effort(model).1.is_some())
+    }
+}
+
 impl std::fmt::Debug for InterpretConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterpretConfig")

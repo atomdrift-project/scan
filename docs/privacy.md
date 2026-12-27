@@ -9,6 +9,7 @@ its SHA-256 without uploading the file. Here's what goes over the wire.
 | Release check | A daily check for a newer atomscan | `SCAN_NO_UPDATE_CHECK=1` |
 | [OpenHash](#atomdrift-openhash) | SHA-256 digests and public package names | `--local` |
 | [Dependencies and downloads](packages.md#following-references) | Registries and hosts see requests for packages and URLs found in the code | `--follow=none` |
+| [`drift` with one package](packages.md#compare-two-releases) | The package's registry sees a request for its version list | Name both releases |
 
 **`--local` disables OpenHash.** Updates, downloads, and any LLM or hopper you
 configured can still use the network. For no network access, use `--offline`.

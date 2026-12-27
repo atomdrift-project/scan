@@ -21,7 +21,7 @@ use crate::provenance::RegistryProvenance;
 use super::age_gate::{
     Gated, Priority, Settled, SkipReason, age_gate, dep_skip_predicate,
     dependency_execution_priority, keep_registry_provenance, lenient_version_cmp, resolved_purl,
-    superseded_by_pin, versioned_purl,
+    superseded_by_pin, versioned_purl, withdrawn,
 };
 use super::budget::{
     Deadline, FetchClass, RootBudget, TOTAL_BUDGET, fetch_count_budget_notice, live_fetch_usage,
@@ -78,6 +78,8 @@ struct GroupPlan {
     registries: Vec<Gated>,
     /// Settled without a registry record (see `age_gate`), each with why.
     settled: Vec<Settled>,
+    /// How many ask for a release withdrawn as malware.
+    withdrawn: u64,
 }
 
 /// One group after the network phase.
@@ -104,12 +106,14 @@ pub(super) struct Landed {
     pub(super) standing: Standing,
 }
 
-/// How many registry records were materialized for one declaring file, and
-/// how many of those carry a registry security hold.
+/// How many registry records were materialized for one declaring file, how
+/// many of those carry a registry security hold, and how many of its
+/// references ask for a release withdrawn under one.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RegistryTally {
     materialized: u64,
     security_held: u64,
+    withdrawn: u64,
 }
 
 /// One fetch phase: everything `orchestrate` carries from hop to hop.
@@ -146,7 +150,8 @@ pub(super) struct FetchSession {
     pub(super) deadline: Deadline,
     pub(super) budget: RootBudget,
     /// Loop guard: a locator is fetched at most once per run, so a chain that
-    /// points back at an earlier stage can't cycle.
+    /// points back at an earlier stage can't cycle. It starts with what the
+    /// caller already knows ([`Follow::known`]).
     pub(super) seen: HashSet<String>,
     /// Newest-version gate: only the most recent version of a package in the
     /// dependency tree is fetched and analyzed. A deep lockfile pins many
@@ -239,6 +244,7 @@ impl FetchSession {
             capture_deps,
             zip_passwords,
             cancellation,
+            known,
         } = follow;
         let mut opts = AnalysisOptions {
             cancellation: cancellation.cloned(),
@@ -285,7 +291,7 @@ impl FetchSession {
             host: host_platform(),
             deadline: Deadline::new(policy.max_duration),
             budget: RootBudget::new(&policy),
-            seen: HashSet::new(),
+            seen: known.cloned().unwrap_or_default(),
             newest: HashMap::new(),
             pinned: HashSet::new(),
             redirect_credit: HashMap::new(),
@@ -538,6 +544,12 @@ impl FetchSession {
                 }
                 let gated = self.plan(picked);
                 planned += gated.iter().map(|plan| plan.selected.len()).sum::<usize>();
+                for plan in gated.iter().filter(|plan| plan.withdrawn > 0) {
+                    self.registry_outcomes
+                        .entry(plan.source_sha.clone())
+                        .or_default()
+                        .withdrawn += plan.withdrawn;
+                }
                 plans.extend(gated);
             }
             if plans.is_empty() {
@@ -812,11 +824,13 @@ impl FetchSession {
             .map(|(source_sha, selected)| {
                 let (selected, registries, settled) =
                     age_gate(selected, policy, res, now, bloom.as_deref());
+                let withdrawn = withdrawn(&selected, &registries, res);
                 GroupPlan {
                     source_sha,
                     selected,
                     registries,
                     settled,
+                    withdrawn,
                 }
             })
             .collect();
@@ -963,6 +977,7 @@ impl FetchSession {
             selected,
             registries,
             settled,
+            withdrawn: _,
         } = plan;
         for (r, why) in &settled {
             self.out.records.push(skipped_record(
@@ -2062,6 +2077,10 @@ pub(super) fn write_reference_metrics(
     metrics.insert(
         "references.security_hold_count".to_string(),
         registry.security_held as f64,
+    );
+    metrics.insert(
+        "references.withdrawn_release_count".to_string(),
+        registry.withdrawn as f64,
     );
     metrics.insert(
         "references.unresolved_extension_count".to_string(),

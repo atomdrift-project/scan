@@ -27,13 +27,13 @@ if [ -f .cargo/config.toml ] &&
 	status=1
 fi
 
-# Every locked package except this crate must name where it came from.
+# Every locked package except this repository's own must name where it came from.
 unsourced=$(awk '
 	/^\[\[package\]\]/ { if (name != "" && !src) print name; name = ""; src = 0 }
 	/^name = /         { name = $3 }
 	/^source = /       { src = 1 }
 	END                { if (name != "" && !src) print name }
-' Cargo.lock | grep -vx '"atomdrift-scan"' || true)
+' Cargo.lock | grep -vxE '"atomdrift-(scan|drift)"' || true)
 if [ -n "$unsourced" ]; then
 	echo "check-lock: Cargo.lock resolves these packages from local paths:" >&2
 	echo "$unsourced" >&2

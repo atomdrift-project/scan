@@ -31,7 +31,7 @@
 //! Off by default. Enabled, it is an online step performed after the offline
 //! analysis; failures degrade gracefully to "no fetches".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -62,13 +62,13 @@ pub use self::policy::{
     WORKER_MAX_DEP_AGE_DAYS, default_service_follow_policy,
 };
 pub use self::registry::{
-    Unretrievable, fetch_named, fetch_one, graft_root_registry, registry_document,
-    registry_summary, registry_with_sources, release_artifacts,
+    Unretrievable, fetch_named, fetch_one, graft_root_registry, previous_version,
+    registry_document, registry_summary, registry_with_sources, release_artifacts,
 };
 pub(crate) use self::render::{dependency_attention, settled};
 pub use self::render::{fetch_target, report_registry};
 
-use self::discover::{CiRefs, collect_references_from_input};
+use self::discover::collect_references_from_input;
 use self::imports::attribute_undeclared_npm_imports;
 use self::session::FetchSession;
 
@@ -449,6 +449,29 @@ pub(crate) struct Follow<'a> {
     pub zip_passwords: &'a [String],
     /// Parent cancellation also stops nested dependency analyses.
     pub cancellation: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// What not to follow, as [`referenced`] names it: another artifact's
+    /// references, so that only what this one adds is fetched.
+    pub known: Option<&'a HashSet<String>>,
+}
+
+/// What `report` refers to that `policy` follows, for [`Follow::known`].
+///
+/// A package is named with its version and without: code that imports what
+/// another file declares refers to nothing new.
+pub(crate) fn referenced(
+    report: &AnalysisReport,
+    root_path: &Path,
+    policy: FetchPolicy,
+) -> HashSet<String> {
+    collect_references_from_input(report, root_path, None, policy.ci_refs())
+        .iter()
+        .flat_map(|(_, refs)| refs)
+        .filter(|r| policy.wants(r.kind))
+        .flat_map(|r| {
+            let package = Coordinate::of(locator(r)).map(|of| format!("{}|None", of.key));
+            package.into_iter().chain([fetch_work_key(r)])
+        })
+        .collect()
 }
 
 /// Discover, fetch, and graft, following references up to `policy.depth` hops.
@@ -490,12 +513,8 @@ pub(crate) fn orchestrate(
     // Hop 0's work-list: declared references from every file in the report plus
     // fletch's imperative discovery over the root sample's bytes. Each later hop
     // works from the references found *inside* the previous hop's payloads.
-    let ci = if policy.ci {
-        CiRefs::Include
-    } else {
-        CiRefs::Skip
-    };
-    let mut worklist = collect_references_from_input(report, root_path, root_bytes, ci);
+    let mut worklist =
+        collect_references_from_input(report, root_path, root_bytes, policy.ci_refs());
     let res = match shared_resources() {
         Ok(res) => res,
         Err(why) => return unavailable(&worklist, policy, &why),

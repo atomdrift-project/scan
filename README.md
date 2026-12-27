@@ -57,6 +57,9 @@ atomscan purl npm/left-pad@1.3.0
 # Fetch and scan a URL.
 atomscan url https://example.com/download
 
+# Judge what a release added to the one before it (experimental).
+atomscan drift npm/left-pad@1.3.0
+
 # JSON output for programmatic access
 atomscan -f json /bin/ls
 ```

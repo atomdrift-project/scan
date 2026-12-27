@@ -430,7 +430,7 @@ fn checked_hopper(command: &Run, env: Option<String>) -> Result<Option<String>> 
         Run::Path { hopper, .. } | Run::Url { hopper, .. } | Run::Purl { hopper, .. } => {
             (hopper.hopper.clone(), None)
         }
-        Run::Ps | Run::Sys => (None, None),
+        Run::Ps | Run::Sys | Run::Drift { .. } => (None, None),
         Run::Serve(args) => (args.hopper.clone(), args.hopper_replica.as_deref()),
         Run::Rules { .. } | Run::Login | Run::Validate | Run::Version => return Ok(None),
     };
@@ -520,6 +520,39 @@ enum Run {
 
         #[command(flatten)]
         hopper: HopperArg,
+    },
+
+    /// Experimental: compare two releases and judge what the newer one added
+    ///
+    /// Each side is a file, a directory, a URL or a package URL. Named alone, a
+    /// package is compared with the release before it. With --llm, a model also
+    /// looks for changes that the changelog does not mention. Exits 1 when
+    /// the newer release added something hostile, 2 for suspicious; 5 and 6
+    /// when it added neither but still has what the older one had.
+    Drift {
+        /// The older and the newer release (e.g. npm/left-pad@1.2.0
+        /// npm/left-pad@1.3.0), or a newer package alone
+        #[arg(required = true, num_args = 1..=2, value_names = ["OLD", "NEW"])]
+        releases: Vec<String>,
+
+        /// Also write the changed text to FILE, as a unified diff
+        #[arg(long, value_name = "FILE")]
+        patch: Option<PathBuf>,
+
+        /// Count suspicious and hostile findings as notable, to see how the
+        /// models and the LLM judge without the rules' verdict
+        #[arg(long, help_heading = "Testing", conflicts_with = "test_trait_drops")]
+        test_trait_downgrades: bool,
+
+        /// Leave every finding out, to see how the models and the LLM judge
+        /// without the rules' hints
+        #[arg(long, help_heading = "Testing")]
+        test_trait_drops: bool,
+
+        /// Print what the LLM would be sent, without asking it or judging
+        /// the release
+        #[arg(long, help_heading = "Testing")]
+        test_prompt: bool,
     },
 
     /// Install, list and inspect rules: cleave's traits, the models, and the
@@ -684,7 +717,12 @@ impl Run {
     fn is_scan(&self) -> bool {
         matches!(
             self,
-            Self::Path { .. } | Self::Ps | Self::Sys | Self::Url { .. } | Self::Purl { .. }
+            Self::Path { .. }
+                | Self::Ps
+                | Self::Sys
+                | Self::Url { .. }
+                | Self::Purl { .. }
+                | Self::Drift { .. }
         )
     }
 
@@ -826,6 +864,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             publish_bloom_filters(global.mode);
             Ok(finish_scan(&scan::pkg::run_pkg(&purl, &config)?))
+        }
+        Run::Drift {
+            releases,
+            patch,
+            test_trait_downgrades,
+            test_trait_drops,
+            test_prompt,
+        } => {
+            let config = scan_config(&global, interpret, fetch, None)?;
+            let (new, old) = releases.split_last().context("name a release")?;
+            let old = old.first().map(String::as_str);
+            let traits = match (test_trait_downgrades, test_trait_drops) {
+                (_, true) => scan::drift::Traits::Dropped,
+                (true, false) => scan::drift::Traits::Downgraded,
+                (false, false) => scan::drift::Traits::Kept,
+            };
+            let testing = scan::drift::Testing {
+                traits,
+                prompt: test_prompt,
+            };
+            let patch = patch.as_deref();
+            let outcome = scan::drift::run(old, new, patch, &testing, global.offline, &config)?;
+            Ok(ExitCode::from(drift_status(&outcome)))
         }
         Run::Serve(args) => serve(global, args, interpret, fetch),
         Run::Rules {
@@ -1225,6 +1286,22 @@ fn scan_paths(
 /// look like a clean scan. A hostile verdict stands even degraded, since rules
 /// only add detections.
 fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
+    ExitCode::from(scan_status(summary))
+}
+
+/// A comparison's exit status: a scan's, for what the release added, and
+/// otherwise one of its own for what was there before. A gate that ignores
+/// those two still sees everything new.
+fn drift_status(outcome: &scan::drift::Outcome) -> u8 {
+    match (scan_status(&outcome.summary), outcome.existing) {
+        (0, scan::Classification::Hostile) => 5,
+        (0, scan::Classification::Suspicious) => 6,
+        (status, _) => status,
+    }
+}
+
+/// [`finish_scan`]'s status.
+fn scan_status(summary: &scan::ScanSummary) -> u8 {
     let degradation = cleave::yara_engine::yara_degradation();
     if let Some(msg) = &degradation {
         eprintln!("\n❌ YARA engine degraded during this run: {msg}");
@@ -1232,7 +1309,7 @@ fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
             "   Verdicts above were produced WITHOUT the full rule set; treat them as incomplete."
         );
     }
-    let code = if summary.hostile > 0 {
+    if summary.hostile > 0 {
         1
     } else if degradation.is_some() {
         4
@@ -1242,8 +1319,7 @@ fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
         3
     } else {
         0
-    };
-    ExitCode::from(code)
+    }
 }
 
 /// Resolve `serve`'s bind address: explicit `--bind`, then `0.0.0.0:$PORT`,

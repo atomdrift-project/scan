@@ -680,6 +680,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
             capture_deps,
             zip_passwords: req.zip_passwords,
             cancellation: req.cancellation,
+            known: None,
         },
     );
     let fetch_ended = Instant::now();
@@ -1076,25 +1077,7 @@ fn dependency_verdicts(
         .fetch
         .adopted
         .iter()
-        .filter_map(|(sha, v)| {
-            let mut d = adopted_decision(v.fires_at, model.active_level(), model.grid_max())?;
-            // A review's ruling holds for a dependency as for the file itself,
-            // settled against the hostile rules its answer names: a dual-use
-            // one is held at suspicious, never passed up as hostile.
-            let levels = crate::interpret::LevelContext {
-                fired: d.level,
-                active: model.active_level(),
-                grid_max: model.grid_max(),
-            };
-            let hostile = crate::remote::hostile_rules(&v.findings);
-            if let Some(label) = v.reviewed
-                && let Some(moved) =
-                    crate::remote::settle((d.class, d.level), label, hostile, levels)
-            {
-                (d.class, d.level) = moved;
-            }
-            Some((d, sha.as_str(), v))
-        })
+        .filter_map(|(sha, v)| Some((settled_decision(v, model)?, sha.as_str(), v)))
         .collect();
     if !adopted.is_empty() {
         let mut type_of: HashMap<&str, &str> = HashMap::new();
@@ -1234,6 +1217,64 @@ fn grade_dependencies(
             })
         })
         .collect()
+}
+
+/// What came of following one artifact's references, short of folding it into
+/// a verdict on the artifact.
+pub(crate) struct Followed {
+    /// The references whose payload has a verdict.
+    pub graded: Vec<FollowedReference>,
+    /// Every edge met, fetched or not.
+    pub records: Vec<FetchRecord>,
+}
+
+/// One reference and the verdict on what it leads to.
+#[derive(Debug, Clone)]
+pub(crate) struct FollowedReference {
+    pub locator: String,
+    pub decision: Decision,
+    /// What the corpus says of it, when the verdict is the corpus's.
+    pub reason: Option<String>,
+}
+
+/// Follow what a finalized `report` refers to, and grade each payload by
+/// itself, as a scan does.
+pub(crate) fn follow_and_grade(
+    report: &mut AnalysisReport,
+    root_path: &std::path::Path,
+    follow: crate::fetch::Follow<'_>,
+    model: &Model,
+) -> Result<Followed> {
+    let fetched = crate::fetch::orchestrate(report, root_path, None, None, follow);
+    let analyzed = grade_dependencies(
+        fetched.dependencies,
+        &fetched.registries,
+        model,
+        follow.cancellation,
+        false,
+    )?;
+    let analyzed = analyzed.into_iter().filter_map(|dep| {
+        Some(FollowedReference {
+            locator: dep.locator,
+            decision: dep.verdict?,
+            reason: None,
+        })
+    });
+    let adopted = fetched.adopted.iter().filter_map(|(sha, verdict)| {
+        let edge = fetched
+            .records
+            .iter()
+            .find(|edge| edge.content_sha256.as_ref() == Some(sha))?;
+        Some(FollowedReference {
+            locator: edge.locator.clone(),
+            decision: settled_decision(verdict, model)?,
+            reason: adopted_detail(verdict),
+        })
+    });
+    Ok(Followed {
+        graded: analyzed.chain(adopted).collect(),
+        records: fetched.records,
+    })
 }
 
 /// A fetched dependency graded on its own report.
@@ -1919,6 +1960,28 @@ fn adopted_decision(fires_at: Level, active_level: Option<u16>, grid_max: u16) -
         threshold: 0.0,
         level: fires_at,
     })
+}
+
+/// An adopted verdict's decision, with any review of it applied.
+///
+/// A review's ruling holds for a dependency as for the file itself, settled
+/// against the hostile rules its answer names: a dual-use one is held at
+/// suspicious, never passed up as hostile.
+fn settled_decision(verdict: &crate::corpus_precheck::Verdict, model: &Model) -> Option<Decision> {
+    let mut decision = adopted_decision(verdict.fires_at, model.active_level(), model.grid_max())?;
+    let levels = crate::interpret::LevelContext {
+        fired: decision.level,
+        active: model.active_level(),
+        grid_max: model.grid_max(),
+    };
+    let hostile = crate::remote::hostile_rules(&verdict.findings);
+    if let Some(label) = verdict.reviewed
+        && let Some(moved) =
+            crate::remote::settle((decision.class, decision.level), label, hostile, levels)
+    {
+        (decision.class, decision.level) = moved;
+    }
+    Some(decision)
 }
 
 /// What an adopted verdict says for itself: the corpus's own sentence, else the

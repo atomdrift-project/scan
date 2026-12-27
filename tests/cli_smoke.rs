@@ -829,12 +829,571 @@ fn purl_rejects_an_invalid_coordinate() {
 
 /// `--offline` refuses every command that exists to reach the network, before
 /// it reaches it, and cannot be combined with a forced update.
+/// `drift` judges what the newer side added, by the file's own findings and by
+/// rules about the change; what both sides have is not counted.
+#[test]
+fn drift_judges_only_what_the_newer_release_added() {
+    let f = Fixture::new();
+    let rule_dir = f.traits.join("objectives/test");
+    fs::create_dir_all(&rule_dir).unwrap();
+    fs::write(
+        rule_dir.join("drift-fixture.yaml"),
+        r"
+defaults:
+  platforms: [unix, windows]
+  for: [javascript]
+traits:
+  - id: drift-fixture-hostile
+    desc: Synthetic hostile marker
+    crit: hostile
+    conf: 1.0
+    if: {type: string_literal, exact: atomscan-drift-hostile}
+  - id: drift-fixture-launch
+    desc: Synthetic launch marker
+    crit: notable
+    conf: 0.9
+    if: {type: string_literal, exact: atomscan-drift-launch}
+  - id: drift-fixture-odd
+    desc: Synthetic suspicious marker
+    crit: suspicious
+    conf: 0.9
+    if: {type: string_literal, exact: atomscan-drift-odd}
+composite_rules:
+  - id: drift-fixture-gains-launch
+    desc: Release adds a launch
+    crit: suspicious
+    conf: 0.9
+    all: [{gained: 'objectives/test::drift-fixture-launch'}]
+",
+    )
+    .unwrap();
+    let release = |name: &str, body: &str| {
+        let dir = f.root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.js"), body).unwrap();
+        dir.to_str().unwrap().to_owned()
+    };
+    let plain = release("pkg-1.0.0", "const a = 'one';\n");
+    let launch = release("pkg-1.0.1", "const a = 'atomscan-drift-launch';\n");
+    let hostile = release("pkg-1.0.2", "const a = 'atomscan-drift-hostile';\n");
+    let compare = |old: &str, new: &str, extra: &[&str], code: i32| {
+        let args = [&["--local", "-f", "json", "drift", old, new], extra].concat();
+        let output = f.run(&mut f.command(&args), code, Duration::from_secs(60));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let quiet = compare(&plain, &plain, &[], 0);
+    assert_eq!(quiet["verdict"], "benign");
+    assert_eq!(quiet["findings"], serde_json::json!([]));
+
+    // One suspicious finding is told, and is too little to convict.
+    let gained = compare(&plain, &launch, &[], 0);
+    assert_eq!(gained["verdict"], "benign");
+    assert!(gained["changes_grade"].is_object(), "{gained}");
+    assert_eq!(gained["release"]["unit"], "patch");
+    let first = &gained["findings"][0];
+    assert_eq!(first["id"], "objectives/test::drift-fixture-gains-launch");
+    assert_eq!(
+        (&first["path"], &first["about"]),
+        (&"index.js".into(), &"change".into())
+    );
+
+    // One about the file and one about the change agree.
+    let odd = release(
+        "pkg-1.0.4",
+        "const a = 'atomscan-drift-launch';\nconst b = 'atomscan-drift-odd';\n",
+    );
+    let seconded = compare(&plain, &odd, &[], 2);
+    assert_eq!(seconded["verdict"], "suspicious");
+    assert_eq!(seconded["changes_grade"], serde_json::Value::Null);
+
+    let patch = f.root.path().join("release.diff");
+    let added = compare(&plain, &hostile, &["--patch", patch.to_str().unwrap()], 1);
+    assert_eq!(added["verdict"], "hostile");
+    assert_eq!(
+        fs::read_to_string(patch).unwrap(),
+        "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-const a = 'one';\n+const a = 'atomscan-drift-hostile';\n"
+    );
+
+    // Hostile on both sides is an exit status of its own, whatever else the
+    // file changed, and only where a scan of the release says hostile too.
+    // Dropping it is a clean change.
+    let edited = release(
+        "pkg-1.0.3",
+        "const b = 1;\nconst a = 'atomscan-drift-hostile';\n",
+    );
+    let kept = compare(&hostile, &edited, &[], 5);
+    assert_eq!(
+        (&kept["verdict"], &kept["existing_verdict"]),
+        (&"benign".into(), &"hostile".into())
+    );
+    assert_eq!(
+        kept["existing"][0]["id"],
+        "objectives/test::drift-fixture-hostile"
+    );
+    assert_eq!(kept["existing"][0]["path"], "index.js");
+    f.run(
+        &mut f.command(&["--local", "path", &edited]),
+        1,
+        Duration::from_secs(60),
+    );
+    compare(&hostile, &plain, &[], 0);
+
+    // The testing flags take the rules' word away: from what was added, from
+    // what both sides have, and from the grades of either side.
+    for (flag, said, crits) in [
+        ("--test-trait-downgrades", "downgraded", vec!["notable"]),
+        ("--test-trait-drops", "dropped", vec![]),
+    ] {
+        let added = compare(&plain, &hostile, &[flag], 0);
+        assert_eq!(added["traits"], said);
+        assert_eq!(added["new_grade"]["verdict"], "benign", "{added}");
+        let told = added["findings"].as_array().unwrap();
+        let told: Vec<_> = told.iter().map(|f| f["crit"].as_str().unwrap()).collect();
+        assert_eq!(told, crits, "{added}");
+        // The notable go with the rest: "Backdoored release" can be one.
+        let launch = compare(&plain, &launch, &[flag], 0);
+        assert_eq!(
+            launch["findings"].as_array().unwrap().is_empty(),
+            said == "dropped"
+        );
+        let kept = compare(&hostile, &edited, &[flag], 0);
+        assert_eq!(kept["existing"], serde_json::json!([]));
+    }
+    assert_eq!(kept.get("traits"), None, "only a test says so");
+    f.run(
+        &mut f.command(&[
+            "drift",
+            &plain,
+            &hostile,
+            "--test-trait-drops",
+            "--test-trait-downgrades",
+        ]),
+        2,
+        Duration::from_secs(60),
+    );
+}
+
+/// What the newer side refers to and the older one does not is fetched and
+/// scanned, and a hostile one convicts a release that is clean itself. What
+/// both refer to is not fetched again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn drift_judges_what_the_newer_release_newly_refers_to() {
+    use fletch::fetch::{BlobCache, Fixtures, Outcome, fetch_ref};
+    use fletch::{RefKind, RefLocator, Reference};
+
+    const PAYLOAD: &str = "https://assets.atomdrift-replay.test/assets/payload.js";
+    let f = Fixture::new();
+    let rule_dir = f.traits.join("objectives/test");
+    fs::create_dir_all(&rule_dir).unwrap();
+    fs::write(
+        rule_dir.join("payload-fixture.yaml"),
+        r"
+defaults:
+  platforms: [unix, windows]
+  for: [javascript]
+traits:
+  - id: payload-fixture-hostile
+    desc: Synthetic hostile marker
+    crit: hostile
+    conf: 1.0
+    if: {type: string_literal, exact: atomscan-drift-payload}
+",
+    )
+    .unwrap();
+    let cache_root = f.root.path().join(if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    });
+    let cache = BlobCache::with_dir(cache_root.join("fletch/refs"));
+    let net = Fixtures::default().with_headers(
+        PAYLOAD,
+        b"const fixture = 'atomscan-drift-payload';",
+        &[("content-type", "application/javascript")],
+    );
+    let reference = Reference::new(
+        RefLocator::Url(PAYLOAD.into()),
+        RefKind::UrlFetch,
+        "test",
+        PAYLOAD,
+    );
+    assert_eq!(fetch_ref(&reference, &net, &cache).outcome, Outcome::Ok);
+
+    let loader = format!(
+        "function fixture(document) {{ const s = document.createElement('script'); \
+         s.src = '{PAYLOAD}'; document.head.appendChild(s); }}\n"
+    );
+    let release = |name: &str, body: &str| {
+        let dir = f.root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.js"), body).unwrap();
+        dir.to_str().unwrap().to_owned()
+    };
+    let plain = release("pkg-1.0.0", "const a = 'one';\n");
+    let loads = release("pkg-1.0.1", &loader);
+    let still_loads = release("pkg-1.0.2", &format!("const a = 'two';\n{loader}"));
+    let compare = |old: &str, new: &str, extra: &[&str], code: i32| {
+        let args = [&["--local", "-f", "json", "drift", old, new], extra].concat();
+        let mut cmd = f.command(&args);
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy"] {
+            cmd.env(key, "http://127.0.0.1:1");
+        }
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        let output = f.run(&mut cmd, code, Duration::from_secs(60));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let added = compare(&plain, &loads, &[], 1);
+    assert_eq!(added["verdict"], "hostile");
+    assert_eq!(added["references"], 1);
+    let first = &added["findings"][0];
+    assert_eq!(
+        (&first["id"], &first["about"], &first["path"]),
+        (&PAYLOAD.into(), &"reference".into(), &"index.js".into())
+    );
+
+    let kept = compare(&loads, &still_loads, &[], 0);
+    assert_eq!(kept["references"], 0);
+    let unfollowed = compare(&plain, &loads, &["--follow=none"], 0);
+    assert_eq!(unfollowed["references"], 0);
+}
+
+/// npm replaces malware it takes down with a placeholder. A package that asks
+/// for what was there before is hostile to a scan, and a release that starts to
+/// ask for it is hostile to `drift`. Asking for the placeholder itself, or for
+/// an ordinary package that has one among its releases, is neither.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_dependency_on_withdrawn_malware_is_hostile_to_scan_and_drift() {
+    use fletch::fetch::{BlobCache, Fixtures, fetch_ref};
+    use fletch::{RefKind, RefLocator, Reference};
+
+    let f = Fixture::new();
+    // The id is the shipped rule's, which the verdict knows by name.
+    let rule_dir = f
+        .traits
+        .join("objectives/supply-chain/security-hold/dependency");
+    fs::create_dir_all(&rule_dir).unwrap();
+    fs::write(
+        rule_dir.join("traits.yaml"),
+        r"
+defaults:
+  platforms: [unix, windows]
+  for: [package.json]
+traits:
+  - id: depends-on-withdrawn-malware
+    desc: Synthetic withdrawn dependency
+    crit: hostile
+    conf: 0.97
+    if: {type: metrics, field: references.withdrawn_release_count, min: 1}
+",
+    )
+    .unwrap();
+    let held = |name: &str| {
+        format!(
+            r#"{{"name":"{name}","description":"security holding package",
+                "dist-tags":{{"latest":"0.0.1-security"}},
+                "time":{{"0.0.1-security":"2018-11-29T16:56:02.951Z"}},
+                "versions":{{"0.0.1-security":{{"description":"security holding package"}}}}}}"#
+        )
+    };
+    let live = r#"{"name":"drift-live","description":"Runtime library",
+        "dist-tags":{"latest":"2.8.1"},
+        "time":{"0.0.1-security":"2016-01-01T00:00:00.000Z","2.8.1":"2016-10-31T00:00:00.000Z"},
+        "versions":{"0.0.1-security":{},"2.8.1":{}}}"#;
+    let net = Fixtures::default()
+        .with(
+            "https://registry.npmjs.org/drift-taken-down",
+            held("drift-taken-down").as_bytes(),
+        )
+        .with(
+            "https://registry.npmjs.org/drift-reserved",
+            held("drift-reserved").as_bytes(),
+        )
+        .with("https://registry.npmjs.org/drift-live", live.as_bytes());
+    let cache_root = f.root.path().join(if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    });
+    let cache = BlobCache::with_dir(cache_root.join("fletch/refs"));
+    for purl in [
+        "pkg:npm/drift-taken-down?version_requirement=%5E0.1.0",
+        "pkg:npm/drift-reserved?version_requirement=%5E0.0.1-security",
+        "pkg:npm/drift-live?version_requirement=%5E2.0.0",
+    ] {
+        let reference = Reference::new(
+            RefLocator::Purl(purl.into()),
+            RefKind::Dependency,
+            "package.json",
+            "dependencies",
+        );
+        // Only the registry's answers are wanted; there is no tarball to get.
+        let _ = fetch_ref(&reference, &net, &cache);
+    }
+
+    let release = |dir: &str, version: &str, dependencies: &str| {
+        let dir = f.root.path().join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(
+                r#"{{"name":"fixture","version":"{version}","dependencies":{{{dependencies}}}}}"#
+            ),
+        )
+        .unwrap();
+        dir.to_str().unwrap().to_owned()
+    };
+    let plain = release("plain", "1.0.0", r#""drift-live":"^2.0.0""#);
+    let stub = release(
+        "stub",
+        "1.0.1",
+        r#""drift-live":"^2.0.0","drift-reserved":"0.0.1-security""#,
+    );
+    let victim = release(
+        "victim",
+        "1.0.1",
+        r#""drift-live":"^2.0.0","drift-taken-down":"^0.1.0""#,
+    );
+    let still = release(
+        "still",
+        "1.0.2",
+        r#""drift-taken-down":"^0.1.0","drift-live":"^2.0.0""#,
+    );
+    let run = |args: &[&str], code: i32| {
+        let mut cmd = f.command(&[&["--local", "-f", "json"], args].concat());
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy"] {
+            cmd.env(key, "http://127.0.0.1:1");
+        }
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        let output = f.run(&mut cmd, code, Duration::from_secs(60));
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Padding the manifest does not hide it.
+    let padded = release(
+        "padded",
+        "1.0.1",
+        &format!(
+            r#""drift-live":"^2.0.0","drift-taken-down":"^0.1.0"}},"description":"{}","x":{{"#,
+            "word ".repeat(8 * 1024)
+        ),
+    );
+    for bad in [&victim, &padded] {
+        let told = run(&["path", bad], 1);
+        assert!(told.contains("depends-on-withdrawn-malware"), "{told}");
+    }
+    for quiet in [&plain, &stub] {
+        let told = run(&["path", quiet], 0);
+        assert!(!told.contains("depends-on-withdrawn-malware"), "{told}");
+    }
+    // Nothing was asked, so nothing is known.
+    run(&["--follow=none", "path", &victim], 0);
+
+    let added: serde_json::Value =
+        serde_json::from_str(&run(&["drift", &plain, &victim], 1)).unwrap();
+    assert_eq!(added["verdict"], "hostile");
+    let first = &added["findings"][0];
+    assert_eq!(
+        (&first["id"], &first["about"], &first["path"]),
+        (
+            &"objectives/supply-chain/security-hold/dependency::depends-on-withdrawn-malware"
+                .into(),
+            &"reference".into(),
+            &"package.json".into()
+        )
+    );
+    run(&["drift", &plain, &stub], 0);
+    // The older release asked for it too, and dropping it is no offence.
+    run(&["drift", &victim, &still], 0);
+    run(&["drift", &victim, &plain], 0);
+}
+
+/// A package named alone is held against the release before it, which its
+/// registry names, and a model reads the change beside the changelog. Its
+/// alarm raises the verdict; its silence, or its absence, changes nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
+    use fletch::fetch::{BlobCache, Fixtures, fetch_ref, previous_version};
+    use fletch::{RefKind, RefLocator, Reference};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let f = Fixture::new();
+    // The rules have nothing to say about these releases.
+    let rule_dir = f.traits.join("objectives/test");
+    fs::create_dir_all(&rule_dir).unwrap();
+    fs::write(
+        rule_dir.join("unrelated.yaml"),
+        r"
+defaults: {platforms: [unix, windows], for: [all]}
+traits:
+  - id: unrelated
+    desc: Synthetic unrelated behavior
+    crit: hostile
+    if: {type: string_literal, exact: atomscan-drift-unrelated}
+",
+    )
+    .unwrap();
+    let tarball = |changelog: &str, code: &str| {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, body) in [
+            ("package/package.json", r#"{"name":"drift-quiet"}"#),
+            ("package/CHANGELOG.md", changelog),
+            ("package/index.js", code),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, body.as_bytes()).unwrap();
+        }
+        tar.into_inner().unwrap()
+    };
+    let url = |version: &str| {
+        format!("https://registry.npmjs.org/drift-quiet/-/drift-quiet-{version}.tgz")
+    };
+    let net = Fixtures::default()
+        .with(
+            "https://registry.npmjs.org/drift-quiet",
+            br#"{"name":"drift-quiet","versions":{"1.9.0":{},"1.10.0":{},"1.11.0-rc.1":{},"1.11.0":{}}}"#,
+        )
+        .with(&url("1.10.0"), &tarball("# 1.10.0\n", "const a = 1;\n"))
+        .with(
+            &url("1.11.0"),
+            &tarball("# 1.11.0\nFix a typo.\n# 1.10.0\n", "const a = 1;\nconst quiet = 2;\n"),
+        );
+    let cache_root = f.root.path().join(if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    });
+    let cache = BlobCache::with_dir(cache_root.join("fletch/refs"));
+    assert_eq!(
+        previous_version("pkg:npm/drift-quiet@1.11.0", &net, &cache),
+        Ok(Some("pkg:npm/drift-quiet@1.10.0".into()))
+    );
+    for version in ["1.10.0", "1.11.0"] {
+        let reference = Reference::new(
+            RefLocator::Purl(format!("pkg:npm/drift-quiet@{version}")),
+            RefKind::Dependency,
+            "cli",
+            "",
+        );
+        let record = fetch_ref(&reference, &net, &cache);
+        assert!(
+            record.content_sha256.is_some(),
+            "{version}: {:?}",
+            record.outcome
+        );
+    }
+
+    // An endpoint that gives every question the same `answer`.
+    let serve = |answer: &'static str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (asked, questions) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                stream.read_line(&mut line).unwrap();
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).unwrap();
+                    if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                let reply = if line.starts_with("GET") {
+                    serde_json::json!({"data": [{"id": "mock-70b"}]})
+                } else {
+                    let _ = asked.send(String::from_utf8(body).unwrap());
+                    serde_json::json!({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})
+                }
+                .to_string();
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        (format!("--llm=http://{address}/v1"), questions)
+    };
+    let run = |extra: &[&str], target: &[&str], code: i32| -> serde_json::Value {
+        let args = [&["--local", "-f", "json"], extra, &["drift"], target].concat();
+        let mut cmd = f.command(&args);
+        for key in ["HTTPS_PROXY", "ALL_PROXY", "https_proxy"] {
+            cmd.env(key, "http://127.0.0.1:1");
+        }
+        cmd.env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        cmd.env("SCAN_LLM_KEY", "test");
+        let output = f.run(&mut cmd, code, Duration::from_secs(60));
+        serde_json::from_slice(&output.stdout).unwrap_or_default()
+    };
+    let package = "npm/drift-quiet@1.11.0";
+
+    let alone = run(&[], &[package], 0);
+    assert_eq!(
+        alone["old"], "pkg:npm/drift-quiet@1.10.0",
+        "not 1.9.0 or a prerelease"
+    );
+    assert_eq!(alone.get("llm"), None);
+
+    let (alarm, questions) = serve(
+        r#"{"changes":[{"path":"index.js","description":"adds a constant","malware_risk":8}],"summary":"undocumented","malware_risk":8,"silent_patch":1}"#,
+    );
+    let raised = run(&[&alarm], &[package], 2);
+    assert_eq!(raised["verdict"], "suspicious");
+    assert_eq!(raised["llm"]["opinion"]["changes"][0]["path"], "index.js");
+    let question = questions.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (log, patch) = question.split_once("== PATCH EXCERPTS").unwrap();
+    assert!(
+        log.contains("Fix a typo.") && !patch.contains("Fix a typo."),
+        "{question}"
+    );
+    assert!(patch.contains("+const quiet = 2;"), "{question}");
+
+    // The same question can be read without anyone being asked it.
+    let mut cmd = f.command(&["--local", "drift", package, "--test-prompt"]);
+    let shown = f.run(&mut cmd, 0, Duration::from_secs(60));
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown.starts_with("== SYSTEM ==\nYou are"), "{shown}");
+    assert!(shown.contains("+const quiet = 2;") && shown.contains("Fix a typo."));
+    assert!(questions.try_recv().is_err(), "nobody was asked");
+
+    let (calm, _calm) = serve(r#"{"changes":[],"summary":"fine","malware_risk":0}"#);
+    assert_eq!(
+        run(&[&calm], &[package], 0)["llm"]["opinion"]["malware_risk"],
+        0
+    );
+    let (lost, lost_questions) = serve("I cannot help with that.");
+    assert!(run(&[&lost], &[package], 0)["llm"]["error"].is_string());
+    assert_eq!(lost_questions.try_iter().count(), 2, "asked once more");
+
+    // Nothing says what came before a file, or before the first release.
+    let file = f.root.path().join("lone.js");
+    fs::write(&file, "const a = 1;\n").unwrap();
+    run(&[], &[file.to_str().unwrap()], 1);
+    run(&[], &["npm/drift-quiet@1.9.0"], 1);
+}
+
 #[test]
 fn offline_refuses_what_needs_the_network() {
     let fixture = Fixture::new();
     for args in [
         &["--offline", "url", "https://example.com/x.js"][..],
         &["--offline", "purl", "pkg:npm/left-pad@1.3.0"],
+        &["--offline", "drift", ".", "pkg:npm/left-pad@1.3.0"],
         &["--offline", "rules", "update"],
         &["--offline", "login"],
     ] {

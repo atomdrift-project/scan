@@ -289,6 +289,18 @@ pub fn release_artifacts(purl: &str) -> anyhow::Result<fletch::fetch::ArtifactMa
     Ok(matrix)
 }
 
+/// The package URL of the release before the one `purl` names, asked of its
+/// registry; `None` when it is the first.
+///
+/// # Errors
+/// When the registry cannot be read, or lists no versions fletch can read.
+pub fn previous_version(purl: &str) -> anyhow::Result<Option<String>> {
+    let res = shared_resources().map_err(|why| anyhow::anyhow!("fetch unavailable: {why}"))?;
+    Ok(fletch::fetch::previous_version(
+        purl, &*res.net, &res.cache,
+    )?)
+}
+
 /// Serialize a registry record to its `*.registry.json` document — its synthetic
 /// name and bytes — so the one-shot `pkg:`/`url` path can scan the registry
 /// metadata directly when the artifact itself can't be fetched (e.g. the version

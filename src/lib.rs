@@ -66,6 +66,8 @@ pub mod corpus_precheck;
 #[doc(hidden)]
 pub mod crash_dump;
 #[doc(hidden)]
+pub mod drift;
+#[doc(hidden)]
 pub mod env;
 #[doc(hidden)]
 pub mod explain;

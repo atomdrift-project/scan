@@ -343,6 +343,13 @@ const CERTAIN_CONFIDENCE: f32 = 1.0;
 /// largest poisoned chat templates seen, which are about 8 KB.
 const CERTAIN_MAX_FILE_SIZE: u64 = 16 * 1024;
 
+/// The finding that a manifest asks for a release its registry took down as
+/// malware. It blocks alone whatever the file's size: it is the registry's
+/// statement, found by following the reference, and not a match in the file. A
+/// limit would only tell an attacker how far to pad `package.json`.
+const WITHDRAWN_DEPENDENCY: &str =
+    "objectives/supply-chain/security-hold/dependency::depends-on-withdrawn-malware";
+
 /// Confidence-filtered crit-5/crit-4 tallies, with the trait families each tier
 /// drew from. Only findings scoring `>= TRAIT_FLOOR_MIN_CONFIDENCE` are counted
 /// at all, so an unscored or hedged trait contributes to neither arm.
@@ -410,7 +417,8 @@ fn trait_floor_counts(findings: &[CompactTrait]) -> TraitFloorCounts<'_> {
 /// consumer that reports or meters the floor wants to tell them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FloorArm {
-    /// A certain hostile finding in a small file, which needs no corroboration.
+    /// A certain hostile finding in a small file, or a dependency withdrawn as
+    /// malware, which needs no corroboration.
     #[serde(alias = "Reviewed")]
     Certain,
     /// A confident hostile (crit-5) anchor, corroborated across families.
@@ -543,11 +551,11 @@ fn trait_floor(
     } else {
         TRAIT_FLOOR_HOSTILE_CRIT5
     };
-    let certain = size <= CERTAIN_MAX_FILE_SIZE
-        && findings.iter().any(|finding| {
-            compact_crit(finding) == Criticality::Hostile
-                && finding.confidence >= CERTAIN_CONFIDENCE
-        });
+    let certain = findings.iter().any(|finding| {
+        compact_crit(finding) == Criticality::Hostile
+            && (finding.id == WITHDRAWN_DEPENDENCY
+                || (finding.confidence >= CERTAIN_CONFIDENCE && size <= CERTAIN_MAX_FILE_SIZE))
+    });
     let floor = if certain {
         FloorDecision {
             class: Classification::Hostile,
@@ -757,6 +765,24 @@ mod tests {
         assert!(alone(5, 0.99, SMALL).is_none(), "0.99 is not certain");
         assert!(alone(5, 1.0, SMALL + 1).is_none(), "the file is too large");
         assert!(alone(4, 1.0, SMALL).is_none(), "suspicious is not hostile");
+    }
+
+    #[test]
+    fn a_dependency_withdrawn_as_malware_blocks_alone_at_any_size() {
+        let floor = |id: &str, crit| {
+            let mut findings = spread(crit, 0.97, 1);
+            findings[0].id = id.into();
+            trait_floor(&findings, benign(), Some(50), 100, None, u64::MAX)
+        };
+        let blocked = floor(WITHDRAWN_DEPENDENCY, 5).expect("the registry's word is enough");
+        assert_eq!(blocked.class, Classification::Hostile);
+        assert_eq!(blocked.arm, FloorArm::Certain);
+        // Its rule lowers it in a test fixture, and then it is not decisive.
+        assert!(floor(WITHDRAWN_DEPENDENCY, 4).is_none());
+        // Its neighbors are ordinary findings.
+        let sibling =
+            "objectives/supply-chain/security-hold/withdrawn::declared-dependency-security-held";
+        assert!(floor(sibling, 5).is_none());
     }
 
     #[test]

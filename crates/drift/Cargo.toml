@@ -1,0 +1,30 @@
+[package]
+name = "atomdrift-drift"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+authors = ["The Atomdrift Project"]
+description = "Judges what a release changed since the one before it"
+license = "Apache-2.0"
+repository = "https://github.com/atomdrift-project/scan"
+publish = false
+
+[lib]
+name = "drift"
+
+[dependencies]
+# Compares two versions, and says what the rules find in the difference.
+cleave = { git = "https://github.com/atomdrift-project/cleave.git", default-features = false }
+anyhow = "1"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Line diffs, for a person and for the model.
+similar = { version = "3", default-features = false, features = ["std", "text", "bytes"] }
+tar = "0.4.47"
+tempfile = "3"
+tracing = "0.1"
+walkdir = "2.5"
+
+[lints]
+workspace = true

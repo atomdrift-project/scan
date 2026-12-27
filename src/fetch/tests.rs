@@ -45,6 +45,7 @@ impl Follow<'_> {
             capture_deps: false,
             zip_passwords: &[],
             cancellation: None,
+            known: None,
         }
     }
 }

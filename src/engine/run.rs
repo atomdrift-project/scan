@@ -879,7 +879,7 @@ pub(crate) fn scan_file(
 }
 
 /// The cleave options a config implies, before any per-scan additions.
-fn analysis_options(config: &ScanConfig) -> AnalysisOptions {
+pub(crate) fn analysis_options(config: &ScanConfig) -> AnalysisOptions {
     // Part of cleave's analysis cache key, not only a retention setting: every
     // analysis must set it the same way.
     let mut opts = AnalysisOptions {

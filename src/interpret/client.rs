@@ -87,6 +87,26 @@ pub(super) struct ChatRequest<'a> {
     priority: Option<u8>,
 }
 
+impl ChatRequest<'_> {
+    /// Drop the one thing in this request that some endpoints refuse outright,
+    /// and say what it was. `None` when there is nothing of the kind.
+    ///
+    /// A vLLM not started with `--scheduling-policy priority` refuses any
+    /// queue priority, and some models behind OpenRouter cannot be told not to
+    /// think. Neither is a reason to give up on a sample, or to fall over to a
+    /// paid endpoint for it.
+    pub(super) fn relent(&mut self) -> Option<&'static str> {
+        if self.priority.take().is_some() {
+            return Some("queue priority");
+        }
+        let reasoning = self.reasoning.as_mut()?;
+        reasoning.enabled.take()?;
+        reasoning.effort = Some(Effort::Low.as_str());
+        self.max_tokens = self.max_tokens.map(|max| max.max(THINKING_MIN_TOKENS));
+        Some("no thinking")
+    }
+}
+
 /// Either disables reasoning outright (for a pinned model known to accept
 /// that) or, when the underlying model isn't known in advance, caps it to
 /// `low` effort instead: some providers reject `enabled: false` ("reasoning
@@ -604,22 +624,17 @@ fn post(
     let mut resp = send(body)?;
     if resp.status() == StatusCode::BAD_REQUEST
         && let Body::Chat(chat) = body
-        && chat.priority.is_some()
+        && let Some(refused) = chat.relent()
     {
-        // A vLLM not started with `--scheduling-policy priority` refuses any
-        // non-zero priority outright. That is a deployment mismatch, not a
-        // reason to give up on the sample — and certainly not one to fall
-        // over to a paid endpoint for — so the request goes once more without
-        // it. Which field a 400 objects to is the server's prose, so any 400
+        // Which field a 400 objects to is the server's prose, so any 400
         // earns the retry; a second one is the usual bad request.
         let raw = read_capped(resp, ERROR_BODY_BYTES).unwrap_or_default();
         tracing::warn!(
             endpoint = %at.base_url,
             body = %body_snippet(raw.trim()),
-            "LLM endpoint refused a request carrying a queue priority; \
-             resending without it"
+            refused,
+            "LLM endpoint refused a request; resending without what it may not take"
         );
-        chat.priority = None;
         resp = send(body)?;
     }
     let status = resp.status();

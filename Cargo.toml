@@ -1,4 +1,5 @@
 [workspace]
+members = ["crates/drift"]
 # MSRV-aware: `cargo update` never selects a dependency newer than rust-version.
 resolver = "3"
 
@@ -68,6 +69,8 @@ publish = false
 # Keep cleave's default `jemalloc` feature: without it cleave silently stops
 # tuning and reporting the jemalloc allocator scan links (see main.rs).
 cleave = { git = "https://github.com/atomdrift-project/cleave.git" }
+# Judges what a release changed: `atomscan drift`.
+drift = { package = "atomdrift-drift", path = "crates/drift" }
 # Fetches the external references (dependencies, staged payloads) cleave finds.
 fletch = { git = "https://github.com/atomdrift-project/fletch.git" }
 # The bloom allow/deny bundle format and its decision rule.

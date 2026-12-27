@@ -40,7 +40,9 @@ pub use self::envelope::{
 };
 pub use self::llm_input::{LLM_INPUT_FORMAT, LLM_INPUT_MAX_BYTES, LlmInput, LlmInputError};
 pub use self::pipeline::PendingLlm;
-pub(crate) use self::run::{Fetched, FetchedKind, report_remote, run_bytes, run_with};
+pub(crate) use self::run::{
+    Fetched, FetchedKind, analysis_options, report_remote, run_bytes, run_with,
+};
 pub use self::run::{run, run_paths};
 pub use self::v8::Stamp as UploadStamp;
 #[cfg(test)]
@@ -56,7 +58,10 @@ pub use self::hopper::{
     collect_upload_artifacts, collect_upload_artifacts_with_source_url, registry_backfill,
     registry_fallback_artifact, upload_collector,
 };
-pub(crate) use self::pipeline::{ClassifiedReport, ClassifyRequest, OutputNeeds, classify_report};
+pub(crate) use self::pipeline::{
+    ClassifiedReport, ClassifyRequest, FollowedReference, OutputNeeds, classify_report,
+    follow_and_grade,
+};
 #[doc(hidden)]
 pub use self::pipeline::{CpuLease, apply_pending_interpretation};
 pub use self::progress::LogWriter;

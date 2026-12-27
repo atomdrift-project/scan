@@ -543,6 +543,17 @@ fn each_provider_gets_the_request_it_accepts() {
     let routed = body(Provider::OpenRouter, "qwen/qwen3");
     assert_eq!(routed["reasoning"], serde_json::json!({"enabled": false}));
     assert_eq!(routed["max_tokens"], 64);
+    // A model that must think is asked once more to think little, with room
+    // for it. A request with nothing to give up is not sent twice.
+    let client::Body::Chat(mut chat) = request_body(Provider::OpenRouter, "a/b", "s", "u", 64, 0)
+    else {
+        panic!("OpenRouter takes chat completions");
+    };
+    assert_eq!(chat.relent(), Some("no thinking"));
+    let again = serde_json::to_value(&chat).unwrap();
+    assert_eq!(again["reasoning"], serde_json::json!({"effort": "low"}));
+    assert_eq!(again["max_tokens"], THINKING_MIN_TOKENS);
+    assert_eq!(chat.relent(), None);
     let auto = body(Provider::OpenRouter, OPENROUTER_DEFAULT_MODEL);
     assert_eq!(auto["reasoning"], serde_json::json!({"effort": "low"}));
     assert_eq!(auto["max_tokens"], OPENROUTER_AUTO_MIN_TOKENS);

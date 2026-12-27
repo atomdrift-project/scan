@@ -1,0 +1,96 @@
+use super::*;
+
+#[test]
+fn a_target_is_a_url_or_a_package() {
+    let purl = |target| match locator(target) {
+        Ok(RefLocator::Purl(purl)) => purl,
+        other => panic!("{target}: {other:?}"),
+    };
+    assert_eq!(purl("npm/left-pad@1.3.0"), "pkg:npm/left-pad@1.3.0");
+    assert_eq!(purl("pkg:npm/left-pad@1.3.0"), "pkg:npm/left-pad@1.3.0");
+    assert!(matches!(
+        locator("https://example.com/a.deb"),
+        Ok(RefLocator::Url(_))
+    ));
+    let missing = locator("no-such-file.tgz").unwrap_err().to_string();
+    assert!(missing.contains("no such file"), "{missing}");
+}
+
+#[test]
+fn debian_files_pair_up_without_their_versions() {
+    for (name, want) in [
+        ("anacron_2.3-46.debian.tar.xz", "anacron.debian.tar.xz"),
+        ("anacron_2.3.orig.tar.gz", "anacron.orig.tar.gz"),
+        ("curl_8.1.orig-extra.tar.gz", "curl.orig-extra.tar.gz"),
+        ("old_1.0-1.diff.gz", "old.diff.gz"),
+        ("native_1.2.tar.xz", "native.tar.xz"),
+        ("libc6_2.41-1_amd64.deb", "libc6_amd64.deb"),
+        ("odd.deb", "odd.deb"),
+    ] {
+        assert_eq!(super::unversioned(name), want);
+    }
+    assert!(super::debian_release("pkg:deb/debian/anacron@2.3-46"));
+    assert!(!super::debian_release(
+        "pkg:deb/debian/anacron@2.3-46?arch=source"
+    ));
+    assert!(!super::debian_release("pkg:npm/anacron@2.3.46"));
+}
+
+/// Names come from the artifacts, whose author is not to reach the terminal.
+#[test]
+fn a_card_escapes_what_the_artifact_named() {
+    let score = ::drift::Score {
+        verdict: Verdict::Hostile,
+        probability: 0.99,
+    };
+    let report = Report {
+        old: "a",
+        new: "b",
+        verdict: Verdict::Hostile,
+        existing_verdict: Verdict::Benign,
+        old_grade: score,
+        new_grade: score,
+        changes_grade: None,
+        release: cleave::Release::default(),
+        traits: Traits::Kept,
+        references: 0,
+        unjudged: Vec::new(),
+        llm: None,
+        files: ::drift::Files {
+            added: 0,
+            removed: 0,
+            changed: 1,
+            unchanged: 0,
+        },
+        findings: vec![::drift::Found {
+            id: "x::y".to_owned(),
+            desc: "x".to_owned(),
+            crit: cleave::Criticality::Hostile,
+            conf: 0.9,
+            path: "a\u{1b}[2J.js".to_owned(),
+            about: ::drift::About::File,
+        }],
+        existing: Vec::new(),
+    };
+    let card = card::render(&report, Ink::stdout());
+    assert!(!card.contains("\u{1b}[2J"), "{card:?}");
+    assert!(card.contains("x::y"), "{card:?}");
+
+    // A finding nothing agrees with is still told, and what both sides have
+    // is not called benign.
+    let weak = Report {
+        verdict: Verdict::Benign,
+        existing_verdict: Verdict::Hostile,
+        existing: report.findings.clone(),
+        ..report
+    };
+    let card = crate::output::strip_ansi(&card::render(&weak, Ink::stdout()));
+    for part in [
+        "STILL HOSTILE",
+        "too little to call suspicious",
+        "x::y",
+        "hostile before this release too: x",
+    ] {
+        assert!(card.contains(part), "no {part}: {card}");
+    }
+}

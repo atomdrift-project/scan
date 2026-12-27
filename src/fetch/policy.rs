@@ -7,6 +7,7 @@ use std::time::Duration;
 use fletch::{RefKind, RefLocator, Reference};
 
 use super::Coordinate;
+use super::discover::CiRefs;
 
 /// Default fetch depth: the levels of references followed from the scanned
 /// artifact. `1` fetches what the artifact itself references — its declared
@@ -219,6 +220,15 @@ impl FetchPolicy {
             self.max_url_fetches = PAGE_MAX_URL_FETCHES;
         }
         self
+    }
+
+    /// Whether references that only CI executes are collected.
+    pub(super) const fn ci_refs(&self) -> CiRefs {
+        if self.ci {
+            CiRefs::Include
+        } else {
+            CiRefs::Skip
+        }
     }
 
     /// True when at least one kind is selected and at least one level may be
