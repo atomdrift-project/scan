@@ -21,9 +21,10 @@ use super::error::ApiError;
 use super::flight::{Artifact, Attachment, FlightKey, Known, Outcome};
 use super::input::sanitize_upload_filename;
 use super::locate::{
-    Answer, Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, stand_in,
-    valid_http_url, valid_upload_source_url,
+    Ask, Key, Reached, Source, decide, index_query, normalize_pkg_purl, stand_in, valid_http_url,
+    valid_upload_source_url,
 };
+use super::release::{self, LookupAnswer};
 use crate::upload::Origin;
 
 /// Query for `GET /v1/lookup` and `POST /v1/analyze`. `purl`, `url` and
@@ -1596,10 +1597,11 @@ pub(super) async fn v1_lookup(
         )
         .response(),
         Ok((ask, budget)) => {
-            let (answer, source) = ask.answer(state.corpus.as_ref(), budget, q.fresh).await;
+            let (answer, source) =
+                release::lookup(ask, state.corpus.as_ref(), budget, q.fresh).await;
             if q.full
-                && let Answer::One(decided) = &answer
-                && let Some(resp) = held_full(&state, decided, q.fresh).await
+                && let LookupAnswer::One(decided) = &answer
+                && let Some(resp) = held_full(&state, decided.decision(), q.fresh).await
             {
                 return resp;
             }

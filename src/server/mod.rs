@@ -23,6 +23,7 @@ mod flight;
 mod input;
 mod local;
 pub mod locate;
+pub mod release;
 mod tasks;
 mod v1;
 

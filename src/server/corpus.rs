@@ -317,6 +317,9 @@ impl Corpus {
             return (Reached::Nothing, None);
         };
         let mut path = format!("/v1/lookup?{query}");
+        if purl.is_some() {
+            path.push_str("&files=0");
+        }
         // Hopper's read-after-write hatch: a replica relays it to the primary,
         // and the primary, with no relay, ignores it.
         if fresh {

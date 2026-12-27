@@ -1048,7 +1048,10 @@ impl Precheck {
             Key::Purl => &PURL_CHECKS,
         };
         counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        let lookup = http.get(&self.lookup_url).timeout(self.timeout());
+        let mut lookup = http.get(&self.lookup_url).timeout(self.timeout());
+        if matches!((&self.backend, by), (Backend::Hopper, Key::Purl)) {
+            lookup = lookup.query(&[("files", "0")]);
+        }
         let request = chunk
             .iter()
             .fold(lookup, |req, key| req.query(&[(by.param(), key.as_str())]));
@@ -1398,7 +1401,8 @@ pub fn purl_counters() -> (u64, u64) {
 /// fractional seconds, which are ignored — to a Unix epoch. Offsets other than
 /// `Z` are rejected: hopper emits UTC, and a wrong-but-plausible parse here
 /// would silently misjudge freshness.
-pub(crate) fn parse_rfc3339_epoch(s: &str) -> Option<u64> {
+#[must_use]
+pub fn parse_rfc3339_epoch(s: &str) -> Option<u64> {
     let s = s.strip_suffix('Z')?;
     let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
     if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
