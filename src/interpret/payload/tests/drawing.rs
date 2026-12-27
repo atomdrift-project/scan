@@ -261,6 +261,28 @@ fn tiny_window_pick_prefers_criticality_over_everything_else() {
     assert!(!tiny.contains("notable_0()"), "no notable window: {tiny}");
 }
 
+#[test]
+fn tiny_window_pick_uses_hierarchy_weight_within_a_tier() {
+    let malware = "well-known/malware/backdoor::identity";
+    let objective = "objectives/execution::launch";
+    let application = "well-known/app/utility::identity";
+    let behavior = "micro-behaviors/process/create::spawn";
+    for (winner, winner_conf, other, other_conf) in [
+        (malware, 0.82, objective, 0.87),
+        (objective, 0.89, application, 0.92),
+        (application, 0.90, behavior, 0.93),
+        (behavior, 0.99, objective, 0.85),
+    ] {
+        let context = vec![
+            story_line(1, "call_a()\n", other, Criticality::Notable, other_conf),
+            story_line(2, "call_b()\n", winner, Criticality::Notable, winner_conf),
+        ];
+        let tiny = render_budgeted(&story_file(context, vec![]), 1, WINDOW_BYTES);
+        assert!(tiny.contains("call_b()"), "{winner} should win: {tiny}");
+        assert!(!tiny.contains("call_a()"), "{other} should yield: {tiny}");
+    }
+}
+
 /// Within one criticality, a window from a family not yet drawn beats a
 /// slightly more confident one repeating a family already shown.
 #[test]

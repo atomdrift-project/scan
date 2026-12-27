@@ -249,13 +249,12 @@ pub(super) struct Planned<'a> {
 
 /// One annotated note's say in which windows a budgeted file draws.
 pub(super) struct StoryNote<'a> {
-    pub(super) conf: f32,
+    /// Confidence weighted by taxonomy and composite support.
+    pub(super) weight: f32,
     /// The trait's family two and three path segments below its namespace
     /// (`objectives/command-and-control/infrastructure[/paste]`).
     pub(super) family2: &'a str,
     pub(super) family3: &'a str,
-    /// `1 + 0.25` per withheld composite drawing on the note, up to four.
-    pub(super) support: f32,
 }
 
 /// A window [`pick_windows`] may draw.
@@ -270,9 +269,8 @@ pub(super) struct Candidate<'a> {
 
 impl Candidate<'_> {
     /// What drawing this window adds to the story told so far: each note's
-    /// confidence, discounted for families already drawn and raised for
-    /// composite support, over the square root of the window's size so a
-    /// compact window showing several things beats a sprawling one.
+    /// weight, discounted for families already drawn, over the square root
+    /// of the window's size. A compact window can outscore a sprawling one.
     pub(super) fn gain(&self, drawn2: &HashMap<&str, f32>, drawn3: &HashMap<&str, f32>) -> f32 {
         let value: f32 = self
             .notes
@@ -280,7 +278,7 @@ impl Candidate<'_> {
             .map(|n| {
                 let decay = drawn2.get(n.family2).copied().unwrap_or(1.0)
                     * drawn3.get(n.family3).copied().unwrap_or(1.0);
-                n.conf * decay * n.support
+                n.weight * decay
             })
             .sum();
         value / (self.bytes.max(1) as f32).sqrt()
@@ -342,11 +340,11 @@ pub(super) fn candidates<'a>(
             }
             let (rank, composites) = backing.map_or((0, 0), |b| (b.rank, b.composites));
             tier = tier.max(n.crit.rank()).max(rank);
+            let support_weight = 1.0 + 0.25 * composites.min(4) as f32;
             notes.push(StoryNote {
-                conf: n.conf,
+                weight: n.conf * support_weight * hierarchy_weight(id),
                 family2: trait_family(id, 2),
                 family3: trait_family(id, 3),
-                support: 1.0 + 0.25 * composites.min(4) as f32,
             });
         }
         if !notes.is_empty() {
@@ -406,6 +404,17 @@ pub(super) fn trait_family(id: &str, depth: usize) -> &str {
         .nth(depth)
         .and_then(|(i, _)| path.get(..i))
         .unwrap_or(path)
+}
+
+// Keep these within-tier weights in sync with Prism's traitHierarchyWeight.
+fn hierarchy_weight(id: &str) -> f32 {
+    match trait_family(id, 0) {
+        "well-known" if trait_family(id, 1) == "well-known/malware" => 1.20,
+        "objectives" => 1.10,
+        "well-known" => 1.05,
+        "metadata" => 0.90,
+        _ => 1.0,
+    }
 }
 
 /// How the withheld composites in a file back one trait.
