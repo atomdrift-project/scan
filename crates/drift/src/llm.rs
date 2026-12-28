@@ -21,7 +21,7 @@ use cleave::output::{escape_control_chars, sample_text};
 use cleave::types::{FileDiffEntry, FileStatus};
 use serde::{Deserialize, Serialize};
 
-use crate::patch::Section;
+use crate::patch::{Section, gained_flows};
 use crate::{Found, MEMBER, Traits, Verdict, shown_path};
 
 /// Total prompt bytes, including the system message and transcript headings.
@@ -321,17 +321,26 @@ pub(crate) fn question(
         .into_iter()
         .map(|section| {
             let text = String::from_utf8_lossy(&section.text);
-            (section.path.as_str(), text)
+            (section, text)
         })
         .collect();
     let mut ranked: Vec<_> = patches
         .iter()
-        .map(|(path, text)| {
+        .map(|(section, text)| {
+            let path = section.path.as_str();
             let (header, mut hunks) = hunks(text);
-            hunks.sort_by_key(|hunk| (Reverse(hunk.focus.score), hunk.text.len()));
+            hunks.sort_by_key(|hunk| {
+                (
+                    Reverse(
+                        traits != Traits::Dropped && hunk.has_added_evidence(&section.flow_lines),
+                    ),
+                    Reverse(hunk.focus.score),
+                    hunk.text.len(),
+                )
+            });
             let strongest = hunks.first().map_or(0, |hunk| hunk.focus.score);
             let (crit, weight, kind) = risk(path, findings);
-            ((crit, strongest, weight, kind), *path, header, hunks)
+            ((crit, strongest, weight, kind), *section, header, hunks)
         })
         .collect();
     ranked.sort_by_key(|(score, ..)| Reverse(*score));
@@ -346,15 +355,17 @@ pub(crate) fn question(
         };
     let mut omitted = false;
     let mut regions = Vec::new();
-    for (_, path, header, hunks) in ranked {
+    for (_, section, header, hunks) in ranked {
+        let path = section.path.as_str();
         let file = files.iter().find(|f| {
             let shown = shown_path(&f.path);
             shown == path || (shown.is_empty() && path == "artifact")
         });
-        // Cleave currently reports a gain by file. Only attribute it to an
-        // excerpt when the file has one hunk and the entire hunk is shown.
-        let has_flow =
-            traits != Traits::Dropped && hunks.len() == 1 && file.is_some_and(gained_flow);
+        // Older Cleave reports have no locations. Keep the single-hunk
+        // fallback only when the file has no flow spans at all.
+        let single_hunk_flow = section.flow_lines.is_empty()
+            && hunks.len() == 1
+            && file.is_some_and(|file| gained_flows(file).next().is_some());
         let file_end = text_end.min(out.len() + FILE_BYTES);
         let mut header = Some(header);
         for hunk in hunks {
@@ -377,7 +388,10 @@ pub(crate) fn question(
             regions.push(Region {
                 path: escape_control_chars(path).into_owned(),
                 bytes: start..out.len(),
-                has_flow: has_flow && whole && hunk.focus.score == 2,
+                has_flow: traits != Traits::Dropped
+                    && whole
+                    && hunk.focus.score == 2
+                    && (single_hunk_flow || hunk.has_added_evidence(&section.flow_lines)),
             });
             if !out.ends_with('\n') {
                 out.push('\n');
@@ -393,27 +407,6 @@ pub(crate) fn question(
         out.push_str(OMITTED);
     }
     Some(Question { text: out, regions })
-}
-
-/// These directories describe complete upload or execution flows. A request
-/// or environment read by itself does not establish either flow.
-fn gained_flow(file: &FileDiffEntry) -> bool {
-    const FLOW_DIRECTORIES: &[&str] = &[
-        "micro-behaviors/communications/http/request/credential-body-flow",
-        "micro-behaviors/communications/http/request/header-body-flow",
-        "micro-behaviors/process/deploy/interpreter-stdin/network",
-    ];
-    file.scopes
-        .traits
-        .iter()
-        .flat_map(|traits| &traits.added)
-        .any(|gain| {
-            FLOW_DIRECTORIES.iter().any(|prefix| {
-                gain.id
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/') || rest.starts_with("::"))
-            })
-        })
 }
 
 fn added_code(line: &str) -> Option<&str> {
@@ -433,6 +426,36 @@ fn cites_addition(text: &str, quotes: &[&str]) -> bool {
 struct Hunk<'a> {
     text: &'a str,
     focus: Focus,
+}
+
+impl Hunk<'_> {
+    fn has_added_evidence(&self, evidence: &[std::ops::RangeInclusive<usize>]) -> bool {
+        if evidence.is_empty() {
+            return false;
+        }
+        let mut lines = self.text.lines();
+        let Some(mut line) = lines.next().and_then(|header| {
+            header
+                .strip_prefix("@@ -")?
+                .split_once(" +")?
+                .1
+                .split([',', ' '])
+                .next()?
+                .parse::<usize>()
+                .ok()
+        }) else {
+            return false;
+        };
+        for patch_line in lines {
+            if patch_line.starts_with('+') && evidence.iter().any(|span| span.contains(&line)) {
+                return true;
+            }
+            if patch_line.starts_with(['+', ' ']) {
+                line = line.saturating_add(1);
+            }
+        }
+        false
+    }
 }
 
 #[derive(Default)]
@@ -821,6 +844,7 @@ mod tests {
             text: text.into(),
             shown: true,
             binary_hints: Vec::new(),
+            flow_lines: Vec::new(),
             patched: Vec::new(),
         }
     }
@@ -1087,5 +1111,32 @@ mod tests {
         );
         let ambiguous = format!("{patch}@@ -8 +9,2 @@\n unchanged\n+additional line\n");
         assert!(check(flow, Traits::Kept, &ambiguous, "H1").is_none());
+    }
+
+    #[test]
+    fn uses_evidence_on_added_lines_to_disambiguate_hunks() {
+        let text = "--- a/lib/example.rb\n+++ b/lib/example.rb\n@@ -10,2 +10,3 @@\n context\n-old\n+new\n+https://first.example/data\n@@ -25 +26,2 @@\n context\n+https://second.example/data\n";
+        let path = "data.tar.gz!!lib/example.rb";
+        let mut section = section(path, text);
+        section.flow_lines = vec![10..=10, 27..=27];
+        let question =
+            super::question(("old", "new"), &[], &[], &[section], Traits::Masked).unwrap();
+        let cite = |evidence: &str| Undocumented {
+            path: "lib/example.rb".to_owned(),
+            description: "Adds a transfer".to_owned(),
+            evidence: evidence.to_owned(),
+            grade: Verdict::Hostile,
+        };
+        assert_eq!(
+            question
+                .verify(&[cite("https://second.example/data")])
+                .as_deref(),
+            Some(path)
+        );
+        assert!(
+            question
+                .verify(&[cite("https://first.example/data")])
+                .is_none()
+        );
     }
 }

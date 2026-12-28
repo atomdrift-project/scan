@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ pub(crate) struct Section {
     pub(crate) shown: bool,
     /// Newly visible strings from a binary.
     pub(crate) binary_hints: Vec<String>,
+    /// New-side lines owning evidence for a gained flow trait.
+    pub(crate) flow_lines: Vec<RangeInclusive<usize>>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
@@ -48,8 +51,18 @@ pub(crate) fn sections(
     compared: &cleave::AnalysisReport,
 ) -> Result<Vec<Section>> {
     let mut embedded = HashMap::<String, Vec<usize>>::new();
+    let mut flows = HashMap::<String, Vec<[usize; 2]>>::new();
     if let Some(diff) = &compared.diff {
         for file in &diff.files {
+            let spans: Vec<_> = gained_flows(file)
+                // The currently pinned Cleave predates the optional spans field.
+                .filter_map(|gain| serde_json::to_value(gain).ok()?.get("spans").cloned())
+                .filter_map(|spans| serde_json::from_value::<Vec<[usize; 2]>>(spans).ok())
+                .flatten()
+                .collect();
+            if !spans.is_empty() {
+                flows.insert(crate::shown_path(&file.path), spans);
+            }
             if file.status == FileStatus::Added
                 && let Some((parent, offset)) = file.path.rsplit_once("##shell@0x")
                 && let Ok(offset) = usize::from_str_radix(offset, 16)
@@ -72,6 +85,11 @@ pub(crate) fn sections(
         } else {
             Vec::new()
         };
+        let flow_key = if name == "artifact" { "" } else { name };
+        let flow_lines = match (flows.remove(flow_key), &after) {
+            (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
+            _ => Vec::new(),
+        };
         let shown = changed(name, before, after, &mut text, Some(&mut patched))?;
         if !text.is_empty() {
             out.push(Section {
@@ -79,12 +97,64 @@ pub(crate) fn sections(
                 text,
                 shown,
                 binary_hints,
+                flow_lines,
                 patched,
             });
         }
         Ok(())
     })?;
     Ok(out)
+}
+
+pub(crate) fn gained_flows(
+    file: &cleave::types::FileDiffEntry,
+) -> impl Iterator<Item = &cleave::types::TraitChange> {
+    const DIRECTORIES: &[&str] = &[
+        "micro-behaviors/communications/http/request/credential-body-flow",
+        "micro-behaviors/communications/http/request/header-body-flow",
+        "micro-behaviors/process/deploy/interpreter-stdin/network",
+    ];
+    file.scopes
+        .traits
+        .iter()
+        .flat_map(|traits| &traits.added)
+        .filter(|gain| {
+            DIRECTORIES.iter().any(|prefix| {
+                gain.id
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/') || rest.starts_with("::"))
+            })
+        })
+}
+
+fn evidence_lines(bytes: &[u8], spans: &[[usize; 2]]) -> Vec<RangeInclusive<usize>> {
+    // Visit both endpoints in order so the source is searched only once.
+    let mut endpoints = Vec::with_capacity(spans.len() * 2);
+    let mut ranges = Vec::with_capacity(spans.len());
+    for &[first, len] in spans {
+        let Some(last) = len.checked_sub(1).and_then(|len| first.checked_add(len)) else {
+            continue;
+        };
+        if last >= bytes.len() {
+            continue;
+        }
+        let index = ranges.len();
+        ranges.push([0, 0]);
+        endpoints.extend([(first, index, 0), (last, index, 1)]);
+    }
+    endpoints.sort_unstable();
+    let mut newlines = memchr::memchr_iter(b'\n', bytes).peekable();
+    let mut line = 1;
+    for (offset, index, side) in endpoints {
+        while newlines.next_if(|newline| *newline < offset).is_some() {
+            line += 1;
+        }
+        ranges[index][side] = line;
+    }
+    ranges
+        .into_iter()
+        .map(|[first, last]| first..=last)
+        .collect()
 }
 
 /// Read a plain, NUL-terminated string at a leaf offset reported by Cleave.
@@ -322,6 +392,7 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 text,
                 shown: true,
                 binary_hints: Vec::new(),
+                flow_lines: Vec::new(),
                 patched: Vec::new(),
             }
         })
@@ -629,6 +700,12 @@ fn split(path: &str) -> (&str, Option<&str>) {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_offsets_map_to_source_lines() {
+        let lines = evidence_lines(b"one\ntwo\nthree\n", &[[8, 5], [2, 4], [30, 8], [0, 0]]);
+        assert_eq!(lines, [3..=3, 1..=2]);
+    }
 
     fn patch(old: Option<&[u8]>, new: Option<&[u8]>) -> String {
         let mut out = Vec::new();
