@@ -49,6 +49,8 @@ pub struct LlmEnv {
     pub model: Option<String>,
     /// `SCAN_LLM_KEY`.
     pub key: Option<String>,
+    /// Response deadline from `SCAN_LLM_TIMEOUT_SECS`, where zero disables it.
+    pub timeout_secs: Option<u64>,
     /// `SCAN_LLM_CONCURRENCY`: in-flight cap; `None` scales with the host.
     pub concurrency: Option<NonZeroUsize>,
     /// `SCAN_LLM_BACKGROUND_CONCURRENCY`: in-flight calls background work may
@@ -67,7 +69,7 @@ impl LlmEnv {
     ///
     /// # Errors
     ///
-    /// Returns an error when a concurrency variable is set but not a number.
+    /// Returns an error when a numeric LLM variable is invalid.
     pub fn from_process() -> Result<Self> {
         use crate::env;
         // 0 keeps its old meaning: the default.
@@ -85,6 +87,9 @@ impl LlmEnv {
             target: env::text(env::SCAN_LLM),
             model: env::text(env::SCAN_LLM_MODEL),
             key: env::text(env::SCAN_LLM_KEY),
+            timeout_secs: env::text(env::SCAN_LLM_TIMEOUT_SECS)
+                .map(|raw| raw.trim().parse().context("invalid SCAN_LLM_TIMEOUT_SECS"))
+                .transpose()?,
             concurrency: count(env::SCAN_LLM_CONCURRENCY)?,
             background_concurrency: count(env::SCAN_LLM_BACKGROUND_CONCURRENCY)?,
             system_prompt_file: env::path(env::SCAN_LLM_SYSTEM_PROMPT_FILE),
@@ -296,9 +301,10 @@ pub fn resolve_llm(
         // measured default.
         min_level: None,
         min_prob: crate::interpret::DEFAULT_LLM_MIN_PROB,
-        // One budget per hop for every mode: a wedged endpoint is caught
-        // by the connect timeout and the breaker, not by this.
-        timeout: std::time::Duration::from_secs(crate::interpret::DEFAULT_TIMEOUT_SECS),
+        timeout: std::time::Duration::from_secs(
+            env.timeout_secs
+                .unwrap_or(crate::interpret::DEFAULT_TIMEOUT_SECS),
+        ),
         // `SCAN_LLM_CONCURRENCY` overrides the in-flight cap; the default
         // scales with the box (see `interpret::default_max_concurrency`).
         max_concurrency: env

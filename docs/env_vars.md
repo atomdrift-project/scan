@@ -27,6 +27,7 @@ Normal configuration is done via the command line (`atomscan --help`).
 | `SCAN_LLM` | Endpoint list, when `--llm` is not given. |
 | `SCAN_LLM_MODEL` | Model name for `SCAN_LLM`, when `--llm-model` is not given and the endpoint names none itself. |
 | `SCAN_LLM_KEY` | Key for the first endpoint listed, whichever service it is, in place of its `~/.tok` file. It never goes to a different provider later in the list. |
+| `SCAN_LLM_TIMEOUT_SECS` | Response timeout in seconds per attempt (default `60`). Set `0` to disable the response timeout. Connection and queue timeouts still apply. For positive values, the minimum is 30 seconds for hosted providers, 180 for `@high` or higher, and 300 for `drift` when any model specifies an effort level. |
 | `SCAN_LLM_CONCURRENCY` | LLM calls in flight per process. Default: physical cores, 4–16. |
 | `SCAN_LLM_BACKGROUND_CONCURRENCY` | Of those, how many work nobody waits on may hold. Default: a quarter, at least one. |
 | `SCAN_LLM_SYSTEM_PROMPT_FILE` | Replace the built-in grading prompt with this file. Cached verdicts key on the prompt, so an override never replays built-in ones. |

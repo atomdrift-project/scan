@@ -286,7 +286,9 @@ name = "atomdrift-drift"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ar",
  "cleave",
+ "memchr",
  "rayon",
  "serde",
  "serde_json",

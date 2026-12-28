@@ -29,6 +29,9 @@ pub(crate) type Side = BTreeMap<String, Grade>;
 /// # Errors
 /// When a directory cannot be read.
 pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
     walkdir::WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()

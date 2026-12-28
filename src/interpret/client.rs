@@ -302,7 +302,7 @@ pub(crate) fn chat_with_caller(
             cfg.max_concurrency,
             cfg.background_concurrency,
             caller,
-            cfg.timeout,
+            cfg.queue_timeout(),
         )
         .context("LLM saturated: no request slot came free")?;
     chat_raw(cfg, system, user, max_tokens, caller.priority(user.len()))
@@ -350,6 +350,7 @@ fn http_client() -> Result<&'static Client> {
     CLIENT
         .get_or_init(|| {
             Client::builder()
+                .timeout(None)
                 .connect_timeout(LLM_CONNECT_TIMEOUT)
                 .redirect(crate::hopper::same_host_redirects())
                 .user_agent(concat!("scan/", env!("CARGO_PKG_VERSION")))
@@ -457,6 +458,9 @@ pub(super) fn chat_raw_with(
 /// origin budget, and to [`HIGH_EFFORT_MIN_TIMEOUT_SECS`] for a model told to
 /// think hard.
 pub(super) fn attempt_timeout(cfg: &InterpretConfig, at: Attempt<'_>) -> Duration {
+    if cfg.timeout.is_zero() {
+        return Duration::ZERO;
+    }
     let floor = if split_effort(at.model).1 >= Some(Effort::High) {
         HIGH_EFFORT_MIN_TIMEOUT_SECS
     } else if Provider::of(at.base_url) != Provider::Compatible {
@@ -636,7 +640,12 @@ fn post(
     let send = |body: &Body<'_>| {
         // Per request, not per client: the client is shared across the chain
         // and its own timeout is the origin's, which a hosted fallback outlives.
-        let req = client.post(url).json(body).timeout(timeout);
+        let req = client.post(url).json(body);
+        let req = if timeout.is_zero() {
+            req
+        } else {
+            req.timeout(timeout)
+        };
         crate::http_debug::send(authorize(req, at.base_url, at.api_key))
             .with_context(|| format!("posting to {url}"))
             .map_err(transport)

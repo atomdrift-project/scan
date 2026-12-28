@@ -541,13 +541,17 @@ enum Run {
 
         /// Count suspicious and hostile findings as notable, to see how the
         /// models and the LLM judge without the rules' verdict
-        #[arg(long, help_heading = "Testing", conflicts_with = "test_trait_drops")]
+        #[arg(long, help_heading = "Testing", conflicts_with_all = ["test_trait_drops", "test_trait_masks"])]
         test_trait_downgrades: bool,
 
         /// Leave every finding out, to see how the models and the LLM judge
         /// without the rules' hints
         #[arg(long, help_heading = "Testing")]
         test_trait_drops: bool,
+
+        /// Mask finding names and severity for the LLM, keeping their locations.
+        #[arg(long, help_heading = "Testing", conflicts_with = "test_trait_drops")]
+        test_trait_masks: bool,
 
         /// Print what the LLM would be sent, without asking it or judging
         /// the release
@@ -870,15 +874,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             patch,
             test_trait_downgrades,
             test_trait_drops,
+            test_trait_masks,
             test_prompt,
         } => {
             let config = scan_config(&global, interpret, fetch, None)?;
             let (new, old) = releases.split_last().context("name a release")?;
             let old = old.first().map(String::as_str);
-            let traits = match (test_trait_downgrades, test_trait_drops) {
-                (_, true) => scan::drift::Traits::Dropped,
-                (true, false) => scan::drift::Traits::Downgraded,
-                (false, false) => scan::drift::Traits::Kept,
+            let traits = match (test_trait_downgrades, test_trait_drops, test_trait_masks) {
+                (_, true, _) => scan::drift::Traits::Dropped,
+                (_, _, true) => scan::drift::Traits::Masked,
+                (true, false, false) => scan::drift::Traits::Downgraded,
+                (false, false, false) => scan::drift::Traits::Kept,
             };
             let testing = scan::drift::Testing {
                 traits,

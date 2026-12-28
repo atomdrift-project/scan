@@ -40,6 +40,7 @@ vars! {
     SCAN_LLM: Text, "LLM endpoint list, when `--llm` is not given.";
     SCAN_LLM_MODEL: Text, "LLM model name, when `--llm-model` is not given.";
     SCAN_LLM_KEY: Text, "LLM key for the first `--llm` endpoint, ahead of any other source.";
+    SCAN_LLM_TIMEOUT_SECS: Number, "LLM response deadline in seconds. Zero disables the deadline.";
     SCAN_LLM_CONCURRENCY: Number, "LLM calls in flight per process.";
     SCAN_LLM_BACKGROUND_CONCURRENCY: Number, "Of those, how many work nobody waits on may hold.";
     SCAN_LLM_SYSTEM_PROMPT_FILE: Text, "Replace the built-in LLM grading prompt with this file.";

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use ::drift::{Answer, Change};
 
-use super::{Judge, Side, Traits, ask};
+use super::{Judge, Side, Traits, ask, classification};
 use crate::Classification;
 use crate::analysis::Analysis;
 use crate::engine::{Juror, UploadDoc, synthesized_level, trait_floor};
@@ -118,11 +118,7 @@ pub fn record_measured(
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
             && let Answer::Opinion(opinion) = &answer
         {
-            let class = if answer.alarmed() {
-                Classification::Suspicious
-            } else {
-                Classification::Benign
-            };
+            let class = classification(answer.verdict());
             let summary = opinion.summary.trim();
             let reason = summary
                 .get(..summary.floor_char_boundary(MAX_REASON_BYTES))
@@ -132,7 +128,7 @@ pub fn record_measured(
                 json!({
                     "class": class.as_str(),
                     "fires_at": synthesized_level(model, class, false),
-                    "base": base, "patch": patch, "risk": opinion.malware_risk,
+                    "base": base, "patch": patch, "grade": opinion.grade,
                     "reason": reason,
                 }),
             )?;

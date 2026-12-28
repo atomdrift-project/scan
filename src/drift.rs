@@ -181,7 +181,9 @@ fn ask(cfg: &InterpretConfig, system: &str, question: &str, caller: LlmCaller) -
         return chat_with_caller(cfg, system, question, REPLY_TOKENS, caller);
     }
     let mut cfg = cfg.clone();
-    cfg.timeout = cfg.timeout.max(THINKING_TIMEOUT);
+    if !cfg.timeout.is_zero() {
+        cfg.timeout = cfg.timeout.max(THINKING_TIMEOUT);
+    }
     chat_with_caller(&cfg, system, question, THINKING_TOKENS, caller)
 }
 

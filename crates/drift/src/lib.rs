@@ -18,7 +18,7 @@
 //! is noise.
 //!
 //! A language model can be asked what went undocumented ([`Report::consult`]).
-//! It can raise a verdict to suspicious, and never lower one.
+//! It can raise a verdict when its evidence supports the call.
 //!
 //! The crate knows no scanner, network or terminal. Whoever runs a comparison
 //! brings the two sides on disk and a [`Scanner`]:
@@ -38,7 +38,7 @@ use anyhow::{Context as _, Result};
 use cleave::diff::{ScopeMask, diff_paths};
 use cleave::types::FileStatus;
 use cleave::{AnalysisOptions, AnalysisReport, Criticality, DiffReportV1, DiffSummary, Release};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 mod grade;
 mod interdiff;
@@ -65,7 +65,9 @@ const CLIMB: f64 = 3.0;
 const HIGH: f32 = 0.9;
 
 /// How bad something is, the least bad first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
     /// Nothing says otherwise.
@@ -177,6 +179,8 @@ pub enum Traits {
     /// The suspicious and hostile ones count as notable: what they say is still
     /// there to be read.
     Downgraded,
+    /// Downgraded for grading, with only finding locations shown to the LLM.
+    Masked,
     /// All left out, the notable too, whose words can give the answer away.
     Dropped,
 }
@@ -190,7 +194,7 @@ impl Traits {
     fn apply<T>(self, findings: &mut Vec<T>, crit: impl Fn(&mut T) -> &mut Criticality) {
         findings.retain_mut(|finding| {
             let crit = crit(finding);
-            if self == Self::Downgraded {
+            if matches!(self, Self::Downgraded | Self::Masked) {
                 *crit = (*crit).min(Criticality::Notable);
             }
             self != Self::Dropped
@@ -395,7 +399,9 @@ impl<'a> Change<'a> {
     /// # Errors
     /// As [`Self::patch`].
     pub fn transcript(&self, findings: &Findings) -> Result<String> {
-        Ok(llm::transcript(self.question(&findings.all)?))
+        Ok(llm::transcript(
+            self.question(&findings.all, findings.traits)?,
+        ))
     }
 
     /// Ask an interpreter about the change, without grading either side.
@@ -406,20 +412,21 @@ impl<'a> Change<'a> {
         findings: &Findings,
         ask: impl Fn(&str, &str) -> Result<String>,
     ) -> Result<Option<Answer>> {
-        self.ask(&findings.all, ask)
+        self.ask(&findings.all, findings.traits, ask)
     }
 
     fn ask(
         &self,
         findings: &[Found],
+        traits: Traits,
         ask: impl Fn(&str, &str) -> Result<String>,
     ) -> Result<Option<Answer>> {
         Ok(self
-            .question(findings)?
+            .question(findings, traits)?
             .map(|question| llm::ask(&question, ask)))
     }
 
-    fn question(&self, findings: &[Found]) -> Result<Option<String>> {
+    fn question(&self, findings: &[Found], traits: Traits) -> Result<Option<llm::Question>> {
         let Some(diff) = &self.compared().diff else {
             return Ok(None);
         };
@@ -429,6 +436,7 @@ impl<'a> Change<'a> {
             &diff.files,
             findings,
             self.sections()?,
+            traits,
         ))
     }
 }
@@ -574,8 +582,8 @@ impl<'a> Report<'a> {
 
     /// Have a language model compare what the publisher says of `change`,
     /// which this report is on, with what it did. `ask` puts a question to it
-    /// under a system prompt. An alarmed answer raises the verdict to
-    /// suspicious.
+    /// under a system prompt. Alarms with verified evidence can raise the
+    /// verdict to hostile.
     ///
     /// # Errors
     /// As [`Change::patch`]. A model that does not answer is no error: the
@@ -585,9 +593,9 @@ impl<'a> Report<'a> {
         change: &Change<'_>,
         ask: impl Fn(&str, &str) -> Result<String>,
     ) -> Result<()> {
-        self.llm = change.ask(&self.findings, ask)?;
-        if self.llm.as_ref().is_some_and(Answer::alarmed) {
-            self.verdict = self.verdict.max(Verdict::Suspicious);
+        self.llm = change.ask(&self.findings, self.traits, ask)?;
+        if let Some(answer) = &self.llm {
+            self.verdict = self.verdict.max(answer.verdict());
         }
         Ok(())
     }

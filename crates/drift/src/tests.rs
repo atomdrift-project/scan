@@ -382,3 +382,15 @@ fn the_patch_covers_files_the_rules_ignore() {
     let text = String::from_utf8_lossy(&sections[0].text);
     assert!(text.ends_with("@@ -1 +1,2 @@\n+two\n one\n"), "{text}");
 }
+#[cfg(unix)]
+#[test]
+fn explicit_artifact_symlinks_are_read_without_following_tree_symlinks() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("sample.js");
+    let link = root.path().join("release.js");
+    std::fs::write(&file, b"example();")?;
+    std::os::unix::fs::symlink(&file, &link)?;
+    assert_eq!(crate::grade::files(&link)?, vec![link]);
+    assert_eq!(crate::grade::files(root.path())?, vec![file]);
+    Ok(())
+}

@@ -1350,7 +1350,7 @@ traits:
     assert_eq!(alone.get("llm"), None);
 
     let (alarm, questions) = serve(
-        r#"{"changes":[{"path":"index.js","description":"adds a constant","malware_risk":8}],"summary":"undocumented","malware_risk":8,"silent_patch":1}"#,
+        r#"{"changes":[{"path":"index.js","description":"adds a constant","grade":"hostile"}],"summary":"undocumented","grade":"hostile","silent_patch":true}"#,
     );
     let raised = run(&[&alarm], &[package], 2);
     assert_eq!(raised["verdict"], "suspicious");
@@ -1367,14 +1367,17 @@ traits:
     let mut cmd = f.command(&["--local", "drift", package, "--test-prompt"]);
     let shown = f.run(&mut cmd, 0, Duration::from_secs(60));
     let shown = String::from_utf8(shown.stdout).unwrap();
-    assert!(shown.starts_with("== SYSTEM ==\nYou are"), "{shown}");
+    assert!(
+        shown.starts_with("== SYSTEM ==\nReview the added code"),
+        "{shown}"
+    );
     assert!(shown.contains("+const quiet = 2;") && shown.contains("Fix a typo."));
     assert!(questions.try_recv().is_err(), "nobody was asked");
 
-    let (calm, _calm) = serve(r#"{"changes":[],"summary":"fine","malware_risk":0}"#);
+    let (calm, _calm) = serve(r#"{"changes":[],"summary":"fine","grade":"benign"}"#);
     assert_eq!(
-        run(&[&calm], &[package], 0)["llm"]["opinion"]["malware_risk"],
-        0
+        run(&[&calm], &[package], 0)["llm"]["opinion"]["grade"],
+        "benign"
     );
     let (lost, lost_questions) = serve("I cannot help with that.");
     assert!(run(&[&lost], &[package], 0)["llm"]["error"].is_string());

@@ -895,6 +895,8 @@ fn timeouts_have_a_floor_for_hosted_routes_and_high_effort() {
     };
     assert_eq!(timeout(5, DEFAULT_BASE_URL, "m"), 5);
     assert_eq!(timeout(5, DEFAULT_BASE_URL, "m@medium"), 5);
+    assert_eq!(timeout(0, DEFAULT_BASE_URL, "m@high"), 0);
+    assert_eq!(timeout(0, OPENROUTER_BASE_URL, "m"), 0);
     assert_eq!(
         timeout(5, DEFAULT_BASE_URL, "m@high"),
         HIGH_EFFORT_MIN_TIMEOUT_SECS

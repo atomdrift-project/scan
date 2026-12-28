@@ -4,7 +4,8 @@
 //! cannot be shown here is named and never silently left out.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{Ref, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +15,8 @@ use cleave::ArchiveMembers;
 use cleave::types::FileStatus;
 
 use crate::{MEMBER, ROOT, interdiff};
+
+mod deb;
 
 /// Separates a file from something decoded out of it.
 pub(crate) const DECODED: &str = "##";
@@ -28,6 +31,8 @@ pub(crate) struct Section {
     pub(crate) text: Vec<u8>,
     /// Whether `text` is the change, and not only word that there is one.
     pub(crate) shown: bool,
+    /// Newly visible strings from a binary.
+    pub(crate) binary_hints: Vec<String>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
@@ -42,22 +47,163 @@ pub(crate) fn sections(
     new: &Path,
     compared: &cleave::AnalysisReport,
 ) -> Result<Vec<Section>> {
+    let mut embedded = HashMap::<String, Vec<usize>>::new();
+    if let Some(diff) = &compared.diff {
+        for file in &diff.files {
+            if file.status == FileStatus::Added
+                && let Some((parent, offset)) = file.path.rsplit_once("##shell@0x")
+                && let Ok(offset) = usize::from_str_radix(offset, 16)
+            {
+                let offsets = embedded.entry(crate::shown_path(parent)).or_default();
+                if offsets.len() < 8 {
+                    offsets.push(offset);
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     visit(old, new, compared, |name, before, after| {
         let mut text = Vec::new();
         let mut patched = Vec::new();
+        let binary_hints = if name.ends_with(".class") {
+            java_hints(before.as_ref(), after.as_ref())
+        } else if let Some(offsets) = embedded.get(if name == "artifact" { "" } else { name }) {
+            embedded_shell(before.as_ref(), after.as_ref(), offsets)
+        } else {
+            Vec::new()
+        };
         let shown = changed(name, before, after, &mut text, Some(&mut patched))?;
         if !text.is_empty() {
             out.push(Section {
                 path: name.to_owned(),
                 text,
                 shown,
+                binary_hints,
                 patched,
             });
         }
         Ok(())
     })?;
     Ok(out)
+}
+
+/// Read a plain, NUL-terminated string at a leaf offset reported by Cleave.
+/// Reject old copies at any offset, since linking can move a string unchanged.
+fn embedded_shell(
+    before: Option<&Content<'_>>,
+    after: Option<&Content<'_>>,
+    offsets: &[usize],
+) -> Vec<String> {
+    let old = match before {
+        Some(Content::Bytes(bytes)) => &bytes[..],
+        None => &[],
+        _ => return Vec::new(),
+    };
+    let Some(Content::Bytes(new)) = after else {
+        return Vec::new();
+    };
+    if !new.starts_with(b"\x7fELF") {
+        return Vec::new();
+    }
+    let strings: Vec<_> = offsets
+        .iter()
+        .filter_map(|&offset| {
+            let window = new.get(offset..new.len().min(offset.saturating_add(1024)))?;
+            let end = memchr::memchr(0, window)?;
+            let text = std::str::from_utf8(&window[..end]).ok()?;
+            (end >= 8
+                && text
+                    .bytes()
+                    .all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\r' | b'\t'))
+                && memchr::memmem::find(old, text.as_bytes()).is_none())
+            .then(|| text.to_owned())
+        })
+        .collect();
+    if strings.is_empty() {
+        return new_http_urls(old, new);
+    }
+    strings
+}
+
+/// A binary can contain a URL even when a reported leaf has no direct text
+/// at its offset. A URL is a lead for interpretation, with no execution claim.
+fn new_http_urls(old: &[u8], new: &[u8]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    memchr::memmem::find_iter(new, b"http")
+        .take(32)
+        .filter_map(|offset| {
+            let rest = &new[offset..];
+            if !rest.starts_with(b"https://") && !rest.starts_with(b"http://") {
+                return None;
+            }
+            let end = rest.iter().take(181).position(|b| {
+                !matches!(b, b'!'..=b'~') || matches!(b, b'"' | b'\'' | b'<' | b'>')
+            })?;
+            let url = std::str::from_utf8(&rest[..end]).ok()?;
+            let (_, destination) = url.split_once("://")?;
+            let host = destination.split(['/', '?', '#', ':']).next()?;
+            (host.contains('.')
+                && seen.insert(url)
+                && memchr::memmem::find(old, url.as_bytes()).is_none())
+            .then(|| url.to_owned())
+        })
+        .take(4)
+        .collect()
+}
+
+fn java_hints(before: Option<&Content<'_>>, after: Option<&Content<'_>>) -> Vec<String> {
+    let Some(Content::Bytes(new)) = after.filter(|_| !matches!(before, Some(Content::Unreadable)))
+    else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<_> = match before {
+        Some(Content::Bytes(old)) => java_constants(old).collect(),
+        _ => HashSet::new(),
+    };
+    java_constants(new)
+        .filter(|part| seen.insert(part))
+        .take(24)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn java_constants(class: &[u8]) -> impl Iterator<Item = &str> {
+    let count = (|| {
+        class.strip_prefix(b"\xca\xfe\xba\xbe")?;
+        Some(u16::from_be_bytes(class.get(8..10)?.try_into().ok()?))
+    })();
+    let mut remaining = count.unwrap_or_default().saturating_sub(1);
+    let mut pool = class
+        .get(10..class.len().min(512 * 1024))
+        .unwrap_or_default();
+    std::iter::from_fn(move || {
+        while remaining > 0 {
+            let (&tag, tail) = pool.split_first()?;
+            remaining -= 1;
+            let size = match tag {
+                1 => {
+                    let (len, text) = tail.split_at_checked(2)?;
+                    let size = u16::from_be_bytes(len.try_into().ok()?) as usize;
+                    let (value, rest) = text.split_at_checked(size)?;
+                    pool = rest;
+                    if (4..=180).contains(&size) && value.iter().all(|b| matches!(b, b' '..=b'~')) {
+                        return std::str::from_utf8(value).ok();
+                    }
+                    continue;
+                }
+                3 | 4 | 9..=12 | 17 | 18 => 4,
+                5 | 6 => {
+                    remaining = remaining.checked_sub(1)?;
+                    8
+                }
+                7 | 8 | 16 | 19 | 20 => 2,
+                15 => 3,
+                _ => return None,
+            };
+            pool = tail.get(size..)?;
+        }
+        None
+    })
 }
 
 pub(crate) fn write(
@@ -81,7 +227,13 @@ fn visit(
     let Some(diff) = &compared.diff else {
         return Ok(());
     };
-    let (old, new) = readers(old, new)?;
+    let debs = diff
+        .files
+        .iter()
+        .filter(|file| file.file_type.as_deref() == Some("deb") && !file.path.contains(MEMBER))
+        .map(|file| file.path.as_str())
+        .collect();
+    let (old, new) = readers_with_debs(old, new, &debs)?;
     let (before, after) = (old.paths(), new.paths());
     let mut seen = BTreeSet::new();
     for file in &diff.files {
@@ -94,9 +246,10 @@ fn visit(
         // A file found inside another that is text is shown by that one.
         if let Some((outer, _)) = file.path.rsplit_once(MEMBER)
             && outer.contains(MEMBER)
-            && [&old, &new]
-                .into_iter()
-                .any(|side| matches!(side.read(outer), Ok(Content::Bytes(b)) if !is_binary(&b)))
+            && [&old, &new].into_iter().any(|side| {
+                side.nested(outer)
+                    .is_ok_and(|entry| matches!(*entry, Nested::Text))
+            })
         {
             continue;
         }
@@ -168,6 +321,7 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 path,
                 text,
                 shown: true,
+                binary_hints: Vec::new(),
                 patched: Vec::new(),
             }
         })
@@ -235,6 +389,18 @@ pub(crate) struct Reader<'a> {
     files: Vec<String>,
     /// Those that are archives this can open.
     archives: HashMap<String, Opened>,
+    /// Inner archives are opened once, on demand for paths in the diff.
+    nested: RefCell<HashMap<String, Nested>>,
+    debs: HashMap<String, deb::Deb>,
+}
+
+enum Nested {
+    Text,
+    Archive {
+        members: ArchiveMembers,
+        _file: tempfile::NamedTempFile,
+    },
+    Unreadable,
 }
 
 struct Opened {
@@ -247,17 +413,35 @@ struct Opened {
 /// name holds the version by one name on both sides, so neither side can be
 /// read by its paths without knowing the other.
 pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, Reader<'a>)> {
-    let mut old = Reader::open(old, None)?;
-    let mut new = Reader::open(new, Some(&old))?;
+    readers_with_debs(old, new, &HashSet::new())
+}
+
+fn readers_with_debs<'a>(
+    old: &'a Path,
+    new: &'a Path,
+    debs: &HashSet<&str>,
+) -> Result<(Reader<'a>, Reader<'a>)> {
+    fn wrapper_members(names: &[String]) -> Vec<&str> {
+        names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| *name != "pax_global_header")
+            .collect()
+    }
+
+    let mut old = Reader::open(old, None, debs)?;
+    let mut new = Reader::open(new, Some(&old), debs)?;
     for (file, a) in &mut old.archives {
         let Some(b) = new.archives.get_mut(file) else {
             continue;
         };
         let names = |side: &Opened| side.names.values().cloned().collect::<Vec<_>>();
         let (a_names, b_names) = (names(a), names(b));
+        // A tar's global PAX header is outside its wrapper directory and can
+        // prevent the reader from finding the same wrapper as the scan.
         let aliases = cleave::diff::archive_root_aliases(
-            &a_names.iter().map(String::as_str).collect::<Vec<_>>(),
-            &b_names.iter().map(String::as_str).collect::<Vec<_>>(),
+            &wrapper_members(&a_names),
+            &wrapper_members(&b_names),
         );
         for (side, names) in [(a, a_names), (b, b_names)] {
             side.names = names
@@ -273,11 +457,13 @@ pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, R
 }
 
 impl<'a> Reader<'a> {
-    fn open(root: &'a Path, baseline: Option<&Self>) -> Result<Self> {
+    fn open(root: &'a Path, baseline: Option<&Self>, debs: &HashSet<&str>) -> Result<Self> {
         let mut side = Self {
             root,
             files: Vec::new(),
             archives: HashMap::new(),
+            nested: RefCell::new(HashMap::new()),
+            debs: HashMap::new(),
         };
         for on_disk in crate::grade::files(root)? {
             let file = match on_disk.strip_prefix(root) {
@@ -296,6 +482,11 @@ impl<'a> Reader<'a> {
                     .collect();
                 side.archives
                     .insert(file.clone(), Opened { members, names });
+            } else if debs.contains(file.as_str())
+                && let Some(package) =
+                    deb::Deb::open(&on_disk, baseline.and_then(|side| side.debs.get(&file)))?
+            {
+                side.debs.insert(file.clone(), package);
             }
             side.files.push(file);
         }
@@ -303,8 +494,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read(&self, path: &str) -> Result<Content<'_>> {
+        if let Some((container, member)) = path.rsplit_once(MEMBER)
+            && container.contains(MEMBER)
+        {
+            return self.read_nested(container, member);
+        }
         let (file, member) = split(path);
         let Some(member) = member else {
+            if self.debs.contains_key(file) {
+                return Ok(Content::Archive);
+            }
             let on_disk = if file == ROOT {
                 self.root.to_path_buf()
             } else {
@@ -315,6 +514,11 @@ impl<'a> Reader<'a> {
             }
             return Ok(Content::Bytes(Cow::Owned(std::fs::read(&on_disk)?)));
         };
+        if let Some(package) = self.debs.get(file) {
+            return Ok(package
+                .member(member)?
+                .map_or(Content::Unreadable, Content::Bytes));
+        }
         let Some(opened) = self.archives.get(file) else {
             return Ok(Content::Unreadable);
         };
@@ -327,10 +531,58 @@ impl<'a> Reader<'a> {
             .map_or(Content::Unreadable, Content::Bytes))
     }
 
+    fn read_nested(&self, container: &str, member: &str) -> Result<Content<'_>> {
+        let nested = self.nested(container)?;
+        let Nested::Archive { members, .. } = &*nested else {
+            return Ok(Content::Unreadable);
+        };
+        Ok(members
+            .member(member)?
+            .map_or(Content::Unreadable, |bytes| {
+                Content::Bytes(Cow::Owned(bytes))
+            }))
+    }
+
+    fn nested(&self, container: &str) -> Result<Ref<'_, Nested>> {
+        if !self.nested.borrow().contains_key(container) {
+            let entry = self.open_nested(container)?;
+            self.nested.borrow_mut().insert(container.to_owned(), entry);
+        }
+        Ref::filter_map(self.nested.borrow(), |cache| cache.get(container))
+            .map_err(|_cache| anyhow::anyhow!("nested archive cache entry missing"))
+    }
+
+    fn open_nested(&self, container: &str) -> Result<Nested> {
+        // Declared source fragments use the same separator. Only real
+        // containers open here, and a miss is cached too.
+        if container.matches(MEMBER).count() > 4 {
+            return Ok(Nested::Unreadable);
+        }
+        let Content::Bytes(bytes) = self.read(container)? else {
+            return Ok(Nested::Unreadable);
+        };
+        if !is_binary(&bytes) {
+            return Ok(Nested::Text);
+        }
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(&bytes)?;
+        Ok(
+            ArchiveMembers::open(file.path())?.map_or(Nested::Unreadable, |members| {
+                Nested::Archive {
+                    members,
+                    _file: file,
+                }
+            }),
+        )
+    }
+
     fn same_member(&self, path: &str, other: &Self) -> bool {
         let (file, Some(member)) = split(path) else {
             return false;
         };
+        if let (Some(before), Some(after)) = (self.debs.get(file), other.debs.get(file)) {
+            return before.same_member(member, after);
+        }
         let (Some(before), Some(after)) = (self.archives.get(file), other.archives.get(file))
         else {
             return false;
@@ -348,6 +600,10 @@ impl<'a> Reader<'a> {
     fn paths(&self) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
         for file in &self.files {
+            if let Some(package) = self.debs.get(file) {
+                paths.extend(package.names().map(|m| format!("{file}{MEMBER}{m}")));
+                continue;
+            }
             match self.archives.get(file) {
                 Some(opened) => {
                     paths.extend(opened.names.keys().map(|m| format!("{file}{MEMBER}{m}")));
@@ -392,6 +648,61 @@ mod tests {
     fn an_absent_side_is_dev_null() {
         assert!(patch(None, Some(b"x\n")).starts_with("--- /dev/null\n+++ b/a.js\n"));
         assert!(patch(Some(b"x\n"), None).starts_with("--- a/a.js\n+++ /dev/null\n"));
+    }
+
+    #[test]
+    fn reads_a_changed_file_inside_a_nested_tar() -> Result<()> {
+        fn tar_bytes(name: &str, contents: &[u8]) -> Result<Vec<u8>> {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(contents.len() as u64);
+            tar.append_data(&mut header, name, contents)?;
+            Ok(tar.into_inner()?)
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("example.gem");
+        let inner = tar_bytes("lib/example.rb", b"example\n")?;
+        std::fs::write(&path, tar_bytes("data.tar", &inner)?)?;
+        let reader = Reader::open(&path, None, &HashSet::new())?;
+        let bytes = super::bytes(reader.read("<root>!!data.tar!!lib/example.rb")?);
+        assert_eq!(bytes.as_deref(), Some(b"example\n".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn shows_only_new_java_constants() {
+        let old = Content::Bytes(Cow::Borrowed(
+            b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x02\x01\0\x06shared",
+        ));
+        let new = Content::Bytes(Cow::Borrowed(
+            b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x05\x01\0\x06shared\x05\0\0\0\0\0\0\0\0\x01\0\x06verify",
+        ));
+        assert_eq!(java_hints(Some(&old), Some(&new)), ["verify"]);
+        assert!(java_hints(Some(&Content::Unreadable), Some(&new)).is_empty());
+    }
+
+    #[test]
+    fn shows_only_new_embedded_shell_strings() {
+        let old = Content::Bytes(Cow::Borrowed(b"\x7fELF\0echo same\0"));
+        let new = Content::Bytes(Cow::Borrowed(b"\x7fELF\0\0echo same\0echo new\0"));
+        assert_eq!(
+            embedded_shell(Some(&old), Some(&new), &[6, 16, 99]),
+            ["echo new"]
+        );
+        assert!(embedded_shell(Some(&Content::Unreadable), Some(&new), &[16]).is_empty());
+    }
+
+    #[test]
+    fn finds_new_binary_urls_when_a_leaf_offset_is_unreadable() {
+        let old = Content::Bytes(Cow::Borrowed(b"\x7fELF\0https://old.example/a\0"));
+        let new = Content::Bytes(Cow::Borrowed(
+            b"\x7fELF\0https://old.example/a\0https://new.example/b\0",
+        ));
+        assert_eq!(
+            embedded_shell(Some(&old), Some(&new), &[999]),
+            ["https://new.example/b"]
+        );
     }
 
     #[test]

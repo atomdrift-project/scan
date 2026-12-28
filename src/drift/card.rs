@@ -49,6 +49,7 @@ pub(super) fn render(report: &Report<'_>, ink: Ink) -> String {
     let test = match report.traits {
         Traits::Kept => None,
         Traits::Downgraded => Some("suspicious and hostile findings count as notable"),
+        Traits::Masked => Some("finding names and severity are masked in the LLM prompt"),
         Traits::Dropped => Some("every finding is left out"),
     };
     if let Some(test) = test {
@@ -151,34 +152,25 @@ fn opinion(answer: &Answer, ink: Ink) -> String {
         }
         Answer::Opinion(opinion) => opinion,
     };
-    let color = if answer.alarmed() {
-        class_color(Classification::Suspicious)
-    } else {
-        p.dim
-    };
+    let color = class_color(super::classification(answer.verdict()));
     let mut out = format!(
         "\n  {} {}\n",
-        ink.fg(
-            color,
-            &format!(
-                "LLM: malware risk {}/10, silent security fix {}/10.",
-                opinion.malware_risk, opinion.silent_patch
-            )
-        ),
+        ink.fg(color, &format!("LLM: {}", opinion.grade.as_str())),
         ink.fg(p.path_name, &tty_text(&opinion.summary)),
     );
-    if opinion.changes.is_empty() {
+    if opinion.silent_patch {
         out.push_str(&format!(
             "  {}\n",
-            ink.fg(p.dim, "The changelog accounts for what it was shown.")
+            ink.fg(p.dim, "Possible undocumented security fix")
         ));
-    } else {
-        out.push_str(&format!("  {}\n", ink.fg(p.dim, "Not in the changelog:")));
+    }
+    if !opinion.changes.is_empty() {
+        out.push_str(&format!("  {}\n", ink.fg(p.dim, "Changes cited:")));
     }
     for change in &opinion.changes {
         out.push_str(&format!(
             "   {} {}  {}\n",
-            ink.fg(p.dim, &format!("{:>2}/10", change.malware_risk)),
+            ink.fg(p.dim, change.grade.as_str()),
             ink.fg(p.path_name, &tty_text(&change.description)),
             ink.fg(p.label, &tty_text(&change.path)),
         ));

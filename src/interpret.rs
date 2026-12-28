@@ -230,7 +230,7 @@ pub struct InterpretConfig {
     /// never placed ([`Level::Clean`](crate::model::Level::Clean)) but that
     /// still score well above the benign mass. See the gate in [`admit`].
     pub min_prob: f32,
-    /// Per-request timeout.
+    /// Per-request timeout. Zero lets an admitted request wait indefinitely.
     pub timeout: Duration,
     /// Cap on concurrent in-flight requests (protects a single local GPU).
     pub max_concurrency: NonZeroUsize,
@@ -251,6 +251,14 @@ pub struct InterpretConfig {
 }
 
 impl InterpretConfig {
+    fn queue_timeout(&self) -> Duration {
+        if self.timeout.is_zero() {
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS)
+        } else {
+            self.timeout
+        }
+    }
+
     /// Whether any model in the chain was given an effort, and so will think.
     pub(crate) fn thinks(&self) -> bool {
         std::iter::once(&self.model)
@@ -555,15 +563,16 @@ pub fn interpret_admitted(
     // A slot is waited for as long as one call may take: past that, every
     // permit is stuck behind a saturated endpoint and this sample is graded
     // without the LLM, saying so, rather than queued without end.
+    let queue_timeout = cfg.queue_timeout();
     let Some(_permit) = IN_FLIGHT.acquire(
         cfg.max_concurrency,
         cfg.background_concurrency,
         caller,
-        cfg.timeout,
+        queue_timeout,
     ) else {
         let error = format!(
             "LLM saturated: no request slot came free within {}s",
-            cfg.timeout.as_secs()
+            queue_timeout.as_secs()
         );
         tracing::warn!(model = %cfg.model, error = %error, "interpretation skipped");
         return Some(failure(
