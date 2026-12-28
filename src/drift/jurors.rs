@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use cleave::Criticality;
 use cleave::types::CompactTrait;
+use cleave::{AnalysisReport, Criticality};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,7 @@ use super::{Judge, Side, Traits, ask, classification};
 use crate::Classification;
 use crate::analysis::Analysis;
 use crate::engine::{Juror, UploadDoc, synthesized_level, trait_floor};
-use crate::interpret::LlmCaller;
+use crate::interpret::{FindingSeverity, LlmCaller};
 use crate::model::{Decision, Level};
 
 // Leave room for JSON escaping and the other fields under hopper's byte cap.
@@ -58,14 +58,6 @@ pub fn record_measured(
         return Ok(());
     };
     let model = &analysis.resources.model;
-    let mut hash = Sha256::new();
-    let writer = crate::digest::Hashing(&mut hash);
-    if analysis.resources.interpret.is_some() {
-        change.write_patch(writer)?;
-    } else {
-        change.stream_patch(writer)?;
-    }
-    let patch = crate::digest::hex(&hash.finalize());
 
     let diff_findings = diff_findings(change.compared());
     let floor = trait_floor(
@@ -82,6 +74,20 @@ pub fn record_measured(
     let (class, level) = floor.map_or((Classification::Benign, Level::Clean), |f| {
         (f.class, f.level)
     });
+    let interpret = analysis
+        .resources
+        .interpret
+        .as_ref()
+        .filter(|_| admits_drift_llm(change.compared()));
+    let mut hash = Sha256::new();
+    let writer = crate::digest::Hashing(&mut hash);
+    if interpret.is_some() {
+        change.write_patch(writer)?;
+    } else {
+        change.stream_patch(writer)?;
+    }
+    let patch = crate::digest::hex(&hash.finalize());
+
     doc.set_juror(
         Juror::DriftHeuristic,
         json!({
@@ -90,7 +96,7 @@ pub fn record_measured(
         }),
     )?;
 
-    if let Some(cfg) = &analysis.resources.interpret {
+    if let Some(cfg) = interpret {
         let judge = Judge {
             model,
             options: &analysis.options(),
@@ -137,8 +143,55 @@ pub fn record_measured(
     Ok(())
 }
 
+/// Use the same evidence gate for interactive and background comparisons.
+pub(super) fn admits_drift_llm(compared: &AnalysisReport) -> bool {
+    let Some(diff) = &compared.diff else {
+        return false;
+    };
+    let added_behaviors = compared
+        .values_tree
+        .as_deref()
+        .and_then(|values| values.pointer("/delta/behavior_families_added"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let notable_change = diff
+        .files
+        .iter()
+        .flat_map(|file| &file.findings)
+        .any(|finding| finding.crit >= Criticality::Notable);
+    let gained = diff
+        .files
+        .iter()
+        .filter_map(|file| file.scopes.traits.as_ref())
+        .flat_map(|traits| {
+            traits.added.iter().chain(
+                traits
+                    .changed
+                    .iter()
+                    .filter(|change| change.new.crit > change.old.crit)
+                    .map(|change| &change.new),
+            )
+        });
+    let findings = FindingSeverity::from_traits(gained.map(|t| (t.id.as_str(), t.crit)));
+    let admitted = added_behaviors > 0
+        || notable_change
+        || findings.suspicious
+        || findings.gate_trait
+        || findings.strong_trait;
+    tracing::debug!(
+        admitted,
+        added_behaviors,
+        notable_change,
+        suspicious_gain = findings.suspicious,
+        gate_trait_gain = findings.gate_trait,
+        strong_trait_gain = findings.strong_trait,
+        "drift LLM gate"
+    );
+    admitted
+}
+
 /// One vote per rule even when it fires on several files of a release.
-fn diff_findings(report: &cleave::AnalysisReport) -> Vec<CompactTrait> {
+fn diff_findings(report: &AnalysisReport) -> Vec<CompactTrait> {
     let mut unique = HashMap::new();
     for finding in report
         .diff
@@ -162,4 +215,86 @@ fn diff_findings(report: &cleave::AnalysisReport) -> Vec<CompactTrait> {
             ..CompactTrait::default()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use cleave::types::{
+        Changed, DiffReportV1, FileDiffEntry, FileStatus, ScopeDiff, ScopeDiffs, TraitChange,
+    };
+
+    use super::*;
+
+    #[test]
+    fn drift_review_requires_new_evidence() {
+        let signal = |id: &str, crit| TraitChange {
+            id: id.to_owned(),
+            crit,
+            ..TraitChange::default()
+        };
+        let ordinary = signal("metadata/file::example", Criticality::Notable);
+        let known = signal(
+            "micro-behaviors/communications/email/send::example",
+            Criticality::Notable,
+        );
+        let stronger = signal(&ordinary.id, Criticality::Suspicious);
+        let mut file = FileDiffEntry {
+            path: "src/example.py".to_owned(),
+            file_type: None,
+            status: FileStatus::Changed,
+            identity: None,
+            scopes: ScopeDiffs::default(),
+            old_formula: None,
+            new_formula: None,
+            findings: Vec::new(),
+        };
+        let comparison = |file: &FileDiffEntry| {
+            let mut report = AnalysisReport::new(cleave::types::TargetInfo::default());
+            report.diff = Some(DiffReportV1 {
+                old_root: "old".to_owned(),
+                new_root: "new".to_owned(),
+                release: Default::default(),
+                summary: Default::default(),
+                scopes: ScopeDiffs::default(),
+                files: vec![file.clone()],
+            });
+            report
+        };
+        assert!(!admits_drift_llm(&comparison(&file)));
+
+        file.scopes.traits = Some(ScopeDiff {
+            added: vec![ordinary.clone()],
+            removed: vec![known.clone()],
+            ..ScopeDiff::default()
+        });
+        let mut report = comparison(&file);
+        assert!(!admits_drift_llm(&report));
+        report.values_tree = Some(Box::new(json!({
+            "delta": { "behavior_families_added": ["micro-behaviors/communications/http/upload"] }
+        })));
+        assert!(admits_drift_llm(&report));
+
+        file.scopes.traits = Some(ScopeDiff {
+            added: vec![known],
+            ..ScopeDiff::default()
+        });
+        assert!(admits_drift_llm(&comparison(&file)));
+
+        file.scopes.traits = Some(ScopeDiff {
+            changed: vec![Changed {
+                old: ordinary,
+                new: stronger,
+            }],
+            ..ScopeDiff::default()
+        });
+        assert!(admits_drift_llm(&comparison(&file)));
+
+        file.scopes.traits = None;
+        file.findings.push(cleave::Finding {
+            id: "example/drift::behavior-change".into(),
+            crit: Criticality::Notable,
+            ..cleave::Finding::default()
+        });
+        assert!(admits_drift_llm(&comparison(&file)));
+    }
 }

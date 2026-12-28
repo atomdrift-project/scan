@@ -1222,18 +1222,24 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 
     let f = Fixture::new();
-    // The rules have nothing to say about these releases.
-    let rule_dir = f.traits.join("objectives/test");
+    // The new behavior is enough to ask, without raising the verdict.
+    let rule_dir = f.traits.join("micro-behaviors/data/serialization/json");
     fs::create_dir_all(&rule_dir).unwrap();
     fs::write(
-        rule_dir.join("unrelated.yaml"),
+        rule_dir.join("serialization.yaml"),
         r"
-defaults: {platforms: [unix, windows], for: [all]}
+defaults: {platforms: [unix, windows], for: [javascript]}
 traits:
-  - id: unrelated
-    desc: Synthetic unrelated behavior
-    crit: hostile
-    if: {type: string_literal, exact: atomscan-drift-unrelated}
+  - id: stringify
+    desc: Serializes a JavaScript value as JSON
+    crit: notable
+    if: {type: symbol, kind: call, exact: JSON.stringify}
+composite_rules:
+  - id: adds-serialization
+    desc: Adds JSON serialization to a release
+    crit: notable
+    all:
+      - gained: micro-behaviors/data/serialization/json::stringify
 ",
     )
     .unwrap();
@@ -1262,7 +1268,10 @@ traits:
         .with(&url("1.10.0"), &tarball("# 1.10.0\n", "const a = 1;\n"))
         .with(
             &url("1.11.0"),
-            &tarball("# 1.11.0\nFix a typo.\n# 1.10.0\n", "const a = 1;\nconst quiet = 2;\n"),
+            &tarball(
+                "# 1.11.0\nFix a typo.\n# 1.10.0\n",
+                "const a = 1;\nconst quiet = JSON.stringify({ value: 2 });\n",
+            ),
         );
     let cache_root = f.root.path().join(if cfg!(target_os = "macos") {
         "Library/Caches"
@@ -1348,9 +1357,13 @@ traits:
         "not 1.9.0 or a prerelease"
     );
     assert_eq!(alone.get("llm"), None);
+    assert!(alone["findings"].as_array().unwrap().iter().any(|row| {
+        row["id"] == "micro-behaviors/data/serialization/json::adds-serialization"
+            && row["crit"] == "notable"
+    }));
 
     let (alarm, questions) = serve(
-        r#"{"changes":[{"path":"index.js","description":"adds a constant","grade":"hostile"}],"summary":"undocumented","grade":"hostile","silent_patch":true}"#,
+        r#"{"changes":[{"path":"index.js","description":"adds JSON serialization","grade":"hostile"}],"summary":"undocumented","grade":"hostile","silent_patch":true}"#,
     );
     let raised = run(&[&alarm], &[package], 2);
     assert_eq!(raised["verdict"], "suspicious");
@@ -1361,7 +1374,10 @@ traits:
         log.contains("Fix a typo.") && !patch.contains("Fix a typo."),
         "{question}"
     );
-    assert!(patch.contains("+const quiet = 2;"), "{question}");
+    assert!(
+        patch.contains("+const quiet = JSON.stringify("),
+        "{question}"
+    );
 
     // The same question can be read without anyone being asked it.
     let mut cmd = f.command(&["--local", "drift", package, "--test-prompt"]);
@@ -1371,7 +1387,7 @@ traits:
         shown.starts_with("== SYSTEM ==\nReview the added code"),
         "{shown}"
     );
-    assert!(shown.contains("+const quiet = 2;") && shown.contains("Fix a typo."));
+    assert!(shown.contains("+const quiet = JSON.stringify(") && shown.contains("Fix a typo."));
     assert!(questions.try_recv().is_err(), "nobody was asked");
 
     let (calm, _calm) = serve(r#"{"changes":[],"summary":"fine","grade":"benign"}"#);
@@ -1383,9 +1399,19 @@ traits:
     assert!(run(&[&lost], &[package], 0)["llm"]["error"].is_string());
     assert_eq!(lost_questions.try_iter().count(), 2, "asked once more");
 
-    // Nothing says what came before a file, or before the first release.
     let file = f.root.path().join("lone.js");
     fs::write(&file, "const a = 1;\n").unwrap();
+    let edited = f.root.path().join("edited.js");
+    fs::write(&edited, "const a = 2;\n").unwrap();
+    let quiet = run(
+        &[&alarm],
+        &[file.to_str().unwrap(), edited.to_str().unwrap()],
+        0,
+    );
+    assert_eq!(quiet.get("llm"), None);
+    assert!(questions.try_recv().is_err(), "no behavior was gained");
+
+    // Nothing says what came before a file, or before the first release.
     run(&[], &[file.to_str().unwrap()], 1);
     run(&[], &["npm/drift-quiet@1.9.0"], 1);
 }

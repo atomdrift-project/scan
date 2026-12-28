@@ -129,7 +129,10 @@ pub fn run(
         return Ok(Outcome::nothing());
     }
     let mut report = change.judge(&judge, findings)?;
-    if let Some(cfg) = config.interpret() {
+    if let Some(cfg) = config
+        .interpret()
+        .filter(|_| jurors::admits_drift_llm(change.compared()))
+    {
         report.consult(&change, |system, question| {
             ask(cfg, system, question, LlmCaller::Foreground)
         })?;

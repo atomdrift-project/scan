@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use cleave::ArchiveMembers;
 use cleave::types::FileStatus;
+use cleave::{ArchiveMembers, Criticality};
 
 use crate::{MEMBER, ROOT, interdiff};
 
@@ -34,8 +34,12 @@ pub(crate) struct Section {
     pub(crate) shown: bool,
     /// Newly visible strings from a binary.
     pub(crate) binary_hints: Vec<String>,
+    /// The first line of the publisher's description in package metadata.
+    pub(crate) description_line: Option<usize>,
     /// New-side lines owning evidence for a gained flow trait.
     pub(crate) flow_lines: Vec<RangeInclusive<usize>>,
+    /// New-side lines where a diff rule found untrusted input reaching an evaluator.
+    pub(crate) evaluation_lines: Vec<RangeInclusive<usize>>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
@@ -52,16 +56,45 @@ pub(crate) fn sections(
 ) -> Result<Vec<Section>> {
     let mut embedded = HashMap::<String, Vec<usize>>::new();
     let mut flows = HashMap::<String, Vec<[usize; 2]>>::new();
+    let mut evaluations = HashMap::<String, Vec<[usize; 2]>>::new();
+    let mut native = HashMap::<String, Vec<[usize; 2]>>::new();
+    let mut scripts = HashMap::<String, Vec<ScriptSpan>>::new();
+    let mut release_gains = None;
     if let Some(diff) = &compared.diff {
         for file in &diff.files {
-            let spans: Vec<_> = gained_flows(file)
-                // The currently pinned Cleave predates the optional spans field.
-                .filter_map(|gain| serde_json::to_value(gain).ok()?.get("spans").cloned())
-                .filter_map(|spans| serde_json::from_value::<Vec<[usize; 2]>>(spans).ok())
-                .flatten()
-                .collect();
+            let spans = flow_spans(file);
             if !spans.is_empty() {
                 flows.insert(crate::shown_path(&file.path), spans);
+            }
+            let spans: Vec<_> = file
+                .findings
+                .iter()
+                .filter(|finding| {
+                    finding
+                        .id
+                        .strip_prefix("objectives/execution/interpreter/eval/request-input")
+                        .is_some_and(|suffix| suffix.starts_with("::") || suffix.starts_with('/'))
+                })
+                .flat_map(finding_byte_spans)
+                .collect();
+            if !spans.is_empty() {
+                evaluations.insert(crate::shown_path(&file.path), spans);
+            }
+            if matches!(file.file_type.as_deref(), Some("elf" | "macho" | "pe"))
+                && !file.path.contains(DECODED)
+            {
+                let spans: Vec<_> = file
+                    .scopes
+                    .traits
+                    .iter()
+                    .flat_map(|traits| &traits.added)
+                    .filter(|gain| gain.crit >= cleave::Criticality::Notable)
+                    .flat_map(trait_spans)
+                    .take(24)
+                    .collect();
+                if !spans.is_empty() {
+                    native.insert(crate::shown_path(&file.path), spans);
+                }
             }
             if file.status == FileStatus::Added
                 && let Some((parent, offset)) = file.path.rsplit_once("##shell@0x")
@@ -72,24 +105,73 @@ pub(crate) fn sections(
                     offsets.push(offset);
                 }
             }
+            if file.status == FileStatus::Added
+                && let Some((parent, offset)) = file.path.rsplit_once("##javascript@0x")
+                && let Ok(base) = usize::from_str_radix(offset, 16)
+            {
+                let release_gains = release_gains.get_or_insert_with(|| {
+                    let mut by_path = HashMap::<String, HashSet<String>>::new();
+                    for finding in crate::gained(compared) {
+                        by_path.entry(finding.path).or_default().insert(finding.id);
+                    }
+                    by_path
+                });
+                let Some(gains) = release_gains.get(&crate::shown_path(&file.path)) else {
+                    continue;
+                };
+                let spans = file
+                    .scopes
+                    .traits
+                    .iter()
+                    .flat_map(|traits| &traits.added)
+                    .filter(|gain| gains.contains(&gain.id))
+                    .filter_map(|gain| {
+                        let [offset, len] = trait_spans(gain).into_iter().next()?;
+                        Some(ScriptSpan {
+                            base,
+                            start: base.checked_add(offset)?,
+                            len,
+                            criticality: gain.crit,
+                            confidence: gain.conf,
+                        })
+                    })
+                    .take(24);
+                scripts
+                    .entry(crate::shown_path(parent))
+                    .or_default()
+                    .extend(spans);
+            }
         }
     }
     let mut out = Vec::new();
     visit(old, new, compared, |name, before, after| {
         let mut text = Vec::new();
         let mut patched = Vec::new();
-        let binary_hints = if name.ends_with(".class") {
-            java_hints(before.as_ref(), after.as_ref())
-        } else if let Some(offsets) = embedded.get(if name == "artifact" { "" } else { name }) {
-            embedded_shell(before.as_ref(), after.as_ref(), offsets)
-        } else {
-            Vec::new()
-        };
         let flow_key = if name == "artifact" { "" } else { name };
+        let mut binary_hints = if name.ends_with(".class") {
+            java_hints(before.as_ref(), after.as_ref())
+        } else {
+            native.remove(flow_key).map_or_else(Vec::new, |spans| {
+                native_strings(before.as_ref(), after.as_ref(), &spans)
+            })
+        };
+        if binary_hints.is_empty()
+            && let Some(offsets) = embedded.get(flow_key)
+        {
+            binary_hints = embedded_shell(before.as_ref(), after.as_ref(), offsets);
+        }
+        if let Some(spans) = scripts.remove(flow_key) {
+            binary_hints.extend(script_lines(before.as_ref(), after.as_ref(), spans));
+        }
         let flow_lines = match (flows.remove(flow_key), &after) {
             (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
             _ => Vec::new(),
         };
+        let evaluation_lines = match (evaluations.remove(flow_key), &after) {
+            (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
+            _ => Vec::new(),
+        };
+        let description_line = package_description_line(name, after.as_ref());
         let shown = changed(name, before, after, &mut text, Some(&mut patched))?;
         if !text.is_empty() {
             out.push(Section {
@@ -97,7 +179,9 @@ pub(crate) fn sections(
                 text,
                 shown,
                 binary_hints,
+                description_line,
                 flow_lines,
+                evaluation_lines,
                 patched,
             });
         }
@@ -106,11 +190,170 @@ pub(crate) fn sections(
     Ok(out)
 }
 
+fn package_description_line(path: &str, content: Option<&Content<'_>>) -> Option<usize> {
+    let wheel = path
+        .rsplit_once('/')
+        .is_some_and(|(dir, name)| dir.ends_with(".dist-info") && name == "METADATA");
+    if !wheel && path.rsplit(['/', '!']).next() != Some("PKG-INFO") {
+        return None;
+    }
+    let Some(Content::Bytes(bytes)) = content else {
+        return None;
+    };
+    let header = bytes.get(..bytes.len().min(64 * 1024))?;
+    let start = [b"\n\n".as_slice(), b"\r\n\r\n"]
+        .into_iter()
+        .filter_map(|separator| {
+            memchr::memmem::find(header, separator).map(|end| end + separator.len())
+        })
+        .min()?;
+    Some(memchr::memchr_iter(b'\n', &header[..start]).count() + 1)
+}
+
+struct ScriptSpan {
+    base: usize,
+    start: usize,
+    len: usize,
+    criticality: Criticality,
+    confidence: f32,
+}
+
+/// Show complete printable lines around added JavaScript findings in a
+/// binary. A decoded offset can refer to encoded bytes, so check the slice
+/// and leave out lines already present anywhere in the older binary.
+fn script_lines(
+    before: Option<&Content<'_>>,
+    after: Option<&Content<'_>>,
+    mut spans: Vec<ScriptSpan>,
+) -> Vec<String> {
+    let old = match before {
+        Some(Content::Bytes(bytes)) => &bytes[..],
+        None => &[],
+        _ => return Vec::new(),
+    };
+    let Some(Content::Bytes(new)) =
+        after.filter(|content| matches!(content, Content::Bytes(bytes) if is_binary(bytes)))
+    else {
+        return Vec::new();
+    };
+    spans.sort_by(|a, b| {
+        b.criticality
+            .cmp(&a.criticality)
+            .then(b.confidence.total_cmp(&a.confidence))
+    });
+    let mut seen = HashSet::new();
+    spans
+        .into_iter()
+        .filter_map(|span| {
+            let end = span.start.checked_add(span.len)?;
+            let lower = span.start.saturating_sub(160).max(span.base);
+            let prefix = new.get(lower..span.start)?;
+            let suffix = new.get(span.start..new.len().min(end.saturating_add(160)))?;
+            let start = memchr::memrchr2(b'\n', 0, prefix)
+                .map(|i| lower + i + 1)
+                .or_else(|| (lower == span.base).then_some(lower))?;
+            let stop = memchr::memchr2(b'\n', 0, suffix)?;
+            let stop = span.start + stop;
+            if stop - start > 180 || stop < end {
+                return None;
+            }
+            let line = std::str::from_utf8(new.get(start..stop)?).ok()?.trim();
+            (line.len() >= 8
+                && line.bytes().all(|b| matches!(b, b' '..=b'~' | b'\t'))
+                && seen.insert(line)
+                && memchr::memmem::find(old, line.as_bytes()).is_none())
+            .then(|| line.to_owned())
+        })
+        .take(4)
+        .collect()
+}
+
+fn trait_spans(change: &cleave::types::TraitChange) -> Vec<[usize; 2]> {
+    // The currently pinned Cleave predates the optional spans field.
+    serde_json::to_value(change)
+        .ok()
+        .and_then(|value| value.get("spans").cloned())
+        .and_then(|spans| serde_json::from_value(spans).ok())
+        .unwrap_or_default()
+}
+
+fn finding_byte_spans(finding: &cleave::Finding) -> impl Iterator<Item = [usize; 2]> {
+    cleave::types::finding_spans(finding)
+        .into_iter()
+        .filter_map(|[start, len]| Some([usize::try_from(start).ok()?, usize::try_from(len).ok()?]))
+}
+
+fn flow_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
+    let mut spans: Vec<_> = gained_flows(file).flat_map(trait_spans).collect();
+    if spans.is_empty() && !file.findings.is_empty() && gained_flows(file).next().is_some() {
+        // Older reports carry locations on the diff finding. A single
+        // reference to the gained flow keeps those locations attributable.
+        spans.extend(
+            file.findings
+                .iter()
+                .filter(|finding| {
+                    let [reference] = finding.trait_refs.as_slice() else {
+                        return false;
+                    };
+                    gained_flows(file).any(|gain| gain.id == reference.as_str())
+                })
+                .flat_map(finding_byte_spans),
+        );
+    }
+    spans
+}
+
+/// Expose printable evidence Cleave attributed to a new-side finding. The
+/// comparison only says the bytes are new to this file.
+fn native_strings(
+    before: Option<&Content<'_>>,
+    after: Option<&Content<'_>>,
+    spans: &[[usize; 2]],
+) -> Vec<String> {
+    let old = match before {
+        Some(Content::Bytes(bytes)) => &bytes[..],
+        None => &[],
+        _ => return Vec::new(),
+    };
+    let Some(Content::Bytes(new)) = after else {
+        return Vec::new();
+    };
+    let mut selected: Vec<&str> = Vec::new();
+    for &[start, len] in spans {
+        if !(8..=256).contains(&len) {
+            continue;
+        }
+        let Some(bytes) = new.get(start..start.saturating_add(len)) else {
+            continue;
+        };
+        if !bytes
+            .iter()
+            .all(|b| matches!(b, b' '..=b'~' | b'\r' | b'\n' | b'\t'))
+        {
+            continue;
+        }
+        let Ok(value) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        if selected.iter().any(|seen| seen.contains(value))
+            || memchr::memmem::find(old, bytes).is_some()
+        {
+            continue;
+        }
+        selected.push(value);
+        if selected.len() == 4 {
+            break;
+        }
+    }
+    selected.into_iter().map(|s| s.trim().to_owned()).collect()
+}
+
 pub(crate) fn gained_flows(
     file: &cleave::types::FileDiffEntry,
 ) -> impl Iterator<Item = &cleave::types::TraitChange> {
     const DIRECTORIES: &[&str] = &[
         "micro-behaviors/communications/http/request/credential-body-flow",
+        "micro-behaviors/communications/http/request/environment-body-flow",
         "micro-behaviors/communications/http/request/header-body-flow",
         "micro-behaviors/process/deploy/interpreter-stdin/network",
     ];
@@ -392,7 +635,9 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 text,
                 shown: true,
                 binary_hints: Vec::new(),
+                description_line: None,
                 flow_lines: Vec::new(),
+                evaluation_lines: Vec::new(),
                 patched: Vec::new(),
             }
         })
@@ -707,6 +952,42 @@ mod tests {
         assert_eq!(lines, [3..=3, 1..=2]);
     }
 
+    #[test]
+    fn a_single_source_diff_finding_supplies_missing_flow_spans() {
+        let id = "micro-behaviors/communications/http/request/credential-body-flow::send";
+        let mut file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "example.sh",
+            "status": "changed",
+            "scopes": {"traits": {"added": [{
+                "id": id,
+                "crit": "notable",
+                "trait_section": "micro-behaviors"
+            }]}}
+        }))
+        .unwrap();
+        file.findings.push(cleave::Finding {
+            trait_refs: vec![id.into()],
+            precomputed_spans: Some(vec![[12, 5]]),
+            ..Default::default()
+        });
+        assert_eq!(flow_spans(&file), [[12, 5]]);
+
+        file.findings[0].trait_refs.push("another-trait".into());
+        assert!(flow_spans(&file).is_empty());
+    }
+
+    #[test]
+    fn binary_evidence_contains_only_new_printable_spans() {
+        let before = Content::Bytes(Cow::Borrowed(b"old text\0"));
+        let after = Content::Bytes(Cow::Borrowed(b"new text\0old text\0\xffdata"));
+        let spans = [[0, 8], [9, 8], [17, 8], [99, 100]];
+        assert_eq!(
+            native_strings(Some(&before), Some(&after), &spans),
+            ["new text"]
+        );
+        assert!(native_strings(Some(&Content::Unreadable), Some(&after), &spans).is_empty());
+    }
+
     fn patch(old: Option<&[u8]>, new: Option<&[u8]>) -> String {
         let mut out = Vec::new();
         section("a.js", old, new, &mut out).unwrap();
@@ -757,6 +1038,28 @@ mod tests {
         ));
         assert_eq!(java_hints(Some(&old), Some(&new)), ["verify"]);
         assert!(java_hints(Some(&Content::Unreadable), Some(&new)).is_empty());
+    }
+
+    #[test]
+    fn script_lines_keep_new_complete_lines_and_skip_relocated_ones() {
+        let old = Content::Bytes(Cow::Borrowed(b"\x7fELF\0old();\n"));
+        let bytes = b"\x7fELF\0const node = makeOverlay();\nold();\n";
+        let new = Content::Bytes(Cow::Borrowed(bytes));
+        let span = |text: &[u8]| ScriptSpan {
+            base: 5,
+            start: memchr::memmem::find(bytes, text).unwrap(),
+            len: text.len(),
+            criticality: Criticality::Notable,
+            confidence: 0.9,
+        };
+        assert_eq!(
+            script_lines(
+                Some(&old),
+                Some(&new),
+                vec![span(b"old"), span(b"makeOverlay")],
+            ),
+            ["const node = makeOverlay();"],
+        );
     }
 
     #[test]

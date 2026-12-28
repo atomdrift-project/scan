@@ -273,30 +273,40 @@ impl FindingSeverity {
     /// prefix also fired. The loop is over an already-materialized report.
     #[must_use]
     pub fn from_findings<'a>(findings: impl IntoIterator<Item = &'a cleave::Finding>) -> Self {
+        Self::from_traits(
+            findings
+                .into_iter()
+                .map(|finding| (finding.id.as_ref(), finding.crit)),
+        )
+    }
+
+    pub(crate) fn from_traits<'a>(
+        traits: impl IntoIterator<Item = (&'a str, cleave::Criticality)>,
+    ) -> Self {
         let mut out = Self::default();
-        for finding in findings {
-            if finding.crit >= cleave::Criticality::Hostile {
+        for (id, criticality) in traits {
+            if criticality >= cleave::Criticality::Hostile {
                 out.hostile = true;
             }
-            if finding.crit >= cleave::Criticality::Suspicious {
+            if criticality >= cleave::Criticality::Suspicious {
                 out.suspicious = true;
             }
             // Notable is the floor: below it sit baseline noise and the
             // component legs of composites, which fire on ordinary packages and
             // would turn every prefix into a volume tax.
-            if finding.crit >= cleave::Criticality::Notable {
+            if criticality >= cleave::Criticality::Notable {
                 out.notable += 1;
                 let gate = LLM_GATE_PREFIXES
                     .iter()
                     .flat_map(|selectors| selectors.iter().copied())
                     .chain(LLM_GATE_SYNTHESIZED_PREFIXES.iter().copied());
-                if prefix_admits(gate, &finding.id) {
+                if !out.gate_trait && prefix_admits(gate, id) {
                     out.gate_trait = true;
                 }
                 let strong = LLM_GATE_STRONG_PREFIXES
                     .iter()
                     .flat_map(|selectors| selectors.iter().copied());
-                if prefix_admits(strong, &finding.id) {
+                if !out.strong_trait && prefix_admits(strong, id) {
                     out.strong_trait = true;
                 }
             }
