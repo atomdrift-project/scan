@@ -2,6 +2,12 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Features
+
+- `--llm` now accepts trustedrouter, with its own key file and `trustedrouter/auto` as the default model.
+
 ## 3.5.0 (2026-12-28)
 
 ### Features

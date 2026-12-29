@@ -72,6 +72,11 @@ pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// auto-router, which picks a suitable model per request rather than a fixed
 /// one we would otherwise have to hardcode from its large, billed catalog.
 pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
+/// TrustedRouter's API, `--llm trustedrouter`.
+pub const TRUSTEDROUTER_BASE_URL: &str = "https://api.trustedrouter.com/v1";
+/// Model TrustedRouter resolves to when none is named: its own auto-router,
+/// for the reason [`OPENROUTER_DEFAULT_MODEL`] is.
+pub const TRUSTEDROUTER_DEFAULT_MODEL: &str = "trustedrouter/auto";
 /// Default per-request timeout, in seconds, for every mode and every endpoint
 /// in the `--llm` chain: each hop gets this long, then the next is tried
 /// (60s -> failover -> 60s).
@@ -130,14 +135,15 @@ pub fn default_max_concurrency() -> NonZeroUsize {
 /// Response token budget — a one-line grade+reason needs very little.
 const MAX_TOKENS: u32 = 64;
 
-/// Floor applied to the token budget for an `openrouter/auto`-routed request.
+/// Floor applied to the token budget for an auto-routed request, such as
+/// `openrouter/auto`.
 /// The model behind `auto` varies per call and some ignore `reasoning:
 /// {effort: "low"}`, spending 50-200+ tokens on hidden chain-of-thought
 /// before the visible answer — observed up to ~180 on real endpoints. A
 /// budget too small for that leaves nothing for the answer itself and the
 /// reply truncates to empty. This only raises the floor, never lowers an
 /// already-larger caller-supplied budget.
-const OPENROUTER_AUTO_MIN_TOKENS: u32 = 512;
+const AUTO_MIN_TOKENS: u32 = 512;
 
 /// Floor applied to the token budget of a model expected to think: thinking
 /// is charged to the same budget as the answer, so a small one buys an empty

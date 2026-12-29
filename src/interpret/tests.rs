@@ -385,8 +385,13 @@ fn providers_are_told_apart_by_exact_host() {
         ),
         ("https://api.openai.com/v1", Provider::OpenAi),
         (OPENROUTER_BASE_URL, Provider::OpenRouter),
+        (TRUSTEDROUTER_BASE_URL, Provider::TrustedRouter),
         (DEFAULT_BASE_URL, Provider::Compatible),
         ("https://openrouter.ai.example/api/v1", Provider::Compatible),
+        (
+            "https://api.trustedrouter.com.example/v1",
+            Provider::Compatible,
+        ),
         (
             "https://proxy.example/api.openai.com/v1",
             Provider::Compatible,
@@ -556,9 +561,37 @@ fn each_provider_gets_the_request_it_accepts() {
     assert_eq!(chat.relent(), None);
     let auto = body(Provider::OpenRouter, OPENROUTER_DEFAULT_MODEL);
     assert_eq!(auto["reasoning"], serde_json::json!({"effort": "low"}));
-    assert_eq!(auto["max_tokens"], OPENROUTER_AUTO_MIN_TOKENS);
+    assert_eq!(auto["max_tokens"], AUTO_MIN_TOKENS);
     let routed = body(Provider::OpenRouter, "qwen/qwen3@high");
     assert_eq!(routed["reasoning"], serde_json::json!({"effort": "high"}));
+    // TrustedRouter is asked the same things in OpenAI's spelling.
+    assert_eq!(
+        body(Provider::TrustedRouter, "qwen/qwen3"),
+        serde_json::json!({
+            "model": "qwen/qwen3",
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "stream": false,
+            "reasoning_effort": "none",
+        })
+    );
+    let client::Body::Chat(mut chat) =
+        request_body(Provider::TrustedRouter, "a/b", "s", "u", 64, 0)
+    else {
+        panic!("TrustedRouter takes chat completions");
+    };
+    assert_eq!(chat.relent(), Some("no thinking"));
+    let again = serde_json::to_value(&chat).unwrap();
+    assert!(again.get("reasoning_effort").is_none());
+    assert_eq!(again["max_tokens"], THINKING_MIN_TOKENS);
+    assert_eq!(chat.relent(), None);
+    let auto = body(Provider::TrustedRouter, TRUSTEDROUTER_DEFAULT_MODEL);
+    assert_eq!(auto["reasoning_effort"], "low");
+    assert_eq!(auto["max_tokens"], AUTO_MIN_TOKENS);
+    let routed = body(Provider::TrustedRouter, "qwen/qwen3@high");
+    assert_eq!(routed["reasoning_effort"], "high");
+    assert_eq!(routed["max_tokens"], THINKING_MIN_TOKENS);
 }
 
 #[test]

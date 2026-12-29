@@ -517,8 +517,8 @@ pub struct GlobalArgs {
     /// Ask an LLM for a second opinion on analyzed samples, blended with the
     /// ML verdict (stored in the `llm` JSON section and shown inline).
     ///
-    /// TARGET is `claude`, `gemini`, `openai`, `openrouter`, `local`, or an
-    /// OpenAI-compatible base URL. With no value it is `local`,
+    /// TARGET is `claude`, `gemini`, `openai`, `openrouter`, `trustedrouter`,
+    /// `local`, or an OpenAI-compatible base URL. With no value it is `local`,
     /// `http://localhost:8000/v1`. A name may carry a model and an effort (low,
     /// medium, high, xhigh, max): `claude:opus`, `openai@high`,
     /// `claude:opus-5.5@high`. Hosted services are billed to your own key, from
