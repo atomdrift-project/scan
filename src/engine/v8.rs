@@ -10,6 +10,8 @@
 //! after both, when a deferred LLM opinion lands, so lines are written only by
 //! [`UploadDoc::encode`].
 
+mod grading;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cleave::Criticality;
@@ -81,7 +83,7 @@ pub(super) struct OwnReading {
     pub verdict: Decision,
     /// The model's reading alone.
     pub model: Decision,
-    /// The floor's firing, if it fired.
+    /// The independent heuristic reading, when evaluated.
     pub floor: Option<FloorDecision>,
 }
 
@@ -133,6 +135,8 @@ pub(super) struct Inputs<'a> {
     /// The deploy level every class is graded at; `None` under manual
     /// thresholds.
     pub level: Option<u16>,
+    /// Last calibrated level for synthesized review verdicts.
+    pub grid_max: u16,
     pub fpr_policy: Option<FprPolicy>,
     /// The installed traits the analysis ran under, which name its ruleset;
     /// `None` for a git checkout, named by the report's own revision.
@@ -181,6 +185,8 @@ pub struct UploadDoc {
     /// The drift jurors' objects, for the artifact's line: set by whoever
     /// builds the upload around scan's ([`Self::set_juror`]).
     drift: Vec<(Juror, Box<RawValue>)>,
+    panel: grading::Panel,
+    file_vote: Option<grading::FileVote>,
     /// Third-party scanners' objects, for the artifact's line
     /// ([`Self::set_scanner`]).
     scanners: BTreeMap<Scanner, Box<RawValue>>,
@@ -288,7 +294,7 @@ impl Readings {
     fn own(reading: &OwnReading) -> Self {
         Self {
             verdict: Sourced::own(reading.verdict),
-            by: if reading.floor.is_some() {
+            by: if reading.floor.is_some_and(|f| f.raises_model()) {
                 Juror::Floor
             } else {
                 Juror::Ml
@@ -337,6 +343,8 @@ pub enum Juror {
     DriftHeuristic,
     /// The interpreter of that difference.
     DriftLlm,
+    /// A ClamAV finding on a PE artifact, recorded under `scanners.clamav`.
+    Clamav,
     /// Atomdrift OpenHash, when its juror moved scan's verdict. Only ever in a
     /// document as it is shown: hopper is where OpenHash's verdicts come from,
     /// so an upload carries scan's own verdict and never names it.
@@ -356,13 +364,13 @@ impl Juror {
             Self::Llm => "llm",
             Self::DriftHeuristic => "drift_heuristic",
             Self::DriftLlm => "drift_llm",
+            Self::Clamav => "clamav",
             Self::OpenHash => "openhash",
         }
     }
 }
 
-/// A scanner that is not atomdrift's, reporting beside its jurors: it never
-/// feeds atomdrift's verdict. Hopper knows each by this name.
+/// An external scanner. Only ClamAV findings on PE artifacts can vote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -571,6 +579,8 @@ impl UploadDoc {
             report_nodes: HashMap::new(),
             shas: nodes.iter().map(|n| (n.id, n.sha.clone())).collect(),
             drift: Vec::new(),
+            panel: grading::Panel::new(inputs.grid_max),
+            file_vote: None,
             scanners: BTreeMap::new(),
             llm_gate: None,
         };
@@ -800,20 +810,18 @@ impl UploadDoc {
     }
 
     /// The artifact's verdict as it stands: scan's fold of the artifact and
-    /// everything inside it, LLM included, unless [`Self::decide`] replaced it.
+    /// everything inside it, including LLM and drift grading, unless [`Self::decide`] replaced it.
     /// `None` when scan did not judge the artifact.
     #[must_use]
     pub fn verdict(&self) -> Option<Decision> {
-        self.files.first()?.judged.as_ref().map(|j| j.verdict)
+        self.artifact_verdict().map(|(verdict, _, _)| verdict)
     }
 
     /// Whether the merged grade was assigned by a juror rather than
     /// measured by the model.
     pub(crate) fn has_assigned_class(&self) -> bool {
-        self.files
-            .first()
-            .and_then(|f| f.judged.as_ref())
-            .is_some_and(|j| !matches!(j.by, Juror::Ml))
+        self.artifact_verdict()
+            .is_some_and(|(_, by, _)| by != Juror::Ml)
     }
 
     /// Record `object` as the artifact's opinion from the drift juror
@@ -828,6 +836,9 @@ impl UploadDoc {
             return Err(OpinionError::NotSettable(juror));
         }
         let raw = opinion(object)?;
+        // External opinions carry their own policy. Drop the cached inputs
+        // to our native fold if a caller replaces either opinion.
+        self.panel.clear_drift();
         self.drift.retain(|(j, _)| *j != juror);
         self.drift.push((juror, raw));
         Ok(())
@@ -836,7 +847,7 @@ impl UploadDoc {
     /// Record `object` as what the third-party `scanner` said of the
     /// artifact, replacing any earlier one: its finding beside `class`, or a
     /// failed `outcome` and no class, and its own stamp (`engine`, and
-    /// `ruleset` or `db`). It never changes the verdict. A scanner the body
+    /// `ruleset` or `db`). A ClamAV alarm on a PE counts once. A scanner the body
     /// does not name keeps its stored opinion on hopper, so a caller sets one
     /// for every scanner it ran, failures included, and none for the rest.
     ///
@@ -846,7 +857,21 @@ impl UploadDoc {
         if object.get("report").is_some() {
             return Err(OpinionError::Reserved("report"));
         }
-        self.scanners.insert(scanner, opinion(object)?);
+        // Postdoc maps signatures to classes. A replacement, including a
+        // timeout or clean scan, replaces the vote as well as the wire object.
+        let class = object
+            .get("class")
+            .and_then(Value::as_str)
+            .and_then(|c| match c {
+                "hostile" => Some(Classification::Hostile),
+                "suspicious" => Some(Classification::Suspicious),
+                _ => None,
+            });
+        let raw = opinion(object)?;
+        if scanner == Scanner::Clamav && self.files.first().is_some_and(|f| f.file_type == "pe") {
+            self.panel.clamav = class;
+        }
+        self.scanners.insert(scanner, raw);
         Ok(())
     }
 
@@ -855,6 +880,8 @@ impl UploadDoc {
     /// scan's. Nothing happens when scan did not judge the artifact.
     pub fn decide(&mut self, class: Classification, fires_at: Level, by: Juror) {
         if let Some(judged) = self.files.first_mut().and_then(|f| f.judged.as_mut()) {
+            self.panel.clear_drift();
+            self.panel.clamav = None;
             judged.verdict.class = class;
             judged.verdict.level = fires_at;
             judged.by = by;
@@ -1136,6 +1163,18 @@ impl UploadDoc {
                 };
                 &moved
             }
+            None if i == 0 && self.panel.active() => {
+                let Some((verdict, by, within)) = self.artifact_verdict() else {
+                    return line;
+                };
+                moved = Judged {
+                    verdict,
+                    by,
+                    verdict_in: within.map(str::to_owned),
+                    ..judged.clone()
+                };
+                &moved
+            }
             None => judged,
         };
         // The LLM's sentence in its own words, whether or not the verdict
@@ -1168,7 +1207,7 @@ impl UploadDoc {
                     Juror::DriftLlm => line.drift_llm = Some(object),
                     #[cfg(feature = "local-gui-canary")]
                     Juror::PackageContext => {}
-                    Juror::Ml | Juror::Floor | Juror::Llm | Juror::OpenHash => {}
+                    Juror::Ml | Juror::Floor | Juror::Llm | Juror::Clamav | Juror::OpenHash => {}
                 }
             }
             line.scanners = (!self.scanners.is_empty()).then(|| {
@@ -1803,11 +1842,14 @@ struct FloorObject<'a> {
     arm: &'static str,
     hostile: u32,
     suspicious: u32,
-    families: usize,
-    conf: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    families: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conf: Option<f32>,
 }
 
 fn floor_object(f: &FloorDecision, within: Option<&str>) -> Option<Box<RawValue>> {
+    let corroborated = !matches!(f.arm, super::FloorArm::Clear | super::FloorArm::Review);
     fit("", |_| FloorObject {
         class: f.class.as_str(),
         fires_at: f.level,
@@ -1815,8 +1857,8 @@ fn floor_object(f: &FloorDecision, within: Option<&str>) -> Option<Box<RawValue>
         arm: f.arm.as_str(),
         hostile: f.hostile,
         suspicious: f.suspicious,
-        families: f.families,
-        conf: f.confidence,
+        families: corroborated.then_some(f.families),
+        conf: corroborated.then_some(f.confidence),
     })
 }
 
@@ -2014,6 +2056,7 @@ pub(crate) fn fixture_result(sha256: &str, report: &CompactReport) -> super::Sca
         records: &[],
         root_purl: None,
         level: Some(25),
+        grid_max: 32767,
         fpr_policy: None,
         traits: None,
     });

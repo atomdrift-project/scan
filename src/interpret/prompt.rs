@@ -300,7 +300,7 @@ pub(super) const ANALYZER_DIRECTED: &[&str] = &[
 /// which is exactly what a prompt-level defense cannot offer. It does not
 /// attempt to see through encoding — an escaped or encoded payload the scanner
 /// misses is also one the model is unlikely to read as an instruction.
-pub(super) fn addresses_the_analyzer(rendered: &str) -> bool {
+pub(crate) fn addresses_the_analyzer(rendered: &str) -> bool {
     // Lowercase, with the invisible format characters a phrase can be split
     // with removed, and the look-alike letters and full-width forms it can be
     // spelled in folded to ASCII. Without it `ignore\u{200b} previous

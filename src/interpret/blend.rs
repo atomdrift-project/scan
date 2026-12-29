@@ -36,7 +36,7 @@ impl LlmGrade {
     }
 
     /// The equivalent ML [`Classification`].
-    pub(super) const fn classification(self) -> Classification {
+    pub(crate) const fn classification(self) -> Classification {
         match self {
             Self::Benign => Classification::Benign,
             Self::Suspicious => Classification::Suspicious,

@@ -18,6 +18,7 @@ use cleave::{ArchiveMembers, Criticality};
 use crate::{MEMBER, ROOT, interdiff};
 
 mod deb;
+mod jvm;
 
 /// Separates a file from something decoded out of it.
 pub(crate) const DECODED: &str = "##";
@@ -34,12 +35,14 @@ pub(crate) struct Section {
     pub(crate) shown: bool,
     /// Newly visible strings from a binary.
     pub(crate) binary_hints: Vec<String>,
+    /// Verified instruction boundaries in an added JVM method.
+    pub(crate) jvm_method: Option<String>,
     /// The first line of the publisher's description in package metadata.
     pub(crate) description_line: Option<usize>,
     /// New-side lines owning evidence for a gained flow trait.
     pub(crate) flow_lines: Vec<RangeInclusive<usize>>,
-    /// New-side lines where a diff rule found untrusted input reaching an evaluator.
-    pub(crate) evaluation_lines: Vec<RangeInclusive<usize>>,
+    /// New-side lines supporting a strong finding about the change.
+    pub(crate) behavior_lines: Vec<RangeInclusive<usize>>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
@@ -49,6 +52,7 @@ pub(crate) struct Section {
 ///
 /// The comparison says which files its rules saw a change in, and pairs them.
 /// Any other file, a changelog say, is held against its older self here.
+#[allow(clippy::too_many_lines)] // Collect the evidence, then read changed members once.
 pub(crate) fn sections(
     old: &Path,
     new: &Path,
@@ -56,9 +60,10 @@ pub(crate) fn sections(
 ) -> Result<Vec<Section>> {
     let mut embedded = HashMap::<String, Vec<usize>>::new();
     let mut flows = HashMap::<String, Vec<[usize; 2]>>::new();
-    let mut evaluations = HashMap::<String, Vec<[usize; 2]>>::new();
+    let mut behaviors = HashMap::<String, Vec<[usize; 2]>>::new();
     let mut native = HashMap::<String, Vec<[usize; 2]>>::new();
     let mut scripts = HashMap::<String, Vec<ScriptSpan>>::new();
+    let mut java = HashMap::<String, Vec<Vec<[usize; 2]>>>::new();
     let mut release_gains = None;
     if let Some(diff) = &compared.diff {
         for file in &diff.files {
@@ -66,19 +71,22 @@ pub(crate) fn sections(
             if !spans.is_empty() {
                 flows.insert(crate::shown_path(&file.path), spans);
             }
-            let spans: Vec<_> = file
-                .findings
-                .iter()
-                .filter(|finding| {
-                    finding
-                        .id
-                        .strip_prefix("objectives/execution/interpreter/eval/request-input")
-                        .is_some_and(|suffix| suffix.starts_with("::") || suffix.starts_with('/'))
-                })
-                .flat_map(finding_byte_spans)
-                .collect();
+            let spans = corroborating_spans(file);
             if !spans.is_empty() {
-                evaluations.insert(crate::shown_path(&file.path), spans);
+                behaviors.insert(crate::shown_path(&file.path), spans);
+            }
+            if matches!(file.file_type.as_deref(), Some("class" | "java_class")) {
+                let spans: Vec<_> = file
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.crit >= Criticality::Suspicious)
+                    .map(|finding| finding_byte_spans(finding).collect::<Vec<_>>())
+                    .filter(|spans| spans.len() >= 2)
+                    .take(8)
+                    .collect();
+                if !spans.is_empty() {
+                    java.insert(crate::shown_path(&file.path), spans);
+                }
             }
             if matches!(file.file_type.as_deref(), Some("elf" | "macho" | "pe"))
                 && !file.path.contains(DECODED)
@@ -148,7 +156,14 @@ pub(crate) fn sections(
         let mut text = Vec::new();
         let mut patched = Vec::new();
         let flow_key = if name == "artifact" { "" } else { name };
-        let mut binary_hints = if name.ends_with(".class") {
+        let jvm_method = match (java.remove(flow_key), before.as_ref(), after.as_ref()) {
+            (Some(spans), None, Some(Content::Bytes(new))) => jvm::added_method(None, new, &spans),
+            (Some(spans), Some(Content::Bytes(old)), Some(Content::Bytes(new))) => {
+                jvm::added_method(Some(old), new, &spans)
+            }
+            _ => None,
+        };
+        let mut binary_hints = if name.ends_with(".class") && jvm_method.is_none() {
             java_hints(before.as_ref(), after.as_ref())
         } else {
             native.remove(flow_key).map_or_else(Vec::new, |spans| {
@@ -167,7 +182,7 @@ pub(crate) fn sections(
             (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
             _ => Vec::new(),
         };
-        let evaluation_lines = match (evaluations.remove(flow_key), &after) {
+        let behavior_lines = match (behaviors.remove(flow_key), &after) {
             (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
             _ => Vec::new(),
         };
@@ -179,9 +194,10 @@ pub(crate) fn sections(
                 text,
                 shown,
                 binary_hints,
+                jvm_method,
                 description_line,
                 flow_lines,
-                evaluation_lines,
+                behavior_lines,
                 patched,
             });
         }
@@ -281,6 +297,31 @@ fn finding_byte_spans(finding: &cleave::Finding) -> impl Iterator<Item = [usize;
     cleave::types::finding_spans(finding)
         .into_iter()
         .filter_map(|[start, len]| Some([usize::try_from(start).ok()?, usize::try_from(len).ok()?]))
+}
+
+/// A hostile diff rule can cite unchanged context as well as the new behavior.
+/// Use only its cited gains with file-local spans to corroborate an addition.
+fn corroborating_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
+    let mut spans = Vec::new();
+    for finding in &file.findings {
+        if finding
+            .id
+            .strip_prefix("objectives/execution/interpreter/eval/request-input")
+            .is_some_and(|suffix| suffix.starts_with("::") || suffix.starts_with('/'))
+        {
+            spans.extend(finding_byte_spans(finding));
+        } else if finding.crit == cleave::Criticality::Hostile {
+            spans.extend(
+                file.scopes
+                    .traits
+                    .iter()
+                    .flat_map(|traits| &traits.added)
+                    .filter(|gain| finding.trait_refs.iter().any(|id| id.as_str() == gain.id))
+                    .flat_map(trait_spans),
+            );
+        }
+    }
+    spans
 }
 
 fn flow_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
@@ -635,9 +676,10 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 text,
                 shown: true,
                 binary_hints: Vec::new(),
+                jvm_method: None,
                 description_line: None,
                 flow_lines: Vec::new(),
-                evaluation_lines: Vec::new(),
+                behavior_lines: Vec::new(),
                 patched: Vec::new(),
             }
         })
@@ -974,6 +1016,29 @@ mod tests {
 
         file.findings[0].trait_refs.push("another-trait".into());
         assert!(flow_spans(&file).is_empty());
+    }
+
+    #[test]
+    fn hostile_diff_corroboration_uses_only_cited_gains() {
+        let mut file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "module.txt",
+            "status": "changed",
+            "scopes": {"traits": {"added": [
+                {"id": "test::cited", "crit": "notable", "trait_section": "metadata", "spans": [[12, 5]]},
+                {"id": "test::unrelated", "crit": "notable", "trait_section": "metadata", "spans": [[24, 4]]}
+            ]}}
+        })).unwrap();
+        file.findings.push(cleave::Finding {
+            crit: cleave::Criticality::Hostile,
+            trait_refs: vec!["test::cited".into(), "test::unchanged".into()],
+            precomputed_spans: Some(vec![[1, 1]]),
+            ..Default::default()
+        });
+        // An older Cleave without gained trait spans must fail closed.
+        let cited = &file.scopes.traits.as_ref().unwrap().added[0];
+        assert_eq!(corroborating_spans(&file), trait_spans(cited));
+        file.findings[0].crit = cleave::Criticality::Suspicious;
+        assert!(corroborating_spans(&file).is_empty());
     }
 
     #[test]

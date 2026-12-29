@@ -35,6 +35,8 @@ love to hear from you! 🙏
 
 ## Reference
 
+- [Grading with drift or ClamAV](grading.md)\
+  How file, release and ClamAV findings affect severity and confidence.
 - [JSON output](JSON.md)\
   Every field of `--format json` and `--format json-full`.
 - [Server API](SERVER_API.md)\

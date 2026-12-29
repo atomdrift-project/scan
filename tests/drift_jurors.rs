@@ -1,4 +1,4 @@
-//! Recording a drift opinion must leave the scan's verdict intact.
+//! Drift grades the artifact while keeping the original readings intact.
 
 mod bundle;
 
@@ -32,18 +32,23 @@ traits:
     crit: hostile
     conf: 1.0
     if: {type: string_literal, exact: drift-fixture-ordinary}
+  - id: review
+    desc: Synthetic single hostile trait
+    crit: hostile
+    conf: 0.8
+    if: {type: string_literal, exact: drift-fixture-review}
 composite_rules:
   - id: gains-marker
     desc: Synthetic hostile change
     crit: hostile
-    conf: 1.0
+    conf: 0.97
     all:
       - gained: objectives/test::marker
 "#,
     )?;
     cleave::traits_repo::set_override_dir(Some(traits));
     let resources = ModelResources {
-        model: Model::load(&models, None, None)?,
+        model: Model::load(&models, None, Some(25))?,
         shap: None,
         interpret: None,
         fetch: Default::default(),
@@ -54,11 +59,18 @@ composite_rules:
     let baseline = b"console.log('fixture baseline');\n";
     fs::write(&old, baseline)?;
 
-    for (marker, expected) in [
-        ("drift-fixture-marker", "hostile"),
-        ("drift-fixture-ordinary", "benign"),
+    for (marker, heuristic, expected) in [
+        ("drift-fixture-marker", "benign", "hostile"),
+        (
+            "drift-fixture-marker drift-fixture-review",
+            "suspicious",
+            "hostile",
+        ),
+        ("drift-fixture-ordinary", "hostile", "benign"),
+        ("drift-fixture-review", "suspicious", "benign"),
     ] {
-        fs::write(&new, format!("console.log('{marker}');\n"))?;
+        let args = marker.replace(' ', "', '");
+        fs::write(&new, format!("console.log('{args}');\n"))?;
         let analysis = || Analysis {
             upload: true,
             ..Analysis::new("new.js", &resources, 0)
@@ -80,6 +92,10 @@ composite_rules:
             Ok(serde_json::from_slice(root)?)
         };
         let ordinary = encode(&doc)?;
+        assert_eq!(ordinary["floor"]["class"], heuristic, "{ordinary}");
+        if heuristic != "hostile" {
+            assert_eq!(ordinary["verdict"]["by"], "ml");
+        }
         record(
             Side {
                 name: "old.js",
@@ -93,7 +109,18 @@ composite_rules:
             &mut doc,
         )?;
         let recorded = encode(&doc)?;
-        assert_eq!(recorded["verdict"], ordinary["verdict"]);
+        assert_eq!(recorded["ml"], ordinary["ml"]);
+        if expected == "hostile" {
+            // At active level 25, suspicious_ceiling is 800:
+            // drift H alone = 800 / 6 = 133; with floor review (2x) = 800 / 12 = 66.
+            let level = if heuristic == "suspicious" { 66 } else { 133 };
+            assert_eq!(recorded["verdict"]["class"], "suspicious", "{recorded}");
+            assert_eq!(recorded["verdict"]["fires_at"], level);
+            assert_eq!(recorded["verdict"]["by"], "drift_heuristic");
+        } else {
+            assert_eq!(recorded["verdict"], ordinary["verdict"]);
+        }
+        assert_eq!(recorded["floor"], ordinary["floor"]);
         let juror = &recorded["drift_heuristic"];
         assert_eq!(juror["class"], expected, "{recorded}");
         assert_eq!(

@@ -9,6 +9,7 @@ Normal configuration is done via the command line (`atomscan --help`).
 | Variable | Flag |
 | --- | --- |
 | `SCAN_HOPPER` | `--hopper`: `http://` or `https://` base URL(s), comma-separated. A value that cannot be a hopper address (no scheme, an unexpanded variable, a placeholder host) stops the run before it scans, as does a hopper that cannot be reached or refuses the token in `~/.tok/hopper`. `serve` checks only the spelling, so it can start while hopper is down. |
+| `SCAN_UPLOAD` | Legacy Hopper URL list. Used when `--hopper` and `SCAN_HOPPER` are unset. |
 | `SCAN_HOPPER_REPLICA` | `--hopper-replica` |
 | `SCAN_FOLLOW` | `--follow` |
 | `SCAN_REGISTRY_MAP` | `--registry-map` |
@@ -19,6 +20,13 @@ Normal configuration is done via the command line (`atomscan --help`).
 | `SCAN_BIND` | `--bind`: listen address for `serve`, when `--bind` and `PORT` are not given. |
 | `SCAN_ALLOW_CIDR` | `--allow-cidr`: peer CIDR list (or `private`) for `serve`, when `--allow-cidr` is not given. |
 | `SCAN_SERVER_TOKEN` | Bearer token for `serve`, in place of `--token-file`. Fails closed if set and empty. |
+
+With Hopper configured, `atomscan drift` renews the scans of both artifacts.
+When the ordinary scan admits an LLM review, its opinion is saved with that scan.
+The drift rules and any differential LLM opinion are attached to the newer
+artifact. The baseline keeps its previous drift opinions. For a release with
+multiple files, Scan uploads each changed file that has a counterpart in the
+older release. Test blinders and `--test-prompt` disable these uploads.
 
 ## LLM second opinion
 

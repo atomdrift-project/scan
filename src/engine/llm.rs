@@ -177,6 +177,7 @@ pub(super) fn blend_interpretation(
 /// out and so can differ from the one the terminal shows. Not logged again:
 /// [`blend_interpretation`] has already said what the opinion was.
 pub(super) fn blend_upload(doc: &mut UploadDoc, model: &Model, graded: &Graded) {
+    doc.remember_file_vote(graded);
     doc.blend(|d| {
         blend(
             model.active_level(),
@@ -342,16 +343,24 @@ pub fn apply_pending_interpretation(
     cfg: &crate::interpret::InterpretConfig,
     model: &Model,
 ) -> bool {
+    // A worker can post its first result before doing the deferred review.
+    apply_pending_interpretation_as(result, cfg, model, crate::interpret::LlmCaller::Background)
+}
+
+pub(crate) fn apply_pending_interpretation_as(
+    result: &mut ScanResult,
+    cfg: &crate::interpret::InterpretConfig,
+    model: &Model,
+    caller: crate::interpret::LlmCaller,
+) -> bool {
     let Some(pending) = result.pending_llm.take() else {
         return false;
     };
-    // Deferred means nobody is on the line: the caller posts the ML verdict
-    // without a slow answer. It takes its permit behind foreground callers.
     let Some(interp) = crate::interpret::interpret_admitted(
         cfg,
         &pending.admitted,
         &pending.ctx,
-        crate::interpret::LlmCaller::Background,
+        caller,
         &result.path,
         &result.sha256,
     ) else {

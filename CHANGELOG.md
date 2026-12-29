@@ -2,6 +2,25 @@
 
 All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.5.0 (2026-12-28)
+
+### Features
+
+- The new experimental `drift` subcommand judges what a release added over the last one, optionally against its changelog.
+- Multi-judge drift grading combines ML, rule, and LLM votes, with prompt-injection guards so bad text cannot steer verdicts.
+- ClamAV findings on PE uploads now count toward severity and confidence, even without a previous release to compare.
+- Package lookups on `/v1/lookup` now list every file in the release and promote the worst file's verdict.
+- Packages depending on a release withdrawn as malware are now flagged hostile in both scans and drift checks.
+- Set `SCAN_LLM_TIMEOUT_SECS` to override the LLM response deadline, or set it to zero to disable it.
+
+### Fixes
+
+- Empty 7z archives with a folder and no packed streams no longer panic during extraction.
+
+### Optimizations
+
+- Release diffs compare already-scanned artifacts in memory and reuse unchanged tarball members instead of reading them twice.
+
 ## 3.4.2 (2026-12-26)
 
 ### Fixes

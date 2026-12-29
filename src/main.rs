@@ -409,11 +409,15 @@ fn takes_next_value(flags: &[&clap::Arg], flag: &str, next: Option<&str>) -> boo
 /// a subcommand's `--hopper` from `SCAN_HOPPER`; this fallback covers the scan
 /// modes that have no such flag of their own.
 fn resolve_hopper(hopper: Option<String>) -> Option<String> {
-    let hopper = resolve_hopper_value(hopper, scan::env::text(scan::env::SCAN_HOPPER));
+    let hopper = resolve_hopper_value(hopper, hopper_environment());
     if let Some(raw) = hopper.as_deref() {
         scan::hopper::warn_if_cleartext(raw);
     }
     hopper
+}
+
+fn hopper_environment() -> Option<String> {
+    scan::env::text(scan::env::SCAN_HOPPER).or_else(|| scan::env::text(scan::env::SCAN_UPLOAD))
 }
 
 fn resolve_hopper_value(hopper: Option<String>, env: Option<String>) -> Option<String> {
@@ -427,10 +431,20 @@ fn resolve_hopper_value(hopper: Option<String>, env: Option<String>) -> Option<S
 /// Refuses an address that cannot be a hopper's, primary or replica.
 fn checked_hopper(command: &Run, env: Option<String>) -> Result<Option<String>> {
     let (hopper, replica) = match command {
-        Run::Path { hopper, .. } | Run::Url { hopper, .. } | Run::Purl { hopper, .. } => {
-            (hopper.hopper.clone(), None)
+        Run::Drift {
+            test_trait_downgrades,
+            test_trait_drops,
+            test_trait_masks,
+            test_prompt,
+            ..
+        } if *test_trait_downgrades || *test_trait_drops || *test_trait_masks || *test_prompt => {
+            return Ok(None);
         }
-        Run::Ps | Run::Sys | Run::Drift { .. } => (None, None),
+        Run::Path { hopper, .. }
+        | Run::Url { hopper, .. }
+        | Run::Purl { hopper, .. }
+        | Run::Drift { hopper, .. } => (hopper.hopper.clone(), None),
+        Run::Ps | Run::Sys => (None, None),
         Run::Serve(args) => (args.hopper.clone(), args.hopper_replica.as_deref()),
         Run::Rules { .. } | Run::Login | Run::Validate | Run::Version => return Ok(None),
     };
@@ -534,6 +548,9 @@ enum Run {
         /// npm/left-pad@1.3.0), or a newer package alone
         #[arg(required = true, num_args = 1..=2, value_names = ["OLD", "NEW"])]
         releases: Vec<String>,
+
+        #[command(flatten)]
+        hopper: HopperArg,
 
         /// Also write the changed text to FILE, as a unified diff
         #[arg(long, value_name = "FILE")]
@@ -871,13 +888,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Run::Drift {
             releases,
+            hopper,
             patch,
             test_trait_downgrades,
             test_trait_drops,
             test_trait_masks,
             test_prompt,
         } => {
-            let config = scan_config(&global, interpret, fetch, None)?;
+            let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             let (new, old) = releases.split_last().context("name a release")?;
             let old = old.first().map(String::as_str);
             let traits = match (test_trait_downgrades, test_trait_drops, test_trait_masks) {
@@ -992,7 +1010,7 @@ fn bootstrap(global: &GlobalArgs, command: &Run) -> Result<Option<InterpretConfi
     // is not worth starting. A server is only held to a well-formed address; it
     // must come up while hopper is down. `--offline` uses no hopper.
     if !global.offline
-        && let Some(hopper) = checked_hopper(command, scan::env::text(scan::env::SCAN_HOPPER))?
+        && let Some(hopper) = checked_hopper(command, hopper_environment())?
         && command.is_scan()
     {
         scan::hopper::probe(&hopper).context("--hopper / SCAN_HOPPER is not usable")?;

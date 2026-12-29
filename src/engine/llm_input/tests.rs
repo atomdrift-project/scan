@@ -151,6 +151,7 @@ fn pending_result(report: &cleave::types::CompactReport) -> ScanResult {
         records: &[],
         root_purl: None,
         level: Some(25),
+        grid_max: 32767,
         fpr_policy: None,
         traits: None,
     })
@@ -277,6 +278,28 @@ fn round_trip_keeps_floor_routes_jurors_and_scanners() {
     ] {
         assert!(text.contains(carried), "{carried} missing from {text}");
     }
+}
+
+#[test]
+fn a_pending_pe_keeps_its_clamav_vote_and_original_ml_level() {
+    let pe = report(serde_json::json!([
+        {"id":0, "path":"app.exe", "type":"pe", "sha":sha('a'), "size":512}
+    ]));
+    let mut original = pending_result(&pe);
+    original.file_type = "pe".into();
+    let doc = original.upload.as_mut().expect("doc");
+    doc.set_scanner(
+        crate::engine::Scanner::Clamav,
+        serde_json::json!({"class":"hostile","signature":"Win.Trojan.Agent-1"}),
+    )
+    .expect("clamav");
+    let resumed = LlmInput::decode(&encode(&original))
+        .expect("decode")
+        .into_result();
+    let upload = resumed.upload.as_ref().expect("upload");
+    assert_eq!(upload.model_decision().expect("ml").level, Level::At(12));
+    assert_eq!(upload.verdict().expect("graded").level, Level::At(1));
+    assert_eq!(body(&resumed), body(&original));
 }
 
 #[test]

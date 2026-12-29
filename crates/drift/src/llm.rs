@@ -50,14 +50,15 @@ or local data to an unrelated destination, or evaluating untrusted input as code
 attempted behavior even if the destination is unreachable. Grade suspicious when evidence of \
 a harmful change is plausible but incomplete. Grade benign for ordinary service traffic, \
 legitimate features, tests or documentation. Omitted excerpts, filenames and binary strings alone \
-do not establish runtime behavior. Publisher documentation can explain a change. Judge harmful \
-behavior from evidence even when documented.
+do not establish runtime behavior. A labeled JVM excerpt shows selected instructions, not a \
+complete method. Judge harmful behavior even when documented.
 
 Reply only with JSON:
 {\"changes\": [{\"path\": \"path from +++ b/ header\", \"description\": \"specific added behavior\", \
-\"evidence\": \"H1-style hunk label or exact added code\", \"grade\": \"benign|suspicious|hostile\"}], \
+\"evidence\": \"one hunk label, e.g. H2\", \"grade\": \"benign|suspicious|hostile\"}], \
 \"summary\": \"short reason\", \"grade\": \"benign|suspicious|hostile\", \"silent_patch\": false}
-Leave evidence empty for hypotheses. Set silent_patch only for an apparent undocumented security fix.";
+Use only the hunk label in evidence. Leave evidence empty if no hunk supports the change. Set \
+silent_patch only for an apparent undocumented security fix.";
 
 /// How asking came out.
 #[derive(Debug, Serialize)]
@@ -78,6 +79,10 @@ pub struct Opinion {
     /// The file whose cited addition corroborated a high-risk opinion.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub verified_hostile_path: Option<String>,
+    /// Only binary hints or metadata were available, with no patch hunk
+    /// or disassembled method for an artifact judge to check.
+    #[serde(skip)]
+    pub opaque: bool,
     /// The release in a sentence.
     #[serde(default)]
     pub summary: String,
@@ -135,6 +140,7 @@ pub(crate) fn ask(
         .and_then(|opinion| opinion.context("the reply was not the JSON asked for"));
     match answer {
         Ok(mut opinion) => {
+            opinion.opaque = question.regions.is_empty();
             opinion.verified_hostile_path = question.verify(&opinion.changes);
             tracing::info!(
                 grade = opinion.grade.as_str(),
@@ -173,6 +179,7 @@ fn told(side: &str) -> &str {
 pub(crate) struct Question {
     text: String,
     regions: Vec<Region>,
+    artifact_name: Option<String>,
 }
 
 struct Region {
@@ -210,6 +217,8 @@ impl Question {
                 .filter_map(|(index, region)| {
                     let matches = !path.is_empty()
                         && (region.path == path
+                            || (region.path == "artifact"
+                                && self.artifact_name.as_deref() == Some(path))
                             || region.path.strip_suffix(path).is_some_and(|prefix| {
                                 prefix.ends_with('/') || prefix.ends_with(MEMBER)
                             }))
@@ -236,6 +245,7 @@ impl Question {
 
 /// The user message: who, what the rules saw, the changelog, the patch.
 /// `None` when nothing that can be shown changed.
+#[allow(clippy::too_many_lines)] // Excerpts share a byte budget and citation offsets.
 pub(crate) fn question(
     (old, new): (&str, &str),
     files: &[FileDiffEntry],
@@ -251,6 +261,14 @@ pub(crate) fn question(
             files => files,
         })
         .partition(|s| is_changelog(&s.path));
+    let method = sections
+        .iter()
+        .filter_map(|section| {
+            let path = escape_control_chars(&section.path);
+            let instructions = section.jvm_method.as_deref()?;
+            (path.len() <= 300).then_some((path, instructions))
+        })
+        .max_by_key(|(path, _)| risk(path, findings));
     let binaries: Vec<String> = files.iter().filter_map(binary).collect();
     // The member reader can find binary changes without retained analysis scopes.
     let mut evidence: Vec<_> = sections
@@ -286,7 +304,7 @@ pub(crate) fn question(
             format!("\nNew {kind} {path}:\n{hints}")
         })
         .collect();
-    if code.is_empty() && binaries.is_empty() && bytecode.is_empty() {
+    if code.is_empty() && binaries.is_empty() && bytecode.is_empty() && method.is_none() {
         return None;
     }
     let (old, new) = (told(old), told(new));
@@ -337,18 +355,21 @@ pub(crate) fn question(
         .iter()
         .map(|(section, text)| {
             let path = section.path.as_str();
-            let flow_lines = if traits == Traits::Dropped {
-                &[]
+            let (flow_lines, behavior_lines) = if traits == Traits::Dropped {
+                (&[][..], &[][..])
             } else {
-                section.flow_lines.as_slice()
+                (
+                    section.flow_lines.as_slice(),
+                    section.behavior_lines.as_slice(),
+                )
             };
-            let (header, mut hunks) = hunks(text, flow_lines);
+            let (header, mut hunks) = hunks(text, flow_lines, behavior_lines);
             hunks.sort_by_key(|hunk| {
                 (
                     Reverse(
                         traits != Traits::Dropped
                             && (hunk.has_added_evidence(&section.flow_lines)
-                                || hunk.has_added_evidence(&section.evaluation_lines)),
+                                || hunk.has_added_evidence(&section.behavior_lines)),
                     ),
                     Reverse(hunk.focus.score),
                     hunk.text.len(),
@@ -363,12 +384,17 @@ pub(crate) fn question(
 
     const OMITTED: &str = "\n[Other patch lines omitted.]\n";
     let end = PROMPT_BYTES - SYSTEM.len() - 32 - OMITTED.len();
-    let text_end = end
-        - if binaries.is_empty() && bytecode.is_empty() {
-            0
-        } else {
-            600
-        };
+    let binary_budget = method.as_ref().map_or_else(
+        || {
+            if binaries.is_empty() && bytecode.is_empty() {
+                0
+            } else {
+                600
+            }
+        },
+        |(path, instructions)| path.len() + instructions.len() + 32,
+    );
+    let text_end = end.saturating_sub(binary_budget);
     let mut omitted = false;
     let mut regions = Vec::new();
     for (_, section, header, hunks) in ranked {
@@ -403,11 +429,17 @@ pub(crate) fn question(
             out.push_str(&text);
             let corroborated = traits != Traits::Dropped
                 && if whole {
-                    hunk.has_added_evidence(&section.evaluation_lines)
+                    hunk.has_added_evidence(&section.behavior_lines)
                         || hunk.focus.score == 2
                             && (single_hunk_flow || hunk.has_added_evidence(&section.flow_lines))
                 } else {
-                    hunk.focus.score == 2 && hunk.shows_flow_destination(&text, &section.flow_lines)
+                    hunk.shows_added_evidence(&text, &section.behavior_lines, None)
+                        || hunk.focus.score == 2
+                            && hunk.shows_added_evidence(
+                                &text,
+                                &section.flow_lines,
+                                Some(hunk.focus.line),
+                            )
                 };
             regions.push(Region {
                 path: escape_control_chars(path).into_owned(),
@@ -419,6 +451,21 @@ pub(crate) fn question(
             }
         }
     }
+    if let Some((path, instructions)) = method {
+        let header = format!("\n+++ b/{path}\nH{}\n", regions.len() + 1);
+        if header.len() + instructions.len() <= end.saturating_sub(out.len()) {
+            out.push_str(&header);
+            let start = out.len();
+            out.push_str(instructions);
+            regions.push(Region {
+                path: path.into_owned(),
+                bytes: start..out.len(),
+                corroborated: traits != Traits::Dropped,
+            });
+        } else {
+            omitted = true;
+        }
+    }
     for text in bytecode.into_iter().chain(binaries) {
         let (text, whole) = cut(&text, end.saturating_sub(out.len()));
         out.push_str(text);
@@ -427,7 +474,12 @@ pub(crate) fn question(
     if omitted {
         out.push_str(OMITTED);
     }
-    Some(Question { text: out, regions })
+    Some(Question {
+        text: out,
+        regions,
+        artifact_name: matches!(files, [file] if shown_path(&file.path).is_empty())
+            .then(|| new.to_owned()),
+    })
 }
 
 fn append_changelog(out: &mut String, logs: &[&Section]) {
@@ -474,21 +526,26 @@ impl Hunk<'_> {
             })
     }
 
-    /// A clipped hunk can corroborate a citation when it still shows the
-    /// complete added destination line and the flow trait covers that line.
-    /// The file-wide fallback for old reports cannot prove this.
-    fn shows_flow_destination(&self, excerpt: &str, evidence: &[RangeInclusive<usize>]) -> bool {
-        if evidence.is_empty() {
-            return false;
-        }
-        hunk_additions(self.text)
-            .find(|(index, _, _)| *index == self.focus.line)
-            .is_some_and(|(_, line, raw)| {
-                let displayed = escape_control_chars(raw);
-                added_code(raw).is_some()
-                    && line.is_some_and(|line| evidence.iter().any(|span| span.contains(&line)))
-                    && excerpt.lines().any(|shown| shown == displayed)
-            })
+    /// Only complete evidence-bearing additions count in a clipped excerpt.
+    /// A flow must show its destination, while other supported behavior can
+    /// be cited on any added line covered by its evidence.
+    fn shows_added_evidence(
+        &self,
+        excerpt: &str,
+        evidence: &[RangeInclusive<usize>],
+        focus: Option<usize>,
+    ) -> bool {
+        !evidence.is_empty()
+            && hunk_additions(self.text)
+                .filter(|(index, line, raw)| {
+                    focus.is_none_or(|focus| focus == *index)
+                        && added_code(raw).is_some()
+                        && line.is_some_and(|line| evidence.iter().any(|span| span.contains(&line)))
+                })
+                .any(|(_, _, raw)| {
+                    let displayed = escape_control_chars(raw);
+                    excerpt.lines().any(|shown| shown == displayed)
+                })
     }
 }
 
@@ -569,7 +626,11 @@ struct Focus {
     line: usize,
 }
 
-fn hunks<'a>(text: &'a str, flow_lines: &[RangeInclusive<usize>]) -> (&'a str, Vec<Hunk<'a>>) {
+fn hunks<'a>(
+    text: &'a str,
+    flow_lines: &[RangeInclusive<usize>],
+    behavior_lines: &[RangeInclusive<usize>],
+) -> (&'a str, Vec<Hunk<'a>>) {
     let starts = text.match_indices("\n@@ ").map(|(at, _)| at + 1);
     let mut starts = starts.peekable();
     let header = starts.peek().copied().unwrap_or(0);
@@ -584,57 +645,52 @@ fn hunks<'a>(text: &'a str, flow_lines: &[RangeInclusive<usize>]) -> (&'a str, V
         let text = text.get(start..end).unwrap_or_default();
         hunks.push(Hunk {
             text,
-            focus: focus(text, &previous_hosts, flow_lines),
+            focus: focus(text, &previous_hosts, flow_lines, behavior_lines),
         });
         start = end;
     }
     (text.get(..header).unwrap_or_default(), hunks)
 }
 
-/// Start with a destination on an evidenced flow, then any new destination.
+/// Prefer a new destination on a recorded flow, then an added behavior span.
 fn focus(
     text: &str,
     previous_hosts: &HashSet<&str>,
     flow_lines: &[RangeInclusive<usize>],
+    behavior_lines: &[RangeInclusive<usize>],
 ) -> Focus {
-    let mut additions = hunk_additions(text).filter_map(|(index, line, raw)| {
-        added_code(raw)
-            .filter(|text| !text.trim().is_empty())
-            .map(|text| (index, line, text))
-    });
-    let Some(first) = additions.next() else {
-        return Focus::default();
-    };
-    let new_destination = |text: &str| {
-        hosts(text).any(|host| {
+    let mut best = Focus::default();
+    let mut best_rank = (false, false, false);
+    let highest_rank = (!flow_lines.is_empty(), !behavior_lines.is_empty(), true);
+    for (index, line, raw) in hunk_additions(text) {
+        let Some(code) = added_code(raw).filter(|code| !code.trim().is_empty()) else {
+            continue;
+        };
+        let destination = hosts(code).any(|host| {
             !previous_hosts
                 .iter()
                 .any(|old| old.eq_ignore_ascii_case(host))
-        })
-    };
-    let mut destinations = std::iter::once(first)
-        .chain(additions)
-        .filter(|(_, _, text)| new_destination(text));
-    let Some(destination) = destinations.next() else {
-        return Focus {
-            score: 1,
-            line: first.0,
+        });
+        let on = |spans: &[RangeInclusive<usize>]| {
+            line.is_some_and(|line| spans.iter().any(|span| span.contains(&line)))
         };
-    };
-    let on_flow = |line: Option<usize>| {
-        line.is_some_and(|line| flow_lines.iter().any(|span| span.contains(&line)))
-    };
-    let chosen = if flow_lines.is_empty() || on_flow(destination.1) {
-        destination
-    } else {
-        destinations
-            .find(|(_, line, _)| on_flow(*line))
-            .unwrap_or(destination)
-    };
-    Focus {
-        score: 2,
-        line: chosen.0,
+        let rank = (
+            destination && on(flow_lines),
+            on(behavior_lines),
+            destination,
+        );
+        if best.score == 0 || rank > best_rank {
+            best = Focus {
+                score: 1 + u8::from(destination),
+                line: index,
+            };
+            best_rank = rank;
+        }
+        if rank == highest_rank {
+            break;
+        }
     }
+    best
 }
 
 // A literal destination absent from the old and context lines in this patch
@@ -662,17 +718,45 @@ fn excerpt(hunk: &Hunk<'_>, budget: usize) -> (String, bool) {
     } else {
         ("", text.as_str())
     };
+    // Shortening removes the diff's notes about missing final newlines.
+    let notes = hunk
+        .text
+        .lines()
+        .take(hunk.focus.line)
+        .filter(|line| line.starts_with('\\'))
+        .count();
     let center = hunk
         .focus
         .line
-        .saturating_sub(usize::from(!header.is_empty()));
-    let start = center.saturating_sub(3);
-    let offset = start
+        .saturating_sub(notes + usize::from(!header.is_empty()));
+    let offset = center
         .checked_sub(1)
         .and_then(|before| body.match_indices('\n').nth(before))
         .map_or(0, |(at, _)| at + 1);
+    let (context, rest) = body.split_at(offset);
+    let mut lines = rest.split_inclusive('\n');
+    let selected = lines.next().unwrap_or_default();
     let mut out = format!("{}\n", cut(header, 180).0);
-    for line in body.get(offset..).unwrap_or_default().split_inclusive('\n') {
+    let selected = if selected.len() < budget.saturating_sub(out.len()) {
+        selected
+    } else {
+        "[Long patch line omitted.]\n"
+    };
+    let mut before = context.len();
+    let context_budget = budget.saturating_sub(out.len() + selected.len() + 1);
+    for line in context.split_inclusive('\n').rev().take(3) {
+        if context.len() - before + line.len() > context_budget {
+            break;
+        }
+        before -= line.len();
+    }
+    if let Some(prefix) = context.get(before..) {
+        out.push_str(prefix);
+    }
+    if out.len() + selected.len() < budget {
+        out.push_str(selected);
+    }
+    for line in lines {
         let line = if line.len() > budget / 2 {
             "[Long patch line omitted.]\n"
         } else {
@@ -956,6 +1040,7 @@ mod tests {
         transcript(Some(Question {
             text: text.to_owned(),
             regions: Vec::new(),
+            artifact_name: None,
         }))
         .len()
     }
@@ -966,9 +1051,10 @@ mod tests {
             text: text.into(),
             shown: true,
             binary_hints: Vec::new(),
+            jvm_method: None,
             description_line: None,
             flow_lines: Vec::new(),
-            evaluation_lines: Vec::new(),
+            behavior_lines: Vec::new(),
             patched: Vec::new(),
         }
     }
@@ -1003,8 +1089,9 @@ mod tests {
         )
         .unwrap();
         let at = |part: &str| {
-            text.find(part)
-                .unwrap_or_else(|| panic!("no {part}: {text}"))
+            let position = text.find(part);
+            assert!(position.is_some(), "no {part}: {text}");
+            position.unwrap()
         };
         let order = [
             "OLD: a@1",
@@ -1202,6 +1289,7 @@ mod tests {
         let question = Question {
             text: String::new(),
             regions: Vec::new(),
+            artifact_name: None,
         };
         let answer = ask(&question, |system, _| {
             let call = calls.get() + 1;
@@ -1268,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn verifies_an_evaluation_only_when_its_evidence_is_added() {
+    fn verifies_corroborating_behavior_only_when_its_evidence_is_added() {
         let path = "handler.txt";
         let patch = "--- a/handler.txt\n+++ b/handler.txt\n@@ -9,2 +9,3 @@\n before\n+new statement\n after\n";
         let cite = Undocumented {
@@ -1279,7 +1367,7 @@ mod tests {
         };
         let check = |line, traits| {
             let mut section = section(path, patch);
-            section.evaluation_lines = vec![line..=line];
+            section.behavior_lines.push(line..=line);
             super::question(("old", "new"), &[], &[], &[section], traits)
                 .unwrap()
                 .verify(std::slice::from_ref(&cite))
@@ -1287,6 +1375,41 @@ mod tests {
         assert_eq!(check(10, Traits::Masked).as_deref(), Some(path));
         assert!(check(9, Traits::Masked).is_none());
         assert!(check(10, Traits::Dropped).is_none());
+    }
+
+    #[test]
+    fn a_root_citation_can_use_the_displayed_new_filename() {
+        let file: FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "<root>",
+            "status": "changed",
+            "scopes": {}
+        }))
+        .unwrap();
+        let mut part = section(
+            "artifact",
+            "--- a/artifact\n+++ b/artifact\n@@ -1 +1,2 @@\n before\n+new statement\n",
+        );
+        part.behavior_lines.push(2..=2);
+        let question = super::question(
+            ("before.php", "after.php"),
+            &[file],
+            &[],
+            &[part],
+            Traits::Masked,
+        )
+        .unwrap();
+        let mut citation = Undocumented {
+            path: "after.php".to_owned(),
+            description: "Evaluates request data".to_owned(),
+            evidence: "H1".to_owned(),
+            grade: Verdict::Hostile,
+        };
+        assert_eq!(
+            question.verify(std::slice::from_ref(&citation)).as_deref(),
+            Some("artifact")
+        );
+        citation.path = "before.php".to_owned();
+        assert!(question.verify(&[citation]).is_none());
     }
 
     #[test]
@@ -1314,6 +1437,75 @@ mod tests {
                 .verify(&[cite("https://first.example/data")])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_displayed_jvm_instructions_corroborate_a_binary_citation() {
+        let path = "lib/Example.class";
+        let mut part = section(path, "Binary file added");
+        part.shown = false;
+        part.binary_hints = vec!["first".to_owned(), "second".to_owned()];
+        let cite = Undocumented {
+            path: path.to_owned(),
+            description: "Calls the reported methods".to_owned(),
+            evidence: "H1".to_owned(),
+            grade: Verdict::Hostile,
+        };
+        for (instructions, mode, expected) in [
+            (None, Traits::Masked, None),
+            (
+                Some("+ JVM method example()V\n+ 0 invoke example.Library.first\n"),
+                Traits::Masked,
+                Some(path),
+            ),
+            (
+                Some("+ JVM method example()V\n+ 0 invoke example.Library.first\n"),
+                Traits::Dropped,
+                None,
+            ),
+        ] {
+            part.jvm_method = instructions.map(str::to_owned);
+            let question =
+                super::question(("old", "new"), &[], &[], std::slice::from_ref(&part), mode)
+                    .unwrap();
+            assert_eq!(
+                question.verify(std::slice::from_ref(&cite)).as_deref(),
+                expected
+            );
+            assert!(super::transcript(Some(question)).len() <= super::PROMPT_BYTES);
+        }
+    }
+
+    #[test]
+    fn clipped_hunks_corroborate_only_visible_behavior_lines() {
+        let patch = format!(
+            "--- a/example.txt\n+++ b/example.txt\n@@ -1 +1,46 @@\n old\n+the first supported addition\n{}+the last supported addition\n+an oversized addition {}\n",
+            format!("+{}\n", "unrelated context ".repeat(25)).repeat(42),
+            "x".repeat(super::HUNK_BYTES),
+        );
+        let cite = Undocumented {
+            path: "example.txt".to_owned(),
+            description: "Reports an added behavior".to_owned(),
+            evidence: "H1".to_owned(),
+            grade: Verdict::Hostile,
+        };
+        for (line, shown, expected) in [
+            (1, "the first supported addition", None),
+            (2, "the first supported addition", Some("example.txt")),
+            (45, "the last supported addition", Some("example.txt")),
+            (46, "[Long patch line omitted.]", None),
+        ] {
+            let mut section = section("example.txt", &patch);
+            section.behavior_lines.push(line..=line);
+            let question =
+                super::question(("old", "new"), &[], &[], &[section], Traits::Masked).unwrap();
+            assert!(question.text.contains(shown));
+            assert!(!question.text.contains("an oversized addition"));
+            assert_eq!(
+                question.verify(std::slice::from_ref(&cite)).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

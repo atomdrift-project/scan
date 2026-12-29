@@ -45,6 +45,7 @@ mod interdiff;
 mod llm;
 mod patch;
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests;
 
 pub use grade::files;

@@ -60,7 +60,8 @@ pub use self::provider::{LlmTarget, Provider, llm_targets};
 use self::blend::{Evidence, blended};
 use self::breaker::IN_FLIGHT;
 use self::client::{cache_put, cached_verdict, request};
-use self::prompt::{addresses_the_analyzer, render_mostly_readable};
+pub(crate) use self::prompt::addresses_the_analyzer;
+use self::prompt::render_mostly_readable;
 
 /// Default OpenAI-compatible endpoint — a local server (override with `--llm`
 /// or `SCAN_LLM`).

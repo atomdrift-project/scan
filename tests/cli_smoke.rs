@@ -1214,16 +1214,8 @@ traits:
 /// A package named alone is held against the release before it, which its
 /// registry names, and a model reads the change beside the changelog. Its
 /// alarm raises the verdict; its silence, or its absence, changes nothing.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
-    use fletch::fetch::{BlobCache, Fixtures, fetch_ref, previous_version};
-    use fletch::{RefKind, RefLocator, Reference};
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-
-    let f = Fixture::new();
-    // The new behavior is enough to ask, without raising the verdict.
-    let rule_dir = f.traits.join("micro-behaviors/data/serialization/json");
+fn write_serialization_rule(traits: &Path) {
+    let rule_dir = traits.join("micro-behaviors/data/serialization/json");
     fs::create_dir_all(&rule_dir).unwrap();
     fs::write(
         rule_dir.join("serialization.yaml"),
@@ -1243,6 +1235,53 @@ composite_rules:
 ",
     )
     .unwrap();
+}
+
+fn serve_json_http(mut handler: impl FnMut(&str, Vec<u8>) -> String + Send + 'static) -> String {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut request_line = String::new();
+            stream.read_line(&mut request_line).unwrap();
+            let mut len = 0;
+            loop {
+                let mut header = String::new();
+                stream.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(size) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = size.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            let reply = handler(&request_line, body);
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
+    use fletch::fetch::{BlobCache, Fixtures, fetch_ref, previous_version};
+    use fletch::{RefKind, RefLocator, Reference};
+
+    let f = Fixture::new();
+    // The new behavior is enough to ask, without raising the verdict.
+    write_serialization_rule(&f.traits);
     let tarball = |changelog: &str, code: &str| {
         let mut tar = tar::Builder::new(Vec::new());
         for (name, body) in [
@@ -1300,42 +1339,17 @@ composite_rules:
 
     // An endpoint that gives every question the same `answer`.
     let serve = |answer: &'static str| {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
         let (asked, questions) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = BufReader::new(stream.unwrap());
-                let (mut line, mut length) = (String::new(), 0);
-                stream.read_line(&mut line).unwrap();
-                loop {
-                    let mut header = String::new();
-                    stream.read_line(&mut header).unwrap();
-                    if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = n.trim().parse().unwrap();
-                    }
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                }
-                let mut body = vec![0; length];
-                stream.read_exact(&mut body).unwrap();
-                let reply = if line.starts_with("GET") {
-                    serde_json::json!({"data": [{"id": "mock-70b"}]})
-                } else {
-                    let _ = asked.send(String::from_utf8(body).unwrap());
-                    serde_json::json!({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})
-                }
-                .to_string();
-                write!(
-                    stream.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
+        let url = serve_json_http(move |line, body| {
+            if line.starts_with("GET") {
+                serde_json::json!({"data": [{"id": "mock-70b"}]})
+            } else {
+                let _ = asked.send(String::from_utf8(body).unwrap());
+                serde_json::json!({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})
             }
+            .to_string()
         });
-        (format!("--llm=http://{address}/v1"), questions)
+        (format!("--llm={url}/v1"), questions)
     };
     let run = |extra: &[&str], target: &[&str], code: i32| -> serde_json::Value {
         let args = [&["--local", "-f", "json"], extra, &["drift"], target].concat();
@@ -1414,6 +1428,174 @@ composite_rules:
     // Nothing says what came before a file, or before the first release.
     run(&[], &[file.to_str().unwrap()], 1);
     run(&[], &["npm/drift-quiet@1.9.0"], 1);
+}
+
+#[test]
+fn drift_upload_renews_both_artifacts_and_only_the_newer_drift() {
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    let f = Fixture::new();
+    write_serialization_rule(&f.traits);
+    let gate = f
+        .traits
+        .join("micro-behaviors/communications/http/cookie-store");
+    fs::create_dir_all(&gate).unwrap();
+    fs::write(
+        gate.join("gate.yaml"),
+        r"
+defaults: {platforms: [unix, windows], for: [javascript]}
+traits:
+  - id: document-cookie-split-iterate
+    desc: Synthetic standalone review marker
+    crit: notable
+    if: {type: string_literal, exact: review-fixture}
+",
+    )
+    .unwrap();
+    let before_dir = f.root.path().join("before");
+    let after_dir = f.root.path().join("after");
+    let earlier = b"const marker = 'review-fixture';\nconst greeting = { text: 'hello' };\n";
+    let newer =
+        b"const marker = 'review-fixture';\nconst greeting = JSON.stringify({ text: 'hello' });\n";
+    for (dir, code) in [
+        (&before_dir, earlier.as_slice()),
+        (&after_dir, newer.as_slice()),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("greeting.js"), code).unwrap();
+        fs::write(dir.join("unchanged.js"), "const label = 'example';\n").unwrap();
+    }
+    let digest = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let older_digest = digest(earlier);
+    let newer_digest = digest(newer);
+
+    let (observed, requests) = std::sync::mpsc::channel();
+    let url = serve_json_http(move |first, body| {
+        let route = first.split_whitespace().nth(1).unwrap();
+        let response = match route {
+            "/_/replica" => json!({"replica": false}),
+            "/v1/intake/held" => json!({"known": []}),
+            "/v1/intake/upload" | "/v1/work/result" => json!({}),
+            "/v1/chat/completions" => {
+                let answer = if String::from_utf8_lossy(&body).contains("== PATCH EXCERPTS") {
+                    r#"{"changes":[],"summary":"Routine serialization change","grade":"benign"}"#
+                } else {
+                    r#"{"grade":"hostile","reason":"Synthetic standalone review"}"#
+                };
+                json!({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})
+            }
+            other => panic!("unexpected route {other}"),
+        }
+        .to_string();
+        observed.send((route.to_owned(), body)).unwrap();
+        response
+    });
+
+    // Exercise the legacy environment alias for a single file and the current
+    // variable for a directory release containing a changed and unchanged file.
+    for (variable, old, new, diff_questions) in [
+        (
+            "SCAN_UPLOAD",
+            before_dir.join("greeting.js"),
+            after_dir.join("greeting.js"),
+            1,
+        ),
+        ("SCAN_HOPPER", before_dir.clone(), after_dir.clone(), 2),
+    ] {
+        let llm = format!("--llm={url}/v1");
+        let mut cmd = f.command(&[
+            "drift",
+            "--local",
+            "--follow=none",
+            "--format=json",
+            &llm,
+            "--llm-model=fixture",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+        ]);
+        cmd.env(variable, &url).env("SCAN_LLM_KEY", "test");
+        cmd.env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        let output = f.run(&mut cmd, 0, Duration::from_secs(60));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["llm"]["opinion"]["grade"], "benign");
+        assert_eq!(report["verdict"], "benign");
+        let received: Vec<_> = requests.try_iter().collect();
+        let questions = received
+            .iter()
+            .filter(|(route, _)| route == "/v1/chat/completions");
+        assert_eq!(
+            questions
+                .clone()
+                .filter(|(_, body)| String::from_utf8_lossy(body).contains("== PATCH EXCERPTS"))
+                .count(),
+            diff_questions
+        );
+        if variable == "SCAN_UPLOAD" {
+            assert_eq!(questions.count(), diff_questions + 2);
+        }
+        let intake: Vec<_> = received
+            .iter()
+            .filter(|(route, _)| route == "/v1/intake/upload")
+            .collect();
+        assert_eq!(intake.len(), 2);
+        for digest in [&older_digest, &newer_digest] {
+            assert!(
+                intake
+                    .iter()
+                    .any(|(_, body)| String::from_utf8_lossy(body).contains(digest))
+            );
+        }
+        let results: Vec<Value> = received
+            .into_iter()
+            .filter(|(route, _)| route == "/v1/work/result")
+            .map(|(_, body)| {
+                let body = if body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                    zstd::decode_all(body.as_slice()).unwrap()
+                } else {
+                    body
+                };
+                serde_json::from_slice(body.split(|&byte| byte == b'\n').nth(1).unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        let baseline = results
+            .iter()
+            .find(|r| r["sha256"] == older_digest)
+            .unwrap();
+        assert!(baseline["verdict"].is_object());
+        assert_eq!(baseline["llm"]["class"], "hostile");
+        assert!(baseline.get("drift_heuristic").is_none());
+        assert!(baseline.get("drift_llm").is_none());
+        let updated = results
+            .iter()
+            .find(|r| r["sha256"] == newer_digest)
+            .unwrap();
+        assert_eq!(updated["llm"]["class"], "hostile");
+        assert_eq!(updated["drift_heuristic"]["base"], older_digest);
+        assert_eq!(updated["drift_llm"]["base"], older_digest);
+        assert_eq!(updated["drift_llm"]["grade"], "benign");
+        assert_eq!(
+            updated["drift_llm"]["patch"],
+            updated["drift_heuristic"]["patch"]
+        );
+    }
+
+    // Test prompts must work even when an uploader is configured in the shell.
+    let mut cmd = f.command(&[
+        "drift",
+        "--test-prompt",
+        before_dir.to_str().unwrap(),
+        after_dir.to_str().unwrap(),
+    ]);
+    cmd.env("SCAN_HOPPER", "not-a-hopper-address");
+    f.run(&mut cmd, 0, Duration::from_secs(60));
 }
 
 #[test]

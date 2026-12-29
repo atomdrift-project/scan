@@ -359,7 +359,7 @@ pub struct EmbeddedFile {
     pub formula: String,
     /// Top findings for this embedded file.
     pub top_findings: Vec<TopFinding>,
-    /// What the trait floor did to this member, if it fired.
+    /// The independent heuristic reading of this member, when evaluated.
     ///
     /// Not serialized: `ml.files` is a stable wire shape with consumers that
     /// were not compiled against this field. It exists so a caller reporting

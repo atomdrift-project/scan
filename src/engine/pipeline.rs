@@ -307,7 +307,7 @@ pub(crate) fn classify_report(
             own: response_grade.map_or(scored.root.verdict.class, |(_, budget)| {
                 response_class(
                     scored.root.verdict,
-                    scored.root.floor.is_some(),
+                    scored.root.floor.is_some_and(|f| f.raises_model()),
                     budget,
                     req.model.grid_max(),
                 )
@@ -475,6 +475,7 @@ fn store(
             records,
             root_purl: root_purl.as_ref(),
             level: req.model.active_level(),
+            grid_max: req.model.grid_max(),
             fpr_policy: req.model.fpr_policy(),
             traits: installed,
         })
@@ -955,7 +956,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     let root = OwnReading {
         verdict: decision,
         model: root_model,
-        floor: root_floor,
+        floor: Some(root_floor),
     };
 
     // Every embedded file (depth > 0) is scored on its own and may elevate the
@@ -990,7 +991,10 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         .filter(|candidate| decision_outranks(candidate, &root_model))
         .reduce(graver)
         .unwrap_or(root_model);
-    let floor = match (root_floor, worst_member_floor(elevating_members())) {
+    let floor = match (
+        root.floor.filter(FloorDecision::raises_model),
+        worst_member_floor(elevating_members()),
+    ) {
         (Some(root), Some(member)) => Some(root.worse_of(member)),
         (floor, None) | (None, floor) => floor,
     };
@@ -1179,6 +1183,7 @@ fn grade_dependencies(
                                 records: &[],
                                 root_purl: root_purl.as_ref(),
                                 level: model.active_level(),
+                                grid_max: model.grid_max(),
                                 fpr_policy: model.fpr_policy(),
                                 traits: installed.as_ref(),
                             })
@@ -1363,7 +1368,7 @@ fn classify_dependency(
     let root = OwnReading {
         verdict: decision,
         model: model_reading,
-        floor,
+        floor: Some(floor),
     };
 
     // Every member elevates the dependency as it would in a first-hand scan.
@@ -1569,7 +1574,7 @@ fn score_embedded_files(
                     .into_iter()
                     .map(TopFinding::from)
                     .collect(),
-                floor,
+                floor: Some(floor),
             };
             Some((file, entry))
         })

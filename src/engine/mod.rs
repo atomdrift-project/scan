@@ -18,6 +18,7 @@ mod envelope;
 #[cfg(feature = "local-gui-canary")]
 mod gui_canary;
 mod hopper;
+pub(crate) use hopper::upload_staged_result;
 mod juror;
 mod llm;
 mod llm_input;
@@ -59,6 +60,7 @@ pub use self::hopper::{
     collect_upload_artifacts, collect_upload_artifacts_with_source_url, registry_backfill,
     registry_fallback_artifact, upload_collector,
 };
+pub(crate) use self::llm::apply_pending_interpretation_as;
 pub(crate) use self::pipeline::{
     ClassifiedReport, ClassifyRequest, FollowedReference, OutputNeeds, classify_report,
     follow_and_grade,

@@ -3,7 +3,7 @@
 //! The judging is the [`drift`](::drift) crate's. This finds and fetches the
 //! two sides, lends the crate this scanner's model, rules and `--follow`, puts its question to the `--llm`, and prints the answer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,11 +11,12 @@ use std::time::Duration;
 use ::drift::{Report, Verdict};
 use anyhow::{Context as _, Result};
 use fletch::RefLocator;
+use fletch::fetch::FetchRecord;
 use serde::Serialize;
 
 pub use ::drift::{Change, Side, Traits};
 
-use crate::engine::{ClassifyRequest, ScanConfig, analysis_options, classify_report};
+use crate::engine::{ClassifyRequest, OutputNeeds, ScanConfig, analysis_options, classify_report};
 use crate::interpret::{InterpretConfig, LlmCaller, chat_with_caller};
 use crate::model::Model;
 use crate::output::Ink;
@@ -27,6 +28,7 @@ mod references;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
+mod upload;
 
 pub use jurors::{record, record_measured};
 
@@ -94,6 +96,10 @@ pub fn run(
     let old = old.as_str();
     let before = Fetched::resolve(old, offline, progress).with_context(|| format!("old: {old}"))?;
     let after = Fetched::resolve(new, offline, progress).with_context(|| format!("new: {new}"))?;
+    let uploader = config
+        .upload_hopper()
+        .filter(|_| !offline && !testing.prompt && testing.traits == Traits::Kept)
+        .map(|url| crate::upload::Uploader::new(url, crate::upload::default_worker_name()));
 
     // Both sides fan out across the pool, so what they share is built first.
     crate::engine::prefetch_cleave_resources_for_few_files();
@@ -116,12 +122,16 @@ pub fn run(
     let mut out = std::io::stdout();
 
     let model = crate::models_repo::load(config.model_dir(), config.thresholds(), config.level())?;
+    let uploads = uploader
+        .as_ref()
+        .map(|_| upload::Plan::new(&before, &after, change.compared(), config.interpret()));
     let judge = Judge {
         model: &model,
         options: &options,
         fetch: config.fetch_policy(),
         response_fpr: config.response_fpr(&model),
         zip_passwords: config.zip_passwords(),
+        uploads: uploads.as_ref(),
     };
     let findings = change.findings(&judge, testing.traits)?;
     if testing.prompt {
@@ -136,6 +146,9 @@ pub fn run(
         report.consult(&change, |system, question| {
             ask(cfg, system, question, LlmCaller::Foreground)
         })?;
+    }
+    if let (Some(uploads), Some(uploader)) = (&uploads, &uploader) {
+        uploads.submit(uploader, &judge, &change, &report);
     }
     match config.format() {
         OutputFormat::Json => writeln!(out, "{}", serde_json::to_string(&report)?)?,
@@ -180,6 +193,11 @@ fn options(config: &ScanConfig) -> cleave::AnalysisOptions {
 
 /// Put `question` to the configured model.
 fn ask(cfg: &InterpretConfig, system: &str, question: &str, caller: LlmCaller) -> Result<String> {
+    // The user message includes the patch, changelog and publisher metadata.
+    anyhow::ensure!(
+        !crate::interpret::addresses_the_analyzer(question),
+        "drift LLM abstained: analyzer-directed text in comparison"
+    );
     if !cfg.thinks() {
         return chat_with_caller(cfg, system, question, REPLY_TOKENS, caller);
     }
@@ -213,6 +231,7 @@ struct Judge<'a> {
     fetch: crate::fetch::FetchPolicy,
     response_fpr: Option<u16>,
     zip_passwords: &'a [String],
+    uploads: Option<&'a upload::Plan<'a>>,
 }
 
 impl ::drift::Scanner for Judge<'_> {
@@ -222,19 +241,33 @@ impl ::drift::Scanner for Judge<'_> {
     /// own.
     fn grade(&self, file: &Path, report: cleave::AnalysisReport) -> Result<::drift::Score> {
         let label = file.display().to_string();
+        let uploads = self.uploads.filter(|plan| plan.includes(file));
+        let interpret = uploads.and_then(|plan| plan.interpret);
         let graded = classify_report(
             report,
             ClassifyRequest {
                 response_fpr: self.response_fpr,
                 zip_passwords: self.zip_passwords,
+                interpret,
+                // Capture the normal scan's prompt while its evidence is still
+                // available. Grade drift before applying either side's LLM.
+                cpu_lease: interpret.map(|_| Box::new(|| {}) as crate::engine::CpuLease),
+                needs: OutputNeeds {
+                    upload: uploads.is_some(),
+                    ..OutputNeeds::default()
+                },
                 ..ClassifyRequest::new(&label, file, self.model)
             },
         )?
         .into_scan_result(label.clone(), self.model, false);
-        Ok(::drift::Score {
+        let score = ::drift::Score {
             verdict: verdict(graded.response_class()),
             probability: graded.probability,
-        })
+        };
+        if let Some(uploads) = uploads {
+            uploads.capture(file, graded);
+        }
+        Ok(score)
     }
 
     fn follow(&self, old: &Path, new: &Path) -> Result<::drift::References> {
@@ -265,8 +298,14 @@ fn previous(new: &str, offline: bool) -> Result<String> {
 /// One side of the comparison, on disk.
 struct Fetched {
     path: PathBuf,
+    artifacts: BTreeMap<PathBuf, FetchedArtifact>,
     /// Holds a fetched side for as long as it is read.
     _fetched: Option<tempfile::TempDir>,
+}
+
+struct FetchedArtifact {
+    filename: String,
+    record: FetchRecord,
 }
 
 impl Fetched {
@@ -276,6 +315,7 @@ impl Fetched {
         if path.exists() {
             return Ok(Self {
                 path: path.to_path_buf(),
+                artifacts: BTreeMap::new(),
                 _fetched: None,
             });
         }
@@ -290,20 +330,29 @@ impl Fetched {
         if let RefLocator::Purl(purl) = &locator
             && debian_release(purl)
         {
-            fetch_debian(purl, dir.path(), progress)?;
+            let artifacts = fetch_debian(purl, dir.path(), progress)?;
             return Ok(Self {
                 path: dir.path().to_path_buf(),
+                artifacts,
                 _fetched: Some(dir),
             });
         }
-        let (bytes, name, _) = crate::fetch::fetch_named(locator, progress)?;
+        let (bytes, name, record) = crate::fetch::fetch_named(locator, progress)?;
         // Kept under its own name, which says its type and often its version.
         // The name came from the far side, so only its last component is used.
         let name = Path::new(&name).file_name().unwrap_or("artifact".as_ref());
         let path = dir.path().join(name);
         std::fs::write(&path, bytes)?;
+        let artifacts = BTreeMap::from([(
+            path.clone(),
+            FetchedArtifact {
+                filename: name.to_string_lossy().into_owned(),
+                record,
+            },
+        )]);
         Ok(Self {
             path,
+            artifacts,
             _fetched: Some(dir),
         })
     }
@@ -322,9 +371,14 @@ fn debian_release(purl: &str) -> bool {
 /// Fetch a Debian release into `dir`: its source, which shows what was meant
 /// to change, and the package built from it, which is what people install.
 /// Neither stands in for the other: a build can hold what its source does not.
-fn fetch_debian(purl: &str, dir: &Path, progress: bool) -> Result<()> {
+fn fetch_debian(
+    purl: &str,
+    dir: &Path,
+    progress: bool,
+) -> Result<BTreeMap<PathBuf, FetchedArtifact>> {
     let matrix = crate::fetch::release_artifacts(purl)?;
     let mut kinds = BTreeSet::new();
+    let mut artifacts = BTreeMap::new();
     for file in &matrix.candidates {
         let source = file.qualifiers.get("arch").is_some_and(|a| a == "source");
         // The .dsc only lists the other files, and signatures sign them.
@@ -337,13 +391,22 @@ fn fetch_debian(purl: &str, dir: &Path, progress: bool) -> Result<()> {
         let Some(artifact) = &file.artifact_purl else {
             continue;
         };
-        let (bytes, ..) = crate::fetch::fetch_named(RefLocator::Purl(artifact.clone()), progress)?;
+        let (bytes, _, record) =
+            crate::fetch::fetch_named(RefLocator::Purl(artifact.clone()), progress)?;
         let kind = if source { "source" } else { "package" };
         std::fs::create_dir_all(dir.join(kind))?;
         let name = unversioned(&file.file_name);
         // fletch vets the name; only its last component is used all the same.
         let name = Path::new(&name).file_name().unwrap_or("artifact".as_ref());
-        std::fs::write(dir.join(kind).join(name), bytes)?;
+        let path = dir.join(kind).join(name);
+        std::fs::write(&path, bytes)?;
+        artifacts.insert(
+            path,
+            FetchedArtifact {
+                filename: file.file_name.clone(),
+                record,
+            },
+        );
         kinds.insert(kind);
     }
     anyhow::ensure!(
@@ -353,7 +416,7 @@ fn fetch_debian(purl: &str, dir: &Path, progress: bool) -> Result<()> {
     if kinds.len() == 1 {
         tracing::warn!(purl, found = ?kinds, "only one of source and built package could be compared");
     }
-    Ok(())
+    Ok(artifacts)
 }
 
 /// A Debian file's name without its version, so that the two releases' files

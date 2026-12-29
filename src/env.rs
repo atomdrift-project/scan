@@ -45,6 +45,7 @@ vars! {
     SCAN_LLM_BACKGROUND_CONCURRENCY: Number, "Of those, how many work nobody waits on may hold.";
     SCAN_LLM_SYSTEM_PROMPT_FILE: Text, "Replace the built-in LLM grading prompt with this file.";
     SCAN_HOPPER: Text, "Hopper base URL(s), when `--hopper` is not given.";
+    SCAN_UPLOAD: Text, "Legacy Hopper base URL(s), when `SCAN_HOPPER` is not set.";
     SCAN_HOPPER_REPLICA: Text, "Hopper replica URL(s), when `--hopper-replica` is not given.";
     SCAN_FOLLOW: Text, "Reference categories to follow, when `--follow` is not given.";
     SCAN_REGISTRY_MAP: Text, "Registry metadata map file, when `--registry-map` is not given.";

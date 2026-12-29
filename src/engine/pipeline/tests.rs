@@ -309,6 +309,7 @@ fn dependency_upload_grades_every_member() {
         records: &[],
         root_purl: None,
         level: model.active_level(),
+        grid_max: model.grid_max(),
         fpr_policy: model.fpr_policy(),
         traits: None,
     })

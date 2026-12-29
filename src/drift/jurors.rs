@@ -14,16 +14,16 @@ use ::drift::{Answer, Change};
 use super::{Judge, Side, Traits, ask, classification};
 use crate::Classification;
 use crate::analysis::Analysis;
-use crate::engine::{Juror, UploadDoc, synthesized_level, trait_floor};
+use crate::engine::{UploadDoc, synthesized_level, trait_floor};
 use crate::interpret::{FindingSeverity, LlmCaller};
-use crate::model::{Decision, Level};
+use crate::model::{Decision, Level, Model};
 
 // Leave room for JSON escaping and the other fields under hopper's byte cap.
 const MAX_REASON_BYTES: usize = 96;
 
 /// Compare a staged baseline and artifact, then record the drift opinions in
 /// the artifact's upload. The caller supplies two local files and the same
-/// analysis settings used for the scan. The upload's verdict stays as it was.
+/// analysis settings used for the scan. Grade only the new artifact.
 ///
 /// # Errors
 /// When either file cannot be read or compared, or an opinion cannot be encoded.
@@ -54,47 +54,17 @@ pub fn record_measured(
     mut analysis: Analysis<'_>,
     doc: &mut UploadDoc,
 ) -> Result<()> {
-    let Some(decision) = doc.verdict() else {
+    if doc.verdict().is_none() {
         return Ok(());
-    };
+    }
     let model = &analysis.resources.model;
-
-    let diff_findings = diff_findings(change.compared());
-    let floor = trait_floor(
-        &diff_findings,
-        Decision {
-            class: Classification::Benign,
-            ..decision
-        },
-        model.active_level(),
-        model.grid_max(),
-        model.cutoff(),
-        size,
-    );
-    let (class, level) = floor.map_or((Classification::Benign, Level::Clean), |f| {
-        (f.class, f.level)
-    });
     let interpret = analysis
         .resources
         .interpret
         .as_ref()
         .filter(|_| admits_drift_llm(change.compared()));
-    let mut hash = Sha256::new();
-    let writer = crate::digest::Hashing(&mut hash);
-    if interpret.is_some() {
-        change.write_patch(writer)?;
-    } else {
-        change.stream_patch(writer)?;
-    }
-    let patch = crate::digest::hex(&hash.finalize());
-
-    doc.set_juror(
-        Juror::DriftHeuristic,
-        json!({
-            "class": class.as_str(), "fires_at": level,
-            "base": base, "patch": patch, "engine": crate::VERSION,
-        }),
-    )?;
+    let patch = patch_digest(change, interpret.is_some())?;
+    record_rules(change, base, &patch, size, model, doc)?;
 
     if let Some(cfg) = interpret {
         let judge = Judge {
@@ -103,6 +73,7 @@ pub fn record_measured(
             fetch: analysis.follow,
             response_fpr: None,
             zip_passwords: analysis.resources.zip_passwords.as_slice(),
+            uploads: None,
         };
         let findings = change.findings(&judge, Traits::Kept)?;
         drop(analysis.cpu_lease.take());
@@ -122,25 +93,97 @@ pub fn record_measured(
         })? && !analysis
             .cancellation
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
-            && let Answer::Opinion(opinion) = &answer
         {
-            let class = classification(answer.verdict());
-            let summary = opinion.summary.trim();
-            let reason = summary
-                .get(..summary.floor_char_boundary(MAX_REASON_BYTES))
-                .unwrap_or_default();
-            doc.set_juror(
-                Juror::DriftLlm,
-                json!({
-                    "class": class.as_str(),
-                    "fires_at": synthesized_level(model, class, false),
-                    "base": base, "patch": patch, "grade": opinion.grade,
-                    "reason": reason,
-                }),
-            )?;
+            record_answer(&answer, base, &patch, model, doc)?;
         }
     }
     Ok(())
+}
+
+pub(super) fn patch_digest(change: &Change<'_>, retain: bool) -> Result<String> {
+    let mut hash = Sha256::new();
+    let writer = crate::digest::Hashing(&mut hash);
+    if retain {
+        change.write_patch(writer)?;
+    } else {
+        change.stream_patch(writer)?;
+    }
+    Ok(crate::digest::hex(&hash.finalize()))
+}
+
+pub(super) fn record_rules(
+    change: &Change<'_>,
+    base: &str,
+    patch: &str,
+    size: u64,
+    model: &Model,
+    doc: &mut UploadDoc,
+) -> Result<()> {
+    let Some(decision) = doc.verdict() else {
+        return Ok(());
+    };
+    let findings = diff_findings(change.compared());
+    // A single hostile diff rule gives this judge H. The artifact still
+    // needs another vote to cross the hostile boundary.
+    let class = Classification::Hostile;
+    let (class, level) = if findings
+        .iter()
+        .any(|finding| finding.criticality == Criticality::Hostile.rank())
+    {
+        (class, synthesized_level(model, class, true))
+    } else {
+        trait_floor(
+            &findings,
+            Decision {
+                class: Classification::Benign,
+                ..decision
+            },
+            model.active_level(),
+            model.grid_max(),
+            model.cutoff(),
+            size,
+        )
+        .map_or((Classification::Benign, Level::Clean), |f| {
+            (f.class, f.level)
+        })
+    };
+    doc.record_diff_rules(
+        model,
+        class,
+        json!({
+            "fires_at": level,
+            "base": base, "patch": patch, "engine": crate::VERSION,
+        }),
+    )
+}
+
+pub(super) fn record_answer(
+    answer: &Answer,
+    base: &str,
+    patch: &str,
+    model: &Model,
+    doc: &mut UploadDoc,
+) -> Result<()> {
+    let Answer::Opinion(opinion) = answer else {
+        return Ok(());
+    };
+    if opinion.opaque {
+        tracing::warn!("drift LLM abstained: no readable patch evidence");
+        return Ok(());
+    }
+    let class = classification(answer.verdict());
+    let summary = opinion.summary.trim();
+    let reason = summary
+        .get(..summary.floor_char_boundary(MAX_REASON_BYTES))
+        .unwrap_or_default();
+    doc.record_diff_llm(
+        class,
+        json!({
+            "fires_at": synthesized_level(model, class, false),
+            "base": base, "patch": patch, "grade": opinion.grade,
+            "reason": reason,
+        }),
+    )
 }
 
 /// Use the same evidence gate for interactive and background comparisons.

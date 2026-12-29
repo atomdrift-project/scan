@@ -77,6 +77,20 @@ up to 256 members for their findings, plus their parent containers.
 If OpenHash couldn't be reached, the artifact's line has a `warning` instead of `openhash`.
 `refs` lists dependencies, commands, and URLs. A `sha256` means atomscan fetched the reference.
 
+For a scored file, `floor.class` shows the heuristic judgment even when ML
+agrees or scores higher. The existing hostile rules take priority. Otherwise
+one hostile trait or two suspicious traits on a file warrant a suspicious
+reading. A file below both thresholds reads benign. In standalone scans, `review`
+and `clear` leave the verdict unchanged.
+
+[Artifact grading](grading.md) combines `ml`, `floor` and `llm` with
+`drift_heuristic` and `drift_llm` when a comparison is attached. For a
+`pe` artifact, `scanners.clamav` can vote even without a comparison.
+When that vote changes the result, `verdict.by` reads `clamav`.
+A `review` can second a hostile vote. Read `verdict.class` and
+`verdict.fires_at` for the result and `verdict.by` for attribution.
+The individual readings keep their own levels.
+
 Changing sensitivity only regrades the compact decision. `json-full` reuses a
 recent full result when it has one and otherwise analyzes the file, even if
 OpenHash already has a verdict. When you scan a directory, files that local filters

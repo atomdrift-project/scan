@@ -241,6 +241,7 @@ pub(super) fn worst_member_floor<'a>(
 ) -> Option<FloorDecision> {
     evals
         .filter_map(|member| member.floor)
+        .filter(FloorDecision::raises_model)
         .reduce(FloorDecision::worse_of)
 }
 
@@ -350,11 +351,12 @@ const CERTAIN_MAX_FILE_SIZE: u64 = 16 * 1024;
 const WITHDRAWN_DEPENDENCY: &str =
     "objectives/supply-chain/security-hold/dependency::depends-on-withdrawn-malware";
 
-/// Confidence-filtered crit-5/crit-4 tallies, with the trait families each tier
-/// drew from. Only findings scoring `>= TRAIT_FLOOR_MIN_CONFIDENCE` are counted
-/// at all, so an unscored or hedged trait contributes to neither arm.
+/// Raw counts for the independent reading, plus the confident findings
+/// and families used by the verdict floor.
 #[derive(Default)]
 struct TraitFloorCounts<'a> {
+    raw_hostile: u32,
+    raw_suspicious: u32,
     hostile: u32,
     suspicious: u32,
     hostile_confidence: f32,
@@ -388,17 +390,23 @@ fn trait_floor_counts(findings: &[CompactTrait]) -> TraitFloorCounts<'_> {
     let mut out = TraitFloorCounts::default();
     for f in findings {
         let conf = f.confidence;
-        if conf < TRAIT_FLOOR_MIN_CONFIDENCE {
-            continue;
-        }
-        let family = trait_family(&f.id);
         match compact_crit(f) {
             Criticality::Hostile => {
+                out.raw_hostile += 1;
+                if conf < TRAIT_FLOOR_MIN_CONFIDENCE {
+                    continue;
+                }
+                let family = trait_family(&f.id);
                 out.hostile += 1;
                 out.hostile_confidence = out.hostile_confidence.max(conf);
                 out.severe_families.insert(family);
             }
             Criticality::Suspicious => {
+                out.raw_suspicious += 1;
+                if conf < TRAIT_FLOOR_MIN_CONFIDENCE {
+                    continue;
+                }
+                let family = trait_family(&f.id);
                 out.suspicious += 1;
                 out.suspicious_confidence = out.suspicious_confidence.max(conf);
                 out.severe_families.insert(family);
@@ -410,7 +418,7 @@ fn trait_floor_counts(findings: &[CompactTrait]) -> TraitFloorCounts<'_> {
     out
 }
 
-/// Which arm of the trait floor fired.
+/// Which heuristic rule determined the reading.
 ///
 /// The arms answer different questions — "this is malicious" versus "a
 /// human should look" — and they are reached by different evidence, so a
@@ -425,6 +433,10 @@ pub enum FloorArm {
     Crit5,
     /// Confident suspicious (crit-4) traits spanning enough families.
     Crit4,
+    /// A single hostile trait or two suspicious traits warrant review.
+    Review,
+    /// The evaluated findings met no heuristic threshold.
+    Clear,
 }
 
 impl FloorArm {
@@ -435,38 +447,44 @@ impl FloorArm {
             Self::Certain => "certain",
             Self::Crit5 => "crit5",
             Self::Crit4 => "crit4",
+            Self::Review => "review",
+            Self::Clear => "clear",
         }
     }
 }
 
-/// What the trait floor concluded, on the occasions it concludes anything.
-///
-/// Returned rather than applied, so a caller can record that the floor — not
-/// the model — is what convicted an artifact. `apply_trait_floor` is the
-/// in-place form scan's own paths use.
+/// The heuristic judgment and the model reading it was compared with.
+/// Only the original floor rules can raise the final verdict.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FloorDecision {
-    /// The class the floor raises the verdict to.
+    /// The heuristics' own class.
     pub class: Classification,
     /// Confidence of the trait evidence that carried it, in `[0, 1]`. This is
-    /// cleave's confidence in its own match, not a model probability.
+    /// cleave's confidence in its own match. Count-only readings use zero.
     pub confidence: f32,
     /// Synthetic level placing the override inside its band, or
     /// [`Level::Manual`] under manual thresholds.
     pub level: Level,
     /// Which arm fired.
     pub arm: FloorArm,
-    /// Confident crit-5 findings counted.
+    /// Hostile findings counted by this arm.
     pub hostile: u32,
-    /// Confident crit-4 findings counted.
+    /// Suspicious findings counted by this arm.
     pub suspicious: u32,
     /// Trait families the firing arm measured its evidence across.
     pub families: usize,
-    /// The decision the model reached before the floor raised it.
+    /// The model's independent reading.
     pub model: Decision,
 }
 
 impl FloorDecision {
+    pub(super) fn raises_model(&self) -> bool {
+        matches!(
+            self.arm,
+            FloorArm::Certain | FloorArm::Crit5 | FloorArm::Crit4
+        ) && self.class > self.model.class
+    }
+
     /// Confident severe findings across both tiers.
     #[must_use]
     pub const fn severe(&self) -> u32 {
@@ -526,6 +544,18 @@ pub(crate) fn trait_floor(
     cutoff: Option<u16>,
     size: u64,
 ) -> Option<FloorDecision> {
+    let judgment = trait_judgment(findings, model, active_level, grid_max, cutoff, size);
+    judgment.raises_model().then_some(judgment)
+}
+
+fn trait_judgment(
+    findings: &[CompactTrait],
+    model: Decision,
+    active_level: Option<u16>,
+    grid_max: u16,
+    cutoff: Option<u16>,
+    size: u64,
+) -> FloorDecision {
     let counts = trait_floor_counts(findings);
     // Whether cleave confidently recognized this sample as a named application,
     // library, tool or known dual-use utility. A sample cleave can name is one
@@ -556,7 +586,7 @@ pub(crate) fn trait_floor(
             && (finding.id == WITHDRAWN_DEPENDENCY
                 || (finding.confidence >= CERTAIN_CONFIDENCE && size <= CERTAIN_MAX_FILE_SIZE))
     });
-    let floor = if certain {
+    if certain {
         FloorDecision {
             class: Classification::Hostile,
             confidence: CERTAIN_CONFIDENCE,
@@ -615,22 +645,42 @@ pub(crate) fn trait_floor(
             model,
         }
     } else {
-        return None;
-    };
-    (floor.class > model.class).then_some(floor)
+        // These readings are visible on the sample even without enough
+        // corroboration to override the model or affect Drift.
+        let review = counts.raw_hostile > 0 || counts.raw_suspicious >= 2;
+        FloorDecision {
+            class: if review {
+                Classification::Suspicious
+            } else {
+                Classification::Benign
+            },
+            level: if review {
+                interpreted_level(
+                    active_level,
+                    grid_max,
+                    cutoff,
+                    Classification::Suspicious,
+                    counts.raw_hostile > 0,
+                )
+            } else {
+                Level::Clean
+            },
+            arm: if review {
+                FloorArm::Review
+            } else {
+                FloorArm::Clear
+            },
+            hostile: counts.raw_hostile,
+            suspicious: counts.raw_suspicious,
+            families: 0,
+            confidence: 0.0,
+            model,
+        }
+    }
 }
 
-/// Apply [`trait_floor`] to a decision in place, and say so in the log.
-///
-/// The model graded these below what cleave's confident severe traits support —
-/// a model gap worth investigating. INFO keeps it visible in
-/// serve mode (`scan=info`) without spamming default CLI runs
-/// (`scan=warn`).
-///
-/// Returns what the floor did, so a caller reporting the model and the floor
-/// as separate opinions can tell which of them convicted a file; the returned
-/// [`FloorDecision::model`] is what the model said. Callers that only want the
-/// verdict ignore it.
+/// Report the heuristic judgment even when the model already agreed or
+/// scored higher. Only the original floor can change the model's decision.
 pub(super) fn apply_trait_floor(
     decision: &mut Decision,
     findings: &[CompactTrait],
@@ -639,8 +689,11 @@ pub(super) fn apply_trait_floor(
     cutoff: Option<u16>,
     size: u64,
     label: &str,
-) -> Option<FloorDecision> {
-    let floor = trait_floor(findings, *decision, active_level, grid_max, cutoff, size)?;
+) -> FloorDecision {
+    let floor = trait_judgment(findings, *decision, active_level, grid_max, cutoff, size);
+    if !floor.raises_model() {
+        return floor;
+    }
     decision.class = floor.class;
     decision.probability = floor.confidence;
     decision.level = floor.level;
@@ -660,7 +713,7 @@ pub(super) fn apply_trait_floor(
         level = ?floor.level,
         "TRAIT FLOOR: Cleave findings raised the model verdict",
     );
-    Some(floor)
+    floor
 }
 
 /// Whether `candidate` should replace `current` as the dominant decision: the
@@ -1257,6 +1310,35 @@ mod tests {
             .expect("corroborated crit-5 evidence fires the hostile arm");
             assert_eq!(floor.class, Classification::Hostile);
             assert_eq!(floor.model.class, model, "the model's own reading is kept");
+        }
+    }
+
+    #[test]
+    fn sample_judgment_is_independent_of_the_model() {
+        for model in [
+            Classification::Benign,
+            Classification::Suspicious,
+            Classification::Hostile,
+        ] {
+            for (traits, expected) in [
+                (Vec::new(), Classification::Benign),
+                (spread(4, 0.9, 1), Classification::Benign),
+                (clustered(4, 0.7, 2), Classification::Suspicious),
+                (spread(5, 0.7, 1), Classification::Suspicious),
+                (spread(5, 0.98, 3), Classification::Hostile),
+            ] {
+                let original = model_says(model);
+                let mut d = original;
+                let opinion =
+                    apply_trait_floor(&mut d, &traits, Some(50), 100, None, SMALL, "test");
+                assert_eq!(opinion.class, expected);
+                assert_eq!(opinion.model, original);
+                if expected == Classification::Hostile && model != expected {
+                    assert_eq!(d.class, Classification::Hostile);
+                } else {
+                    assert_eq!(d, original);
+                }
+            }
         }
     }
 

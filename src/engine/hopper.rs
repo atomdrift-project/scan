@@ -486,6 +486,45 @@ pub(crate) fn artifact_filename(url: &str, locator: &str) -> String {
     sanitize_artifact_filename(&raw)
 }
 
+/// Renew a file whose bytes the drift command keeps until the uploader drains.
+/// Its original registry filename can differ from the name used to align it
+/// with its predecessor on disk.
+pub(crate) fn upload_staged_result(
+    uploader: &Uploader,
+    path: &Path,
+    filename: &str,
+    fetch: Option<&FetchRecord>,
+    result: &ScanResult,
+) -> anyhow::Result<()> {
+    let purl = artifact_purl(fetch);
+    let url = fetch.and_then(FetchRecord::source_url).unwrap_or_default();
+    let filename = sanitize_artifact_filename(filename);
+    let sidecar = Upload {
+        filename: &filename,
+        sha256: &result.sha256,
+        size_bytes: result.size_bytes,
+        collector: upload_collector(),
+        at: &now_rfc3339(),
+        url,
+        purl: purl.as_deref(),
+    }
+    .sidecar(None, &[])?;
+    uploader.submit_artifacts(
+        vec![UploadArtifact {
+            sha256: result.sha256.clone(),
+            size: result.size_bytes,
+            filename,
+            bytes: ArtifactBytes::File(path.to_owned()),
+            sidecar,
+            backfill: purl.is_some() || !url.is_empty(),
+            origin: None,
+        }],
+        None,
+    );
+    uploader.submit(result.sha256.clone(), purl, result);
+    Ok(())
+}
+
 /// `owner-repo-ref.ext` for a GitHub source archive
 /// (`codeload.github.com/{owner}/{repo}/{tar.gz|zip}/{ref}`), the name forager
 /// gives the same file.

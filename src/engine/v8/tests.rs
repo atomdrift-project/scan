@@ -37,12 +37,14 @@ fn floor(class: Classification, model: Decision) -> FloorDecision {
 
 /// A member evaluation: the model's `verdict`, raised by `floor` when given.
 fn member(id: u64, verdict: Decision, floor: Option<FloorDecision>) -> EmbeddedFile {
-    let raised = floor.map_or(verdict, |f| Decision {
-        class: f.class,
-        probability: f.confidence,
-        threshold: verdict.threshold,
-        level: f.level,
-    });
+    let raised = floor
+        .filter(FloorDecision::raises_model)
+        .map_or(verdict, |f| Decision {
+            class: f.class,
+            probability: f.confidence,
+            threshold: verdict.threshold,
+            level: f.level,
+        });
     EmbeddedFile {
         id,
         sha256: String::new(),
@@ -124,6 +126,7 @@ fn build_listed(
         records,
         root_purl: None,
         level: Some(25),
+        grid_max: 32767,
         fpr_policy: Some(FprPolicy { default_fpr: 3000 }),
         traits: None,
     })
@@ -207,6 +210,7 @@ fn the_header_names_installed_traits_in_full() {
             records: &[],
             root_purl: None,
             level: Some(25),
+            grid_max: 32767,
             fpr_policy: None,
             traits,
         })
@@ -340,6 +344,26 @@ fn reviewed_fixture_contents_keep_their_own_verdicts() {
     let extracted = encode(&extracted, &members);
     assert_eq!(extracted[1]["verdict"]["class"], "benign");
     assert_eq!(extracted[4]["verdict"]["class"], "hostile");
+}
+
+#[test]
+fn independent_review_keeps_the_model_verdict_and_member_source() {
+    let hostile = decision(Classification::Hostile, Level::At(12));
+    let review = FloorDecision {
+        arm: FloorArm::Review,
+        hostile: 1,
+        suspicious: 0,
+        ..floor(Classification::Suspicious, hostile)
+    };
+    let members = MemberEvals::from([(1, member(1, hostile, Some(review)))]);
+    let lines = encode(&package(), &members);
+    for file in [&lines[1], &lines[2]] {
+        assert_eq!(file["verdict"]["by"], "ml");
+        assert_eq!(file["ml"]["class"], "hostile");
+        assert_eq!(file["floor"]["class"], "suspicious");
+        assert!(file["floor"].get("conf").is_none());
+    }
+    assert_eq!(lines[1]["floor"]["in"], sha('b'));
 }
 
 #[test]
@@ -1013,6 +1037,7 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
         Juror::Llm,
         Juror::DriftHeuristic,
         Juror::DriftLlm,
+        Juror::Clamav,
         Juror::OpenHash,
     ] {
         assert_eq!(serde_json::json!(juror), juror.as_str());
@@ -1057,7 +1082,7 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
 /// Third-party scanners report on the artifact's line under `scanners`,
 /// keyed by name, and never move the verdict.
 #[test]
-fn scanners_reach_the_artifacts_line_and_leave_the_verdict_alone() {
+fn scanners_on_a_non_pe_reach_only_the_artifact_and_leave_the_verdict_alone() {
     let mut doc = build(&package(), &package_members(), &[]);
     let before = lines(&doc, None);
     assert!(
@@ -1082,7 +1107,7 @@ fn scanners_reach_the_artifacts_line_and_leave_the_verdict_alone() {
     assert_eq!(root["scanners"]["malcontent"]["outcome"], "timeout");
     assert_eq!(
         root["verdict"], before[1]["verdict"],
-        "a scanner never feeds the verdict"
+        "only PE artifacts admit ClamAV votes"
     );
     for member in &after[2..=4] {
         assert!(member.get("scanners").is_none());
@@ -1099,6 +1124,44 @@ fn scanners_reach_the_artifacts_line_and_leave_the_verdict_alone() {
         doc.set_scanner(Scanner::Clamav, serde_json::json!({"outcome": "skipped"})),
         Err(OpinionError::Outcome)
     );
+}
+
+#[test]
+fn a_pe_clamav_vote_can_block_without_a_baseline_and_is_replaceable() {
+    use serde_json::json;
+    let pe = report(json!([
+        {"id":0, "path":"file.bin", "type":"pe", "sha":sha('a'), "size":512}
+    ]));
+    let mut doc = build(&pe, &MemberEvals::new(), &[]);
+    let j = doc.files[0].judged.as_mut().unwrap();
+    j.ml = decision(Classification::Suspicious, Level::At(200));
+    j.verdict = j.ml;
+    let original = lines(&doc, None);
+    let hit = json!({"class":"hostile", "signature":"Win.Trojan.Agent-1", "engine":"1.5.4", "db":"28044"});
+    doc.set_scanner(Scanner::Clamav, hit.clone()).unwrap();
+    doc.set_scanner(Scanner::Clamav, hit.clone()).unwrap();
+    let graded = lines(&doc, None);
+    assert_eq!(graded[1]["scanners"]["clamav"], hit);
+    assert_eq!(graded[1]["ml"], original[1]["ml"]);
+    assert_eq!(graded[1]["verdict"]["by"], "clamav");
+    assert_eq!(graded[1]["verdict"]["class"], "hostile");
+    assert_eq!(graded[1]["verdict"]["fires_at"], 25);
+    assert_eq!(doc.verdict().unwrap().level, Level::At(25));
+    assert!(doc.has_assigned_class());
+
+    doc.set_scanner(Scanner::Malcontent, hit.clone()).unwrap();
+    doc.set_scanner(Scanner::Guarddog, hit.clone()).unwrap();
+    for abstention in [
+        json!({"class":"benign"}),
+        json!({"outcome":"unsupported"}),
+        json!({"outcome":"timeout"}),
+        json!({"outcome":"error"}),
+    ] {
+        doc.set_scanner(Scanner::Clamav, hit.clone()).unwrap();
+        doc.set_scanner(Scanner::Clamav, abstention).unwrap();
+        assert_eq!(lines(&doc, None)[1]["verdict"], original[1]["verdict"]);
+        assert!(!doc.has_assigned_class());
+    }
 }
 
 /// The gate's decision rides on the artifact's verdict object, whether or not
