@@ -2,17 +2,46 @@
 //! and how that opinion moves the verdict, inline or deferred to a caller
 //! that runs it after posting the ML verdict.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use cleave::AnalysisReport;
 
 use super::ScanResult;
 use super::pipeline::ClassifyRequest;
-use super::render_context::{Fetched, Primary, ReportIndex, render_interpret_context};
+use super::render_context::{Primary, render_interpret_context};
 use super::v8::{LlmGate, UploadDoc};
-use super::verdict::{cleared_level, interpreted_level, softened_level};
+use super::verdict::{cleared_level, graver, interpreted_level, softened_level};
 use crate::interpret::{Admitted, Graded, Interpretation, LlmGrade};
 use crate::model::{Classification, Decision, Level, Model};
+
+/// The file LLM can change only the artifact's reading. Retain the strongest
+/// external verdict even when it starts below the artifact and the LLM clears it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ScanDecisions {
+    pub(super) artifact: Decision,
+    pub(super) dependency: Option<Decision>,
+}
+
+impl ScanDecisions {
+    pub(super) fn include(&mut self, member: Decision, external: bool) {
+        if external {
+            self.dependency = Some(self.dependency.map_or(member, |d| graver(d, member)));
+        } else {
+            self.artifact = graver(self.artifact, member);
+        }
+    }
+
+    pub(super) fn combined(self) -> Decision {
+        self.dependency
+            .map_or(self.artifact, |d| graver(self.artifact, d))
+    }
+
+    pub(super) fn interpreted(mut self, label: &str, model: &Model, graded: &Graded) -> Decision {
+        blend_interpretation(label, model, graded, &mut self.artifact);
+        self.combined()
+    }
+}
 
 /// The LLM's part: the render it reads, and its opinion — run inline, or left
 /// for the caller to run once it has posted the ML verdict.
@@ -27,15 +56,27 @@ pub(super) struct Interpreted {
     pub(super) elapsed: Duration,
 }
 
+fn artifact_findings(
+    typed: &AnalysisReport,
+    external: &HashSet<u32>,
+) -> crate::interpret::FindingSeverity {
+    crate::interpret::FindingSeverity::from_findings(
+        typed
+            .files
+            .iter()
+            .filter(|file| !external.contains(&file.id))
+            .flat_map(|file| &file.findings),
+    )
+}
+
 /// Build the LLM render and, when `--llm` is on, get its opinion of the
 /// verdict reached so far. Returns the caller's CPU admission before the
 /// network round trip.
 pub(super) fn interpret(
     typed: &AnalysisReport,
-    index: &ReportIndex<'_>,
-    fetched: Fetched<'_>,
+    external: &HashSet<u32>,
     sha256: &str,
-    decision: Decision,
+    decisions: ScanDecisions,
     req: &ClassifyRequest<'_>,
     cpu_lease: Option<CpuLease>,
 ) -> Interpreted {
@@ -53,6 +94,7 @@ pub(super) fn interpret(
     let gate = req
         .interpret
         .or_else(|| owner_runs_llm.then(|| &*DEFAULT_GATE));
+    let decision = decisions.artifact;
     let levels = crate::interpret::LevelContext {
         fired: decision.level,
         active: model.active_level(),
@@ -61,7 +103,7 @@ pub(super) fn interpret(
     let admitted = gate.and_then(|cfg| {
         // cleave's own verdict, read from the structured report rather than
         // re-parsed out of the render it produced. See `FindingSeverity`.
-        let findings = crate::interpret::FindingSeverity::from_report(typed);
+        let findings = artifact_findings(typed, external);
         crate::interpret::admit(
             cfg,
             decision.class,
@@ -71,17 +113,16 @@ pub(super) fn interpret(
             label,
         )
     });
-    let context =
-        (req.interpret.is_some() || req.needs.llm_view || admitted.is_some()).then(|| {
-            let primary = Primary {
-                label,
-                sha256,
-                fetch: req.root_fetch,
-                registry: req.root_registry,
-            };
-            let rendered = render_interpret_context(&primary, fetched, typed, index);
-            crate::interpret::sanitize_context(&rendered)
-        });
+    let mut context = (req.needs.llm_view || admitted.is_some()).then(|| {
+        let primary = Primary {
+            label,
+            sha256,
+            fetch: req.root_fetch,
+            registry: req.root_registry,
+        };
+        let rendered = render_interpret_context(&primary, typed, external);
+        crate::interpret::sanitize_context(&rendered)
+    });
     // CPU work is done: featurized, scored, dependencies graded. What follows
     // is a network wait (the LLM) and light rendering. Give the admission
     // permit back now so the pool is not idle for the round trip.
@@ -94,8 +135,13 @@ pub(super) fn interpret(
     if let (Some(admitted), Some(ctx)) = (admitted, context.as_deref()) {
         if owner_runs_llm {
             pending = Some(PendingLlm {
-                ctx: ctx.to_string(),
+                ctx: if req.needs.llm_view {
+                    ctx.to_string()
+                } else {
+                    context.take().unwrap_or_default()
+                },
                 admitted,
+                decisions,
             });
         } else if let Some(cfg) = req.interpret {
             // Census label for the round trip; without it the wait read as
@@ -132,12 +178,7 @@ pub(super) fn interpret(
 /// Fold an LLM interpretation into the verdict, logging how it moved. Shared
 /// by the inline path in `classify_report` and the deferred one in
 /// [`apply_pending_interpretation`], so both land on the same answer.
-pub(super) fn blend_interpretation(
-    label: &str,
-    model: &Model,
-    graded: &Graded,
-    decision: &mut Decision,
-) {
+fn blend_interpretation(label: &str, model: &Model, graded: &Graded, decision: &mut Decision) {
     // INFO, not WARN: an LLM override of the ML verdict is normal operation,
     // not a fault.
     match blend(
@@ -331,6 +372,7 @@ pub struct PendingLlm {
     pub ctx: String,
     /// The gate's verdict, and the ML reading it was made on.
     pub admitted: Admitted,
+    pub(super) decisions: ScanDecisions,
 }
 
 /// Run a deferred second opinion and fold it into `result` exactly as
@@ -368,15 +410,11 @@ pub(crate) fn apply_pending_interpretation_as(
     };
     if let Interpretation::Graded(graded) = &interp {
         log_interpretation(&result.path, &result.sha256, graded);
-        let mut decision = Decision {
-            class: result.classification,
-            probability: result.probability,
-            threshold: result.threshold,
-            level: result.level,
-        };
-        blend_interpretation(&result.path, model, graded, &mut decision);
-        (result.classification, result.probability, result.level) =
-            (decision.class, decision.probability, decision.level);
+        let decision = pending.decisions.interpreted(&result.path, model, graded);
+        result.classification = decision.class;
+        result.probability = decision.probability;
+        result.threshold = decision.threshold;
+        result.level = decision.level;
         if let Some(doc) = &mut result.upload {
             blend_upload(doc, model, graded);
         }

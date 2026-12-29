@@ -30,7 +30,7 @@ mod references;
 mod tests;
 mod upload;
 
-pub use jurors::{record, record_measured};
+pub use jurors::{record, record_measured, record_stored_rules};
 
 /// The longest reply asked of a model.
 const REPLY_TOKENS: u32 = 4096;

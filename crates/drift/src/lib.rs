@@ -279,6 +279,19 @@ impl<'a> Change<'a> {
         Ok(Self::from_comparison(old, new, options, compared))
     }
 
+    /// Wrap an already-computed cleave diff report (for example, one built
+    /// from a stored baseline result when the raw baseline artifact is
+    /// unavailable).
+    #[must_use]
+    pub fn from_compared(
+        old: Side<'a>,
+        new: Side<'a>,
+        options: &'a AnalysisOptions,
+        compared: AnalysisReport,
+    ) -> Self {
+        Self::from_comparison(old, new, options, compared)
+    }
+
     fn from_comparison(
         old: Side<'a>,
         new: Side<'a>,

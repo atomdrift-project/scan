@@ -9,7 +9,7 @@ use fletch::fetch::{BlobCache, FetchRecord, Outcome, Served};
 use fletch::{Reference, find};
 
 use crate::analysis_cache::AnalysisCache;
-use crate::corpus_precheck::{Precheck, Standing, Verdict};
+use crate::corpus_precheck::{Standing, Verdict};
 
 use super::budget::PAYLOADS_ANALYZED_TOTAL;
 use super::discover::{
@@ -50,12 +50,11 @@ pub(super) struct Analyzed {
 }
 
 /// Everything analyzing a fetched payload reads: the blob cache its bytes sit
-/// in, the analysis options, the warm analysis cache, and hopper's corpus.
+/// in, the analysis options, and the warm analysis cache.
 pub(super) struct Payloads<'a> {
     pub(super) cache: &'a BlobCache,
     pub(super) opts: &'a AnalysisOptions,
     pub(super) acache: Option<&'a AnalysisCache>,
-    pub(super) precheck: Option<&'a Precheck>,
 }
 
 /// What `landed`'s analysis is cached under: its bytes and the name they are
@@ -127,8 +126,7 @@ impl Payloads<'_> {
     pub(super) fn analyze(&self, landed: &Landed) -> Option<Analyzed> {
         let rec = &landed.record;
         match &landed.standing {
-            // The batch PURL negotiation answered before any download: the
-            // corpus's verdict is this dependency's, under the sha it named.
+            // The batch lookup by PURL or digest already settled these bytes.
             Standing::Adopt(verdict) => {
                 return Some(Analyzed {
                     content_sha: rec.content_sha256.clone()?,
@@ -170,38 +168,6 @@ impl Payloads<'_> {
                 next_from_bytes: hit.next,
                 corpus: None,
             });
-        }
-
-        // Corpus skip: the corpus already holds a verdict for these exact bytes
-        // that spares the analysis. The local cache above is better when it
-        // hits (it returns the full sub-report to graft); this covers the
-        // shared case it cannot — another host analyzed the same dependency,
-        // or a release just invalidated every local cache at once.
-        match self.precheck.map_or(Standing::Analyze, |precheck| {
-            precheck.standing(&content_sha)
-        }) {
-            Standing::Analyze => {}
-            standing => {
-                tracing::debug!(
-                    locator = %rec.locator,
-                    content_sha = %content_sha,
-                    adopted = matches!(standing, Standing::Adopt(_)),
-                    "corpus precheck: verdict stands in hopper; skipping re-analysis"
-                );
-                // The same analyzer's verdict, or an OK one from any: it is
-                // carried through as this dependency's result, and nothing is
-                // analyzed or uploaded again. A benign skip carries nothing to
-                // report.
-                let Standing::Adopt(verdict) = standing else {
-                    return None;
-                };
-                return Some(Analyzed {
-                    content_sha,
-                    sub: None,
-                    next_from_bytes: Vec::new(),
-                    corpus: Some(verdict),
-                });
-            }
         }
 
         let Some(bytes) = self.cache.load(&rec.locator) else {

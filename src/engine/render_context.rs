@@ -1,6 +1,5 @@
 //! The package-aware render the LLM reads (`--llm`,
-//! `--format interpret`), and the fetched-subject selection the terminal
-//! render shares with it.
+//! `--format interpret`), and the dependency appendix for terminal output.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -12,60 +11,15 @@ use fletch::fetch::FetchRecord;
 
 use super::{DepResult, EmbeddedFile, is_inside};
 use crate::fetch::DependencyRegistry;
-use crate::model::{Classification, Decision, Level};
+use crate::model::Decision;
 use crate::provenance::RegistryProvenance;
 
-/// Cap on elevated-finding lines rendered per fetched dependency in the LLM
+/// Cap on elevated-finding lines rendered per fetched dependency in the text
 /// context appendix; a dependency with more still shows its worst, and the
-/// omission is stated so the model never mistakes the cut for completeness.
+/// omission is stated so the reader can see the cut.
 const MAX_DEP_FINDING_LINES: usize = 12;
 
-/// Dependency subjects rendered for the LLM, worst first.
-///
-/// Every subject that clears the gate costs a provenance line plus a cleave
-/// context block — around 4 KB each. A container image dependency-closure
-/// produces hundreds: the render of `library/kibana:9.4.0` ran to 1.21 MB, of
-/// which 983 KB (81%) was 257 dependency subjects, and the endpoint rejected the
-/// whole prompt with a 400 for exceeding its context window. The artifact's own
-/// contents were only 211 KB. Two subjects keep the evidence that changes a
-/// verdict — a hostile or suspicious dependency — while the rest are accounted
-/// for by `deps_omitted`, which the model already sees.
-const MAX_INTERPRET_DEP_SUBJECTS: usize = 2;
-
-/// Sort key for [`MAX_INTERPRET_DEP_SUBJECTS`], most risk first.
-///
-/// A dependency is ranked by the verdict scan already computed for it, on the
-/// same envelope every other verdict in this system uses: `level` is the lowest
-/// pool-adjusted false-positive level at which its hostile decision
-/// still fires, so a *lower* level is the more confident call and a clean one
-/// fires at no level. Probability breaks ties within a level.
-///
-/// Dependencies the embedded pass never graded carry no decision to rank
-/// (`DepResult::verdict` is `None` by design rather than fabricated), so a
-/// suspicious-or-worse member trait is the only risk signal they have, and a
-/// subject admitted on registry provenance alone has none.
-fn dep_subject_risk(verdict: Option<Decision>, severe_finding: bool) -> (u8, i32, u32) {
-    // A probability is finite and non-negative, and IEEE-754 orders such floats
-    // identically to their bit patterns — an exact tiebreaker without a lossy
-    // cast, and one that keeps the whole key `Ord`.
-    let prob_key = |d: Decision| d.probability.max(0.0).to_bits();
-    match verdict {
-        // Negated so a level of 0 (fires even at the strictest budget) outranks
-        // a level of 3000 (one FP plus an estimated additional 2999/100M).
-        Some(
-            d @ Decision {
-                level: Level::At(level),
-                ..
-            },
-        ) => (3, -i32::from(level), prob_key(d)),
-        _ if severe_finding => (2, 0, 0),
-        Some(d) => (1, 0, prob_key(d)),
-        None => (0, 0, 0),
-    }
-}
-
-/// Upper bound, in bytes, on the assembled LLM user message: the primary
-/// subject and every dependency subject together.
+/// Upper bound in bytes on the assembled LLM user message.
 ///
 /// The render is one prompt, and the GPU pays for every token of it. Prompts
 /// over 20k tokens are a small share of requests but a large share of all
@@ -84,7 +38,7 @@ fn dep_subject_risk(verdict: Option<Decision>, severe_finding: bool) -> (u8, i32
 const INTERPRET_PROMPT_BUDGET_BYTES: usize = 96 * 1024;
 
 /// Bytes held back from the evidence budget for the one-line notes that say
-/// content was cut (`members_omitted`, `deps_omitted`). Those notes are part
+/// content was cut (`members_omitted`, `findings_omitted`). Those notes are part
 /// of the prompt, and the evidence is sized so they still fit.
 const BUDGET_NOTE: usize = 96;
 
@@ -325,11 +279,6 @@ impl<'a> ReportIndex<'a> {
             fetched_root,
         }
     }
-
-    /// Whether the file belongs to a fetched payload rather than to the sample.
-    pub(super) fn is_fetched(&self, id: u32) -> bool {
-        self.fetched_root.contains_key(&id)
-    }
 }
 
 /// A fetched payload grafted into the report, with what scan knows about it.
@@ -443,70 +392,17 @@ pub(super) struct Primary<'a> {
     pub(super) registry: Option<&'a RegistryProvenance>,
 }
 
-/// Render the package-aware user message used by `--llm` and
-/// `--format interpret`.
-///
-/// Cleave's merged report contains the primary artifact, fetched artifacts, and
-/// registry sidecars in one flat file list. Rendering that list directly makes
-/// fetched packages look like archive members and puts their traits before the
-/// appendix that explains where they came from. Build one subject block at a
-/// time instead: compact provenance first, then only that package's cleave
-/// context. Dependencies are omitted unless suspicious/hostile or a notable+
-/// match is tied to their registry provenance (directly or through composite
-/// sources), and only the [`MAX_INTERPRET_DEP_SUBJECTS`] riskiest are rendered.
+/// The file opinion applies only to the artifact and its bundled members.
+/// Its own provenance stays visible. External verdicts have separate cards.
 pub(super) fn render_interpret_context(
     primary: &Primary<'_>,
-    fetched: Fetched<'_>,
     report: &AnalysisReport,
-    index: &ReportIndex<'_>,
+    external: &HashSet<u32>,
 ) -> String {
     let now_secs = i64::try_from(crate::civil::now_secs()).unwrap_or(i64::MAX);
     let budget = INTERPRET_PROMPT_BUDGET_BYTES;
-
-    // Ranked before the primary is rendered: a hostile dependency is often the
-    // whole verdict, and the primary must leave it room inside the one budget.
-    enum Subject<'s, 'a> {
-        Fetched(&'s FetchedSubject<'a>),
-        RegistryOnly(&'a DependencyRegistry),
-    }
-    let fetched_subjects = fetched_subjects(fetched, index);
-    let registry_only: Vec<&DependencyRegistry> = registry_only(fetched).collect();
-    let candidates = fetched_subjects.len() + registry_only.len();
-    let mut ranked: Vec<((u8, i32, u32), Subject<'_, '_>)> = Vec::new();
-    for subject in &fetched_subjects {
-        let severe_finding = subject.has_finding(index, Criticality::Suspicious);
-        let severe_verdict = subject
-            .verdict()
-            .is_some_and(|v| v.class >= Classification::Suspicious);
-        let provenance_hit = subject.registry.is_some_and(|registry| {
-            provenance_has_notable_match(index, &subject.files, registry.file_id)
-        });
-        if severe_finding || severe_verdict || provenance_hit {
-            let risk = dep_subject_risk(subject.verdict(), severe_finding);
-            ranked.push((risk, Subject::Fetched(subject)));
-        }
-    }
-    // A removed or age-gated dependency may have no artifact subtree at all.
-    // Its atomic provenance finding is still evidence and gets its own subject.
-    for registry in registry_only {
-        if provenance_has_notable_match(index, &HashSet::new(), registry.file_id) {
-            // No artifact was analyzed, so there is no verdict and no member trait.
-            ranked.push((
-                dep_subject_risk(None, false),
-                Subject::RegistryOnly(registry),
-            ));
-        }
-    }
-    // Worst first; the sort is stable, so equal risks keep discovery order.
-    ranked.sort_by_key(|(risk, _)| Reverse(*risk));
-    ranked.truncate(MAX_INTERPRET_DEP_SUBJECTS);
-    let dep_reserve = if ranked.is_empty() { 0 } else { budget / 3 };
-
     let mut out = String::new();
-    let registry_ids: HashSet<u32> = fetched.registries.iter().map(|r| r.file_id).collect();
-    let mut own = report_view(report, |f| {
-        !index.is_fetched(f.id) && !registry_ids.contains(&f.id)
-    });
+    let mut own = report_view(report, |f| !external.contains(&f.id));
     let shown = interpret_display_name(primary.label);
     if shown == "collected-sample" {
         let original = primary
@@ -538,9 +434,8 @@ pub(super) fn render_interpret_context(
     if !artifact_only {
         let _ = writeln!(head, "provenance={provenance}");
     }
-    let context_budget = budget.saturating_sub(
-        dep_reserve + head.len() + identity.as_ref().map_or(0, String::len) + BUDGET_NOTE,
-    );
+    let context_budget =
+        budget.saturating_sub(head.len() + identity.as_ref().map_or(0, String::len) + BUDGET_NOTE);
     let primary_cut = budget_primary_context(&mut own, context_budget);
     if primary_cut.members_omitted > 0 || primary_cut.findings_omitted > 0 {
         tracing::info!(
@@ -568,28 +463,6 @@ pub(super) fn render_interpret_context(
         out.push_str(identity);
     }
 
-    let mut shown_deps = 0usize;
-    for (_, subject) in &ranked {
-        let room = budget.saturating_sub(out.len() + BUDGET_NOTE);
-        let block = match subject {
-            Subject::Fetched(subject) => {
-                render_fetched_subject(subject, report, index, now_secs, room)
-            }
-            Subject::RegistryOnly(registry) => {
-                render_registry_subject(registry, report, now_secs, room)
-            }
-        };
-        if block.is_empty() || block.len() > room {
-            continue;
-        }
-        out.push_str(&block);
-        shown_deps += 1;
-    }
-
-    let omitted = candidates.saturating_sub(shown_deps);
-    if omitted > 0 {
-        let _ = writeln!(out, "\ndeps_omitted={omitted}");
-    }
     out
 }
 
@@ -601,80 +474,6 @@ fn write_budget_omission(out: &mut String, cut: &BudgetedRender) {
             cut.members_omitted, cut.findings_omitted
         );
     }
-}
-
-/// One fetched dependency's block: header, provenance, then its own context,
-/// trimmed to `room` bytes. Empty when nothing relevant fits.
-fn render_fetched_subject(
-    subject: &FetchedSubject<'_>,
-    report: &AnalysisReport,
-    index: &ReportIndex<'_>,
-    now_secs: i64,
-    room: usize,
-) -> String {
-    let mut block = String::new();
-    let class = subject
-        .verdict()
-        .map_or("not-evaluated", |v| v.class.as_str());
-    let kind = if subject.edge.kind == fletch::RefKind::Dependency {
-        "DEP"
-    } else {
-        "FETCH"
-    };
-    let _ = writeln!(
-        block,
-        "\n== {kind} {} class={class} ==",
-        subject.edge.locator
-    );
-    let source_path = subject
-        .edge
-        .source_sha256
-        .as_deref()
-        .and_then(|sha| index.by_sha.get(sha))
-        .map(|file| file.path.as_str());
-    let provenance = dependency_provenance(subject.edge, subject.registry, source_path, now_secs);
-    let _ = writeln!(block, "provenance={provenance}");
-    with_context(block, report, room, |f| {
-        subject.files.contains(&f.id) || subject.registry.is_some_and(|r| r.file_id == f.id)
-    })
-}
-
-/// A dependency known only from its registry record, trimmed to `room` bytes.
-/// Empty when the record does not fit.
-fn render_registry_subject(
-    registry: &DependencyRegistry,
-    report: &AnalysisReport,
-    now_secs: i64,
-    room: usize,
-) -> String {
-    let mut block = String::new();
-    let status = registry.artifact_skip.unwrap_or("registry-only");
-    let _ = writeln!(block, "\n== DEP {} artifact={status} ==", registry.locator);
-    let _ = writeln!(
-        block,
-        "provenance={}",
-        registry_provenance(&registry.provenance, now_secs)
-    );
-    with_context(block, report, room, |f| f.id == registry.file_id)
-}
-
-/// A dependency's `block` (its header and provenance) followed by the context
-/// of the files `keep` selects, trimmed so the whole fits in `room` bytes.
-/// Empty when the header alone leaves no room.
-fn with_context(
-    mut block: String,
-    report: &AnalysisReport,
-    room: usize,
-    keep: impl Fn(&FileAnalysis) -> bool,
-) -> String {
-    if block.len().saturating_add(BUDGET_NOTE) >= room {
-        return String::new();
-    }
-    let mut view = report_view(report, keep);
-    let cut = budget_primary_context(&mut view, room - block.len() - BUDGET_NOTE);
-    block.push_str(&cut.text);
-    write_budget_omission(&mut block, &cut);
-    block
 }
 
 /// Rewrite each finding annotation from a graded conclusion into a categorized
@@ -852,34 +651,6 @@ fn fetched_root_id(file: &FileAnalysis, by_id: &HashMap<u32, &FileAnalysis>) -> 
     None
 }
 
-/// True for a notable+ atomic match on the registry node, or a notable+
-/// composite on the dependency artifact whose resolved sources include it.
-fn provenance_has_notable_match(
-    index: &ReportIndex<'_>,
-    artifact_ids: &HashSet<u32>,
-    registry_id: u32,
-) -> bool {
-    let registry_hit = index.by_id.get(&registry_id).is_some_and(|registry| {
-        registry
-            .findings
-            .iter()
-            .any(|f| f.crit >= Criticality::Notable)
-    });
-    registry_hit
-        || artifact_ids
-            .iter()
-            .filter_map(|id| index.by_id.get(id))
-            .any(|file| {
-                file.findings.iter().any(|finding| {
-                    finding.crit >= Criticality::Notable
-                        && file
-                            .composite_sources
-                            .get(finding.id.as_str())
-                            .is_some_and(|sources| sources.iter().any(|s| s.file == registry_id))
-                })
-            })
-}
-
 /// The name the grader is shown for a scanned file: its last path component.
 ///
 /// The directories above a file are the operator's filing, not evidence about
@@ -952,7 +723,7 @@ fn is_antivirus_label(name: &str) -> bool {
 fn primary_provenance(shown: &str, primary: &Primary<'_>, now_secs: i64) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     match primary.fetch {
-        Some(fetch) => out.insert("fetch".to_string(), compact_fetch_record(fetch, None)),
+        Some(fetch) => out.insert("fetch".to_string(), compact_fetch_record(fetch)),
         None => out.insert(
             "artifact".to_string(),
             serde_json::json!({"path": shown, "sha256": primary.sha256}),
@@ -967,43 +738,14 @@ fn primary_provenance(shown: &str, primary: &Primary<'_>, now_secs: i64) -> serd
     serde_json::Value::Object(out)
 }
 
-fn dependency_provenance(
-    fetch: &FetchRecord,
-    registry: Option<&DependencyRegistry>,
-    source_path: Option<&str>,
-    now_secs: i64,
-) -> serde_json::Value {
-    let mut out = serde_json::Map::new();
-    out.insert(
-        "fetch".to_string(),
-        compact_fetch_record(fetch, source_path),
-    );
-    if let Some(registry) = registry {
-        out.insert(
-            "registry".to_string(),
-            registry_provenance(&registry.provenance, now_secs),
-        );
-    }
-    serde_json::Value::Object(out)
-}
-
-/// Fetch provenance minus response headers and declaring-file hashes. Those are
-/// high-volume and either irrelevant to interpretation or already rendered as
-/// source paths; URLs, redirects, timing, cache/pin state, and content identity
-/// remain.
-fn compact_fetch_record(fetch: &FetchRecord, source_path: Option<&str>) -> serde_json::Value {
+/// Keep the root's acquisition details without response headers or a declaring hash.
+fn compact_fetch_record(fetch: &FetchRecord) -> serde_json::Value {
     let Ok(mut value) = serde_json::to_value(fetch) else {
         return serde_json::Value::Null;
     };
     if let Some(obj) = value.as_object_mut() {
         obj.remove("headers");
         obj.remove("source_sha256");
-        if let Some(source_path) = source_path {
-            obj.insert(
-                "source_path".to_string(),
-                serde_json::Value::String(source_path.to_string()),
-            );
-        }
     }
     value
 }
@@ -1297,7 +1039,7 @@ pub(super) fn render_dependency_context(
 }
 
 /// How a fetch edge's declaring reference binds the sample to the dependency,
-/// as prose for the LLM context.
+/// as shown in the dependency appendix.
 fn ref_kind_phrase(kind: fletch::RefKind) -> &'static str {
     match kind {
         fletch::RefKind::Dependency => "declared as a dependency",
@@ -1336,13 +1078,7 @@ pub(super) fn render_saved_interpret(
         fetch: None,
         registry: None,
     };
-    let fetched = Fetched {
-        edges: &[],
-        deps: &[],
-        registries: &[],
-    };
-    let index = ReportIndex::new(report);
-    let rendered = render_interpret_context(&primary, fetched, report, &index);
+    let rendered = render_interpret_context(&primary, report, &HashSet::new());
     // The live path sanitizes before it rewrites; so must a replay, or it is
     // not the payload the model saw.
     Ok(interpret_user_message(&crate::interpret::sanitize_context(&rendered)).0)

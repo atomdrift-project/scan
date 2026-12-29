@@ -10,6 +10,19 @@ Either can arrive first. Without either, the ordinary file verdict stands.
 [`atomscan drift`](../crates/drift/src/lib.rs) still reports what
 changed and keeps `existing_verdict` separate.
 
+## File and dependency verdicts
+
+The file LLM judges the artifact and its bundled or decoded members. Its
+admission, prompt, and vote use that same scope. A manifest and the package's
+own registry identity are evidence about the package. Fetched files and their
+registry records are separate. A good dependency verdict from Hopper takes
+precedence over cached analysis of the same bytes.
+
+Scan combines the file verdict with the strongest external verdict for the
+local result after file review. A benign file vote cannot clear a hostile
+dependency. Hopper receives the file verdict and references separately so it
+can attribute a dependency alarm and withdraw it when the dependency is cleared.
+
 ## Jurors and upward steering
 
 Match the artifact digest and scan policy, and require matching `base` and

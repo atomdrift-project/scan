@@ -194,6 +194,62 @@ fn read_bytes(mut file: File) -> Vec<u8> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_dependency_review(
+    f: &Fixture,
+    loader: &Path,
+    child_sha: String,
+    offline_command: impl Fn(&[&str]) -> Command,
+) {
+    // The child blocks the combined scan until Hopper clears it. In both
+    // cases the file verdict stays clean, with no LLM call for the loader.
+    let (asked, requests) = std::sync::mpsc::channel();
+    let endpoint = serve_json_http(move |line, _| {
+        let route = line.split_whitespace().nth(1).unwrap();
+        let _ = asked.send(route.to_owned());
+        match route {
+            "/_/replica" => serde_json::json!({"replica":false}),
+            "/v1/intake/held" => serde_json::json!({"known":[]}),
+            "/v1/chat/completions" => serde_json::json!({"choices": [{"message": {
+                "content": r#"{"grade":"hostile","reason":"child only"}"#
+            }, "finish_reason": "stop"}]}),
+            _ if route.starts_with("/v1/lookup?") && route.contains(&child_sha) =>
+                serde_json::json!({"sha256":child_sha, "state":"analyzed", "label":"good", "fires_at":185, "traits_version":"older"}),
+            _ => serde_json::json!({}),
+        }.to_string()
+    });
+    for hopper in [false, true] {
+        let mut cmd = offline_command(&[
+            "--local",
+            "-f",
+            "json-full",
+            &format!("--llm={endpoint}/v1"),
+            "--llm-model=fixture",
+            loader.to_str().unwrap(),
+        ]);
+        // Leave the first scan's hostile child analysis warm for the second.
+        cmd.env_remove("SCAN_NO_ANALYSIS_CACHE")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        if hopper {
+            cmd.env("SCAN_HOPPER", &endpoint);
+        }
+        let output = f.run(&mut cmd, i32::from(!hopper), Duration::from_secs(60));
+        let root: serde_json::Value =
+            serde_json::from_slice(output.stdout.split(|&byte| byte == b'\n').nth(1).unwrap())
+                .unwrap();
+        assert_eq!(root["verdict"]["class"], "benign", "{root}");
+        assert_eq!(root["verdict"]["llm_admission"], "none", "{root}");
+        assert!(root.get("llm").is_none());
+        let routes: Vec<_> = requests.try_iter().collect();
+        assert!(
+            !routes.iter().any(|r| r == "/v1/chat/completions"),
+            "{routes:?}"
+        );
+        assert_eq!(routes.iter().any(|r| r.starts_with("/v1/lookup?")), hopper);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn browser_delivery_follows_references_by_default() {
     use fletch::fetch::{BlobCache, Fixtures, Outcome, fetch_ref};
@@ -257,9 +313,14 @@ traits:
         .with(MODULE, format!("import('{CHILD}');").as_bytes())
         .with(ENTRY, format!("import('{MODULE}');").as_bytes())
         .with(CLEAN, format!("// import('{CHILD}');").as_bytes());
+    let mut child_sha = None;
     for url in [ENTRY, CLEAN, MODULE, CHILD] {
         let reference = Reference::new(RefLocator::Url(url.into()), RefKind::UrlFetch, "test", url);
-        assert_eq!(fetch_ref(&reference, &net, &cache).outcome, Outcome::Ok);
+        let fetched = fetch_ref(&reference, &net, &cache);
+        assert_eq!(fetched.outcome, Outcome::Ok);
+        if url == CHILD {
+            child_sha = fetched.content_sha256;
+        }
     }
     let loader = f.root.path().join("loader.js");
     fs::write(
@@ -330,6 +391,13 @@ traits:
             });
         assert_eq!(child_verdict, blocked, "{target} {depth:?}: {report}");
     }
+
+    check_dependency_review(
+        &f,
+        &loader,
+        child_sha.expect("cached child"),
+        offline_command,
+    );
 
     for (target, follow, expected) in [
         (&missing, None, true),

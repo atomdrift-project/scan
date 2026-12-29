@@ -486,6 +486,9 @@ static SURROUNDINGS: LazyLock<[u8; 32]> = LazyLock::new(|| {
 /// the hash, and a digest of every other input to the output but the path.
 fn key(sha256: &str, role: Role, config: &ScanConfig) -> String {
     let mut digest = Sha256::new();
+    // A replay includes the final verdict and any rendered file prompt.
+    // Retire mixed-scope results along with their deferred inputs.
+    digest.update([super::LLM_INPUT_FORMAT]);
     for part in [
         config.fingerprint(),
         format!(

@@ -1088,7 +1088,6 @@ fn a_corpus_answer_reaches_the_report_without_a_download() {
         cache: &cache,
         opts: &opts,
         acache: None,
-        precheck: None,
     };
 
     let adopted = landed(Standing::Adopt(Verdict {
@@ -1452,7 +1451,7 @@ fn a_payload_landed_twice_in_a_batch_is_analyzed_once() {
     };
     let mut unfetched = ray();
     unfetched.record.outcome = Outcome::Unresolved(Unresolved::NoRelease);
-    let batch = [
+    let mut batch = [
         group(vec![
             ray(),
             landed("pkg:pypi/six@1.17.0", "six-1.17.0-py3-none-any.whl", 'c'),
@@ -1464,6 +1463,32 @@ fn a_payload_landed_twice_in_a_batch_is_analyzed_once() {
         ]),
     ];
     assert_eq!(twins(&batch), HashMap::from([((1, 1), (0, 0))]));
+
+    // A good verdict on downloaded bytes takes precedence over every cached
+    // analysis of those bytes, even under a different name.
+    check_downloads(&mut batch, |shas| {
+        assert_eq!(shas.len(), 2);
+        HashMap::from([(
+            "b".repeat(64),
+            Standing::Adopt(Verdict {
+                fires_at: crate::model::Level::Clean,
+                ..Default::default()
+            }),
+        )])
+    });
+    assert!(twins(&batch).is_empty());
+    for l in [
+        &batch[0].landed[0],
+        &batch[1].landed[1],
+        &batch[1].landed[2],
+    ] {
+        assert!(
+            matches!(&l.standing, Standing::Adopt(v) if v.fires_at == crate::model::Level::Clean)
+        );
+        assert!(payload_key(l).is_none());
+    }
+    assert!(matches!(batch[0].landed[1].standing, Standing::Analyze));
+    assert!(matches!(batch[1].landed[0].standing, Standing::Analyze));
 }
 
 /// An undeclared import names a package with no version. It is asked about

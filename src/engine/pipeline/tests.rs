@@ -126,6 +126,7 @@ fn security_held_dependency_at_high_index_elevates_parent() {
         &ParsedReport::from_compact_report(&report, needs, None),
         &model,
         None,
+        &HashMap::new(),
     )
     .expect("not cancelled")
     .into_iter()
@@ -192,7 +193,8 @@ fn cancellation_is_an_error_not_a_clean_member_table() {
             needs,
             &ParsedReport::from_compact_report(&report, needs, None),
             &model,
-            Some(&cancelled)
+            Some(&cancelled),
+            &HashMap::new(),
         )
         .is_err()
     );
@@ -220,6 +222,7 @@ fn unchanged_members_reuse_their_scores_and_changed_ones_do_not() {
             &ParsedReport::from_compact_report(report, needs, None),
             &model,
             None,
+            &HashMap::new(),
         )
         .expect("not cancelled")
     };
@@ -532,7 +535,7 @@ fn declarer_gets_span_and_structured_dep() {
             "Malicious dependency: pkg:npm/zaboodle@1.49 | {}",
             "d".repeat(64)
         ),
-        "desc stays prose for the traits tab and LLM context",
+        "desc stays readable in the traits tab",
     );
     assert_eq!(t["dep"]["locator"], "pkg:npm/zaboodle@1.49");
     assert_eq!(t["dep"]["sha"], "d".repeat(64));

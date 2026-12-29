@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{Classification, Level};
 
 fn grade(line: &str) -> Option<char> {
     split_annotation(line).map(|(_, _, sev, _)| sev)
@@ -31,9 +32,6 @@ fn interpret(
     label: &str,
     sha256: &str,
     registry: Option<&RegistryProvenance>,
-    edges: &[FetchRecord],
-    deps: &[DepResult],
-    registries: &[DependencyRegistry],
     report: &AnalysisReport,
 ) -> String {
     let primary = Primary {
@@ -42,12 +40,11 @@ fn interpret(
         fetch: None,
         registry,
     };
-    let fetched = Fetched {
-        edges,
-        deps,
-        registries,
-    };
-    render_interpret_context(&primary, fetched, report, &ReportIndex::new(report))
+    let compact =
+        cleave::types::compact::compact_from_files(&report.files, cleave::types::Facts::Full);
+    let parents = crate::engine::retention::parents(&compact.files);
+    let external = crate::engine::pipeline::external_ids(&compact.files, &parents);
+    render_interpret_context(&primary, report, &external)
 }
 
 /// The dependency appendix, with nothing fetched from a registry.
@@ -145,54 +142,6 @@ fn recategorizing_covers_every_annotation_the_render_can_emit() {
         recategorize_annotation("# S writes a file (see below)"),
         None
     );
-}
-
-fn decision(level: u16, probability: f32) -> Decision {
-    Decision {
-        class: Classification::Hostile,
-        probability,
-        threshold: 0.5,
-        level: Level::At(level),
-    }
-}
-
-fn clean(probability: f32) -> Decision {
-    Decision {
-        level: Level::Clean,
-        ..decision(0, probability)
-    }
-}
-
-/// The whole point of the ordering: `level` is a false-positive budget, so
-/// the dependency that fires at the *strictest* budget is the riskiest.
-#[test]
-fn lower_level_outranks_higher_level() {
-    assert!(
-        dep_subject_risk(Some(decision(0, 0.99)), false)
-            > dep_subject_risk(Some(decision(3000, 0.99)), false)
-    );
-}
-
-#[test]
-fn probability_breaks_ties_within_a_level() {
-    assert!(
-        dep_subject_risk(Some(decision(25, 0.97)), false)
-            > dep_subject_risk(Some(decision(25, 0.96)), false)
-    );
-}
-
-/// A clean level never fires, so a graded-clean dependency must rank below
-/// an ungraded one carrying a suspicious-or-worse member trait.
-#[test]
-fn clean_verdict_ranks_below_a_severe_finding() {
-    assert!(dep_subject_risk(None, true) > dep_subject_risk(Some(clean(0.01)), false));
-}
-
-/// Registry-provenance-only subjects have no risk signal at all.
-#[test]
-fn ungraded_and_unremarkable_ranks_last() {
-    assert!(dep_subject_risk(Some(clean(0.01)), false) > dep_subject_risk(None, false));
-    assert!(dep_subject_risk(None, true) > dep_subject_risk(None, false));
 }
 
 fn empty_report() -> cleave::AnalysisReport {
@@ -453,116 +402,32 @@ fn interpret_render_budget_trims_findings_on_the_root() {
     assert!(capped.findings_omitted > 0, "weaker findings were the trim");
 }
 
-/// A fetched dependency is the same kind of prompt as the primary. A package
-/// of suspicious members must be trimmed into the shared budget rather than
-/// appended whole — that is the 2 MB call the endpoint refuses.
+/// A hostile member buried in a fetched archive must stay out of both the
+/// primary's admission decision and its prompt, even if the same bytes ship
+/// separately as an ordinary file in the primary.
 #[test]
-fn interpret_render_budgets_a_fat_dependency() {
-    let mut root = cleave::FileAnalysis {
-        id: 0,
-        path: "root.tgz".to_string(),
-        sha256: "r".repeat(64),
-        ..cleave::FileAnalysis::default()
-    };
-    root.findings.push(finding(
-        "root/notable",
-        "primary package finding",
-        cleave::Criticality::Notable,
-    ));
-    let dep = cleave::FileAnalysis {
-        id: 1,
-        parent_id: Some(0),
-        depth: 1,
-        rel: cleave::types::Rel::Fetched,
-        path: "dep.tgz".to_string(),
-        sha256: "d".repeat(64),
-        ..cleave::FileAnalysis::default()
-    };
-    // The dependency's hostile evidence sits in a member, as real evidence
-    // does: the package archive itself is a container, which the LLM view
-    // never spends a slot on. Only the graft root carries `Rel::Fetched`;
-    // its members are ordinary, so they belong to the dependency's subject.
-    let mut hit = cleave::FileAnalysis {
-        id: 2,
-        parent_id: Some(1),
-        depth: 2,
-        path: "dep.tgz!!index.js".to_string(),
-        file_type: "javascript".to_string(),
-        sha256: "h".repeat(64),
-        size: 100,
-        score: 100,
-        ..cleave::FileAnalysis::default()
-    };
-    hit.findings.push(finding(
-        "dep/hostile",
-        "DEP_MEMBER_HIT",
-        cleave::Criticality::Hostile,
-    ));
-    let mut files = vec![windowed(root), dep, windowed(hit)];
-    for i in 0..30 {
-        let mut member = cleave::FileAnalysis {
-            id: 10 + i,
-            parent_id: Some(1),
-            depth: 2,
-            path: format!("dep.tgz!!m{i}.py"),
-            file_type: "python".to_string(),
-            sha256: format!("{:064x}", i + 3),
-            size: 100,
-            ..cleave::FileAnalysis::default()
-        };
-        member.findings.push(finding(
-            &format!("objectives/member::m{i}"),
-            &format!("MEMBER_{i} {}", "z".repeat(8_000)),
-            cleave::Criticality::Suspicious,
-        ));
-        files.push(windowed(member));
+fn fetched_members_never_supply_file_evidence() {
+    let (mut report, ..) = provenance_fixture();
+    let mut child = report.files[1].clone();
+    child.id = 3;
+    child.depth = 2;
+    child.parent_id = Some(1);
+    child.rel = Rel::Member;
+    child.path = "dep.tgz!!Attach.java".to_string();
+    child.sha256.clone_from(&report.files[0].sha256);
+    child.findings[0].desc = "fetched member finding".into();
+    report.files.push(child);
+    let ctx = interpret("root.tgz", &"r".repeat(64), None, &report);
+    assert!(ctx.contains("primary package finding"), "{ctx}");
+    for excluded in [
+        "fetched member finding",
+        "dependency package finding",
+        "dep.tgz",
+        "new package",
+        "== DEP",
+    ] {
+        assert!(!ctx.contains(excluded), "{ctx}");
     }
-    let mut report = empty_report();
-    report.files = files;
-    let edge: fletch::fetch::FetchRecord = serde_json::from_value(serde_json::json!({
-        "source_sha256": "r".repeat(64),
-        "kind": "dependency",
-        "locator": "pkg:test/fat@1",
-        "content_sha256": "d".repeat(64),
-        "fetched_at": 1,
-        "served": "network",
-        "outcome": "ok",
-    }))
-    .unwrap();
-    let deps = vec![DepResult {
-        sha256: "d".repeat(64),
-        locator: "pkg:test/fat@1".to_string(),
-        url: "https://example.test/fat.tgz".to_string(),
-        size: 0,
-        provenance: None,
-        verdict: Some(Decision {
-            class: Classification::Hostile,
-            probability: 0.97,
-            threshold: 0.5,
-            level: Level::Manual,
-        }),
-        members: MemberEvals::new(),
-        upload: None,
-    }];
-    let ctx = interpret(
-        "root.tgz",
-        &"r".repeat(64),
-        None,
-        &[edge],
-        &deps,
-        &[],
-        &report,
-    );
-    assert!(
-        ctx.len() <= INTERPRET_PROMPT_BUDGET_BYTES,
-        "prompt {} exceeds {}",
-        ctx.len(),
-        INTERPRET_PROMPT_BUDGET_BYTES
-    );
-    assert!(
-        ctx.contains("DEP_MEMBER_HIT"),
-        "the dependency's own hit stays: {ctx}"
-    );
 }
 
 /// A report shaped like a real fetched-dependency scan: the sample's
@@ -794,51 +659,6 @@ fn provenance_fixture() -> (
     (report, edges, deps, registries)
 }
 
-#[test]
-fn interpret_context_puts_provenance_before_each_packages_traits() {
-    let (report, edges, deps, registries) = provenance_fixture();
-
-    let ctx = interpret(
-        "root.tgz",
-        &"r".repeat(64),
-        None,
-        &edges,
-        &deps,
-        &registries,
-        &report,
-    );
-    // The local root has no fetch record or registry identity, so its block
-    // opens straight into its findings; the dependency's provenance leads its.
-    let primary_trait = ctx.find("primary package finding").unwrap();
-    let dep_header = ctx.find("== DEP pkg:test/dep@1").unwrap();
-    let dep_provenance = ctx.get(dep_header..).unwrap().find("provenance=").unwrap() + dep_header;
-    let dep_trait = ctx.find("dependency package finding").unwrap();
-    assert!(
-        !ctx.get(..primary_trait).unwrap().contains("provenance="),
-        "{ctx}"
-    );
-    assert!(primary_trait < dep_header);
-    assert!(dep_provenance < dep_trait);
-    assert_eq!(ctx.matches("dependency package finding").count(), 1);
-    // The record is projected for the grader: identity plus whichever
-    // credibility signals the registry supplied, not the full normalized
-    // record (see `project_registry_record`) — and never the provider
-    // document behind it.
-    assert!(
-        ctx.contains(r#""record":{"package":"test/dep@1"}"#),
-        "{ctx}"
-    );
-    assert!(
-        !ctx.contains("provider_only") && !ctx.contains(r#""raw""#),
-        "provider documents must not reach the grader: {ctx}"
-    );
-    assert!(ctx.contains(r#""source_path":"root.tgz""#));
-    assert!(
-        !ctx.contains(":null"),
-        "sparse records must omit nulls: {ctx}"
-    );
-}
-
 /// What the terminal nests under a card for `fetched`: each dependency's
 /// own card, as plain text.
 fn dependency_text(fetched: Fetched<'_>, report: &cleave::AnalysisReport, cleared: bool) -> String {
@@ -1012,9 +832,6 @@ fn interpret_provenance_carries_identity_and_drops_provider_documents() {
         "unload-0.0.1.tgz",
         &"r".repeat(64),
         Some(&provenance),
-        &[],
-        &[],
-        &[],
         &report,
     );
     let line = ctx
@@ -1217,15 +1034,7 @@ fn interpret_render_carries_file_identity_for_unregistered_artifacts() {
     let mut report = empty_report();
     report.files = [root, pe, macho, docx].into_iter().map(windowed).collect();
 
-    let ctx = interpret(
-        "vendor-bundle.zip",
-        &"r".repeat(64),
-        None,
-        &[],
-        &[],
-        &[],
-        &report,
-    );
+    let ctx = interpret("vendor-bundle.zip", &"r".repeat(64), None, &report);
 
     // Every artifact keeps a header naming what it claims to be. Each claim
     // is checked inside its own member's section: the PE and the document
@@ -1378,9 +1187,6 @@ fn interpret_shows_the_grader_a_filename_not_its_directories() {
         "/corpus/samples/benign/x.whl",
         &"a".repeat(64),
         None,
-        &[],
-        &[],
-        &[],
         &report,
     );
     assert!(ctx.contains("== PRIMARY x.whl =="), "{ctx}");
@@ -1417,9 +1223,6 @@ fn metadata_only_root_keeps_provenance_without_a_duplicate_graft() {
         "removed@1.registry.json",
         &"a".repeat(64),
         Some(&provenance),
-        &[],
-        &[],
-        &[],
         &report,
     );
     // The record reaches the grader; the provider document behind it does not.
@@ -1429,36 +1232,4 @@ fn metadata_only_root_keeps_provenance_without_a_duplicate_graft() {
 
     report.files[0].file_type = "npm".to_string();
     assert!(root_needs_registry_graft(&report));
-}
-
-#[test]
-fn notable_composite_with_registry_source_selects_dependency_provenance() {
-    let registry_id = 9;
-    let mut artifact = cleave::FileAnalysis {
-        id: 4,
-        ..cleave::FileAnalysis::default()
-    };
-    artifact.findings.push(finding(
-        "package/composite",
-        "",
-        cleave::Criticality::Notable,
-    ));
-    let mut artifact_json = serde_json::to_value(&artifact).unwrap();
-    artifact_json["composite_sources"] = serde_json::json!({
-        "package/composite": [{"file": registry_id}]
-    });
-    let artifact: cleave::FileAnalysis = serde_json::from_value(artifact_json).unwrap();
-    let registry = cleave::FileAnalysis {
-        id: registry_id,
-        rel: cleave::types::Rel::Registry,
-        role: cleave::types::Role::Sidecar,
-        ..cleave::FileAnalysis::default()
-    };
-    let mut report = empty_report();
-    report.files = vec![artifact, registry];
-    assert!(provenance_has_notable_match(
-        &ReportIndex::new(&report),
-        &[4].into_iter().collect(),
-        registry_id,
-    ));
 }

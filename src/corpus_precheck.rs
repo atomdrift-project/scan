@@ -1357,7 +1357,9 @@ const LEGACY_TRAITS_LEN: usize = 5;
 /// The policy, pure so the tests can hold it still: rule 1 (same analyzer,
 /// any verdict adopted) or rule 2 (OK under any analyzer, at any age).
 fn standing_of(rec: Record, my_traits: Option<&str>, lookup: Lookup) -> Standing {
-    if same_analyzer(&rec, my_traits) {
+    // A good label settles the bytes even if the raw scan still fires under
+    // a different ruleset. Do not substitute a local scan for that ruling.
+    if rec.review_label() == Some(ReviewLabel::Good) || same_analyzer(&rec, my_traits) {
         return Standing::Adopt(rec.into());
     }
     // Rule 2: clean, benign if anyone assigned a class, and corroborated. A
@@ -1577,6 +1579,22 @@ mod tests {
         let pending = answer("pkg:npm/c@1").replacen('{', r#"{"state":"pending","#, 1);
         let out = hits(&asked, &pending);
         assert!(out.is_empty(), "a pending record was taken as a verdict");
+    }
+
+    #[test]
+    fn a_good_label_survives_a_ruleset_change_and_a_raw_alarm() {
+        for lookup in [Lookup::PackageCoordinate, Lookup::DownloadedBytes] {
+            let record = Record {
+                fires_at: Level::At(185),
+                label: Some(ReviewLabel::Good),
+                traits_version: Some("older".into()),
+                ..Record::default()
+            };
+            assert!(matches!(
+                standing_of(record, Some("newer"), lookup),
+                Standing::Adopt(v) if v.reviewed == Some(ReviewLabel::Good)
+            ));
+        }
     }
 
     #[test]

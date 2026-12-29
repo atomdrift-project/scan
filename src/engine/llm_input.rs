@@ -17,6 +17,7 @@ use std::io::Read as _;
 
 use serde::{Deserialize, Serialize};
 
+use super::llm::ScanDecisions;
 use super::{
     DependencyAttention, FindingCounts, HopperRoute, MemberEvals, PendingLlm, ScanResult, UploadDoc,
 };
@@ -28,7 +29,8 @@ use crate::model::{Classification, Decision, Level, Model};
 /// this module or in the types it stores ([`UploadDoc`], [`Admitted`], and
 /// those inside them): a blob of any other format decodes as absent, and the
 /// worker that reads it falls back to a full analysis.
-pub const LLM_INPUT_FORMAT: u8 = 4;
+/// Earlier inputs may include a dependency's evidence in the file prompt.
+pub const LLM_INPUT_FORMAT: u8 = 5;
 
 /// The largest input [`LlmInput::encode`] returns, half of hopper's 16 MiB
 /// cap on a stored input.
@@ -97,6 +99,7 @@ struct Stored<'a> {
     version: Cow<'a, str>,
     analyzed_at: Cow<'a, str>,
     analysis_ms: u64,
+    // The artifact as admitted. Combine the external verdict only for display.
     classification: Classification,
     probability: f32,
     threshold: f32,
@@ -104,6 +107,7 @@ struct Stored<'a> {
     /// [`PendingLlm::ctx`]: the sanitized render the model reads.
     ctx: Cow<'a, str>,
     admitted: Admitted,
+    dependency: Option<Decision>,
     upload: Cow<'a, UploadDoc>,
 }
 
@@ -140,12 +144,13 @@ impl LlmInput {
             version: Cow::Borrowed(&result.version),
             analyzed_at: Cow::Borrowed(&result.analyzed_at),
             analysis_ms,
-            classification: result.classification,
-            probability: result.probability,
-            threshold: result.threshold,
-            level: result.level,
+            classification: pending.decisions.artifact.class,
+            probability: pending.decisions.artifact.probability,
+            threshold: pending.decisions.artifact.threshold,
+            level: pending.decisions.artifact.level,
             ctx: Cow::Borrowed(&pending.ctx),
             admitted: pending.admitted,
+            dependency: pending.decisions.dependency,
             upload: Cow::Borrowed(upload),
         };
         let mut out = Vec::with_capacity(64 << 10);
@@ -261,8 +266,24 @@ impl LlmInput {
             level,
             ctx,
             admitted,
+            dependency,
             upload,
         } = self.stored;
+        let decisions = ScanDecisions {
+            artifact: Decision {
+                class: classification,
+                probability,
+                threshold,
+                level,
+            },
+            dependency,
+        };
+        let Decision {
+            class: classification,
+            probability,
+            threshold,
+            level,
+        } = decisions.combined();
         ScanResult {
             classification,
             dependency_attention: DependencyAttention::default(),
@@ -293,6 +314,7 @@ impl LlmInput {
             pending_llm: Some(PendingLlm {
                 ctx: ctx.into_owned(),
                 admitted,
+                decisions,
             }),
             analysis_cached: false,
             interpret_ms: 0,

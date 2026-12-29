@@ -100,6 +100,35 @@ pub fn record_measured(
     Ok(())
 }
 
+/// Record rule-based drift opinions from a comparison built without raw
+/// baseline bytes (for example against a stored version 8 result from Hopper).
+///
+/// The drift LLM is skipped because there is no unified text patch to inspect;
+/// `patch` carries a deterministic SHA-256 digest of the diff report instead.
+///
+/// # Errors
+/// When the diff digest or upload opinion cannot be encoded.
+pub fn record_stored_rules(
+    change: &Change<'_>,
+    base: &str,
+    size: u64,
+    model: &Model,
+    doc: &mut UploadDoc,
+) -> Result<()> {
+    if doc.verdict().is_none() {
+        return Ok(());
+    }
+    let patch = stored_diff_digest(change)?;
+    record_rules(change, base, &patch, size, model, doc)
+}
+
+fn stored_diff_digest(change: &Change<'_>) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"stored-v8-diff\0");
+    serde_json::to_writer(crate::digest::Hashing(&mut hash), &change.compared().diff)?;
+    Ok(crate::digest::hex(&hash.finalize()))
+}
+
 pub(super) fn patch_digest(change: &Change<'_>, retain: bool) -> Result<String> {
     let mut hash = Sha256::new();
     let writer = crate::digest::Hashing(&mut hash);
@@ -339,5 +368,59 @@ mod tests {
             ..cleave::Finding::default()
         });
         assert!(admits_drift_llm(&comparison(&file)));
+    }
+
+    #[test]
+    fn stored_diff_digest_is_deterministic_and_sensitive_to_changes() -> Result<()> {
+        let make = |crit| {
+            let mut report = AnalysisReport::new(cleave::types::TargetInfo::default());
+            report.diff = Some(DiffReportV1 {
+                old_root: "old".to_owned(),
+                new_root: "new".to_owned(),
+                release: Default::default(),
+                summary: Default::default(),
+                scopes: ScopeDiffs::default(),
+                files: vec![FileDiffEntry {
+                    path: "<root>!!index.js".to_owned(),
+                    file_type: Some("javascript".to_owned()),
+                    status: FileStatus::Changed,
+                    identity: None,
+                    scopes: ScopeDiffs {
+                        traits: Some(ScopeDiff {
+                            added: vec![TraitChange {
+                                id: "objectives/exfiltration/http/post".to_owned(),
+                                crit,
+                                ..TraitChange::default()
+                            }],
+                            ..ScopeDiff::default()
+                        }),
+                        ..ScopeDiffs::default()
+                    },
+                    old_formula: None,
+                    new_formula: None,
+                    findings: Vec::new(),
+                }],
+            });
+            report
+        };
+        let options = cleave::AnalysisOptions::default();
+        let old = Side {
+            name: "pkg@1.0.0",
+            path: std::path::Path::new("pkg-1.0.0.tgz"),
+        };
+        let new = Side {
+            name: "pkg@1.0.1",
+            path: std::path::Path::new("pkg-1.0.1.tgz"),
+        };
+        let c1 = Change::from_compared(old, new, &options, make(Criticality::Suspicious));
+        let c2 = Change::from_compared(old, new, &options, make(Criticality::Suspicious));
+        let c3 = Change::from_compared(old, new, &options, make(Criticality::Hostile));
+        let d1 = stored_diff_digest(&c1)?;
+        let d2 = stored_diff_digest(&c2)?;
+        let d3 = stored_diff_digest(&c3)?;
+        assert_eq!(d1.len(), 64);
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3);
+        Ok(())
     }
 }

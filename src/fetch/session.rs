@@ -560,6 +560,9 @@ impl FetchSession {
                 .into_iter()
                 .map(|plan| self.fetch_group(plan, &corpus))
                 .collect();
+            if let Some(precheck) = &self.precheck {
+                check_downloads(&mut batch, |shas| precheck.shas(shas));
+            }
             let analyzed = self.analyze_batch(&mut batch);
             for (group, analysis) in batch.into_iter().zip(analyzed) {
                 self.merge_group(report, group, analysis, &mut next);
@@ -1197,7 +1200,6 @@ impl FetchSession {
             } else {
                 None
             },
-            precheck: self.precheck.as_deref(),
         };
         let fanout = cleave::pool_has_headroom();
         // `Payloads::analyze` calls `cleave::analyze_bytes_owned`, which lazily
@@ -1739,6 +1741,37 @@ pub(super) fn precheck_keys<'a>(
         }
     }
     (by_name, by_digest)
+}
+
+/// Resolve downloaded digests before consulting the local analysis cache.
+/// A warm report predates any subsequent review. Ask once per distinct digest
+/// and leave unanswered payloads on the ordinary cache/analysis path.
+pub(super) fn check_downloads(
+    batch: &mut [GroupFetch],
+    lookup: impl FnOnce(&[String]) -> HashMap<String, Standing>,
+) {
+    let mut pending = Vec::new();
+    let mut shas = HashSet::new();
+    for landed in batch.iter_mut().flat_map(|group| &mut group.landed) {
+        if matches!(landed.standing, Standing::Analyze)
+            && delivered_bytes(&landed.record)
+            && let Some(sha) = landed.record.content_sha256.as_mut()
+            && crate::digest::is_sha256(sha)
+        {
+            sha.make_ascii_lowercase();
+            shas.insert(sha.as_str());
+            pending.push((sha.as_str(), &mut landed.standing));
+        }
+    }
+    if !pending.is_empty() {
+        let shas: Vec<_> = shas.into_iter().map(str::to_owned).collect();
+        let answers = lookup(&shas);
+        for (sha, slot) in pending {
+            if let Some(answer) = answers.get(sha) {
+                slot.clone_from(answer);
+            }
+        }
+    }
 }
 
 /// The later landings of a payload that lands more than once in `batch`,

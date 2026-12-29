@@ -102,3 +102,107 @@ fn a_hostile_finding_keeps_a_benign_read_l0_on_the_deploy_level() {
         assert!(moved.is_none());
     }
 }
+
+#[test]
+fn the_file_gate_and_blend_ignore_a_fetched_alarm() {
+    use crate::engine::pipeline::external_ids;
+    use crate::engine::retention::parents;
+    use cleave::types::{Facts, Rel};
+    let Some(dir) = crate::env::path(crate::env::SCAN_MODELS_DIR) else {
+        return;
+    };
+    let model = Model::load(&dir, None, None).expect("load model");
+    let mut report = AnalysisReport::new(cleave::TargetInfo::default());
+    let root = cleave::FileAnalysis {
+        id: 0,
+        path: "auto.zip".into(),
+        ..Default::default()
+    };
+    let dep = cleave::FileAnalysis {
+        id: 1,
+        path: "sdk.zip".into(),
+        parent_id: Some(0),
+        depth: 1,
+        rel: Rel::Fetched,
+        ..Default::default()
+    };
+    let mut child = cleave::FileAnalysis {
+        id: 2,
+        path: "sdk.zip!!Attach.java".into(),
+        parent_id: Some(1),
+        depth: 2,
+        ..Default::default()
+    };
+    let finding = cleave::Finding {
+        crit: cleave::Criticality::Hostile,
+        ..Default::default()
+    };
+    child.findings.push(finding.clone());
+    report.files = vec![root, dep, child];
+    let compact = cleave::types::compact::compact_from_files(&report.files, Facts::Full);
+    let external = external_ids(&compact.files, &parents(&compact.files));
+    let clean = Decision {
+        class: Classification::Benign,
+        probability: 0.0008397244,
+        threshold: 0.6,
+        level: Level::Clean,
+    };
+    let hostile = Decision {
+        class: Classification::Hostile,
+        probability: 0.9999884,
+        threshold: 0.7,
+        level: Level::At(185),
+    };
+    let mut decisions = ScanDecisions {
+        artifact: clean,
+        dependency: None,
+    };
+    decisions.include(hostile, external.contains(&2));
+    assert_eq!(decisions.artifact, clean);
+    assert_eq!(decisions.combined(), hostile);
+
+    let req = ClassifyRequest::new("auto.zip", std::path::Path::new(""), &model);
+    let run = |typed: &AnalysisReport| {
+        interpret(
+            typed,
+            &external,
+            "sha",
+            decisions,
+            &req,
+            Some(Box::new(|| {})),
+        )
+    };
+    let skipped = run(&report);
+    assert_eq!(skipped.gate, Some(LlmGate::NotAdmitted));
+    assert!(skipped.pending.is_none() && skipped.context.is_none());
+
+    // The same evidence inside the artifact admits the artifact on its own
+    // score. A benign opinion of that artifact cannot clear the dependency.
+    report.files[0].findings.push(finding);
+    let pending = run(&report).pending.expect("own finding admitted");
+    assert_eq!(pending.admitted.levels().fired, Level::Clean);
+    assert!(!pending.ctx.contains("Attach.java"));
+    let read = benign_read(Classification::Benign, clean.class, clean.level, true, true);
+    assert_eq!(
+        pending.decisions.interpreted("auto.zip", &model, &read),
+        hostile
+    );
+    let cleared = ScanDecisions {
+        artifact: hostile,
+        dependency: Some(Decision {
+            level: Level::At(200),
+            ..hostile
+        }),
+    };
+    let read = benign_read(
+        Classification::Benign,
+        hostile.class,
+        hostile.level,
+        false,
+        false,
+    );
+    assert_eq!(
+        cleared.interpreted("auto.zip", &model, &read),
+        cleared.dependency.expect("still hostile")
+    );
+}

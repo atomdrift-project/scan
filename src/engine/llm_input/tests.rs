@@ -162,6 +162,7 @@ fn pending_result(report: &cleave::types::CompactReport) -> ScanResult {
     result.sha256 = sha('a');
     result.classification = Classification::Hostile;
     result.probability = 0.97;
+    result.threshold = verdict.threshold;
     result.level = Level::At(12);
     result.path = "pkg/evil-1.0.0.tgz".to_string();
     result.file_type = "npm".to_string();
@@ -189,6 +190,10 @@ fn pending_result(report: &cleave::types::CompactReport) -> ScanResult {
     result.pending_llm = Some(PendingLlm {
         ctx: "FILE pkg/evil.js\nH exfiltrates ~/.npmrc to https://203.0.113.7/x\n".to_string(),
         admitted,
+        decisions: ScanDecisions {
+            artifact: verdict,
+            dependency: Some(decision(Classification::Suspicious, 0.71, Level::At(60))),
+        },
     });
     result
 }
@@ -244,6 +249,7 @@ fn round_trip_keeps_what_the_pass_reads_and_the_amendment_posts() {
     );
     assert_eq!(now.ctx, was.ctx);
     assert_eq!(now.admitted, was.admitted);
+    assert_eq!(now.decisions, was.decisions);
     // The amendment re-posts the same body the original would have.
     assert_eq!(body(&resumed), body(&original));
 }
@@ -309,7 +315,7 @@ fn a_foreign_or_damaged_blob_is_absent() {
     newer[4] = LLM_INPUT_FORMAT + 1;
     assert!(LlmInput::decode(&newer).is_none(), "another format");
     let mut older = blob.clone();
-    older[4] = 0;
+    older[4] = 4; // May contain a mixed file/dependency prompt.
     assert!(LlmInput::decode(&older).is_none(), "an older format");
     assert!(
         LlmInput::decode(&blob[..blob.len() / 2]).is_none(),

@@ -22,7 +22,7 @@ use super::render_cards::{CardHead, CardProvenance, dependency_cards, terminal_c
 use super::render_context::{
     Fetched, ReportIndex, interpret_user_message, render_dependency_context,
 };
-use super::retention::{apply_report_retention, fixture_subtree, kept_members, parents};
+use super::retention::{apply_report_retention, fixture_subtree, kept_members, own_nodes, parents};
 use super::score_memo::{ScoreTable, Stored};
 use super::v8::{Inputs as UploadInputs, Listed, OwnReading, UploadDoc};
 use super::verdict::{
@@ -41,7 +41,7 @@ use crate::model::{Classification, Decision, Level, Model, RouteScore, SkippedRo
 
 use super::juror::{Jury, jury};
 pub use super::llm::{CpuLease, PendingLlm, apply_pending_interpretation};
-use super::llm::{blend_interpretation, blend_upload, interpret};
+use super::llm::{ScanDecisions, blend_upload, interpret};
 
 /// What `classify_report` needs besides the report itself. Build one with
 /// [`ClassifyRequest::new`] and override the optional context with struct
@@ -129,9 +129,8 @@ pub(crate) struct OutputNeeds {
     /// Build the rendered terminal/tiny context body.
     pub render_context: bool,
     /// Capture and grade each fetched dependency's standalone report
-    /// (`dependency_results`) for hopper renewal. Without this — or one of the
-    /// render/LLM surfaces above — a scan drops them unread, so the capture
-    /// and the per-dependency model pass are skipped entirely.
+    /// (`dependency_results`) for hopper renewal. A dependency appendix also
+    /// needs these. Otherwise skip the capture and per-dependency model pass.
     pub deps_for_upload: bool,
     /// Build the version 8 body a hopper renewal sends
     /// ([`ScanResult::upload`]), and one for each dependency graded.
@@ -230,9 +229,8 @@ pub(crate) fn classify_report(
     mut req: ClassifyRequest<'_>,
 ) -> Result<ClassifiedReport> {
     let started = Instant::now();
-    let cpu_lease = req.cpu_lease.take();
-
     let mut prepared = prepare(report, &req);
+    let cpu_lease = req.cpu_lease.take();
     if req.cancellation.is_some_and(|c| c.load(Ordering::Relaxed)) {
         bail!("analysis cancelled during reference fetching");
     }
@@ -245,38 +243,37 @@ pub(crate) fn classify_report(
         .flatten();
     drop(req.root_bytes.take());
     let (mut scored, dependency_results) = score_and_grade(&mut prepared, &req)?;
-    let index = ReportIndex::new(&prepared.typed);
+    let initial = scored.decisions.combined();
     // Pinned only now, after featurization: a backref is a conclusion about
     // *another* artifact, and fed as a feature of this one it would teach the
     // model that declaring dependencies is itself malicious.
     inject_dependency_backrefs(&mut prepared.compact, &std::mem::take(&mut scored.backrefs));
-    let top_findings =
-        extract_top_findings(root_findings(&prepared.compact), scored.decision.class);
+    let top_findings = extract_top_findings(root_findings(&prepared.compact), initial.class);
 
     let root = prepared.compact.files.first();
     let sha256 = root.map_or_else(String::new, |f| f.sha.clone());
-    let fetched = Fetched {
-        edges: &prepared.fetch.records,
-        deps: &dependency_results,
-        registries: &prepared.fetch.registries,
-    };
-    let mut decision = scored.decision;
     let interpret_started = Instant::now();
     let llm = interpret(
         &prepared.typed,
-        &index,
-        fetched,
+        &scored.external,
         &sha256,
-        decision,
+        scored.decisions,
         &req,
         cpu_lease,
     );
-    if let Some(Interpretation::Graded(graded)) = &llm.interpretation {
-        blend_interpretation(req.label, req.model, graded, &mut decision);
-    }
+    let decision = match &llm.interpretation {
+        Some(Interpretation::Graded(graded)) => {
+            scored.decisions.interpreted(req.label, req.model, graded)
+        }
+        _ => initial,
+    };
 
     #[cfg(feature = "local-gui-canary")]
-    let gui_cap = gui_cap(gui_launcher, &scored, &prepared, &llm, &mut decision, &req);
+    let (decision, gui_cap) = {
+        let mut decision = decision;
+        let cap = gui_cap(gui_launcher, &scored, &prepared, &llm, &mut decision, &req);
+        (decision, cap)
+    };
 
     // The rules this analysis ran under, read once so the juror, the upload
     // and the stored report name the same ones.
@@ -285,7 +282,7 @@ pub(crate) fn classify_report(
     let jury = jury(
         &prepared.compact,
         &decision,
-        &scored.decision,
+        &initial,
         installed.as_ref(),
         &req,
     );
@@ -327,11 +324,10 @@ pub(crate) fn classify_report(
             provenance: CardProvenance::default(),
         };
         render(
-            &prepared.typed,
-            &index,
-            fetched,
+            &prepared,
+            &dependency_results,
             card,
-            &scored.members,
+            &scored,
             llm.context.as_deref(),
             &req,
         )
@@ -531,6 +527,9 @@ fn score_and_grade(
     req: &ClassifyRequest<'_>,
 ) -> Result<(Scored, Vec<DepResult>)> {
     let dependencies = std::mem::take(&mut prepared.fetch.dependencies);
+    if dependencies.is_empty() {
+        return Ok((score(prepared, req)?, Vec::new()));
+    }
     let prepared = &*prepared;
     let (scored, graded) = std::thread::scope(|scope| {
         let (registries, model, cancellation, upload) = (
@@ -619,8 +618,6 @@ struct Prepared {
     /// The typed report: kept whole only when a later stage renders it.
     typed: AnalysisReport,
     compact: CompactReport,
-    /// The sample's own files, captured before fetched content was grafted on.
-    own_shas: HashSet<String>,
     fetch: crate::fetch::FetchOutcome,
     /// Per fetch edge, the length of the reference it cites — the span a
     /// dependency backref pins.
@@ -637,7 +634,10 @@ struct Prepared {
 fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     let needs = req.needs;
     // Text and LLM renders consume the typed report; plain JSON does not.
-    let keep_typed = needs.render_context || needs.llm_view || req.interpret.is_some();
+    let keep_typed = needs.render_context
+        || needs.llm_view
+        || req.interpret.is_some()
+        || req.cpu_lease.is_some();
     // Read before the pipeline consumes `report`: whether cleave produced this
     // analysis or replayed it from its cache is the difference between a
     // request that did the work and one that did not.
@@ -658,13 +658,6 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
         Vec::new()
     };
     report.finalize_moving_filefacts();
-    // The sha256s of the sample's own files, captured before fetching grafts any
-    // external payload onto report.files. The sample's own verdict is featurized
-    // from these alone: fetched content is external — reached via a reference —
-    // and may *escalate* the verdict through the per-file embedded path, but must
-    // never dilute the sample's own aggregate (a benign fetched dependency would
-    // otherwise mask a hostile manifest).
-    let own_shas: HashSet<String> = report.files.iter().map(|f| f.sha256.clone()).collect();
     // Fetch the external references the analysis surfaced and graft each payload
     // into report.files as a uniform node — after finalize() (which populates
     // files[] and the per-file declared references) and before featurization, so
@@ -672,10 +665,8 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     // policy selects a kind.
     //
     // Standalone per-dependency captures (and their grading) exist for hopper
-    // uploads, the LLM query payload, and the rendered dependency appendix. When
-    // none of those consumers is active — a plain JSON scan with no upload
-    // target — skip the capture up front.
-    let capture_deps = needs.deps_for_upload || keep_typed;
+    // uploads and the dependency appendix. File interpretation needs neither.
+    let capture_deps = needs.deps_for_upload || (needs.render_context && !needs.llm_view);
     if let Some(p) = req.phase {
         p.set("fetch+graft");
     }
@@ -705,9 +696,8 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     // child `registry` node and correlate the two with a `scope: package`
     // composite. The `--follow` path does the equivalent per fetched dependency
     // inside `orchestrate`; here the registry record is the root's own. Runs
-    // after `orchestrate` (so the registry node sits outside the sample's own
-    // `own_shas` aggregate, like other grafted content) and before `strip` (so a
-    // package composite's `trait_refs` keep their building-block traits).
+    // after `orchestrate` and before `strip` so package composites keep their
+    // building-block traits.
     // A metadata-only `pkg` fallback analyzes the `*.registry.json` document as
     // the root itself; it keeps its provenance for interpret but gets no
     // duplicate graft.
@@ -761,7 +751,6 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     Prepared {
         typed: report,
         compact,
-        own_shas,
         fetch,
         ref_lengths,
         listed,
@@ -859,9 +848,10 @@ fn read_root(
 /// them: the elevated decision, and the dependency verdicts to pin back onto
 /// the files that declared them.
 struct Scored {
-    /// The verdict: the root's, floored, raised by its worst member or adopted
-    /// dependency verdict.
-    decision: Decision,
+    /// The file and the external evidence stay independent through LLM review.
+    decisions: ScanDecisions,
+    /// Node IDs outside the artifact's upload tree.
+    external: HashSet<u32>,
     /// What the model alone concluded; see [`ScanResult::model`].
     model: Decision,
     /// The gravest trait-floor firing anywhere; see [`ScanResult::floor`].
@@ -886,13 +876,15 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     // fetched this is the whole report; otherwise drop the grafted payloads so
     // they can't dilute the aggregate (they still classify individually via the
     // embedded pass over the full report, where a hostile one elevates).
-    let fetched = !prepared.fetch.records.is_empty();
-    let fixture_ids = fixture_ids(compact);
+    let parents = parents(&compact.files);
+    let external = external_ids(&compact.files, &parents);
+    let fixture_ids = fixture_subtree(&compact.files, &parents);
+    drop(parents);
     let root_for_scoring = scoring_root(compact, &fixture_ids);
     let parsed = parent_features(
         compact,
         needs,
-        fetched.then_some(&prepared.own_shas),
+        &external,
         &fixture_ids,
         root_for_scoring.as_deref(),
     );
@@ -900,7 +892,17 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
     let root = compact.files.first();
     let file_type = root.map_or("unknown", |f| f.file_type.as_str());
     let cancelled = req.cancellation.map(Arc::as_ref);
-    let embedded = || score_embedded_files(compact, label, needs, &parsed, model, cancelled);
+    let embedded = || {
+        score_embedded_files(
+            compact,
+            label,
+            needs,
+            &parsed,
+            model,
+            cancelled,
+            &prepared.fetch.adopted,
+        )
+    };
     // Neither the root's reading nor its members' waits on the other, and
     // over a report of many files each is long: one after the other they
     // were 0.65 s of a 9,600-file APK's verdict. The members are read from
@@ -1010,15 +1012,18 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         (floor, None) | (None, floor) => floor,
     };
 
-    // Elevate the container by its worst member and by any adopted dependency
-    // verdict, so a hostile dependency weighs the same whether this scan
-    // computed the verdict or the corpus handed it over.
-    let elevated = worst_member(elevating_members())
-        .into_iter()
-        .chain(adopted)
-        .filter(|worst| decision_outranks(worst, &decision))
-        .reduce(graver);
-    if let Some(worst) = elevated {
+    let mut decisions = ScanDecisions {
+        artifact: root.verdict,
+        dependency: adopted.into_iter().reduce(graver),
+    };
+    for member in elevating_members() {
+        decisions.include(
+            member.decision(),
+            u32::try_from(member.id).is_ok_and(|id| external.contains(&id)),
+        );
+    }
+    let worst = decisions.combined();
+    if decision_outranks(&worst, &decision) {
         tracing::info!(
             path = %label,
             original_probability = format!("{:.4}", decision.probability),
@@ -1027,11 +1032,11 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
             elevated_threshold = format!("{:.4}", worst.threshold),
             "elevated archive classification due to embedded file",
         );
-        decision = worst;
     }
 
     Ok(Scored {
-        decision,
+        decisions,
+        external,
         model: model_decision,
         floor,
         root,
@@ -1378,7 +1383,7 @@ fn classify_dependency(
     let ctx = model.ctx();
     let needs = model.raw_needs(report.files.iter().map(|f| f.file_type.as_str()));
 
-    // The container's own verdict. No own_shas filtering: this report is the one
+    // The container's own verdict. No external files here: this report is the one
     // cleave produced for the dependency's bytes alone, before anything was
     // grafted onto it, so every file in it is the dependency's own.
     let fixture_ids = fixture_ids(report);
@@ -1386,7 +1391,7 @@ fn classify_dependency(
     let parsed = parent_features(
         report,
         needs,
-        None,
+        &HashSet::new(),
         &fixture_ids,
         root_for_scoring.as_deref(),
     );
@@ -1443,6 +1448,7 @@ fn classify_dependency(
         &parsed,
         model,
         cancellation.map(Arc::as_ref),
+        &HashMap::new(),
     )?
     .into_iter()
     .map(|ef| (ef.id, ef))
@@ -1459,6 +1465,16 @@ fn classify_dependency(
         skip,
         members,
     }))
+}
+
+/// Use the same containment boundary as UploadDoc. A digest can occur both
+/// in the artifact and in a separately fetched package.
+pub(super) fn external_ids(nodes: &[CompactFile], parents: &[Option<usize>]) -> HashSet<u32> {
+    nodes
+        .iter()
+        .zip(own_nodes(nodes, parents))
+        .filter_map(|(file, own)| (!own).then_some(file.id))
+        .collect()
 }
 
 fn fixture_ids(report: &CompactReport) -> HashSet<u32> {
@@ -1520,18 +1536,22 @@ fn scoring_root<'a>(
 fn parent_features(
     report: &CompactReport,
     needs: RawNeeds,
-    keep: Option<&HashSet<String>>,
+    external: &HashSet<u32>,
     fixture_ids: &HashSet<u32>,
     root: Option<&CompactFile>,
 ) -> ParsedReport {
-    if fixture_ids.is_empty() {
-        return ParsedReport::from_compact_report(report, needs, keep);
+    if fixture_ids.is_empty() && external.is_empty() {
+        return ParsedReport::from_compact_report(report, needs, None);
     }
     let files: Vec<_> = root
         .into_iter()
-        .chain(report.files.iter().skip(1).filter(|file| {
-            !fixture_ids.contains(&file.id) && keep.is_none_or(|shas| shas.contains(&file.sha))
-        }))
+        .chain(
+            report
+                .files
+                .iter()
+                .skip(1)
+                .filter(|file| !fixture_ids.contains(&file.id) && !external.contains(&file.id)),
+        )
         .collect();
     ParsedReport::from_compact_files(&files, needs)
 }
@@ -1568,6 +1588,7 @@ fn score_embedded_files(
     parent: &ParsedReport,
     model: &Model,
     cancelled: Option<&AtomicBool>,
+    adopted: &HashMap<String, crate::corpus_precheck::Verdict>,
 ) -> Result<Vec<EmbeddedFile>> {
     use rayon::prelude::*;
     let is_cancelled = || cancelled.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -1575,7 +1596,12 @@ fn score_embedded_files(
     let table = ScoreTable::open(root_sha, model, needs);
     let scored_anew = AtomicBool::new(false);
     let (scored, remembered): (Vec<EmbeddedFile>, Vec<_>) = parent
-        .member_inputs(embedded_entries(report))
+        // An adopted node is an identity placeholder. Its bytes were never
+        // analyzed here, and the corpus already supplied its verdict.
+        .member_inputs(
+            embedded_entries(report)
+                .filter(|f| f.rel != cleave::types::Rel::Fetched || !adopted.contains_key(&f.sha)),
+        )
         .into_par_iter()
         .filter_map(|input| {
             let ef = input.file;
@@ -1734,10 +1760,11 @@ fn response_grade(
     req: &ClassifyRequest<'_>,
 ) -> Option<(Classification, u16)> {
     let shown = jury.shown;
+    let initial = scored.decisions.combined();
     let assigned = jury.review.is_some()
         || jury.openhash.as_ref().is_some_and(|o| o.moved_to.is_some())
-        || *decision != scored.decision
-        || scored.decision != scored.model
+        || *decision != initial
+        || initial != scored.model
         || scored
             .floor
             .is_some_and(|f| f.class == shown.class && f.level == shown.level);
@@ -1806,38 +1833,39 @@ fn card_provenance(req: &ClassifyRequest<'_>) -> CardProvenance {
 /// The text render the caller's format asks for: the terminal card, the LLM
 /// payload (`--format interpret`), or its unsanitized form (`--format tiny`).
 fn render(
-    typed: &AnalysisReport,
-    index: &ReportIndex<'_>,
-    fetched: Fetched<'_>,
+    prepared: &Prepared,
+    deps: &[DepResult],
     mut card: CardHead<'_>,
-    members: &MemberEvals,
+    scored: &Scored,
     llm_context: Option<&str>,
     req: &ClassifyRequest<'_>,
 ) -> String {
     if req.needs.llm_view {
         // `--format interpret`: byte-for-byte the user message the live
         // `--llm` query sends — the sanitized render with its annotations
-        // recategorized, just without the system prompt. The dependency
-        // appendix is already part of that render.
+        // recategorized, without the system prompt.
         return interpret_user_message(llm_context.unwrap_or_default()).0;
     }
+    let typed = &prepared.typed;
+    let fetched = Fetched {
+        edges: &prepared.fetch.records,
+        deps,
+        registries: &prepared.fetch.registries,
+    };
+    let index = &ReportIndex::new(typed);
     if req.terminal_card {
         // The terminal card covers the sample's own files; fetched payloads and
         // registry sidecars get their own account below it.
-        let registry_ids: HashSet<u32> = fetched.registries.iter().map(|r| r.file_id).collect();
         let own: Vec<&FileAnalysis> = typed
             .files
             .iter()
-            .filter(|file| !index.is_fetched(file.id) && !registry_ids.contains(&file.id))
+            .filter(|file| !scored.external.contains(&file.id))
             .collect();
         card.provenance = card_provenance(req);
         let dependencies = dependency_cards(fetched, typed, index, card.cleared());
-        return terminal_card(&own, &card, members, dependencies);
+        return terminal_card(&own, &card, &scored.members, dependencies);
     }
-    // The dependency appendix goes to every text format: it is the only place a
-    // render states that a verdict was inherited from something the sample
-    // merely pointed at — naming each dependency, the locator it came from, its
-    // own classification, and its elevated findings.
+    // The tiny format gives external findings their own appendix.
     let mut rendered = crate::interpret::payload::render(typed);
     if let Some(appendix) = render_dependency_context(fetched, typed, index) {
         rendered.push_str(&appendix);
@@ -1900,11 +1928,9 @@ struct DepBackref {
 /// of this artifact, so it is pinned to the root (without a span) and logged,
 /// never dropped.
 ///
-/// The trait carries the dependency's identity twice: `desc` is prose for humans
-/// and the LLM context; `dep` ({locator, sha, type}) is the machine-readable copy
-/// that hopper forwards opaquely so a web front end can render a specific, clickable feed
-/// chip ("depends on hostile npm: zaboodle v1.49" → /file/{sha}) without parsing
-/// the sentence.
+/// The description names the dependency for readers. The structured
+/// `dep` field carries its locator, digest and type for attribution.
+/// Neither belongs in the file LLM's input.
 fn inject_dependency_backref(
     report: &mut CompactReport,
     backref: &DepBackref,
@@ -2037,6 +2063,9 @@ fn adopted_decision(fires_at: Level, active_level: Option<u16>, grid_max: u16) -
 /// against the hostile rules its answer names: a dual-use one is held at
 /// suspicious, never passed up as hostile.
 fn settled_decision(verdict: &crate::corpus_precheck::Verdict, model: &Model) -> Option<Decision> {
+    if verdict.reviewed == Some(crate::hopper::ReviewLabel::Good) {
+        return adopted_decision(Level::Clean, model.active_level(), model.grid_max());
+    }
     let mut decision = adopted_decision(verdict.fires_at, model.active_level(), model.grid_max())?;
     let levels = crate::interpret::LevelContext {
         fired: decision.level,
