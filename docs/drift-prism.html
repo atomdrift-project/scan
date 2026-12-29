@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pixel-mill 4.8.3 · Drift · OpenHash preview</title>
+<link rel="stylesheet" href="drift-terminal.css">
+<style>
+/* Prism's local font files, public header, result page tokens and evidence styles. */
+@font-face{font-family:Inter;font-weight:300 600;src:url(../../prism/static/fonts/inter-latin.woff2)}
+@font-face{font-family:Oxanium;font-weight:700;src:url(../../prism/static/fonts/oxanium-latin.woff2)}
+:root {
+  --ink:#131416; --body:#3f444b; --soft:#626974; --line:#e5e7e9;
+  --blue:#225cc9; --amber:#974307; --green:#17703d;
+  --mono:"SF Mono",Menlo,Consolas,monospace;
+}
+* {box-sizing:border-box}
+body {margin:0;color:var(--ink);font:15px/1.55 Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a,button {color:inherit;text-decoration:none}
+button {font:inherit;background:none;border:0;padding:0;cursor:pointer}
+a:focus-visible,button:focus-visible,summary:focus-visible {outline:2px solid var(--blue);outline-offset:3px}
+[hidden] {display:none!important}
+h1,h2,p,dl,dd {margin:0}
+h1,h2,b,strong {font-weight:600}
+svg {flex:none;vertical-align:middle}
+.wrap {width:min(1112px,100% - 80px);margin-inline:auto}
+.topbar,.identity,.brand,.actions,nav,.control,.caption,.switch,.status {display:flex;align-items:center}
+.topbar,.caption {justify-content:space-between}
+.topbar {min-height:66px;gap:24px}
+.brand {gap:7px;font:700 22px/1 Oxanium,system-ui;letter-spacing:-.6px}
+.atom-logo {width:30px;height:30px;margin-left:-4px}
+.logo-accent {color:#9abe25}
+.identity,.actions {gap:26px}
+.package {display:flex;gap:11px;align-items:center;color:var(--soft);padding-left:25px;border-left:1px solid var(--line)}
+.package strong {color:var(--ink);font-size:17px;letter-spacing:-.3px}
+.package .slash {color:#b2b7bc}
+nav {gap:25px;font-size:14px;font-weight:500;color:var(--soft)}
+nav a {display:grid;height:66px;align-items:center;border-bottom:2px solid transparent}
+nav a[aria-current] {border-color:var(--ink);color:var(--ink)}
+nav a:hover {color:var(--ink)}
+.control {gap:8px;padding:7px 12px;font-size:14px;font-weight:500;line-height:20px;border-radius:7px;border:1px solid #d9dbde}
+.control:hover {border-color:#a5aab0;background:#fafafa}
+.stripe {height:2px;background:linear-gradient(90deg,#d0ff00,#9abe25 43%,#e8e9e3 87%)}
+main {display:grid;grid-template-columns:minmax(0,1fr) 276px;gap:clamp(40px,5vw,72px);padding:46px 0 50px}
+.status {gap:16px;font-size:14px;font-variant-numeric:tabular-nums}
+.badge {display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:6px;font-weight:600;line-height:20px}
+.badge::before {content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.suspicious {background:#fff2dd;color:var(--amber)}
+.benign {background:#eaf8ee;color:var(--green)}
+.versions {display:flex;align-items:center;gap:9px;color:var(--soft)}
+.versions button {color:var(--blue)}
+.versions button:hover,.link:hover {text-decoration:underline;text-underline-offset:3px}
+.versions strong {color:var(--ink);font-weight:500}
+h1 {font-size:clamp(25px,2.3vw,30px);line-height:1.28;letter-spacing:-.035em;margin:15px 0 9px;text-wrap:balance}
+#why,.model {color:var(--body)}
+#why strong {color:var(--ink);font-weight:500}
+.model {display:flex;align-items:baseline;gap:9px;margin-top:6px}
+.model span {flex:none;color:var(--blue);font-size:13px;font-weight:600}
+.caption {margin-top:39px;gap:8px;padding-bottom:13px;border-bottom:1px solid var(--line)}
+h2 {font-size:16px;letter-spacing:-.02em;line-height:24px}
+.switch {gap:9px;font-size:14px;cursor:pointer;color:var(--soft)}
+.switch input {appearance:none;margin:0;padding:3px;border:none;cursor:pointer;width:30px;height:18px;border-radius:12px;background:#b8bec4}
+.switch input::before {content:"";display:block;width:12px;height:12px;border-radius:50%;background:white;box-shadow:0 1px 2px #0002}
+.switch input:checked {background:var(--blue)}
+.switch input:checked::before {transform:translateX(12px)}
+details {min-width:0}
+summary {display:flex;align-items:center;cursor:pointer;list-style:none;gap:10px;font-weight:500}
+summary::-webkit-details-marker {display:none}
+summary::before {content:"";width:6px;height:6px;margin:0 4px 0 2px;flex:none;transform:rotate(-45deg);border:solid var(--soft);border-width:0 1.6px 1.6px 0}
+details[open]>summary::before {transform:rotate(45deg) translate(-1px,-1px)}
+summary:hover,.jump:hover {color:var(--blue)}
+.region {padding:20px 0 4px;scroll-margin:16px}
+.region[open] summary {margin-bottom:12px}
+.region-loc {margin-left:auto;color:var(--soft);font:13px/1.6 var(--mono);white-space:nowrap}
+.region-loc span {color:var(--soft)}
+.region:last-child:not([open]) .region-title {color:var(--soft)}
+.code {font:14px/1.65 var(--mono);border-radius:8px;border:1px solid var(--line);overflow:hidden;padding:8px 0;font-variant-ligatures:none}
+.line {display:grid;align-items:start;grid-template-columns:4ch minmax(0,1fr);gap:10px;padding:2px 15px;color:#515760}
+.diff .line {grid-template-columns:3ch 3ch 2ch minmax(0,1fr)}
+.ln,.change-mark {user-select:none;font-variant-numeric:tabular-nums;color:var(--soft)}
+.ln {text-align:right;font-size:12px;line-height:1.93}
+.change-mark {text-align:center;font-weight:600;color:var(--mark)}
+.src {white-space:pre-wrap;overflow-wrap:anywhere}
+.line.hit {color:var(--ink);background:var(--wash);box-shadow:inset 3px 0 var(--mark)}
+.added {--wash:#eaf8ef;--mark:#19834c}
+.removed {--wash:#fdefef;--mark:#c34250}
+.hit-suspicious {--wash:#fff5e6;--mark:#c76b1b}
+.src .str {color:#125675}
+body:not(:has(#context:checked)) .extra {display:none}
+aside {align-self:start;position:sticky;top:24px;display:grid;gap:30px}
+aside h2 {padding:2px 0 13px}
+.metric {display:grid;grid-template-columns:minmax(0,1fr) 56px 32px 53px;align-items:center;border-top:1px solid var(--line);font-size:14px;color:var(--body);padding:11px 0}
+.metric dd,.metric span {text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.metric dd {display:contents}
+.metric .before {color:var(--soft)}
+.metric .arrow {color:#848a91;text-align:center}
+.metric .after {color:var(--ink);font-weight:600;text-align:left}
+.metric a {text-decoration:underline;text-decoration-color:#c7ccd0;text-underline-offset:4px}
+.file-info {border:1px solid var(--line);border-radius:9px;padding:15px 16px;font-size:14px}
+.file-info summary {font-weight:500;gap:6px}
+.file-info .grade {margin-left:auto;color:var(--green);font-weight:500}
+.file-info summary::before {margin-right:8px}
+.file-info dl {margin-top:12px;border-top:1px solid var(--line)}
+.file-info dt {color:var(--soft);margin-top:12px}
+.file-info dd,dialog code {overflow-wrap:anywhere;user-select:all}
+.file-info code,dialog code {font:13px/1.6 var(--mono)}
+.file-info h3 {font-size:14px;font-weight:600;margin:20px 0 6px}
+.judge {display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--body);padding:3px 0}
+.judge em {font-style:normal;color:var(--soft)}
+.judge .warn {color:var(--amber)}
+.judge .ok {color:var(--green)}
+footer {border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:20px 0 26px;color:var(--soft);font-size:13px}
+.link {color:var(--blue)}
+dialog {width:min(880px,96vw);max-height:94vh;border:0;border-radius:12px;padding:20px;box-shadow:0 16px 80px #0002}
+dialog::backdrop {background:#090a0b66}
+dialog header {display:flex;align-items:center;gap:15px;margin-bottom:14px}
+dialog header strong {font-size:18px;margin-right:auto}
+dialog p {margin:14px 0 0;font-size:14px;color:var(--body)}
+.dialog-close {font-size:22px;line-height:1}
+#baseline {width:min(620px,94vw)}
+#baseline .code {margin-top:16px}
+@media(max-width:1040px) {
+ .wrap {width:calc(100% - 48px)}
+ main {gap:30px;grid-template-columns:minmax(0,1fr) 245px}
+ .code {font-size:13px}
+ .line {padding-inline:9px;gap:6px}
+ .metric {grid-template-columns:auto 48px 26px 46px;font-size:13px}
+}
+@media(max-width:880px) {
+ .wrap {max-width:720px}
+ main {grid-template-columns:100%;padding:30px 0}
+ aside {position:static;gap:20px}
+ .metric {grid-template-columns:auto 54px 32px 52px;font-size:14px}
+ .identity,.actions {gap:15px}
+ .package {padding-left:15px}
+ .brand {font-size:20px}
+ .code {font-size:14px}
+ .terminal {font-size:12px}
+}
+@media(max-width:700px) {
+ .wrap {width:calc(100% - 36px)}
+ .topbar {flex-wrap:wrap;position:relative;gap:0;padding-top:12px}
+ .identity {width:100%;justify-content:space-between}
+ .package {padding-left:0;border:0;gap:8px;font-size:14px}
+ .package strong {font-size:15px}
+ .actions {width:100%;justify-content:space-between;margin-top:8px}
+ .control {border:none;color:var(--soft);padding:5px 0}
+ nav a {height:44px}
+ main {padding:26px 0 32px;gap:32px}
+ h1 {font-size:25px;line-height:1.28}
+ .caption {margin-top:29px}
+ .caption h2 {font-size:15px}
+ .switch {font-size:13px;gap:6px}
+ .region {padding-top:18px}
+ .region-head {display:grid;grid-template-columns:10px 1fr;gap:4px 10px}
+ .region-loc {grid-column:2;margin:0;font-size:12px}
+ .code {font-size:13px}
+ .diff .line {grid-template-columns:2ch 2ch 1.5ch minmax(0,1fr)}
+ .line {gap:5px;padding:3px 8px}
+ dialog {padding:14px}
+ .src .str {display:inline-block;max-width:100%;vertical-align:top}
+}
+@media(max-width:380px) {
+ .caption {flex-wrap:wrap}
+ .status {gap:10px;font-size:13px}
+ .control {font-size:13px}
+}
+</style>
+<header>
+  <div class="wrap topbar">
+    <div class="identity">
+      <div class="brand"><svg class="atom-logo" viewBox="0 0 100 100" aria-hidden="true" focusable="false"><circle cx="50" cy="50" r="6" fill="#3b82f6"/><ellipse cx="50" cy="50" rx="38" ry="14" fill="none" stroke="#0a0a0a" stroke-width="1.5" transform="rotate(-30 50 50)"/><ellipse cx="50" cy="50" rx="38" ry="14" fill="none" stroke="#0a0a0a" stroke-width="1.5" transform="rotate(30 50 50)"/><ellipse cx="50" cy="50" rx="38" ry="14" fill="none" stroke="#0a0a0a" stroke-width="1.5" transform="rotate(90 50 50)"/><circle cx="18" cy="28" r="3.5" fill="#d0ff00"/><circle cx="82" cy="28" r="3.5" fill="#d0ff00"/><circle cx="50" cy="88" r="3.5" fill="#d0ff00"/></svg><span>open<span class="logo-accent">hash</span></span></div>
+      <div class="package"><span>npm</span><span class="slash">/</span><strong>pixel-mill</strong></div>
+    </div>
+    <div class="actions">
+      <nav aria-label="Analysis views">
+        <a id="evidence-tab" href="#evidence">Evidence</a>
+        <a id="drift-tab" href="#drift" aria-current="page">Drift</a>
+      </nav>
+      <button id="open-cli" class="control">
+        <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m3 5 5 5-5 5m7 0h7"/>
+        </svg>Terminal
+      </button>
+    </div>
+  </div>
+  <div class="stripe"></div>
+</header>
+<main class="wrap">
+  <section aria-labelledby="headline">
+    <div class="status">
+      <span class="badge suspicious" id="risk"></span>
+      <div class="versions">
+        <button id="previous" aria-label="View baseline 4.8.2">4.8.2</button>
+        <span id="to">→</span>
+        <strong>4.8.3</strong>
+      </div>
+    </div>
+    <h1 id="headline"></h1>
+    <p id="why"></p>
+    <p class="model" id="model"><span>LLM</span></p>
+    <div class="caption">
+      <h2 id="changed-title"></h2>
+      <label class="switch"><input type="checkbox" role="switch" id="context">More context</label>
+    </div>
+    <div id="region-list"></div>
+  </section>
+  <aside aria-label="Release details">
+    <section id="metric-block">
+      <h2>Changed metrics</h2>
+      <dl id="metrics"></dl>
+    </section>
+    <details class="file-info" id="file-details">
+      <summary>File verdict<span class="grade">Benign</span></summary>
+      <dl>
+        <dt>File</dt><dd>pixel-mill-4.8.3.tgz</dd>
+        <dt>SHA-256</dt><dd><code>3e9432bf029de9d13e7c645846eacd8a787306524c0336a4b5d36cbac30fcb59</code></dd>
+        <dt>Scanner</dt><dd>Atomdrift Scan v3.4.2</dd>
+        <dt>Rules</dt><dd>oss feed · a2dfdb5</dd>
+      </dl>
+      <h3>Individual judgments</h3>
+      <div id="judges"></div>
+    </details>
+  </aside>
+</main>
+<footer class="wrap"><span>OpenHash preview · Illustrative release data</span><a class="link" href="drift-cli-evidence.html">Compare terminal layouts →</a></footer>
+<dialog id="cli" aria-labelledby="terminal-title">
+  <header><strong id="terminal-title">Atomdrift Scan</strong><label><input type="checkbox" id="light"> Light</label>
+    <button class="dialog-close" aria-label="Close" autofocus>×</button></header>
+  <pre class="terminal" id="scan" tabindex="0"></pre>
+  <p class="note">Illustrative output for the same release. <a href="drift-cli-evidence.html" class="link">Explore CLI examples</a></p>
+</dialog>
+<dialog id="baseline" aria-labelledby="base-title">
+  <header><strong id="base-title">Baseline · pixel-mill@4.8.2</strong><button class="dialog-close" aria-label="Close" autofocus>×</button></header>
+  <p>pixel-mill-4.8.2.tgz</p>
+  <code>9c73542c96e29df4ad21d8b93ac90f92d22b6bd71ca03bbd70b09c87f0618273</code>
+  <p>The previous release bundled its PNG helper. It had no install hook.</p>
+  <div class="code" id="old-lines"></div>
+</dialog>
+<script src="drift-preview.js"></script>
+<script>
+const d=examples.patch
+const verdicts=[
+ ['Heuristics','Benign'],['Machine learning','Benign'],['LLM','No judgment'],
+ ['Drift heuristics',d.verdict],['Drift LLM','Suspicious'],['Triage','No judgment']
+]
+$('judges').innerHTML=verdicts.map(([name,result])=>
+  '<div class="judge">'+name+'<em class="'+(result==='Suspicious'?'warn':result==='Benign'?'ok':'')+'">'+result+'</em></div>').join('')
+
+const metrics=[...d.files.flatMap((file,i)=>file.metrics.map(row=>({row,i}))),...d.metrics.map(row=>({row}))]
+$('metrics').innerHTML=metrics.filter(({row:[,a,b]})=>a!==b).map(({row:[key,a,b,note,unit],i})=>{
+  const format=n=>n.toLocaleString('en-US')+(unit?' '+unit:'')
+  const label=note?'<a href="#file-'+i+'" class="jump" title="'+note+'">'+key+'</a>':key
+  const change=note||((b>a?'+':'−')+format(Math.abs(b-a)))
+  return '<div class="metric" title="'+change+'"><dt>'+label+'</dt><dd>'+paint('before',format(a))+paint('arrow','→')+paint('after',format(b))+'</dd></div>'
+}).join('')
+for(const jump of document.querySelectorAll('.jump')){
+  jump.onclick=e=>{
+    e.preventDefault()
+    const panel=document.querySelector(jump.hash)
+    panel.open=true
+    panel.querySelector('summary').focus({preventScroll:true})
+    panel.scrollIntoView({block:'nearest'})
+  }
+}
+const regions=[
+ {...d.files[0], before:[[20,20,'async function setup() {']],after:[[23,23,'}']]},
+ {...d.files[1], before:[[7,7,'  "main": "index.js",']],after:[[9,10,'    "test": "node --test"'],[10,11,'  }']]},
+ {path:d.rest, finding:'PNG padding calculation changed',
+  rows:[[42,0,'const padding = 4 - (width % 4)'],[0,42,'const padding = (4 - (width % 4)) % 4']]}
+]
+const markup=code=>code.replace(/"[^"]*"/g,word=>paint('str',word))
+function row([old,n,text],drift){
+  if(!drift&&!n) return ''
+  const type=!old?'added':!n?'removed':''
+  const hit=type?(drift?'hit '+type:'hit hit-suspicious'):''
+  const num=x=>paint('ln',x||'')
+  return '<div class="line '+hit+'">'+(drift?num(old):'')+num(n)+
+    (drift?paint('change-mark '+type,type==='added'?'+':type?'−':''):'')+
+    paint('src',type?markup(text):text)+'</div>'
+}
+function show(drift){
+  const active=$(drift?'drift-tab':'evidence-tab')
+  for(const tab of document.querySelectorAll('nav a')) tab.removeAttribute('aria-current')
+  active.setAttribute('aria-current','page')
+  $('risk').textContent=drift?d.verdict+' change':'Benign file'
+  $('risk').className='badge '+(drift?'suspicious':'benign')
+  for(const id of ['metric-block','previous','to','model']) $(id).hidden=!drift
+  $('headline').textContent=drift?d.summary+'.':'No hostile behavior detected in this file.'
+  $('why').innerHTML=drift?'<strong>'+d.fit+'</strong> · '+d.detail+'.':
+    'These findings describe 4.8.3 on its own. <a class="link" href="#drift">Compare with 4.8.2 →</a>'
+  $('changed-title').textContent=drift?d.scope:'Files with evidence'
+  $('region-list').replaceChildren()
+  for(const [i,file] of (drift?regions:regions.slice(0,2)).entries()){
+    const panel=document.createElement('details')
+    panel.open=i<2
+    panel.className='region'
+    panel.id='file-'+i
+    const heading=drift?file.finding:['Downloads and runs the PNG helper','Declares an install script'][i]
+    const loc=file.path+':'+file.rows.find(([old,n])=>!old&&n)[1]
+    panel.innerHTML='<summary class="region-head">'+paint('region-title',heading)+paint('region-loc',loc)+'</summary>'
+    const code=document.createElement('div')
+    code.className=drift?'code diff':'code'
+    code.setAttribute('role','group')
+    code.setAttribute('aria-label',drift?'Recorded context diff':'Recorded context')
+    const lines=rows=>rows.map(r=>row(r,drift)).join('')
+    const extra=rows=>rows?'<div class="extra">'+lines(rows)+'</div>':''
+    code.innerHTML=extra(file.before)+lines(file.rows)+extra(file.after)
+    panel.append(code)
+    $('region-list').append(panel)
+  }
+}
+$('model').append(d.model)
+$('scan').innerHTML=render(d,true)
+$('old-lines').innerHTML=d.files[0].rows.filter(r=>r[0]).map(([n,,s])=>row([n,n,s],false)).join('')
+$('open-cli').onclick=()=>$('cli').showModal()
+$('previous').onclick=()=>$('baseline').showModal()
+$('light').onchange=e=>$('cli').classList.toggle('light',e.target.checked)
+for(const b of document.querySelectorAll('.dialog-close')) b.onclick=()=>b.closest('dialog').close()
+window.onhashchange=()=>show(location.hash!=='#evidence')
+window.onhashchange()
+</script>
+</html>

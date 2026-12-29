@@ -540,9 +540,14 @@ enum Run {
     ///
     /// Each side is a file, a directory, a URL or a package URL. Named alone, a
     /// package is compared with the release before it. With --llm, a model also
-    /// looks for changes that the changelog does not mention. Exits 1 when
-    /// the newer release added something hostile, 2 for suspicious; 5 and 6
-    /// when it added neither but still has what the older one had.
+    /// looks for changes that the changelog does not mention.
+    ///
+    /// The terminal shows findings with diff context, the ten largest relative
+    /// metric changes across all files, up to ten new symbols and up to ten
+    /// new strings. Use -f json-full for the full comparison.
+    ///
+    /// Exits 1 for new hostile behavior or 2 for suspicious behavior. Exits
+    /// 5 or 6 if the same risk was already present and nothing worse was added.
     Drift {
         /// The older and the newer release (e.g. npm/left-pad@1.2.0
         /// npm/left-pad@1.3.0), or a newer package alone

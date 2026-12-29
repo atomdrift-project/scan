@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
@@ -1002,32 +1001,11 @@ fn source_line(file: &FileAnalysis, at: Anchor) -> Option<Line> {
 fn excerpt_at(data: &[u8], at: usize, first: Option<u64>, base: u64) -> Option<Line> {
     /// Bytes of a line kept either side of the match: more than any row.
     const REACH: usize = 480;
-    /// Bytes in a row of a hex dump.
-    const ROW: usize = 16;
     let (before, after) = data.split_at_checked(at)?;
     let Some(first) = first else {
-        let row = after.get(..after.len().min(ROW))?;
-        let mut hex = String::new();
-        for (index, byte) in row.iter().enumerate() {
-            if index > 0 && index % 4 == 0 {
-                hex.push(' ');
-            }
-            let _ = write!(hex, "{byte:02x}");
-        }
-        let seen: String = row
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    char::from(b)
-                } else {
-                    '.'
-                }
-            })
-            .collect();
-        return (!row.is_empty()).then(|| Line {
+        return (!after.is_empty()).then(|| Line {
             offset: base.checked_add(at as u64),
-            // Four words of eight digits and the spaces between them.
-            text: format!("{hex:<35}  {seen}"),
+            text: output::card::hex_row(after),
             ..Line::default()
         });
     };

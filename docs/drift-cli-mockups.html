@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atomdrift · Three ways to read a release diff</title>
+<style>
+* { box-sizing: border-box }
+body { margin:0; background:#f7f6f2; color:#231f1b; font:16px/1.5 system-ui,sans-serif }
+main { max-width:856px; margin:auto; padding:38px 24px 54px }
+header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:24px }
+.brand { display:flex; align-items:center; gap:12px; font-weight:700; letter-spacing:-.03em }
+.brand:before { content:""; width:43px; height:13px; transform:skew(-13deg);
+ background:linear-gradient(90deg,#d94e36 28%,transparent 28% 36%,#d89721 36% 64%,transparent 64% 72%,#23896d 72%) }
+small, button, label { font:600 13px/1.4 system-ui,sans-serif; color:#605b54 }
+small { font-weight:500 }
+h1 { font-size:clamp(26px,5vw,40px); line-height:1.15; letter-spacing:-.045em; margin:0 0 8px }
+p { color:#615c55; margin:0 }
+.controls,nav,.top, .options { display:flex; align-items:center; gap:14px; flex-wrap:wrap }
+.controls,.top { justify-content:space-between }
+.controls { margin:22px 0 24px }
+.group { display:flex; border:1px solid #d9d5ce; border-radius:8px; padding:3px; background:#eeece6 }
+button { cursor:pointer; border:0; background:none; padding:6px 14px; border-radius:5px }
+button:hover { background:#e3dfd7 }
+button[aria-pressed=true] { background:#fff; color:#231f1b; box-shadow:0 1px 4px #24160421 }
+label { display:flex; align-items:center; gap:6px; cursor:pointer }
+input { accent-color:#146e5b; width:15px; height:15px; margin:0 }
+nav { border-bottom:1px solid #d6d1c8; gap:22px }
+nav button { border-radius:0; padding:9px 0; margin-bottom:-1px; border-bottom:3px solid transparent }
+nav button[aria-pressed=true],nav button:hover { background:none; box-shadow:none; color:#12614e; border-color:currentColor }
+article { margin:20px 0 28px }
+.top { margin-bottom:10px; gap:8px }
+.top p { font-size:14px }
+.top button { font-weight:500; padding:4px 7px; text-decoration:underline; text-underline-offset:3px }
+pre { color:#ede8e1; background:#171310; padding:21px 24px; border-radius:10px; margin:0;
+ font:14px/1.49 ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-variant-ligatures:none;
+ overflow:auto; box-shadow:0 10px 24px -14px #26130866; tab-size:2 }
+pre strong { color:#fdf7f3 }
+.warn strong,.ok strong { color:inherit }
+.dim { color:#ada59e } .label { color:#c5bcb3 }
+.warn { color:#f4ba44 } .ok { color:#73cdb4 } .voice { color:#81c2f4 }
+.add,.del { display:inline-block; min-width:100% }
+.add { color:#91dfc7; background:#203129 } .del { color:#f6b6a3; background:#38241f }
+.add .dim,.del .dim { color:#c3bdb6 }
+.mono pre * { color:inherit; background:none; font-weight:400 }
+footer { border-top:1px solid #d6d1c8; padding-top:16px; font-size:14px }
+footer p+p { margin-top:8px }
+footer strong { color:#332c27 }
+@media(max-width:720px) {
+ main { padding:20px 12px 30px } nav { gap:12px } nav button { font-size:12px }
+ pre { padding:14px; font-size:12px } .controls { gap:12px } header { margin-bottom:14px }
+ .top { flex-wrap:nowrap } .top button { white-space:nowrap } small { font-size:11px }
+}
+@media print { .controls,nav,.top button { display:none } article { break-inside:avoid } pre { font-size:10pt; print-color-adjust:exact } }
+</style>
+<main>
+<header><span class="brand">atomscan drift</span><small>CLI mockups · synthetic examples</small></header>
+<h1>What changed between releases?</h1>
+<p>Compare three layouts for the same package. Switch releases to see how the risk reads in context.</p>
+<div class="controls">
+  <div class="group" role="group" aria-label="Example release">
+    <button data-case="patch" aria-pressed="true">Patch</button>
+    <button data-case="minor" aria-pressed="false">Minor</button>
+    <button data-case="major" aria-pressed="false">Major</button>
+  </div>
+  <div class="options">
+    <label><input id="llm" type="checkbox" checked>With LLM</label>
+    <label><input id="mono" type="checkbox">Plain text</label>
+  </div>
+</div>
+<nav aria-label="Layout">
+  <button data-view="a" aria-pressed="true">A · Brief</button>
+  <button data-view="b" aria-pressed="false">B · By file</button>
+  <button data-view="c" aria-pressed="false">C · Before / after</button>
+  <button data-view="all" aria-pressed="false">All three</button>
+</nav>
+<div id="results" aria-live="polite"></div>
+<footer>
+<p><strong>Reading the examples</strong> &nbsp; Patch and major both introduce the same install behavior.
+A broader release can explain the scale of a change. It still matters who supplies the program that runs.
+The minor release adds a formatting option and skips model review.</p>
+<p><strong>Evidence</strong> &nbsp; Each excerpt uses Prism’s old and new line numbers.
+The signs mark edits. The verdict describes newly introduced risk. Separate scans grade each complete package.
+All measurements, release notes and model opinions here are illustrative.</p>
+</footer>
+</main>
+<script>
+const cases = {
+ patch: {
+   from:'4.8.2', to:'4.8.3', risk:'SUSPICIOUS', scan:'benign 2% → benign 6%',
+   reason:'Install now downloads and runs a previously bundled helper.',
+   fit:'Unusual for a patch · first install hook and first download',
+   read:'The notes describe a PNG fix and omit the new install step.',
+   files:'3 changed · 45 unchanged', code:'8,412 → 8,416', size:'96 → 97 KiB',
+   deps:'3 → 3', rest:'1 other file · PNG padding fix', traits:'+4 −1',
+   other:'lib/png.js    padding fix', tail:'1 more file · lib/png.js · PNG padding fix'
+ },
+ minor: {
+   from:'4.8.3', to:'4.9.0', risk:'BENIGN', scan:'benign 6% → benign 6%',
+   reason:'Adds a PNG padding option. Install behavior is unchanged.',
+   fit:'Typical minor change · one new option, no new capabilities',
+   files:'4 changed · 1 added · 44 unchanged', code:'8,416 → 8,482', size:'97 → 99 KiB',
+   deps:'3 → 3', rest:'4 other files · tests, docs and version metadata', traits:'+0 −0',
+   other:'4 other files    tests, docs and version metadata', tail:'4 more files · tests, docs and version metadata'
+ },
+ major: {
+   from:'4.8.2', to:'5.0.0', risk:'SUSPICIOUS', scan:'benign 2% → suspicious 53%',
+   reason:'Install now downloads and runs a previously bundled helper.',
+   fit:'Broad changes fit a major release · review the install hook',
+   read:'The notes cover the new CLI and codecs but omit the download.',
+   files:'19 changed · 8 added · 2 removed · 27 unchanged', code:'8,412 → 12,630', size:'96 → 154 KiB',
+   deps:'3 → 5', rest:'27 other files · CLI, codecs, tests and docs', traits:'+23 −7',
+   other:'27 other files    CLI, codecs, tests and docs', tail:'27 more files · CLI, codecs, tests and docs'
+ }
+}
+const hook = {
+ file:'package.json', title:'Setup now runs automatically after install',
+ rows:[[8,8,'  "scripts": {'],[0,9,'    "postinstall": "node setup.js",'],[9,10,'    "test": "node --test"']]
+}
+const helper = {
+ file:'setup.js', title:'Setup downloads the helper from bins.example',
+ rows:[[21,0,'const helper = await resolveHelper("bundled")'],[0,21,'const helper = await resolveHelper("https://bins.example/helper")'],[22,22,'await run(helper)']]
+}
+const option = {
+ file:'lib/png.js', title:'PNG padding becomes configurable',
+ rows:[[41,41,'function encode(image, options) {'],[42,0,'  const padding = 0'],[0,42,'  const padding = options.padding ?? 0'],[43,43,'  return writePng(image, padding)']]
+}
+const results = document.querySelector('#results')
+const llm = document.querySelector('#llm')
+let kind='patch', view='a'
+const span=(cls,s)=>'<span class="'+cls+'">'+s+'</span>'
+const dim=s=>span('dim',s), bold=s=>'<strong>'+s+'</strong>'
+const label=s=>span('label',s.padEnd(11))
+const num=n=>String(n||'').padStart(3)
+function excerpt(file, condensed=false) {
+ return file.rows.filter(([old,n])=>!condensed || !old || !n || file===helper)
+ .map(([old,n,src])=>{
+   const sign=old ? n ? ' ' : '−' : '+'
+   const line=dim(num(old)+' '+num(n))+'  '+sign+'  '+src
+   return old && n ? dim(line) : span(old?'del':'add',line)
+ })
+}
+const layouts={
+ a:'A · Brief — Start with the decision, then check the evidence.',
+ b:'B · By file — Read each finding next to the lines that explain it.',
+ c:'C · Before / after — Compare values first, then inspect the changed lines.'
+}
+function render(id) {
+ const d=cases[kind], quiet=kind==='minor', example=quiet?[option]:[helper,hook]
+ const badge=span(quiet?'ok':'warn',bold(d.risk))
+ const fit=kind==='patch'?span('warn',d.fit):d.fit
+ const pair=bold('npm/pixel-mill')+'  '+d.from+' → '+d.to+'  '+dim(kind)
+ const model=llm.checked?[quiet?dim('LLM        skipped · no new high-level behavior'):span('voice','LLM        '+d.read)]:[]
+ const overview=label('Files')+d.files
+ const metrics=label('Metrics')+d.code+' lines  ·  '+d.size+'  ·  deps '+d.deps
+ const scope=quiet?'No new hosts, install hooks or runtime dependencies':'New install hook · HTTPS download · bins.example'
+ const scan=label('Scans')+d.scan+dim('  ·  each release on its own')
+ const out=[dim('$ atomscan '+(llm.checked?'--llm ':'')+'drift npm/pixel-mill@'+d.from+' npm/pixel-mill@'+d.to),'']
+ if(id==='a'){
+   out.push(badge+'  '+pair,bold(d.reason),label('Release')+fit,...model,'',overview+dim('  ·  traits '+d.traits),metrics,scan,'')
+   for (const file of example) out.push(bold(file.file),...excerpt(file,true),'')
+   out.push(dim(d.tail))
+ } else if(id==='b') {
+   out.push(pair,badge+'  '+d.reason,...model,'')
+   for(const file of example) out.push(span(quiet?'ok':'warn','●')+' '+bold(file.title)+'  '+dim(file.file),...excerpt(file),'')
+   out.push(dim('· '+d.other),'',label('Release')+fit,overview,metrics,
+    label('Traits')+d.traits+'  '+dim('·')+'  '+scope,scan)
+ } else {
+   out.push(badge+'  '+pair,label('Release')+fit,...model,'')
+   const row=(name,x,y,desc)=>label(name)+x.padEnd(15)+'  '+y.padEnd(16)+'  '+desc
+   const metric=(name,change,note)=>row(name,...change.split(' → '),dim(note))
+   out.push(dim(row('',d.from,d.to,'Change')))
+   if(quiet) out.push(row('Padding','fixed','configurable','New option'))
+   else out.push(row('Install','no hook','node setup.js',span('warn','Runs automatically')),
+     row('Helper','bundled','bins.example',span('warn','New download source')))
+   out.push(metric('Hosts',quiet?'1 → 1':'0 → 1',quiet?'Unchanged':'+1 host'),
+     metric('Deps',d.deps,kind==='major'?'+2 runtime':'Unchanged'),
+     metric('Lines',d.code,({patch:'+4',minor:'+66',major:'+4,218'})[kind]),
+     metric('Size (KiB)',d.size.replace(' KiB',''),({patch:'+1',minor:'+2',major:'+58'})[kind]),
+     metric('Scans',d.scan,'Whole packages'),'',overview,
+     label('Traits')+d.traits+dim('  ·  '+d.rest),'')
+   for (const file of example) out.push(bold(file.file)+'  '+dim(file.title),...excerpt(file,true))
+ }
+ return out.join('\n').trimEnd()
+}
+function update() {
+ results.replaceChildren()
+ for (const [id,desc] of Object.entries(layouts)) {
+   if(view!=='all' && view!==id) continue
+   const article=document.createElement('article')
+   article.innerHTML='<div class="top"><p>'+desc+'</p><button>Copy text</button></div><pre tabindex="0">'+render(id)+'</pre>'
+   const pre=article.querySelector('pre'), button=article.querySelector('button')
+   button.onclick=async()=>{
+     try { await navigator.clipboard.writeText(pre.textContent); button.textContent='Copied' }
+     catch { const selection=getSelection(); selection.selectAllChildren(pre); button.textContent='Text selected' }
+     setTimeout(()=>button.textContent='Copy text',1800)
+   }
+   results.append(article)
+ }
+}
+for(const key of ['case','view']) {
+ const buttons=document.querySelectorAll('[data-'+key+']')
+ for(const button of buttons) button.onclick=()=>{
+   for(const item of buttons) item.setAttribute('aria-pressed',item===button)
+   if(key==='case') kind=button.dataset.case
+   else view=button.dataset.view
+   update()
+ }
+}
+llm.onchange=update
+document.querySelector('#mono').onchange=e=>document.body.classList.toggle('mono',e.target.checked)
+update()
+</script>
+</html>

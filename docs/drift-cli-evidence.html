@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>atomscan drift · Evidence first</title>
+<link rel="stylesheet" href="drift-terminal.css">
+<style>
+* {box-sizing:border-box}
+body {background:#f6f5f1; color:#261f1b; font:15px/1.5 system-ui,sans-serif; margin:0}
+main {max-width:876px; margin:auto; padding:36px 26px 60px}
+header,section,nav,aside {display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap}
+header {border-bottom:1px solid #d9d6cf; padding-bottom:20px}
+h1 {font:700 20px ui-monospace,Menlo,monospace; margin:0; letter-spacing:-.04em}
+h1 i {color:#197764; font-style:normal}
+small,label,button {font:550 13px system-ui,sans-serif;color:#605951}
+section {margin:20px 0 28px}
+nav {background:#eae8e1; padding:3px; border-radius:8px; gap:2px}
+button {background:none;border:0; border-radius:6px; padding:8px 13px; cursor:pointer}
+button[aria-pressed=true] {background:white; color:#21211f; box-shadow:0 1px 5px #31100020}
+button:hover {color:#097363}
+label {display:flex; align-items:center; gap:6px}
+input {margin:0; accent-color:#17725d; width:15px;height:15px}
+article {margin-bottom:32px; break-inside:avoid}
+h2 {display:flex;align-items:baseline;gap:12px; margin:0 0 10px; font-size:18px; letter-spacing:-.02em}
+h2 small {font:500 14px system-ui;letter-spacing:0}
+h2 span {color:#137463; font:600 13px ui-monospace,Menlo,monospace}
+p {color:#5f554f; max-width:78ch}
+@media(max-width:760px){
+ main {padding:20px 12px} .terminal {font-size:12px; padding:14px 12px}
+ h2 {flex-wrap:wrap; gap:6px} h2 small {width:100%} button {padding:7px 9px}
+}
+@media print {section{display:none} .terminal {font-size:10pt;print-color-adjust:exact}}
+</style>
+<main>
+<header><h1>atomscan <i>drift</i></h1><small>Illustrative data &nbsp; / &nbsp; <a href="drift-prism.html">Open Prism preview →</a></small></header>
+<section aria-label="Preview controls">
+<nav aria-label="Example">
+<button data-case="patch" aria-pressed="true">npm patch</button>
+<button data-case="binary" aria-pressed="false">ELF library</button>
+<button data-case="quiet" aria-pressed="false">Routine fix</button>
+</nav>
+<aside>
+<label><input id="model" type="checkbox" checked>LLM</label>
+<label><input id="light" type="checkbox">Light</label>
+<label><input id="plain" type="checkbox">Plain text</label>
+</aside>
+</section>
+<div aria-live="polite">
+<article><h2><span>01</span> Scan card <small>Each finding sits under the lines that explain it.</small></h2>
+<pre class="terminal" id="scan" tabindex="0" aria-label="Scan card"></pre></article>
+<article><h2><span>02</span> Cleave panes <small>Each file leads with its finding and keeps its metrics nearby.</small></h2>
+<pre class="terminal" id="cleave" tabindex="0" aria-label="Cleave panes"></pre></article>
+</div>
+<p>Both designs use the old and new line numbers from Prism’s Drift tab. The signs show what was added or removed. The verdict applies to the change between releases.</p>
+<p>These examples use fictional packages, measurements and model summaries. The ELF example shows static observations, which cannot establish that a connection succeeded.</p>
+</main>
+<script src="drift-preview.js"></script>
+<script>
+let current='patch'
+function update(){
+  document.body.classList.toggle('quiet',current==='quiet')
+  for(const id of ['light','plain']) document.body.classList.toggle(id,$(id).checked)
+  for(const b of document.querySelectorAll('[data-case]')) b.setAttribute('aria-pressed',b.dataset.case===current)
+  $('scan').innerHTML=render(examples[current],true,$('model').checked,$('plain').checked)
+  $('cleave').innerHTML=render(examples[current],false,$('model').checked,$('plain').checked)
+}
+for(const b of document.querySelectorAll('[data-case]')) b.onclick=()=>{current=b.dataset.case;update()}
+for(const input of document.querySelectorAll('input')) input.onchange=update
+update()
+</script>
+</html>

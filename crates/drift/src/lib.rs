@@ -12,10 +12,10 @@
 //! before is not. Each file is held against its own older self, so that an old
 //! problem in one cannot hide a new one in another.
 //!
-//! Something hostile convicts on its own. Anything less takes two signals
-//! that agree ([`Change::judge`]): ordinary releases gain one suspicious
-//! behavior, or drift across the model's line, often enough that either alone
-//! is noise.
+//! Something hostile convicts on its own. Drift also checks combinations
+//! of new behaviors and the locations supporting them. A high-confidence
+//! objective new to the release can warrant review on multiple matches
+//! even when every finding is only notable.
 //!
 //! A language model can be asked what went undocumented ([`Report::consult`]).
 //! It can raise a verdict when its evidence supports the call.
@@ -41,6 +41,7 @@ use cleave::{AnalysisOptions, AnalysisReport, Criticality, DiffReportV1, DiffSum
 use serde::{Deserialize, Serialize};
 
 mod grade;
+mod heuristics;
 mod interdiff;
 mod llm;
 mod patch;
@@ -49,7 +50,9 @@ mod patch;
 mod tests;
 
 pub use grade::files;
+pub use heuristics::{Heuristic, Reason as HeuristicReason};
 pub use llm::{Answer, Opinion, Undocumented};
+pub use patch::{DiffLine, EvidenceLocation, FindingContext, FindingContexts};
 
 /// What the root of an archive is called in a diff.
 const ROOT: &str = "<root>";
@@ -94,11 +97,11 @@ impl Verdict {
 
 /// What a comparison asks of the scanner it runs in.
 pub trait Scanner: Sync {
-    /// Grade `report`, the analysis of `file`, as a scan of it does.
+    /// Grade `report` as a scan of it does, applying `traits` before inference.
     ///
     /// # Errors
     /// When it cannot be graded.
-    fn grade(&self, file: &Path, report: AnalysisReport) -> Result<Score>;
+    fn grade(&self, file: &Path, report: AnalysisReport, traits: Traits) -> Result<Score>;
 
     /// Follow what the files under `new` refer to and those under `old` do
     /// not.
@@ -106,7 +109,7 @@ pub trait Scanner: Sync {
     /// # Errors
     /// When either side cannot be read. A reference that cannot be followed
     /// is [`References::unjudged`].
-    fn follow(&self, old: &Path, new: &Path) -> Result<References>;
+    fn follow(&self, old: &Path, new: &Path, traits: Traits) -> Result<References>;
 }
 
 /// A scan's grade.
@@ -223,6 +226,20 @@ pub struct Change<'a> {
     sections: OnceLock<Vec<patch::Section>>,
 }
 
+/// A changed component banner in a native binary. This is an embedded claim,
+/// independent of the release version and the verdict.
+#[derive(Debug, Serialize)]
+pub struct EmbeddedVersion {
+    /// Component named in both binaries.
+    pub component: String,
+    /// Architecture for a universal binary, empty for a single image.
+    pub arch: String,
+    /// Previous version string.
+    pub old: String,
+    /// Newly observed version string.
+    pub new: String,
+}
+
 /// Everything found in what a release added, worst first.
 #[derive(Debug)]
 pub struct Findings {
@@ -332,7 +349,7 @@ impl<'a> Change<'a> {
     /// # Errors
     /// When `scanner` cannot follow references.
     pub fn findings(&self, scanner: &dyn Scanner, traits: Traits) -> Result<Findings> {
-        let references = scanner.follow(self.old.path, self.new.path)?;
+        let references = scanner.follow(self.old.path, self.new.path, traits)?;
         let mut all = gained(&self.compared);
         all.extend(references.found);
         traits.apply(&mut all, |f| &mut f.crit);
@@ -376,6 +393,7 @@ impl<'a> Change<'a> {
             findings,
             (&before, &after),
             changes.as_ref(),
+            Some((self.old.path, self.new.path)),
         )?;
         tracing::info!(
             old = self.old.name,
@@ -457,10 +475,16 @@ pub struct Report<'a> {
     pub old_grade: Score,
     /// The same of the newer side.
     pub new_grade: Score,
+    /// Changed version banners in the artifact itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub embedded_versions: Vec<EmbeddedVersion>,
     /// What a scan says of the added and changed files alone. Asked only when
     /// the verdict turns on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes_grade: Option<Score>,
+    /// Independent evidence-based vote about what the release introduced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heuristic: Option<Heuristic>,
     /// How large a change the two sides say this is.
     pub release: Release,
     /// What a test did to the findings.
@@ -531,6 +555,7 @@ impl<'a> Report<'a> {
         findings: Findings,
         (before, after): (&grade::Side, &grade::Side),
         changes: Option<&grade::Grade>,
+        sources: Option<(&Path, &Path)>,
     ) -> Result<Self> {
         let diff = compared.diff.as_ref().context("cleave compared nothing")?;
         let Findings {
@@ -557,11 +582,17 @@ impl<'a> Report<'a> {
             seconded(&findings, before, after)
                 || changes.is_some_and(|c| climbed(old_grade.probability, c.score.probability))
         };
-        let verdict = match worst(&findings) {
+        let mut verdict = match worst(&findings) {
             Verdict::Suspicious if agreed() => risen.max(Verdict::Suspicious),
             Verdict::Hostile => Verdict::Hostile,
             _ => risen.min(Verdict::Suspicious),
         };
+        let heuristic = (traits != Traits::Dropped)
+            .then(|| heuristics::assess(compared, sources))
+            .flatten();
+        if let Some(vote) = &heuristic {
+            verdict = verdict.max(vote.verdict);
+        }
         Ok(Self {
             old,
             new,
@@ -569,7 +600,9 @@ impl<'a> Report<'a> {
             existing_verdict,
             old_grade,
             new_grade,
+            embedded_versions: grade::changed_versions(before, after),
             changes_grade: changes.map(|grade| grade.score),
+            heuristic,
             release: diff.release,
             traits,
             references: judged,
@@ -734,6 +767,11 @@ fn worst_first(a: &Found, b: &Found) -> std::cmp::Ordering {
 
 /// A file's path as a reader knows it: empty for the artifact itself.
 fn shown_path(path: &str) -> String {
-    let path = path.strip_prefix(ROOT).unwrap_or(path);
-    path.trim_start_matches('!').to_owned()
+    diff_path(path).to_owned()
+}
+
+fn diff_path(path: &str) -> &str {
+    path.strip_prefix(ROOT)
+        .unwrap_or(path)
+        .trim_start_matches('!')
 }

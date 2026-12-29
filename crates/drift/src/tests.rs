@@ -50,6 +50,7 @@ fn grade_of((verdict, probability, severe): SideOf<'_>) -> grade::Grade {
         (id.to_owned(), found)
     });
     grade::Grade {
+        banners: BTreeMap::new(),
         score: Score {
             verdict,
             probability,
@@ -86,7 +87,7 @@ fn told(
         judged: 0,
         unjudged: Vec::new(),
     };
-    Report::of(("a", "b"), compared, findings, sides, changes).unwrap()
+    Report::of(("a", "b"), compared, findings, sides, changes, None).unwrap()
 }
 
 /// One file that gained a finding of `crit`, and `change`, how bad a rule
@@ -367,13 +368,13 @@ fn the_patch_covers_files_the_rules_ignore() {
         ],
     );
     // What cleave reports when its rules saw nothing.
-    let compared = compared(json!([]));
-    let sections = super::patch::sections(&old, &new, &compared).unwrap();
+    let empty_report = compared(json!([]));
+    let sections = super::patch::sections(&old, &new, &empty_report).unwrap();
     let paths: Vec<&str> = sections.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, ["pkg/changelog", "pkg/fresh", "pkg/gone"]);
     assert!(sections.iter().all(|s| s.shown));
     let mut streamed = Vec::new();
-    super::patch::write(&old, &new, &compared, &mut streamed).unwrap();
+    super::patch::write(&old, &new, &empty_report, &mut streamed).unwrap();
     let buffered: Vec<u8> = sections
         .iter()
         .flat_map(|s| s.text.iter().copied())
@@ -381,6 +382,13 @@ fn the_patch_covers_files_the_rules_ignore() {
     assert_eq!(streamed, buffered);
     let text = String::from_utf8_lossy(&sections[0].text);
     assert!(text.ends_with("@@ -1 +1,2 @@\n+two\n one\n"), "{text}");
+
+    for status in ["added", "removed"] {
+        let reported = compared(json!([file("<root>!!pkg/changelog", status, &[], &[])]));
+        let sections = super::patch::sections(&old, &new, &reported).unwrap();
+        let text = String::from_utf8_lossy(&sections[0].text);
+        assert!(text.ends_with("@@ -1 +1,2 @@\n+two\n one\n"), "{text}");
+    }
 }
 #[cfg(unix)]
 #[test]
@@ -392,5 +400,841 @@ fn explicit_artifact_symlinks_are_read_without_following_tree_symlinks() -> anyh
     std::os::unix::fs::symlink(&file, &link)?;
     assert_eq!(crate::grade::files(&link)?, vec![link]);
     assert_eq!(crate::grade::files(root.path())?, vec![file]);
+    Ok(())
+}
+
+#[test]
+fn a_preview_tracks_the_rule_and_leaves_the_full_patch_intact() -> Result<()> {
+    let old = tempfile::tempdir()?;
+    let new = tempfile::tempdir()?;
+    std::fs::write(old.path().join("manifest"), "v1\nscripts\ntest\n")?;
+    std::fs::write(new.path().join("manifest"), "v2\nscripts\ninstall\ntest\n")?;
+    std::fs::write(new.path().join("notes"), "more\n")?;
+    let mut entry = file("manifest", "changed", &[], &[]);
+    entry["findings"] = json!([{
+        "id": "change::gained", "desc": "an addition", "crit": "suspicious", "conf": 0.9,
+        "evidence": [{"method": "value", "source":"manifest", "value":"install", "offsets":[11]}]
+    }]);
+    let options = AnalysisOptions::default();
+    let change = Change::from_comparison(
+        Side {
+            name: "before",
+            path: old.path(),
+        },
+        Side {
+            name: "after",
+            path: new.path(),
+        },
+        &options,
+        compared(json!([entry, file("notes", "added", &[], &[])])),
+    );
+    let preview = change.excerpts(&["manifest"])?;
+    assert_eq!(preview.len(), 1);
+    assert!(
+        preview["manifest"]
+            .iter()
+            .any(|line| line.text == "install" && line.new == Some(3)),
+        "{preview:?}"
+    );
+    assert!(change.sections.get().is_none());
+    assert!(String::from_utf8(change.patch()?)?.contains("+++ b/notes"));
+    assert_eq!(change.excerpts(&["manifest"])?, preview);
+    Ok(())
+}
+
+#[test]
+fn concealed_execution_in_a_patch_counts_with_notable_findings() {
+    let concealed = "objectives/anti-static/obfuscation/obfuscator";
+    let launch = "micro-behaviors/process/create/exec";
+    let detached = "objectives/execution/file-exec/detached";
+    let mut comparison = compared(json!([
+        file("app.js", "changed", &[(concealed, "notable")], &[]),
+        file(
+            "app.js##decoded@0x2",
+            "added",
+            &[(launch, "notable"), (detached, "notable")],
+            &[]
+        )
+    ]));
+    comparison.values_tree = Some(Box::new(json!({"delta": {
+        "behavior_families_added": [detached]
+    }})));
+    comparison.diff.as_mut().unwrap().release.unit = cleave::Unit::Patch;
+    let clean = grade::Side::from([(String::new(), grade_of(CLEAN))]);
+    let build = |comparison: &AnalysisReport, traits| {
+        Report::of(
+            ("old", "new"),
+            comparison,
+            Findings {
+                traits,
+                all: gained(comparison),
+                judged: 0,
+                unjudged: Vec::new(),
+            },
+            (&clean, &clean),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let report = build(&comparison, Traits::Downgraded);
+    assert_eq!(report.worst_finding(), Verdict::Benign);
+    assert_eq!(report.verdict, Verdict::Suspicious);
+    let heuristic = report.heuristic.unwrap();
+    assert_eq!(heuristic.path, "app.js");
+    assert_eq!(heuristic.reason, HeuristicReason::ConcealedLaunch);
+    assert_eq!(build(&comparison, Traits::Dropped).verdict, Verdict::Benign);
+
+    comparison.diff.as_mut().unwrap().release.unit = cleave::Unit::Major;
+    assert_eq!(build(&comparison, Traits::Kept).verdict, Verdict::Benign);
+
+    let diff = comparison.diff.as_mut().unwrap();
+    diff.release.unit = cleave::Unit::Patch;
+    diff.files[1].path = "unrelated.js".into();
+    assert_eq!(build(&comparison, Traits::Kept).verdict, Verdict::Benign);
+}
+
+#[test]
+fn finding_contexts_pair_each_behavior_with_its_own_added_line() -> Result<()> {
+    let baseline = tempfile::tempdir()?;
+    let updated = tempfile::tempdir()?;
+    let middle = "stable\n".repeat(12);
+    let old = format!("one\n{middle}two\n");
+    let new = format!("first change\n{middle}second change\n");
+    std::fs::write(baseline.path().join("source"), &old)?;
+    std::fs::write(updated.path().join("source"), &new)?;
+    let entry = json!({
+        "path":"source", "status":"changed",
+        "scopes":{"traits":{"added":[
+            {"id":"test::first", "crit":"notable", "trait_section":"test", "spans":[[0,5]]},
+            {"id":"test::second","crit":"notable", "trait_section":"test", "spans":[[new.find("second").unwrap(),6]]},
+            {"id":"test::unchanged","crit":"notable", "trait_section":"test", "spans":[[new.find("stable").unwrap(),6]]}
+        ]}}
+    });
+    let options = AnalysisOptions::default();
+    let change = Change::from_comparison(
+        Side {
+            name: "before",
+            path: baseline.path(),
+        },
+        Side {
+            name: "after",
+            path: updated.path(),
+        },
+        &options,
+        compared(json!([entry])),
+    );
+    let found = gained(change.compared());
+    let requests: Vec<_> = found.iter().collect();
+    let evidence = change.finding_contexts(&requests)?;
+    for (id, expected, line) in [
+        ("test::first", "first change", 1),
+        ("test::second", "second change", 14),
+    ] {
+        let Some(FindingContext::Source(rows)) = evidence.get(&("source", id)) else {
+            panic!("missing context for {id}: {evidence:?}");
+        };
+        assert!(
+            rows.iter()
+                .any(|row| row.new == Some(line) && row.old.is_none() && row.text == expected)
+        );
+        assert_eq!(rows.iter().filter(|row| row.old.is_none()).count(), 1);
+    }
+    assert!(matches!(
+        evidence.get(&("source", "test::unchanged")),
+        Some(FindingContext::Locations(_))
+    ));
+    change.patch()?;
+    assert_eq!(change.finding_contexts(&requests)?, evidence);
+    Ok(())
+}
+
+#[test]
+fn native_evidence_reads_matched_symbols_from_a_large_artifact() -> Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("old.dylib");
+    let new = dir.path().join("new.dylib");
+    let offset = 2 * 1024 * 1024;
+    std::fs::write(&old, [])?;
+    let mut binary = std::fs::File::create(&new)?;
+    binary.seek(SeekFrom::Start(offset))?;
+    binary.write_all(b"_send\0_recv")?;
+    let entry = json!({
+        "path":"<root>", "file_type":"macho", "status":"changed", "scopes":{
+            "symbols":{"added":[{"symbol":"send","kind":"import"}]},
+            "traits":{"added":[
+                {"id":"test::pair","crit":"notable","trait_section":"test","spans":[[offset,5],[offset+6,5]]}
+            ]}
+        }
+    });
+    let options = AnalysisOptions::default();
+    let change = Change::from_comparison(
+        Side {
+            name: "before",
+            path: &old,
+        },
+        Side {
+            name: "after",
+            path: &new,
+        },
+        &options,
+        compared(json!([entry])),
+    );
+    let found = gained(change.compared());
+    let requests: Vec<_> = found.iter().collect();
+    let evidence = change.finding_contexts(&requests)?;
+    assert_eq!(
+        evidence[&("", "test::pair")],
+        FindingContext::Locations(vec![
+            EvidenceLocation {
+                offset: usize::try_from(offset)?,
+                bytes: b"_send\0_recv".to_vec(),
+                addition: Some(("import", "send".into()))
+            },
+            EvidenceLocation {
+                offset: usize::try_from(offset + 6)?,
+                bytes: b"_recv".to_vec(),
+                addition: None
+            },
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn native_implant_requires_one_corroborated_profile_and_independent_concealment() {
+    let launch = "micro-behaviors/process/create/native-symbol";
+    let http = "micro-behaviors/communications/http/lib";
+    let host = "micro-behaviors/os/sysinfo/hostname";
+    let hidden = "objectives/anti-static/obfuscation/string";
+    let implant = "objectives/command-and-control/backdoor/implant";
+    let build = |spans: &[[u64; 2]], together: bool, novel: bool| {
+        let gain = |id: &str, conf: f32, spans: &[[u64; 2]]| json!({"id":format!("{id}::sample"), "crit":"notable", "conf":conf,"trait_section":"test","spans":spans});
+        let mut added = vec![
+            gain(launch, 0.95, &[[10, 5]]),
+            gain(http, 0.8, &[[20, 6]]),
+            gain(host, 0.5, &[[30, 7]]),
+            gain(implant, 0.9, spans),
+        ];
+        let reconstruction = gain(&format!("{hidden}/reconstruct/stack"), 0.9, &[[50, 8]]);
+        let mut other = Vec::new();
+        if together {
+            added.push(reconstruction);
+        } else {
+            other.push(reconstruction);
+        }
+        let mut report = compared(json!([
+            {"path":"lib.so","file_type":"elf","status":"changed","scopes":{"traits":{"added":added}}},
+            {"path":"other.so","file_type":"elf","status":"changed","scopes":{"traits":{"added":other}}}
+        ]));
+        let mut families = vec![launch, http, hidden, implant];
+        if novel {
+            families.push(host);
+        }
+        report.values_tree = Some(Box::new(
+            json!({"delta":{"behavior_families_added":families}}),
+        ));
+        judged(&report, CLEAN, CLEAN)
+    };
+    let all = [[10, 5], [20, 6], [30, 7]];
+    let report = build(&all, true, true);
+    assert_eq!(report.worst_finding(), Verdict::Benign);
+    assert_eq!(report.verdict, Verdict::Hostile);
+    assert_eq!(
+        report.heuristic.unwrap().reason,
+        HeuristicReason::NativeImplant
+    );
+    assert_eq!(build(&all[..2], true, true).verdict, Verdict::Suspicious);
+    assert_eq!(build(&all, true, false).verdict, Verdict::Suspicious);
+    let separated = build(&all, false, true);
+    assert_eq!(separated.verdict, Verdict::Suspicious);
+    assert_eq!(
+        separated.heuristic.unwrap().reason,
+        HeuristicReason::NewObjective
+    );
+    assert_eq!(
+        build(&[[10, 5], [20, 6], [31, 7]], true, true).verdict,
+        Verdict::Suspicious
+    );
+}
+
+fn notable_gain(group: &str, sites: &[usize]) -> serde_json::Value {
+    let mut gain = found(&format!("{group}/other::sample"), "notable");
+    gain["spans"] = json!(sites.iter().map(|&offset| [offset, 3]).collect::<Vec<_>>());
+    gain
+}
+
+fn behavior_vote(
+    files: serde_json::Value,
+    families: &[&str],
+    unit: cleave::Unit,
+) -> Option<Heuristic> {
+    let mut report = compared(files);
+    report.values_tree = Some(Box::new(
+        json!({"delta":{"behavior_families_added":families}}),
+    ));
+    report.diff.as_mut().unwrap().release.unit = unit;
+    heuristics::assess(&report, None)
+}
+
+#[test]
+fn new_objective_requires_one_confident_trait_with_distinct_nonempty_sites() {
+    let group = "objectives/example/operation/target";
+    let micro = "micro-behaviors/example/operation/target";
+    let vote = |gains: Vec<serde_json::Value>, families: &[&str]| {
+        behavior_vote(
+            json!([{"path":"<root>!!module##decoded","status":"added","scopes":{"traits":{"added":gains}}}]),
+            families,
+            cleave::Unit::Major,
+        )
+    };
+    let gain = notable_gain(group, &[0, 10]);
+    let hit = vote(vec![gain.clone()], &[group]).unwrap();
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert_eq!(hit.reason, HeuristicReason::NewObjective);
+    assert_eq!(hit.path, "module");
+    assert_eq!(hit.profile.as_deref(), gain["id"].as_str());
+    assert!(hit.supporting_profile.is_none());
+    assert!(vote(vec![gain.clone()], &[micro]).is_none());
+    assert!(vote(vec![notable_gain(micro, &[0, 10])], &[micro]).is_none());
+    for (key, value) in [
+        ("crit", json!("baseline")),
+        ("conf", json!(0.899)),
+        ("spans", json!([[0, 1], [0, 3], [10, 0]])),
+    ] {
+        let mut weak = gain.clone();
+        weak[key] = value;
+        assert!(vote(vec![weak], &[group]).is_none());
+    }
+    let mut other = notable_gain(group, &[10]);
+    other["id"] = json!(format!("{group}::second"));
+    assert!(vote(vec![notable_gain(group, &[0]), other], &[group]).is_none());
+}
+
+#[test]
+fn a_single_objective_needs_two_new_matches_even_if_the_old_code_moved() -> Result<()> {
+    let group = "objectives/example/operation/target";
+    let dir = tempfile::tempdir()?;
+    let (old, new) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+    std::fs::write(&old, "two one")?;
+    std::fs::write(&new, "one new two add")?;
+    let vote = |sites: &[usize]| {
+        let mut report = compared(json!([{
+            "path":"<root>", "status":"changed",
+            "scopes":{"traits":{"added":[notable_gain(group, sites)]}}
+        }]));
+        report.values_tree = Some(Box::new(
+            json!({"delta":{"behavior_families_added":[group]}}),
+        ));
+        heuristics::assess(&report, Some((&old, &new)))
+    };
+    assert!(vote(&[0, 4, 8]).is_none());
+    assert!(vote(&[4, 4, 8, 14, usize::MAX]).is_none());
+    assert_eq!(
+        vote(&[0, 4, 8, 12]).unwrap().reason,
+        HeuristicReason::NewObjective
+    );
+    Ok(())
+}
+
+#[test]
+fn theft_needs_two_shared_new_ranges_and_a_separate_site_in_one_view() -> Result<()> {
+    let theft = "objectives/exfiltration/stealer/file";
+    let secret = "objectives/credential-access/files/collection";
+    let upload = "objectives/exfiltration/http/payload";
+    let dir = tempfile::tempdir()?;
+    let (old, new) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+    std::fs::write(&old, "old")?;
+    std::fs::write(&new, "one two add old")?;
+    let vote = |other: &str, sites: &[usize], separate: bool, novel: bool| {
+        let mut added = vec![notable_gain(theft, &[0, 4, 8, 12])];
+        let mut decoded = vec![notable_gain(other, sites)];
+        if !separate {
+            added.append(&mut decoded);
+        }
+        let mut comparison = compared(json!([
+            {"path":"<root>","status":"changed","scopes":{"traits":{"added":added}}},
+            {"path":"<root>!!script##decoded","status":"added","scopes":{"traits":{"added":decoded}}}
+        ]));
+        let groups = if novel {
+            vec![theft, other]
+        } else {
+            vec![theft]
+        };
+        comparison.values_tree = Some(Box::new(
+            json!({"delta":{"behavior_families_added":groups}}),
+        ));
+        let clean = grade::Side::from([(String::new(), grade_of(CLEAN))]);
+        Report::of(
+            ("before", "during"),
+            &comparison,
+            Findings {
+                traits: Traits::Downgraded,
+                all: gained(&comparison),
+                judged: 0,
+                unjudged: Vec::new(),
+            },
+            (&clean, &clean),
+            None,
+            Some((&old, &new)),
+        )
+        .unwrap()
+        .heuristic
+        .unwrap()
+    };
+    for (other, reason) in [
+        (secret, HeuristicReason::CredentialTheft),
+        (upload, HeuristicReason::TheftUpload),
+    ] {
+        let hit = vote(other, &[0, 4], false, true);
+        assert_eq!(hit.verdict, Verdict::Hostile);
+        assert_eq!(hit.reason, reason);
+        assert!(
+            hit.supporting_profile
+                .as_deref()
+                .unwrap()
+                .starts_with(other)
+        );
+    }
+    for weaker in [
+        vote(secret, &[0, 12], false, true),
+        vote(secret, &[0, 0], false, true),
+        vote(secret, &[0, 4, 8, 12], false, true),
+        vote(secret, &[0, 4], true, true),
+        vote(secret, &[0, 4], false, false),
+        vote("objectives/collection/example/other", &[0, 4], false, true),
+    ] {
+        assert_eq!(weaker.verdict, Verdict::Suspicious);
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_objectives_need_distinct_new_families_at_the_same_range_in_one_view() {
+    let a = "objectives/example/first/target";
+    let b = "objectives/example/second/target";
+    let mut first = notable_gain(a, &[0, 10]);
+    first["conf"] = json!(0.97);
+    let second = notable_gain(b, &[10, 20]);
+    let vote =
+        |other: &serde_json::Value, separate: bool| {
+            let mut gains = vec![first.clone()];
+            let mut decoded = vec![other.clone()];
+            if !separate {
+                gains.append(&mut decoded);
+            }
+            behavior_vote(json!([
+            {"path":"module","status":"changed","scopes":{"traits":{"added":gains}}},
+            {"path":"module##decoded","status":"added","scopes":{"traits":{"added":decoded}}}
+        ]), &[a,b], cleave::Unit::Patch).unwrap()
+        };
+    let hit = vote(&second, false);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert_eq!(hit.reason, HeuristicReason::LinkedObjectives);
+    assert_eq!(hit.profile.as_deref(), first["id"].as_str());
+    assert_eq!(hit.supporting_profile.as_deref(), second["id"].as_str());
+    assert_eq!(vote(&second, true).reason, HeuristicReason::NewObjective);
+    for (key, value) in [
+        ("id", json!(format!("{a}/different::leaf"))),
+        ("conf", json!(0.89)),
+        ("spans", json!([[10, 3]])),
+        ("spans", json!([[10, 2], [20, 3]])),
+        ("spans", json!([[10, 0], [20, 3], [30, 3]])),
+    ] {
+        let mut other = second.clone();
+        other[key] = value;
+        assert_eq!(vote(&other, false).reason, HeuristicReason::NewObjective);
+    }
+}
+
+#[test]
+fn decoded_views_do_not_hide_a_standalone_profile_or_supply_its_sites() {
+    let group = "objectives/command-and-control/webshell/exec";
+    let vote = |third: usize, member: &str| {
+        let mut gains = vec![notable_gain(group, &[2, 5, 8])];
+        for site in [2, 5, third] {
+            let mut atom = notable_gain(group, &[site]);
+            atom["id"] = json!(format!("{group}/other::atom-{}", gains.len()));
+            gains.push(atom);
+        }
+        behavior_vote(
+            json!([
+                {"path":"<root>", "status":"changed", "scopes":{"traits":{"added":gains}}},
+                file(member,"added",&[],&[])
+            ]),
+            &[group],
+            cleave::Unit::Unknown,
+        )
+    };
+    let view = "<root>!!source##decoded";
+    let hit = vote(8, view).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::GatedExecution);
+    assert_eq!(hit.verdict, Verdict::Hostile);
+    for site in [5, 9] {
+        assert_eq!(
+            vote(site, view).unwrap().reason,
+            HeuristicReason::NewObjective
+        );
+    }
+    assert!(vote(8, "<root>!!member").is_none());
+}
+
+#[test]
+fn build_execution_requires_a_shared_new_site_in_one_view() {
+    let build = "objectives/execution/compile/runtime";
+    let eval = "objectives/execution/script-eval/transformed";
+    let shell = "micro-behaviors/process/create/shell";
+    let vote = |offset: usize, together: bool, families: &[&str]| {
+        let mut gains = vec![notable_gain(build, &[1, 7]), notable_gain(eval, &[3, 7])];
+        let mut decoded = vec![notable_gain(shell, &[offset])];
+        if together {
+            gains.append(&mut decoded);
+        }
+        behavior_vote(
+            json!([
+                {"path":"build","status":"changed","scopes":{"traits":{"added":gains}}},
+                {"path":"build##decoded","status":"added","scopes":{"traits":{"added":decoded}}}
+            ]),
+            families,
+            cleave::Unit::Minor,
+        )
+    };
+    let groups = [build, eval];
+    let hit = vote(7, true, &groups).unwrap();
+    assert_eq!(hit.verdict, Verdict::Hostile);
+    assert_eq!(hit.reason, HeuristicReason::BuildExecution);
+    for weaker in [vote(3, true, &groups), vote(7, false, &groups)] {
+        let hit = weaker.unwrap();
+        assert_eq!(hit.verdict, Verdict::Suspicious);
+        assert_eq!(hit.reason, HeuristicReason::LinkedObjectives);
+    }
+    assert_eq!(
+        vote(7, true, &[eval]).unwrap().reason,
+        HeuristicReason::NewObjective
+    );
+}
+
+#[test]
+fn new_trigger_needs_log_masking_at_the_same_site_for_hostile() {
+    let profile = "objectives/supply-chain/trojanized/backdoor";
+    let trigger = "objectives/execution/trigger/file-marker";
+    let logs = "objectives/evasion/indicator-removal/logs";
+    let vote = |marker, mask| {
+        behavior_vote(
+            json!([{"path":"service","status":"changed","scopes":{"traits":{"added":[
+                notable_gain(profile,&[10,20]),notable_gain(trigger,&[marker]),notable_gain(logs,&[mask])
+            ]}}}]),
+            &[profile, trigger, logs],
+            cleave::Unit::Unknown,
+        )
+    };
+    assert_eq!(vote(10, 10).unwrap().verdict, Verdict::Hostile);
+    assert_eq!(vote(10, 20).unwrap().verdict, Verdict::Suspicious);
+    assert_eq!(vote(30, 10).unwrap().reason, HeuristicReason::NewObjective);
+}
+
+#[test]
+fn destructive_replacement_needs_a_trust_drop_and_raw_access() {
+    let wipe = "objectives/impact/wipe/disk";
+    let raw = "micro-behaviors/fs/disk/raw";
+    let vote = |trust: &str, offset| {
+        behavior_vote(
+            json!([{"path":"tool","status":"changed",
+                "identity":{"old":{"trust":"ca_signed"},"new":{"trust":trust},"changed":true},
+                "scopes":{"traits":{"added":[notable_gain(wipe,&[4,8]),notable_gain(raw,&[offset])]}}
+            }]),
+            &[wipe, raw],
+            cleave::Unit::Same,
+        )
+    };
+    assert_eq!(vote("unsigned", 8).unwrap().verdict, Verdict::Hostile);
+    for weaker in [vote("ca_signed", 8), vote("unsigned", 9)] {
+        assert_eq!(weaker.unwrap().reason, HeuristicReason::NewObjective);
+    }
+}
+
+#[test]
+fn unused_dependency_growth_alone_is_quiet_and_order_independent() {
+    let group = "objectives/supply-chain/impersonation/typosquat";
+    let vote = |count, families: &[&str], unit| {
+        let key = "consistency.unused_runtime_deps";
+        behavior_vote(
+            json!([
+                {"path":"<root>!!manifest","status":"changed","scopes":{"traits":{"added":[notable_gain(group,&[3])]}}},
+                {"path":"<root>","status":"changed","scopes":{"metrics":{"changed":[
+                    {"old":{"path":key,"value":1},"new":{"path":key,"value":count}}
+                ]}}}
+            ]),
+            families,
+            unit,
+        )
+    };
+    let hit = vote(2, &[group], cleave::Unit::Patch).unwrap();
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert_eq!(hit.path, "manifest");
+    assert!(vote(0, &[group], cleave::Unit::Patch).is_none());
+    assert!(vote(2, &["objectives/other"], cleave::Unit::Patch).is_none());
+    assert!(vote(2, &[group], cleave::Unit::Major).is_none());
+}
+
+#[test]
+fn remote_execution_and_persistence_must_belong_to_the_hidden_payload_carrier() {
+    let hidden = "objectives/anti-static/obfuscation/steganography";
+    let remote = "objectives/execution/payload/network-script-eval";
+    let login = "objectives/persistence/login/other";
+    let vote = |name: &str, conf: f32| {
+        let mut profile = notable_gain(hidden, &[10, 20]);
+        profile["conf"] = json!(conf);
+        behavior_vote(
+            json!([
+                {"path":"client","status":"changed","scopes":{"traits":{"added":[profile,notable_gain(remote,&[14,26])]}}},
+                {"path":name,"status":"added","scopes":{"traits":{"added":[notable_gain(login,&[11])]}}}
+            ]),
+            &[hidden, remote, login],
+            cleave::Unit::Patch,
+        )
+    };
+    assert_eq!(
+        vote("client##decoded", 0.96).unwrap().verdict,
+        Verdict::Hostile
+    );
+    for weaker in [vote("other##decoded", 0.96), vote("client##decoded", 0.78)] {
+        assert_eq!(weaker.unwrap().reason, HeuristicReason::NewObjective);
+    }
+}
+
+#[test]
+fn credential_access_needs_both_theft_and_propagation_to_escalate() {
+    let secret = "objectives/credential-access/cloud/secret";
+    let detached = "objectives/execution/file-exec/detached";
+    let theft = "objectives/exfiltration/stealer/credential";
+    let propagation = "objectives/supply-chain/hidden-payload/worm";
+    let vote = |groups: &[&str]| {
+        let gains: Vec<_> = [
+            secret,
+            detached,
+            theft,
+            propagation,
+            "objectives/anti-static/obfuscation/payload",
+            "micro-behaviors/process/create/exec",
+            "micro-behaviors/communications/http/request",
+        ]
+        .iter()
+        .map(|group| notable_gain(group, &[3, 8]))
+        .collect();
+        behavior_vote(
+            json!([{"path":"module","status":"added","scopes":{"traits":{"added":gains}}}]),
+            groups,
+            cleave::Unit::Patch,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        vote(&[secret, detached, theft]).verdict,
+        Verdict::Suspicious
+    );
+    assert_eq!(
+        vote(&[secret, detached, propagation]).verdict,
+        Verdict::Suspicious
+    );
+    assert_eq!(
+        vote(&[secret, detached, theft, propagation]).verdict,
+        Verdict::Hostile
+    );
+}
+
+#[test]
+fn a_package_hook_needs_a_matching_install_profile_for_hostile() {
+    let proxy = "objectives/execution/lolbin/other";
+    let hidden = "objectives/anti-static/obfuscation/string";
+    let hook = "objectives/execution/trigger/package";
+    let vote = |root: &str| {
+        behavior_vote(
+            json!([
+                file("<root>","changed",&[(root,"notable")],&[]),
+                file("<root>!!manifest","changed",&[(hook,"notable")],&[]),
+                {"path":"<root>!!script","status":"added","scopes":{"traits":{"added":[
+                    notable_gain(proxy,&[10,20]),notable_gain(hidden,&[20,30])
+                ]}}}
+            ]),
+            &[proxy, hidden, hook],
+            cleave::Unit::Patch,
+        )
+        .unwrap()
+    };
+    assert_eq!(vote("unrelated").verdict, Verdict::Suspicious);
+    let hit = vote("objectives/supply-chain/trojanized/package/install-hook/other::test");
+    assert_eq!(hit.verdict, Verdict::Hostile);
+    assert_eq!(hit.trigger_path.as_deref(), Some("manifest"));
+    assert_eq!(hit.path, "script");
+}
+
+fn maintenance(files: serde_json::Value, delta: serde_json::Value) -> AnalysisReport {
+    let mut report = compared(files);
+    report.diff.as_mut().unwrap().release.unit = cleave::Unit::Patch;
+    let mut values = json!({});
+    values["delta"] = delta;
+    report.values_tree = Some(Box::new(values));
+    report
+}
+
+#[test]
+fn behavior_expansion_needs_a_complete_net_addition_in_a_small_release() {
+    let families: Vec<_> = (0..8)
+        .map(|i| format!("micro-behaviors/fs/write/{i}"))
+        .collect();
+    let mut report = maintenance(
+        json!([]),
+        json!({
+            "behavior_families_added":families,
+            "behavior_families_before": 7, "behavior_families_after": 15
+        }),
+    );
+    let vote = |r: &AnalysisReport| heuristics::assess(r, None);
+    let hit = vote(&report).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::BehaviorExpansion);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    report.diff.as_mut().unwrap().release.unit = cleave::Unit::Minor;
+    assert!(vote(&report).is_none());
+    report.diff.as_mut().unwrap().release.unit = cleave::Unit::Patch;
+    report.diff.as_mut().unwrap().summary.files_added = 17;
+    assert!(vote(&report).is_none());
+    report.diff.as_mut().unwrap().summary.files_added = 0;
+    for (before, after) in [(14, 15), (10, 18), (0, 8), (7, 30)] {
+        let delta = &mut report.values_tree.as_mut().unwrap()["delta"];
+        delta["behavior_families_before"] = json!(before);
+        delta["behavior_families_after"] = json!(after);
+        assert!(vote(&report).is_none());
+    }
+    report.values_tree.as_mut().unwrap()["delta"]["behavior_families_after"] = json!(null);
+    assert!(vote(&report).is_none());
+}
+
+#[test]
+fn public_api_expansion_needs_the_new_runtime_import_and_a_matching_new_export() {
+    let vote = |dependency: &str,
+                spec: &str,
+                import: &str,
+                export: &str,
+                manifest: &str,
+                source: &str| {
+        let report = maintenance(
+            json!([
+                {"path":"pkg/manifest","status":"changed","scopes":{"kv":{"added":[{"path":dependency,"value":spec}]}}},
+                {"path":"pkg/api","file_type":"javascript","status":"changed","scopes":{"symbols":{"added":[
+                    {"kind":"import","symbol":import},{"kind":"export","symbol":export}
+                ]}}}
+            ]),
+            json!({"entrypoints":[{"manifest":manifest,"source":source,"path":"pkg/api"}]}),
+        );
+        heuristics::assess(&report, None)
+    };
+    let name = "@org/compress-format";
+    let path = "dependencies.@org/compress-format";
+    let main = "package.json:main";
+    let hit = vote(path, "~0.8.2", name, "compress", "pkg/manifest", main).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::DependencyApi);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    for spec in ["0.8.2", "^1.0.0", "latest", "~0.x", "^0.invalid"] {
+        assert!(vote(path, spec, name, "compress", "pkg/manifest", main).is_none());
+    }
+    assert!(
+        vote(
+            "peerDependencies.@org/compress-format",
+            "~0.8.2",
+            name,
+            "compress",
+            "pkg/manifest",
+            main
+        )
+        .is_none()
+    );
+    assert!(vote(path, "^0.2.0", "other", "compress", "pkg/manifest", main).is_none());
+    assert!(vote(path, "^0.2.0", name, "unrelated", "pkg/manifest", main).is_none());
+    assert!(vote(path, "^0.2.0", name, "compress", "other/manifest", main).is_none());
+    assert!(
+        vote(
+            path,
+            "^0.2.0",
+            name,
+            "compress",
+            "pkg/manifest",
+            "package.json:scripts.test"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn delivery_needs_all_four_operations_in_the_same_entrypoint() {
+    let download = "micro-behaviors/communications/http/download/handler";
+    let vote = |fetch: &str, separate: bool, path: &str| {
+        let mut added = vec![
+            notable_gain(fetch, &[8]),
+            notable_gain("micro-behaviors/fs/write/file", &[19]),
+            notable_gain("micro-behaviors/os/sysinfo/platform/branch", &[3]),
+        ];
+        let mut helper = vec![notable_gain("micro-behaviors/process/create/exec", &[32])];
+        if !separate {
+            added.append(&mut helper);
+        }
+        let report = maintenance(
+            json!([
+                {"path":"start","file_type":"javascript","status":"changed","scopes":{"traits":{"added":added}}},
+                {"path":"helper","file_type":"javascript","status":"added","scopes":{"traits":{"added":helper}}}
+            ]),
+            json!({"entrypoints":[{"manifest":"manifest","source":"package.json:main","path":path}]}),
+        );
+        heuristics::assess(&report, None)
+    };
+    let hit = vote(download, false, "start").unwrap();
+    assert_eq!(hit.reason, HeuristicReason::RuntimeDelivery);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote(download, true, "start").is_none());
+    assert!(vote(download, false, "helper").is_none());
+    assert!(
+        vote(
+            "micro-behaviors/communications/http/download/url",
+            false,
+            "start"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn concentrated_execution_is_confined_to_the_few_edited_lines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (old, new) = (dir.path().join("old.js"), dir.path().join("new.js"));
+    let prefix = "unchanged\n".repeat(30);
+    let suffix = "tail\n".repeat(20);
+    std::fs::write(&old, format!("{prefix}{suffix}"))?;
+    let families = [
+        "micro-behaviors/process/create/exec",
+        "micro-behaviors/communications/http/request",
+        "micro-behaviors/fs/write/file",
+    ];
+    let vote = |insert: &str, offset: usize| {
+        std::fs::write(&new, format!("{prefix}{insert}{suffix}")).unwrap();
+        let added = vec![
+            notable_gain(families[0], &[prefix.len()]),
+            notable_gain(families[1], &[prefix.len() + 4]),
+            notable_gain(families[2], &[offset]),
+        ];
+        let report = maintenance(
+            json!([{
+                "path":"<root>","file_type":"javascript","status":"changed","scopes":{"traits":{"added":added}}
+            }]),
+            json!({"behavior_families_added":families}),
+        );
+        heuristics::assess(&report, Some((&old, &new)))
+    };
+    let hit = vote("abc def ghi\n", prefix.len() + 8).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::ConcentratedExecution);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote("abc def ghi\n", 0).is_none());
+    assert!(vote("abc def ghi\nmore\nmore\nmore\n", prefix.len() + 8).is_none());
+    assert!(vote(&"abcdefghijk".repeat(200), prefix.len() + 8).is_none());
     Ok(())
 }

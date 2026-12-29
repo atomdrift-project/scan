@@ -915,6 +915,41 @@ composite_rules:
         "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-const a = 'one';\n+const a = 'atomscan-drift-hostile';\n"
     );
 
+    let output = f.run(
+        &mut f.command(&["--local", "drift", &plain, &hostile]),
+        1,
+        Duration::from_secs(60),
+    );
+    let banner = String::from_utf8_lossy(&output.stderr);
+    assert!(banner.contains("⚛️ Atomdrift Scan"));
+    assert!(
+        banner.contains(" rules") && !banner.contains(" hashes"),
+        "{banner}"
+    );
+    let card = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "●  pkg-1.0.0 → pkg-1.0.2  patch",
+        "Hostile · Synthetic hostile marker",
+        "LLM · No endpoint configured. Using built-in heuristics.",
+        "index.js",
+        "1    │ − const a = 'one';",
+        "1 │ + const a = 'atomscan-drift-hostile';",
+        "1 of 1 file changed",
+    ] {
+        assert!(card.contains(expected), "missing {expected:?} in {card}");
+    }
+
+    assert!(card.contains("╰ Synthetic hostile marker"), "{card}");
+    for noise in [
+        "Behavior groups",
+        "Scanned alone",
+        "Trait change",
+        "Metric change",
+        "Symbol change",
+    ] {
+        assert!(!card.contains(noise), "unexpected {noise:?} in {card}");
+    }
+
     // Hostile on both sides is an exit status of its own, whatever else the
     // file changed, and only where a scan of the release says hostile too.
     // Dropping it is a clean change.
@@ -1351,16 +1386,20 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
         });
         (format!("--llm={url}/v1"), questions)
     };
-    let run = |extra: &[&str], target: &[&str], code: i32| -> serde_json::Value {
-        let args = [&["--local", "-f", "json"], extra, &["drift"], target].concat();
-        let mut cmd = f.command(&args);
+    let command = |args: &[&str]| {
+        let mut cmd = f.command(args);
         for key in ["HTTPS_PROXY", "ALL_PROXY", "https_proxy"] {
             cmd.env(key, "http://127.0.0.1:1");
         }
         cmd.env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1");
         cmd.env("SCAN_LLM_KEY", "test");
-        let output = f.run(&mut cmd, code, Duration::from_secs(60));
+        cmd
+    };
+    let run = |extra: &[&str], target: &[&str], code: i32| -> serde_json::Value {
+        let args = [&["--local", "-f", "json"], extra, &["drift"], target].concat();
+        let output = f.run(&mut command(&args), code, Duration::from_secs(60));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Atomdrift Scan v"));
         serde_json::from_slice(&output.stdout).unwrap_or_default()
     };
     let package = "npm/drift-quiet@1.11.0";
@@ -1393,9 +1432,23 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
         "{question}"
     );
 
+    // The card shows the checked verdict alongside the model's summary.
+    let mut cmd = command(&["--local", &alarm, "drift", package]);
+    let card = String::from_utf8(f.run(&mut cmd, 2, Duration::from_secs(60)).stdout).unwrap();
+    for expected in [
+        "npm/drift-quiet  1.10.0 → 1.11.0  minor",
+        "LLM suspicious · undocumented",
+        "Possible undocumented security fix",
+        "+ const quiet = JSON.stringify(",
+    ] {
+        assert!(card.contains(expected), "missing {expected:?} in {card}");
+    }
+    assert_eq!(questions.try_iter().count(), 1);
+
     // The same question can be read without anyone being asked it.
     let mut cmd = f.command(&["--local", "drift", package, "--test-prompt"]);
     let shown = f.run(&mut cmd, 0, Duration::from_secs(60));
+    assert!(!String::from_utf8_lossy(&shown.stderr).contains("Atomdrift Scan v"));
     let shown = String::from_utf8(shown.stdout).unwrap();
     assert!(
         shown.starts_with("== SYSTEM ==\nReview the added code"),
@@ -1423,6 +1476,15 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
         0,
     );
     assert_eq!(quiet.get("llm"), None);
+    let mut cmd = command(&[
+        "--local",
+        &alarm,
+        "drift",
+        file.to_str().unwrap(),
+        edited.to_str().unwrap(),
+    ]);
+    let card = String::from_utf8(f.run(&mut cmd, 0, Duration::from_secs(60)).stdout).unwrap();
+    assert!(card.contains("LLM · Skipped. No qualifying behavior changes."));
     assert!(questions.try_recv().is_err(), "no behavior was gained");
 
     // Nothing says what came before a file, or before the first release.

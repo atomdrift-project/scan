@@ -151,6 +151,29 @@ pub(crate) struct Line {
     pub(crate) focus: usize,
 }
 
+/// The same sixteen-byte evidence row for Scan and Drift.
+pub(crate) fn hex_row(bytes: &[u8]) -> String {
+    let row = bytes.get(..16).unwrap_or(bytes);
+    let mut hex = String::new();
+    for (index, byte) in row.iter().enumerate() {
+        if index > 0 && index % 4 == 0 {
+            hex.push(' ');
+        }
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let seen: String = row
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    format!("{hex:<35}  {seen}")
+}
+
 /// One rule that fired, beneath the lines it matched.
 #[derive(Debug, Clone)]
 pub(crate) struct Trait {
@@ -463,13 +486,18 @@ fn reference(
 pub(crate) fn render(card: &Card, width: usize) -> String {
     let mut body = String::new();
     write_card(&mut body, card, MARGIN, width.min(MAX_WIDTH));
+    frame(&body, card.verdict.ink)
+}
+
+/// Shared leading space and verdict rail for Scan and Drift.
+pub(crate) fn frame(body: &str, color: Rgb) -> String {
     let mut out = String::from("\n");
     if !color_enabled() {
-        out.push_str(&body);
+        out.push_str(body);
         return out;
     }
     let p = palette();
-    let rail = fg(card.verdict.ink.over(p.canvas, p.rail_mix), "\u{258f}");
+    let rail = fg(color.over(p.canvas, p.rail_mix), "\u{258f}");
     for line in body.lines() {
         let _ = writeln!(out, "{rail}{}", line.strip_prefix(' ').unwrap_or(line));
     }
@@ -701,11 +729,7 @@ fn write_evidence(out: &mut String, evidence: &Evidence, ink: Rgb, pad: &str, ro
     let any_lines = evidence.traits.iter().any(|t| !t.lines.is_empty());
     for found in &evidence.traits {
         let description = tty_text(found.description.trim());
-        let (rule_ink, bold) = match found.criticality {
-            Criticality::Hostile => (p.hostile, true),
-            Criticality::Suspicious => (p.suspicious, false),
-            _ => (p.note, false),
-        };
+        let (rule_ink, bold) = p.trait_style(found.criticality);
         let paint = |text: &str| {
             if bold {
                 fg_bold(rule_ink, text)

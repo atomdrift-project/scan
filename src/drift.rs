@@ -115,6 +115,9 @@ pub fn run(
         },
         &options,
     )?;
+    if progress && !testing.prompt {
+        crate::output::print_banner(crate::engine::detection_counts(config));
+    }
     if let Some(file) = patch {
         std::fs::write(file, change.patch()?)
             .with_context(|| format!("writing {}", file.display()))?;
@@ -139,10 +142,8 @@ pub fn run(
         return Ok(Outcome::nothing());
     }
     let mut report = change.judge(&judge, findings)?;
-    if let Some(cfg) = config
-        .interpret()
-        .filter(|_| jurors::admits_drift_llm(change.compared()))
-    {
+    let interpret = config.interpret();
+    if let Some(cfg) = interpret.filter(|_| jurors::admits_drift_llm(change.compared())) {
         report.consult(&change, |system, question| {
             ask(cfg, system, question, LlmCaller::Foreground)
         })?;
@@ -159,7 +160,9 @@ pub fn run(
             };
             writeln!(out, "{}", serde_json::to_string(&full)?)?;
         }
-        _ => out.write_all(card::render(&report, Ink::stdout()).as_bytes())?,
+        _ => out.write_all(
+            card::render(&report, Some(&change), interpret.is_some(), Ink::stdout()).as_bytes(),
+        )?,
     }
     let one_if = |of| u32::from(report.verdict == of);
     Ok(Outcome {
@@ -239,7 +242,12 @@ impl ::drift::Scanner for Judge<'_> {
     /// by the call every scan makes. What a side refers to is not part of its
     /// grade: only new references are followed, and each is a finding of its
     /// own.
-    fn grade(&self, file: &Path, report: cleave::AnalysisReport) -> Result<::drift::Score> {
+    fn grade(
+        &self,
+        file: &Path,
+        report: cleave::AnalysisReport,
+        traits: Traits,
+    ) -> Result<::drift::Score> {
         let label = file.display().to_string();
         let uploads = self.uploads.filter(|plan| plan.includes(file));
         let interpret = uploads.and_then(|plan| plan.interpret);
@@ -247,6 +255,7 @@ impl ::drift::Scanner for Judge<'_> {
             report,
             ClassifyRequest {
                 response_fpr: self.response_fpr,
+                drift_traits: traits,
                 zip_passwords: self.zip_passwords,
                 interpret,
                 // Capture the normal scan's prompt while its evidence is still
@@ -270,20 +279,23 @@ impl ::drift::Scanner for Judge<'_> {
         Ok(score)
     }
 
-    fn follow(&self, old: &Path, new: &Path) -> Result<::drift::References> {
-        references::added(old, new, self)
+    fn follow(&self, old: &Path, new: &Path, traits: Traits) -> Result<::drift::References> {
+        references::added(old, new, self, traits)
     }
 }
 
 /// The release before the package `new` names.
 fn previous(new: &str, offline: bool) -> Result<String> {
-    let RefLocator::Purl(purl) = locator(new)? else {
-        anyhow::bail!("name the older release too: a URL does not say what came before it");
-    };
     anyhow::ensure!(
         !Path::new(new).exists(),
         "name the older release too: a file does not say what came before it"
     );
+    let purl = match locator(new)? {
+        RefLocator::Purl(purl) => purl,
+        RefLocator::Url(url) => fletch::purl::url_to_purl(&url)
+            .context("name the older release too: a URL does not say what came before it")?,
+        _ => anyhow::bail!("name the older release too: cannot tell what came before it"),
+    };
     anyhow::ensure!(
         !offline,
         "finding the release before {new} needs the network, which --offline forbids"

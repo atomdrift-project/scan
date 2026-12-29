@@ -21,6 +21,10 @@ The long string is the file's SHA-256. Use it to look up those exact bytes
 on [Atomdrift OpenHash](https://sha256.is/). An indented card points to a
 dependency or archive member that helped decide the verdict.
 
+Comparing releases? [Reading the drift report](packages.md#reading-the-drift-report)
+explains the diff markers, how metrics are ranked and which new symbols and
+strings appear in the terminal.
+
 ## Verdicts
 
 | Verdict | What it means | Exit |

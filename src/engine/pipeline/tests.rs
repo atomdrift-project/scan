@@ -161,7 +161,8 @@ fn declines_to_grade_an_unparseable_report() {
         size: 1,
         raw: "{not json".to_string(),
     };
-    let graded = grade_dependencies(vec![dep], &[], &model, None, false).expect("not cancelled");
+    let graded = grade_dependencies(vec![dep], &[], &model, None, false, ::drift::Traits::Kept)
+        .expect("not cancelled");
     assert!(
         graded[0].verdict.is_none(),
         "an unparseable report must yield no verdict",
@@ -753,4 +754,47 @@ fn cli_response_fpr_regrades_only_measured_evidence() {
         Classification::Hostile
     );
     assert_eq!(measured.class, Classification::Hostile);
+}
+
+#[test]
+fn drift_trait_test_caps_root_and_member_features_and_regenerates_the_formula() -> Result<()> {
+    use cleave::types::compact::CompactTrait;
+    let document = serde_json::json!({"version":9,"files":[
+        {"id":0,"path":"example.tar","sha":"ab","size":64,"type":"tar","depth":0,"mol":"stale"},
+        {"id":1,"path":"example.tar!!member.js","sha":"cd","size":64,"type":"javascript","depth":1,"mol":"stale"}
+    ]});
+    let mut report: CompactReport = serde_json::from_value(document)?;
+    let id = "micro-behaviors/process/create/exec::fixture";
+    for file in &mut report.files {
+        file.findings.extend([
+            CompactTrait {
+                id: id.to_owned(),
+                criticality: Criticality::Hostile.rank(),
+                confidence: 0.95,
+                ..Default::default()
+            },
+            CompactTrait {
+                id: "metadata/base::fixture".to_owned(),
+                criticality: Criticality::Baseline.rank(),
+                confidence: 0.95,
+                ..Default::default()
+            },
+        ]);
+    }
+    let mut expected = AnalysisReport::new(cleave::TargetInfo::default());
+    expected.findings.push(cleave::Finding {
+        id: id.into(),
+        crit: Criticality::Notable,
+        conf: 0.95,
+        ..Default::default()
+    });
+    let formula = cleave::formula_from_report(&expected);
+    assert!(!formula.is_empty());
+    apply_drift_trait_test(&mut report, ::drift::Traits::Downgraded);
+    for file in &report.files {
+        assert_eq!(file.formula.as_deref(), Some(formula.as_str()));
+        assert_eq!(file.findings[0].criticality, Criticality::Notable.rank());
+        assert_eq!(file.findings[1].criticality, Criticality::Baseline.rank());
+    }
+    Ok(())
 }

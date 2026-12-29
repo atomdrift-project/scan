@@ -50,7 +50,9 @@ fn a_card_escapes_what_the_artifact_named() {
         existing_verdict: Verdict::Benign,
         old_grade: score,
         new_grade: score,
+        embedded_versions: Vec::new(),
         changes_grade: None,
+        heuristic: None,
         release: cleave::Release::default(),
         traits: Traits::Kept,
         references: 0,
@@ -72,9 +74,11 @@ fn a_card_escapes_what_the_artifact_named() {
         }],
         existing: Vec::new(),
     };
-    let card = card::render(&report, Ink::stdout());
+    let card = card::render(&report, None, false, Ink::stdout());
     assert!(!card.contains("\u{1b}[2J"), "{card:?}");
-    assert!(card.contains("x::y"), "{card:?}");
+    let card = crate::output::strip_ansi(&card);
+    assert!(card.contains(r"a\u{1b}[2J.js"), "{card:?}");
+    assert!(card.contains("╰ x"), "{card:?}");
 
     // A finding nothing agrees with is still told, and what both sides have
     // is not called benign.
@@ -84,11 +88,11 @@ fn a_card_escapes_what_the_artifact_named() {
         existing: report.findings.clone(),
         ..report
     };
-    let card = crate::output::strip_ansi(&card::render(&weak, Ink::stdout()));
+    let card = crate::output::strip_ansi(&card::render(&weak, None, false, Ink::stdout()));
     for part in [
         "STILL HOSTILE",
         "too little to call suspicious",
-        "x::y",
+        "╰ x",
         "hostile before this release too: x",
     ] {
         assert!(card.contains(part), "no {part}: {card}");

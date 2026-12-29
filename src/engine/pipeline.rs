@@ -57,6 +57,7 @@ pub(crate) struct ClassifyRequest<'a> {
     pub gui_canary: bool,
     pub model: &'a Model,
     pub response_fpr: Option<u16>,
+    pub drift_traits: ::drift::Traits,
     pub shap: Option<&'a ShapImportance>,
     pub cancellation: Option<&'a Arc<AtomicBool>>,
     /// Render the terminal card rather than the plain payload view.
@@ -95,6 +96,7 @@ impl<'a> ClassifyRequest<'a> {
             gui_canary: false,
             model,
             response_fpr: None,
+            drift_traits: ::drift::Traits::Kept,
             shap: None,
             cancellation: None,
             terminal_card: false,
@@ -537,8 +539,16 @@ fn score_and_grade(
             req.cancellation,
             req.needs.upload,
         );
+        let drift_traits = req.drift_traits;
         let grading = scope.spawn(move || {
-            grade_dependencies(dependencies, registries, model, cancellation, upload)
+            grade_dependencies(
+                dependencies,
+                registries,
+                model,
+                cancellation,
+                upload,
+                drift_traits,
+            )
         });
         let scored = score(prepared, req);
         let graded = grading
@@ -730,6 +740,7 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
         report = AnalysisReport::new(std::mem::take(&mut report.target));
         compact
     };
+    apply_drift_trait_test(&mut compact, req.drift_traits);
     validate_report_references(req.label, &compact);
     // Attach the fetch edge log at report level (`source_sha256 → content_sha256`
     // per reference). Report-level, not per-file: a fetch is a per-event
@@ -1133,12 +1144,58 @@ impl Declaration<'_> {
 ///
 /// Each report is parsed once: graded, then trimmed by the retention rubric,
 /// then kept as text (see `FetchedDependency::raw` for why text).
+/// Mask the model input after Cleave has folded container findings, so
+/// inherited findings and cached molecular formulas obey the same cap.
+fn apply_drift_trait_test(report: &mut CompactReport, traits: ::drift::Traits) {
+    use ::drift::Traits;
+    if traits == Traits::Kept {
+        return;
+    }
+    let notable = cleave::Criticality::Notable;
+    let mut projection = AnalysisReport::new(cleave::TargetInfo::default());
+    for file in &mut report.files {
+        if traits == Traits::Dropped {
+            file.findings.clear();
+            file.suppressions.clear();
+            file.formula = None;
+            continue;
+        }
+        for suppression in &mut file.suppressions {
+            suppression.crit = suppression.crit.min(notable);
+        }
+        let mut changed = false;
+        for finding in &mut file.findings {
+            if finding.criticality > notable.rank() {
+                finding.criticality = notable.rank();
+                changed = true;
+            }
+        }
+        if changed {
+            projection.findings.clear();
+            projection.findings.extend(
+                file.findings
+                    .iter()
+                    .filter(|finding| finding.criticality == notable.rank())
+                    .map(|finding| cleave::Finding {
+                        id: finding.id.as_str().into(),
+                        conf: finding.confidence,
+                        crit: notable,
+                        ..cleave::Finding::default()
+                    }),
+            );
+            let formula = cleave::formula_from_report(&projection);
+            file.formula = (!formula.is_empty()).then_some(formula);
+        }
+    }
+}
+
 fn grade_dependencies(
     dependencies: Vec<crate::fetch::FetchedDependency>,
     registries: &[crate::fetch::DependencyRegistry],
     model: &Model,
     cancellation: Option<&Arc<AtomicBool>>,
     upload: bool,
+    drift_traits: ::drift::Traits,
 ) -> Result<Vec<DepResult>> {
     use rayon::prelude::*;
     let installed = upload
@@ -1155,6 +1212,7 @@ fn grade_dependencies(
         .map(|dep| {
             let (graded, upload) = match serde_json::from_str::<CompactReport>(&dep.raw) {
                 Ok(mut report) => {
+                    apply_drift_trait_test(&mut report, drift_traits);
                     let graded = classify_dependency(&report, &dep.locator, model, cancellation)?;
                     let kept = kept_members(&report, |id| {
                         graded
@@ -1249,6 +1307,7 @@ pub(crate) fn follow_and_grade(
     root_path: &std::path::Path,
     follow: crate::fetch::Follow<'_>,
     model: &Model,
+    drift_traits: ::drift::Traits,
 ) -> Result<Followed> {
     let fetched = crate::fetch::orchestrate(report, root_path, None, None, follow);
     let analyzed = grade_dependencies(
@@ -1257,6 +1316,7 @@ pub(crate) fn follow_and_grade(
         model,
         follow.cancellation,
         false,
+        drift_traits,
     )?;
     let analyzed = analyzed.into_iter().filter_map(|dep| {
         Some(FollowedReference {
@@ -1265,17 +1325,21 @@ pub(crate) fn follow_and_grade(
             reason: None,
         })
     });
-    let adopted = fetched.adopted.iter().filter_map(|(sha, verdict)| {
-        let edge = fetched
-            .records
-            .iter()
-            .find(|edge| edge.content_sha256.as_ref() == Some(sha))?;
-        Some(FollowedReference {
-            locator: edge.locator.clone(),
-            decision: settled_decision(verdict, model)?,
-            reason: adopted_detail(verdict),
-        })
-    });
+    let adopted = fetched
+        .adopted
+        .iter()
+        .filter(|_| drift_traits == ::drift::Traits::Kept)
+        .filter_map(|(sha, verdict)| {
+            let edge = fetched
+                .records
+                .iter()
+                .find(|edge| edge.content_sha256.as_ref() == Some(sha))?;
+            Some(FollowedReference {
+                locator: edge.locator.clone(),
+                decision: settled_decision(verdict, model)?,
+                reason: adopted_detail(verdict),
+            })
+        });
     Ok(Followed {
         graded: analyzed.chain(adopted).collect(),
         records: fetched.records,

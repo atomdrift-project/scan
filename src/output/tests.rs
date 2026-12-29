@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn trait_captions_use_the_same_severity_scale_on_both_backgrounds() {
+    use cleave::Criticality;
+    let ink = Ink { color: true };
+    for p in [Palette::dark(), Palette::light()] {
+        for (crit, color, emphasis) in [
+            (Criticality::Hostile, p.hostile, true),
+            (Criticality::Suspicious, p.suspicious, true),
+            (Criticality::Notable, p.voice, false),
+            (Criticality::Baseline, p.benign, false),
+            (Criticality::Component, p.header_path, false),
+        ] {
+            let (actual, bold) = p.trait_style(crit);
+            assert_eq!(bold, emphasis);
+            assert_eq!(ink.fg(actual, "trait"), ink.fg(color, "trait"));
+        }
+    }
+}
+
+#[test]
 fn benign_verdict_leads_the_summary() {
     let mut summary = ScanSummary {
         total_files: 1,
@@ -190,8 +209,13 @@ fn commas_group_by_threes() {
 #[test]
 fn detection_inventory_keeps_signatures_separate_from_rules() {
     assert_eq!(
-        detection_inventory_text(9_099_016, 120_680),
+        detection_inventory_text(Some(9_099_016), 120_680),
         "\u{00b7} 9,099,016 hashes \u{00b7} 120,680 rules"
+    );
+    assert_eq!(detection_inventory_text(None, 120_680), "· 120,680 rules");
+    assert_eq!(
+        detection_inventory_text(Some(0), 120_680),
+        "· 0 hashes · 120,680 rules"
     );
 }
 

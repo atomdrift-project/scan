@@ -12,10 +12,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use cleave::types::FileStatus;
+use cleave::types::{FileDiffEntry, FileStatus};
 use cleave::{ArchiveMembers, Criticality};
 
 use crate::{MEMBER, ROOT, interdiff};
+
+mod preview;
+pub use preview::{DiffLine, EvidenceLocation, FindingContext, FindingContexts};
 
 mod deb;
 mod jvm;
@@ -35,7 +38,7 @@ pub(crate) struct Section {
     pub(crate) shown: bool,
     /// Newly visible strings from a binary.
     pub(crate) binary_hints: Vec<String>,
-    /// Verified instruction boundaries in an added JVM method.
+    /// Verified new calls and surrounding JVM instructions.
     pub(crate) jvm_method: Option<String>,
     /// The first line of the publisher's description in package metadata.
     pub(crate) description_line: Option<usize>,
@@ -43,6 +46,8 @@ pub(crate) struct Section {
     pub(crate) flow_lines: Vec<RangeInclusive<usize>>,
     /// New-side lines supporting a strong finding about the change.
     pub(crate) behavior_lines: Vec<RangeInclusive<usize>>,
+    /// Location for readers only. Never counts as model corroboration.
+    pub(crate) preview_line: Option<usize>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
@@ -52,35 +57,36 @@ pub(crate) struct Section {
 ///
 /// The comparison says which files its rules saw a change in, and pairs them.
 /// Any other file, a changelog say, is held against its older self here.
-#[allow(clippy::too_many_lines)] // Collect the evidence, then read changed members once.
 pub(crate) fn sections(
     old: &Path,
     new: &Path,
     compared: &cleave::AnalysisReport,
 ) -> Result<Vec<Section>> {
+    sections_for(old, new, compared, None)
+}
+
+#[allow(clippy::too_many_lines)] // Collect the evidence, then read changed members once.
+fn sections_for(
+    old: &Path,
+    new: &Path,
+    compared: &cleave::AnalysisReport,
+    selected: Option<&[&str]>,
+) -> Result<Vec<Section>> {
     let mut embedded = HashMap::<String, Vec<usize>>::new();
-    let mut flows = HashMap::<String, Vec<[usize; 2]>>::new();
-    let mut behaviors = HashMap::<String, Vec<[usize; 2]>>::new();
     let mut native = HashMap::<String, Vec<[usize; 2]>>::new();
     let mut scripts = HashMap::<String, Vec<ScriptSpan>>::new();
-    let mut java = HashMap::<String, Vec<Vec<[usize; 2]>>>::new();
+    let mut java = HashMap::<String, Vec<Vec<jvm::Evidence<'_>>>>::new();
     let mut release_gains = None;
-    if let Some(diff) = &compared.diff {
+    if selected.is_none()
+        && let Some(diff) = &compared.diff
+    {
         for file in &diff.files {
-            let spans = flow_spans(file);
-            if !spans.is_empty() {
-                flows.insert(crate::shown_path(&file.path), spans);
-            }
-            let spans = corroborating_spans(file);
-            if !spans.is_empty() {
-                behaviors.insert(crate::shown_path(&file.path), spans);
-            }
             if matches!(file.file_type.as_deref(), Some("class" | "java_class")) {
                 let spans: Vec<_> = file
                     .findings
                     .iter()
                     .filter(|finding| finding.crit >= Criticality::Suspicious)
-                    .map(|finding| finding_byte_spans(finding).collect::<Vec<_>>())
+                    .map(jvm_evidence)
                     .filter(|spans| spans.len() >= 2)
                     .take(8)
                     .collect();
@@ -134,7 +140,7 @@ pub(crate) fn sections(
                     .flat_map(|traits| &traits.added)
                     .filter(|gain| gains.contains(&gain.id))
                     .filter_map(|gain| {
-                        let [offset, len] = trait_spans(gain).into_iter().next()?;
+                        let [offset, len] = trait_spans(gain).next()?;
                         Some(ScriptSpan {
                             base,
                             start: base.checked_add(offset)?,
@@ -152,24 +158,34 @@ pub(crate) fn sections(
         }
     }
     let mut out = Vec::new();
-    visit(old, new, compared, |name, before, after| {
+    let scope = (selected, Some(preview::MAX_BYTES));
+    visit(old, new, compared, scope, |file, name, before, after| {
+        // A terminal preview never needs a whole large source or an interdiff.
+        if selected.is_some() && [before.as_ref(), after.as_ref()].into_iter().any(
+            |side| matches!(side, Some(Content::Bytes(bytes)) if bytes.len() > preview::MAX_BYTES),
+        ) {
+            return Ok(());
+        }
         let mut text = Vec::new();
         let mut patched = Vec::new();
         let flow_key = if name == "artifact" { "" } else { name };
         let jvm_method = match (java.remove(flow_key), before.as_ref(), after.as_ref()) {
-            (Some(spans), None, Some(Content::Bytes(new))) => jvm::added_method(None, new, &spans),
+            (Some(spans), None, Some(Content::Bytes(new))) => {
+                jvm::changed_method(None, new, &spans)
+            }
             (Some(spans), Some(Content::Bytes(old)), Some(Content::Bytes(new))) => {
-                jvm::added_method(Some(old), new, &spans)
+                jvm::changed_method(Some(old), new, &spans)
             }
             _ => None,
         };
-        let mut binary_hints = if name.ends_with(".class") && jvm_method.is_none() {
-            java_hints(before.as_ref(), after.as_ref())
-        } else {
-            native.remove(flow_key).map_or_else(Vec::new, |spans| {
-                native_strings(before.as_ref(), after.as_ref(), &spans)
-            })
-        };
+        let mut binary_hints =
+            if selected.is_none() && name.ends_with(".class") && jvm_method.is_none() {
+                java_hints(before.as_ref(), after.as_ref())
+            } else {
+                native.remove(flow_key).map_or_else(Vec::new, |spans| {
+                    native_strings(before.as_ref(), after.as_ref(), &spans)
+                })
+            };
         if binary_hints.is_empty()
             && let Some(offsets) = embedded.get(flow_key)
         {
@@ -178,16 +194,22 @@ pub(crate) fn sections(
         if let Some(spans) = scripts.remove(flow_key) {
             binary_hints.extend(script_lines(before.as_ref(), after.as_ref(), spans));
         }
-        let flow_lines = match (flows.remove(flow_key), &after) {
-            (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
-            _ => Vec::new(),
-        };
-        let behavior_lines = match (behaviors.remove(flow_key), &after) {
-            (Some(spans), Some(Content::Bytes(bytes))) => evidence_lines(bytes, &spans),
-            _ => Vec::new(),
+        let (flow_lines, behavior_lines, preview_line) = match (file, &after) {
+            (Some(file), Some(Content::Bytes(bytes))) => (
+                evidence_lines(bytes, &flow_spans(file)),
+                evidence_lines(bytes, &corroborating_spans(file)),
+                preview::location(file, bytes),
+            ),
+            _ => (Vec::new(), Vec::new(), None),
         };
         let description_line = package_description_line(name, after.as_ref());
-        let shown = changed(name, before, after, &mut text, Some(&mut patched))?;
+        let shown = changed(
+            name,
+            before,
+            after,
+            &mut text,
+            selected.is_none().then_some(&mut patched),
+        )?;
         if !text.is_empty() {
             out.push(Section {
                 path: name.to_owned(),
@@ -198,6 +220,7 @@ pub(crate) fn sections(
                 description_line,
                 flow_lines,
                 behavior_lines,
+                preview_line,
                 patched,
             });
         }
@@ -284,13 +307,10 @@ fn script_lines(
         .collect()
 }
 
-fn trait_spans(change: &cleave::types::TraitChange) -> Vec<[usize; 2]> {
-    // The currently pinned Cleave predates the optional spans field.
-    serde_json::to_value(change)
-        .ok()
-        .and_then(|value| value.get("spans").cloned())
-        .and_then(|spans| serde_json::from_value(spans).ok())
-        .unwrap_or_default()
+fn trait_spans(change: &cleave::types::TraitChange) -> impl Iterator<Item = [usize; 2]> {
+    change.spans.iter().filter_map(|&[start, len]| {
+        Some([usize::try_from(start).ok()?, usize::try_from(len).ok()?])
+    })
 }
 
 fn finding_byte_spans(finding: &cleave::Finding) -> impl Iterator<Item = [usize; 2]> {
@@ -299,8 +319,35 @@ fn finding_byte_spans(finding: &cleave::Finding) -> impl Iterator<Item = [usize;
         .filter_map(|[start, len]| Some([usize::try_from(start).ok()?, usize::try_from(len).ok()?]))
 }
 
-/// A hostile diff rule can cite unchanged context as well as the new behavior.
-/// Use only its cited gains with file-local spans to corroborate an addition.
+fn jvm_evidence(finding: &cleave::Finding) -> Vec<jvm::Evidence<'_>> {
+    let mut evidence = Vec::new();
+    for [offset, len] in finding_byte_spans(finding) {
+        if len == 0 {
+            continue;
+        }
+        let mut symbols = finding
+            .evidence
+            .iter()
+            .filter(|item| item.method == "symbol" && item.offsets.contains(&(offset as u64)))
+            .filter_map(|item| item.value.rsplit_once('.'))
+            .peekable();
+        if symbols.peek().is_none() {
+            evidence.push(jvm::Evidence {
+                offset,
+                symbol: None,
+            });
+        } else {
+            evidence.extend(symbols.map(|symbol| jvm::Evidence {
+                offset,
+                symbol: Some(symbol),
+            }));
+        }
+    }
+    evidence
+}
+
+/// Corroborate an addition through the gained evidence cited by a diff rule.
+/// Suspicious rules need an explicitly cited data-flow trait.
 fn corroborating_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
     let mut spans = Vec::new();
     for finding in &file.findings {
@@ -310,15 +357,24 @@ fn corroborating_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
             .is_some_and(|suffix| suffix.starts_with("::") || suffix.starts_with('/'))
         {
             spans.extend(finding_byte_spans(finding));
-        } else if finding.crit == cleave::Criticality::Hostile {
-            spans.extend(
-                file.scopes
-                    .traits
-                    .iter()
-                    .flat_map(|traits| &traits.added)
-                    .filter(|gain| finding.trait_refs.iter().any(|id| id.as_str() == gain.id))
-                    .flat_map(trait_spans),
-            );
+        } else {
+            let cited = |gain: &&cleave::types::TraitChange| {
+                finding.trait_refs.iter().any(|id| id.as_str() == gain.id)
+            };
+            match finding.crit {
+                Criticality::Hostile => spans.extend(
+                    file.scopes
+                        .traits
+                        .iter()
+                        .flat_map(|traits| &traits.added)
+                        .filter(cited)
+                        .flat_map(trait_spans),
+                ),
+                Criticality::Suspicious => {
+                    spans.extend(gained_flows(file).filter(cited).flat_map(trait_spans));
+                }
+                _ => {}
+            }
         }
     }
     spans
@@ -397,11 +453,13 @@ pub(crate) fn gained_flows(
         "micro-behaviors/communications/http/request/environment-body-flow",
         "micro-behaviors/communications/http/request/header-body-flow",
         "micro-behaviors/process/deploy/interpreter-stdin/network",
+        "objectives/execution/interpreter-stdin/network/shell/process-call",
     ];
     file.scopes
         .traits
         .iter()
         .flat_map(|traits| &traits.added)
+        .filter(|gain| gain.crit >= Criticality::Notable)
         .filter(|gain| {
             DIRECTORIES.iter().any(|prefix| {
                 gain.id
@@ -566,17 +624,29 @@ pub(crate) fn write(
     compared: &cleave::AnalysisReport,
     out: &mut impl Write,
 ) -> Result<()> {
-    visit(old, new, compared, |name, before, after| {
-        changed(name, before, after, out, None)?;
-        Ok(())
-    })
+    visit(
+        old,
+        new,
+        compared,
+        (None, None),
+        |_, name, before, after| {
+            changed(name, before, after, out, None)?;
+            Ok(())
+        },
+    )
 }
 
-fn visit(
+pub(crate) fn visit(
     old: &Path,
     new: &Path,
     compared: &cleave::AnalysisReport,
-    mut emit: impl FnMut(&str, Option<Content<'_>>, Option<Content<'_>>) -> io::Result<()>,
+    (selected, max_bytes): (Option<&[&str]>, Option<usize>),
+    mut emit: impl FnMut(
+        Option<&FileDiffEntry>,
+        &str,
+        Option<Content<'_>>,
+        Option<Content<'_>>,
+    ) -> io::Result<()>,
 ) -> Result<()> {
     let Some(diff) = &compared.diff else {
         return Ok(());
@@ -587,16 +657,47 @@ fn visit(
         .filter(|file| file.file_type.as_deref() == Some("deb") && !file.path.contains(MEMBER))
         .map(|file| file.path.as_str())
         .collect();
-    let (old, new) = readers_with_debs(old, new, &debs)?;
-    let (before, after) = (old.paths(), new.paths());
+    let (old, new) = readers_with_debs(old, new, &debs, selected)?;
+    // Modified pairs already identify both sides. Only a one-sided entry
+    // needs an index to recover a member absent from the compact report.
+    let indexed = selected.is_none_or(|paths| {
+        diff.files.iter().any(|f| {
+            matches!(f.status, FileStatus::Added | FileStatus::Removed)
+                && paths.contains(&crate::shown_path(&f.path).as_str())
+        })
+    });
+    let (before, after) = if indexed {
+        (old.paths(), new.paths())
+    } else {
+        Default::default()
+    };
     let mut seen = BTreeSet::new();
     for file in &diff.files {
         // What was decoded out of a file changes with the file itself.
         if file.status == FileStatus::Unchanged || file.path.contains(DECODED) {
             continue;
         }
-        seen.insert(&file.path);
         let name = crate::shown_path(&file.path);
+        if let Some(paths) = selected {
+            if !paths.contains(&name.as_str()) {
+                continue;
+            }
+            // Skip oversized standalone files before reading their contents.
+            // Archive members are bounded after extraction.
+            if let Some(limit) = max_bytes
+                && !file.path.contains(MEMBER)
+                && [&old, &new].into_iter().any(|reader| {
+                    reader
+                        .on_disk(&file.path)
+                        .metadata()
+                        .is_ok_and(|m| m.len() > limit as u64)
+                })
+            {
+                continue;
+            }
+        } else {
+            seen.insert(&file.path);
+        }
         // A file found inside another that is text is shown by that one.
         if let Some((outer, _)) = file.path.rsplit_once(MEMBER)
             && outer.contains(MEMBER)
@@ -607,13 +708,19 @@ fn visit(
         {
             continue;
         }
-        let there = |status| file.status != status;
+        // A newly reported finding can put an existing member on just one
+        // side of the report. Use the archive index to recover its baseline.
         let pair = (
-            there(FileStatus::Added).then(|| old.read(&file.path)),
-            there(FileStatus::Removed).then(|| new.read(&file.path)),
+            (file.status != FileStatus::Added || before.contains(&file.path))
+                .then(|| old.read(&file.path)),
+            (file.status != FileStatus::Removed || after.contains(&file.path))
+                .then(|| new.read(&file.path)),
         );
         let name = if name.is_empty() { "artifact" } else { &name };
-        emit(name, pair.0.transpose()?, pair.1.transpose()?)?;
+        emit(Some(file), name, pair.0.transpose()?, pair.1.transpose()?)?;
+    }
+    if selected.is_some() {
+        return Ok(());
     }
     for path in before.union(&after).filter(|path| !seen.contains(path)) {
         if before.contains(path) && after.contains(path) && old.same_member(path, &new) {
@@ -624,7 +731,7 @@ fn visit(
         let b = there(&after).then(|| new.read(path)).transpose()?;
         let name = crate::shown_path(path);
         let name = if name.is_empty() { "artifact" } else { &name };
-        emit(name, a, b)?;
+        emit(None, name, a, b)?;
     }
     Ok(())
 }
@@ -680,6 +787,7 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 description_line: None,
                 flow_lines: Vec::new(),
                 behavior_lines: Vec::new(),
+                preview_line: None,
                 patched: Vec::new(),
             }
         })
@@ -771,13 +879,14 @@ struct Opened {
 /// name holds the version by one name on both sides, so neither side can be
 /// read by its paths without knowing the other.
 pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, Reader<'a>)> {
-    readers_with_debs(old, new, &HashSet::new())
+    readers_with_debs(old, new, &HashSet::new(), None)
 }
 
 fn readers_with_debs<'a>(
     old: &'a Path,
     new: &'a Path,
     debs: &HashSet<&str>,
+    selected: Option<&[&str]>,
 ) -> Result<(Reader<'a>, Reader<'a>)> {
     fn wrapper_members(names: &[String]) -> Vec<&str> {
         names
@@ -787,8 +896,8 @@ fn readers_with_debs<'a>(
             .collect()
     }
 
-    let mut old = Reader::open(old, None, debs)?;
-    let mut new = Reader::open(new, Some(&old), debs)?;
+    let mut old = Reader::open(old, None, debs, selected)?;
+    let mut new = Reader::open(new, Some(&old), debs, selected)?;
     for (file, a) in &mut old.archives {
         let Some(b) = new.archives.get_mut(file) else {
             continue;
@@ -815,7 +924,12 @@ fn readers_with_debs<'a>(
 }
 
 impl<'a> Reader<'a> {
-    fn open(root: &'a Path, baseline: Option<&Self>, debs: &HashSet<&str>) -> Result<Self> {
+    fn open(
+        root: &'a Path,
+        baseline: Option<&Self>,
+        debs: &HashSet<&str>,
+        selected: Option<&[&str]>,
+    ) -> Result<Self> {
         let mut side = Self {
             root,
             files: Vec::new(),
@@ -828,6 +942,11 @@ impl<'a> Reader<'a> {
                 Ok(inside) if inside != Path::new("") => inside.to_string_lossy().into_owned(),
                 _ => ROOT.to_owned(),
             };
+            if file != ROOT
+                && selected.is_some_and(|paths| !paths.iter().any(|path| split(path).0 == file))
+            {
+                continue;
+            }
             let previous = baseline.and_then(|side| side.archives.get(&file));
             let members = match previous {
                 Some(archive) => ArchiveMembers::open_comparing(&on_disk, &archive.members)?,
@@ -851,6 +970,14 @@ impl<'a> Reader<'a> {
         Ok(side)
     }
 
+    fn on_disk(&self, file: &str) -> std::path::PathBuf {
+        if file == ROOT {
+            self.root.to_path_buf()
+        } else {
+            self.root.join(file)
+        }
+    }
+
     pub(crate) fn read(&self, path: &str) -> Result<Content<'_>> {
         if let Some((container, member)) = path.rsplit_once(MEMBER)
             && container.contains(MEMBER)
@@ -862,11 +989,7 @@ impl<'a> Reader<'a> {
             if self.debs.contains_key(file) {
                 return Ok(Content::Archive);
             }
-            let on_disk = if file == ROOT {
-                self.root.to_path_buf()
-            } else {
-                self.root.join(file)
-            };
+            let on_disk = self.on_disk(file);
             if cleave::detect_file_type(&on_disk).is_ok_and(|kind| kind.is_archive()) {
                 return Ok(Content::Archive);
             }
@@ -1019,6 +1142,25 @@ mod tests {
     }
 
     #[test]
+    fn source_process_flow_uses_only_new_behavior_locations() {
+        let file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "Module.java",
+            "status": "changed",
+            "scopes": {"traits": {"added": [
+                {"id": "objectives/execution/interpreter-stdin/network/shell/process-call::example",
+                 "crit": "suspicious", "trait_section": "objectives", "spans": [[12, 5]]},
+                {"id": "micro-behaviors/communications/http::unrelated",
+                 "crit": "notable", "trait_section": "micro-behaviors", "spans": [[24, 4]]}
+            ], "removed": [
+                {"id": "objectives/execution/interpreter-stdin/network/shell/process-call::old",
+                 "crit": "suspicious", "trait_section": "objectives", "spans": [[1, 5]]}
+            ]}}
+        }))
+        .unwrap();
+        assert_eq!(flow_spans(&file), [[12, 5]]);
+    }
+
+    #[test]
     fn hostile_diff_corroboration_uses_only_cited_gains() {
         let mut file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
             "path": "module.txt",
@@ -1034,10 +1176,31 @@ mod tests {
             precomputed_spans: Some(vec![[1, 1]]),
             ..Default::default()
         });
-        // An older Cleave without gained trait spans must fail closed.
-        let cited = &file.scopes.traits.as_ref().unwrap().added[0];
-        assert_eq!(corroborating_spans(&file), trait_spans(cited));
+        assert_eq!(corroborating_spans(&file), [[12, 5]]);
         file.findings[0].crit = cleave::Criticality::Suspicious;
+        assert!(corroborating_spans(&file).is_empty());
+    }
+
+    #[test]
+    fn suspicious_diff_corroboration_requires_a_cited_gained_flow_with_locations() {
+        let id = "micro-behaviors/communications/http/request/credential-body-flow::send";
+        let mut file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "module.js",
+            "status": "changed",
+            "scopes": {"traits": {"added": [{
+                "id": id, "crit": "notable", "trait_section": "micro-behaviors", "spans": [[12, 5]]
+            }]}}
+        }))
+        .unwrap();
+        file.findings.push(cleave::Finding {
+            crit: Criticality::Suspicious,
+            precomputed_spans: Some(vec![[1, 1]]),
+            ..Default::default()
+        });
+        assert!(corroborating_spans(&file).is_empty());
+        file.findings[0].trait_refs.push(id.into());
+        assert_eq!(corroborating_spans(&file), [[12, 5]]);
+        file.scopes.traits.as_mut().unwrap().added[0].spans.clear();
         assert!(corroborating_spans(&file).is_empty());
     }
 
@@ -1087,7 +1250,7 @@ mod tests {
         let path = dir.path().join("example.gem");
         let inner = tar_bytes("lib/example.rb", b"example\n")?;
         std::fs::write(&path, tar_bytes("data.tar", &inner)?)?;
-        let reader = Reader::open(&path, None, &HashSet::new())?;
+        let reader = Reader::open(&path, None, &HashSet::new(), None)?;
         let bytes = super::bytes(reader.read("<root>!!data.tar!!lib/example.rb")?);
         assert_eq!(bytes.as_deref(), Some(b"example\n".as_slice()));
         Ok(())

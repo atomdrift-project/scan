@@ -74,9 +74,62 @@ same sensitivity. References the newer release adds are
 A release that starts to depend on a package npm withdrew as malware is hostile,
 whatever else it changed. An ordinary scan says the same.
 
-One new hostile finding makes a release hostile. Anything weaker needs a second
-signal that agrees, because ordinary releases often gain one suspicious
-behavior. A suspicious finding counts when:
+One new hostile finding makes a release hostile. Built-in drift heuristics can
+also flag combinations of new behaviors, even when each trait is only notable.
+They check which behavior families are new across the release and which
+findings appeared together in a file. Decoded content belongs to its carrier,
+but byte offsets are compared only within the same view. An archive summary
+can establish a package change. It cannot establish that two operations occur
+in the same file.
+
+For a patch, prerelease or same-version change touching at most 16 files,
+Drift also checks four patterns. Each warrants **suspicious** at most.
+A stronger, more specific verdict takes priority.
+
+| Pattern | Evidence required |
+|---|---|
+| Behavioral expansion | At least eight new behavior families account for at least half the new artifact's families. Removals number at most half the additions. Both sides need whole-artifact counts, including unchanged members. |
+| Concentrated execution | A single edit of up to three lines introduces execution and at least two other new families in the edited lines of an existing source file. The original must have at least 40 lines. Each side of the edit is limited to 1 KiB and each file to 1 MiB. |
+| Runtime delivery | The same package entrypoint gains a download operation, file writes, process launch and a platform check. A literal URL alone is insufficient. These operations need review because an installer can also perform them legitimately. |
+| Public API expansion | A newly declared runtime dependency uses a floating pre-1.0 range such as `^0.4.2` or `~0.8.1`. The same package's public entrypoint adds both an import of that dependency and a matching export. A matching name suggests a connection without proving data flow. |
+
+`heuristic.detail` shows the counts, source location, entrypoint declaration
+or dependency and export names behind these decisions. The API check can
+run even when no new behavioral family was recorded. Both entrypoint
+checks use the package references resolved by Cleave, including the
+default npm entrypoint when no public entrypoint is declared.
+
+When no more specific heuristic applies, Drift votes **suspicious** if a
+new `objectives/` family has a newly gained trait rated at least notable
+with confidence ≥ 0.90 and nonempty matches at two distinct byte offsets.
+The family is the first four levels of the trait path. Both matches must
+belong to that one trait in one file view. For a lone objective in a
+file or archive member, Drift checks the matched bytes against the previous
+version of that file. Moving old code to new offsets does not count.
+Decoded views have their own offsets and remain eligible for review
+without comparing them to the encoded file.
+
+Drift favors two qualifying families that cite the same byte range, then
+higher confidence. The JSON identifies the primary trait in
+`heuristic.profile` and the second, when present, in
+`heuristic.supporting_profile`. Shared evidence can describe a single
+behavior, so this vote alone cannot make a release hostile.
+
+A stronger combination can vote **hostile** even with downgraded traits.
+A new data theft profile and a new credential access, HTTP exfiltration or
+cloud exfiltration profile must cite the same two new byte ranges at
+distinct offsets in one file. The theft profile must also cite a separate
+location outside the supporting profile. Drift verifies the shared bytes
+against the baseline. Decoded views alone cannot establish this combination.
+
+For example, a newly detected file trigger sharing a location with a backdoor
+pattern warrants review. If a strong backdoor finding also shares that site
+with new log masking, the heuristic votes hostile. A narrow release that gains
+a lookalike dependency while the unused dependency count rises is suspicious.
+That change alone doesn't establish that the dependency ran.
+
+Outside the heuristics, an individual suspicious finding needs a second
+signal. It counts when
 
 - there is one about a file and another about the change itself, or
 - the model's score climbed to at least 20 times the old odds, for the whole
@@ -85,17 +138,86 @@ behavior. A suspicious finding counts when:
 A climb in the score with no such finding makes a release suspicious at most. A
 finding with nothing to second it is still listed, under a benign verdict.
 
-With [`--llm`](LLM.md), a model also reads the change beside the changelog and
-says what the changelog leaves out. It is sent the findings, the lines added to
-the changelog, and up to 96 KB of the diff, riskiest files first. An alarm from
-it makes a release suspicious at most. It never lowers a verdict, and if it
+With [`--llm`](LLM.md), qualifying changes get a second look. The model sees
+selected findings, changelog additions and excerpts from the riskiest files
+within a 4,000-byte prompt budget. A hostile assessment with verified evidence
+can raise the verdict to hostile. The model never lowers a verdict. If it
 can't answer, the verdict stands without it.
 
-To see what the model and the LLM make of a release without our rules, add
-`--test-trait-downgrades`, which counts every suspicious and hostile finding as
-notable, or `--test-trait-drops`, which leaves every finding out. These are for testing:
-the verdict and exit code change with them. `--test-prompt` prints what the LLM
+Use `--test-trait-downgrades` to count every suspicious and hostile finding as
+notable. The heuristics still see the behaviors, confidence and recorded
+locations. Use `--test-trait-drops` to leave out the findings and disable the
+behavior vote. These test modes affect both verdict and exit code.
+`--test-prompt` prints what the LLM
 would be sent, without asking it, and needs no `--llm`.
+
+### Reading the drift report
+
+The banner identifies the feed and counts the rules used for the comparison.
+Drift analyzes both inputs directly, so it omits the hash filter count shown
+on bulk scans. Use `atomscan version` to inspect the installed filters.
+
+Read from the verdict down to the evidence. Empty sections are omitted.
+The metrics, symbols and strings each have their own ten-row limit across
+the entire comparison, including files outside the evidence preview.
+
+| Section | What to look for |
+| --- | --- |
+| Release and verdict | Older → newer input, release type and version steps when known, then the main reason for the verdict. `STILL` marks a risk present in both releases. |
+| Heuristics, TEST and LLM | The behavior or file that triggered a heuristic, any active test mode, and the model's assessment and summary. The LLM line also reports a skipped review, a missing endpoint or an error. |
+| Native identity | Mach-O, PE or ELF identity, signer and changed signing dates when available. A changed Mach-O install name appears under **Dylib ID**. A standalone binary can show up to three changed component versions by architecture. `≈` estimates commits from two Git describe counts with the same tag. It cannot establish ancestry. |
+| Added traits or file path | Findings beside changed lines or binary offsets with hex and printable bytes. Up to three paths, with one representative per trait family and up to ten findings for a single path or six per path for multiple paths. Findings that share evidence share a preview. |
+| Files and references | Files touched out of the total, including counts added and removed. A single changed artifact skips the file count. Checked and unchecked references are counted separately. |
+| New install hooks | Newly declared npm lifecycle scripts, listed once by name across the archive and manifests. |
+| Strings | Added and removed totals and up to ten distinct new strings with their file paths. The preview favors recognizable hosts, URLs, commands and suspicious paths. It skips very short strings and some binary noise. |
+| Imported symbols and Exported symbols | Added and removed totals by kind. Up to ten new symbol names **combined**, with library and file when known. Each kind gets five slots when both have enough examples. Spare slots go to the other kind. |
+| Changed metrics | The ten largest distinct numeric changes, one per line, with old → new values, a percentage change and file path when applicable. Identical changes across files share a row with a count of additional files. |
+
+**Trait colors** follow Cleave's criticality scale in Scan's terminal theme.
+Hostile captions are bold red, suspicious bold amber, notable blue, baseline
+green and component gray. Each caption reflects the trait's own criticality
+after any test downgrade, independently of the release verdict.
+
+When a heuristic identifies an install hook, the card shows the manifest,
+the changed local script named in the command when available, and the file
+that supplied the evidence. This ordering helps trace the change. It does
+not prove that the hook reached the payload. Within a file, the finding
+supporting the verdict takes priority over other members of its family.
+
+In a text diff, `−` and `+` mark removed and added lines. Long replacement
+lines show a window around the first differing byte. On a binary row,
+`+` means the match overlaps a newly recorded symbol or string. An unmarked
+offset locates the finding without claiming that those bytes changed.
+Each group shows up to one unmarked byte row and lists additional raw matches
+under `also at`. Under **Decoded**, offsets refer to the named decoded
+content. When bytes are unavailable, the offsets accompany the description.
+
+**Reading the change column.** Green `▲` means an increase and red `▼` a
+decrease. The colors describe direction only. Percentages use the magnitude
+of the old value as the denominator. A move from zero shows an arrow alone.
+The arrows also appear when color is disabled.
+
+**Metric selection.** Drift ranks numeric changes retained by Cleave. Cleave
+filters out changes below 9% of the larger absolute value and values that
+round to the same two decimal places. Drift then ranks by the absolute size
+of the change relative to the old value. A fall from 10 to 5 ranks above a
+rise from 1,000 to 1,100. For ranking only, a change from zero has the same
+weight as a 100% change. If fewer than ten
+changes have values on both sides, remaining rows show nonzero measurements
+recorded on only one side, largest magnitude first. `now` and `was` identify
+the available value. A missing measurement is never assumed to be zero.
+After selection, Drift places character and whitespace statistics last
+within each group. **Digit share** measures digits as a fraction of
+alphanumeric characters. A rise from 2% to 3% appears as `▲ 50.0%`.
+
+**Sample counts.** Symbol and string totals count recorded changes per file
+before sampling. The **Strings** metric counts extracted occurrences, so its
+difference can disagree with the number of distinct strings added or removed.
+
+Use `atomscan -f json-full drift OLD NEW` to see the full recorded comparison.
+The verdict and findings are in `.drift`. Each entry in `.diff.files[]` has
+the available `scopes`, including `traits`, `metrics`, `kv`, `symbols` and
+`strings`. Use `-f json` for the verdict report alone.
 
 ## Scan a project
 

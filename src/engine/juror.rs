@@ -135,7 +135,7 @@ fn openhash_opinion(
     req: &ClassifyRequest<'_>,
 ) -> (Option<crate::remote::Opinion>, Option<String>, Decision) {
     use crate::output::BloomMark;
-    if sha256.is_empty() {
+    if sha256.is_empty() || req.drift_traits != ::drift::Traits::Kept {
         return (None, None, *decision);
     }
     let marked = req

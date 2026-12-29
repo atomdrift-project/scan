@@ -16,6 +16,7 @@ use crate::{About, Found, MEMBER, ROOT, Scanner, Score, Traits, Verdict, shown_p
 #[derive(Debug, Clone)]
 pub(crate) struct Grade {
     pub(crate) score: Score,
+    pub(crate) banners: BTreeMap<(String, String), String>,
     pub(crate) severe: BTreeMap<String, Found>,
 }
 
@@ -128,20 +129,29 @@ fn grade(
     options: &cleave::AnalysisOptions,
     scanner: &dyn Scanner,
 ) -> Result<Grade> {
-    let mut report = cleave::analyze_file(file, options)?;
-    traits.apply(&mut report.findings, |f| &mut f.crit);
-    for member in &mut report.files {
-        traits.apply(&mut member.findings, |f| &mut f.crit);
-    }
-    let severe = severe_findings(&report, name);
-    let score = scanner.grade(file, report)?;
+    let report = cleave::analyze_file(file, options)?;
+    let severe = if traits.is_kept() {
+        severe_findings(&report, name)
+    } else {
+        BTreeMap::new()
+    };
+    let banners = if name.is_empty() {
+        version_banners(&report)
+    } else {
+        BTreeMap::new()
+    };
+    let score = scanner.grade(file, report, traits)?;
     tracing::debug!(
         path = %file.display(),
         verdict = score.verdict.as_str(),
         probability = score.probability,
         "side graded"
     );
-    Ok(Grade { score, severe })
+    Ok(Grade {
+        score,
+        severe,
+        banners,
+    })
 }
 
 /// The worst file's score, which is what a scan of the side exits on.
@@ -187,4 +197,117 @@ fn severe_findings(report: &cleave::AnalysisReport, name: &str) -> BTreeMap<Stri
         }
     }
     found
+}
+
+/// Reuse Cleave's strings before grading consumes them. A set difference
+/// alone loses the old version if a second slice still contains it.
+fn version_banners(report: &cleave::AnalysisReport) -> BTreeMap<(String, String), String> {
+    let mut banners = BTreeMap::new();
+    if !matches!(report.target.file_type.as_str(), "macho" | "elf" | "pe") {
+        return banners;
+    }
+    let slices = report
+        .values_tree
+        .as_deref()
+        .and_then(|v| v.pointer("/macho/slices"))
+        .and_then(serde_json::Value::as_array);
+    for literal in &report.strings {
+        let text = literal.value.as_str();
+        if text.len() > 96 {
+            continue;
+        }
+        let Some((product, version)) = text.split_once(" version ") else {
+            continue;
+        };
+        let token = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+        };
+        if !token(product) || !token(version) || !version.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let arch = if let Some(slices) = slices {
+            let Some(arch) = slices.iter().find_map(|slice| {
+                let start = slice.get("file_offset")?.as_u64()?;
+                let offset = literal.offset?.checked_sub(start)?;
+                if offset >= slice.get("file_size")?.as_u64()? {
+                    return None;
+                }
+                slice.get("cpu_type")?.as_str()
+            }) else {
+                continue;
+            };
+            arch
+        } else {
+            ""
+        };
+        // More than one version of a component in a slice is ambiguous.
+        let entry = banners
+            .entry((product.to_owned(), arch.to_owned()))
+            .or_insert_with(|| version.to_owned());
+        if *entry != version {
+            entry.clear();
+        }
+        if banners.len() >= 16 {
+            return BTreeMap::new();
+        }
+    }
+    banners
+}
+
+pub(crate) fn changed_versions(before: &Side, after: &Side) -> Vec<crate::EmbeddedVersion> {
+    let (Some(old), Some(new)) = (before.get(""), after.get("")) else {
+        return Vec::new();
+    };
+    new.banners
+        .iter()
+        .filter_map(|(key, version)| {
+            let previous = old.banners.get(key)?;
+            (!previous.is_empty() && !version.is_empty() && previous != version).then(|| {
+                crate::EmbeddedVersion {
+                    component: key.0.clone(),
+                    arch: key.1.clone(),
+                    old: previous.clone(),
+                    new: version.clone(),
+                }
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn embedded_versions_are_paired_by_architecture_and_ambiguous_claims_are_ignored() -> Result<()>
+    {
+        let mut report = cleave::AnalysisReport::new(cleave::TargetInfo {
+            file_type: "macho".into(),
+            ..Default::default()
+        });
+        report.values_tree = Some(Box::new(json!({"macho":{"slices":[
+            {"file_offset":100,"file_size":100,"cpu_type":"x86_64"},
+            {"file_offset":200,"file_size":100,"cpu_type":"arm64"}
+        ]}})));
+        report.strings = serde_json::from_value(json!([
+            {"offset":"0x70","value":"Codec version N-123-abcdef"},
+            {"offset":"0xd0","value":"Codec version N-123-abcdef"},
+            {"offset":"0x10","value":"Codec version 0.1"},
+            {"offset":"0x80","value":"codec version %s"}
+        ]))?;
+        let old = version_banners(&report);
+        assert_eq!(old.len(), 2);
+        report.strings[0].value = "Codec version N-456-fade".into();
+        let new = version_banners(&report);
+        assert_eq!(new[&("Codec".into(), "x86_64".into())], "N-456-fade");
+        assert_eq!(new[&("Codec".into(), "arm64".into())], "N-123-abcdef");
+        let mut conflict = report.strings[0].clone();
+        conflict.value = "Codec version 7.1".into();
+        report.strings.push(conflict);
+        assert!(version_banners(&report)[&("Codec".into(), "x86_64".into())].is_empty());
+        Ok(())
+    }
 }

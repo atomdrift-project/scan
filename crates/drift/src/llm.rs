@@ -131,7 +131,7 @@ pub(crate) fn ask(
         .and_then(|opinion| {
             opinion.map_or_else(
                 || {
-                    let retry = format!("{SYSTEM}\nReturn one JSON object on one line. Use hunk labels for evidence when available and escape quotes in strings.");
+                    let retry = SYSTEM.replace("Reply only with JSON:", "One-line JSON only:");
                     ask(&retry)
                 },
                 |opinion| Ok(Some(opinion)),
@@ -363,21 +363,15 @@ pub(crate) fn question(
                     section.behavior_lines.as_slice(),
                 )
             };
-            let (header, mut hunks) = hunks(text, flow_lines, behavior_lines);
-            hunks.sort_by_key(|hunk| {
-                (
-                    Reverse(
-                        traits != Traits::Dropped
-                            && (hunk.has_added_evidence(&section.flow_lines)
-                                || hunk.has_added_evidence(&section.behavior_lines)),
-                    ),
-                    Reverse(hunk.focus.score),
-                    hunk.text.len(),
-                )
-            });
+            let (header, hunks, supported) = ranked_hunks(text, flow_lines, behavior_lines);
             let strongest = hunks.first().map_or(0, |hunk| hunk.focus.score);
             let (crit, weight, kind) = risk(path, findings);
-            ((crit, strongest, weight, kind), *section, header, hunks)
+            (
+                (crit, supported, strongest, weight, kind),
+                *section,
+                header,
+                hunks,
+            )
         })
         .collect();
     ranked.sort_by_key(|(score, ..)| Reverse(*score));
@@ -513,6 +507,36 @@ fn cites_addition(text: &str, quotes: &[&str]) -> bool {
     })
 }
 
+/// The terminal and the model start with the same evidence-bearing hunk.
+pub(crate) fn leading_hunk<'a>(
+    text: &'a str,
+    flows: &[RangeInclusive<usize>],
+    behaviors: &[RangeInclusive<usize>],
+) -> Option<(&'a str, usize)> {
+    let (_, hunks, _) = ranked_hunks(text, flows, behaviors);
+    hunks.first().map(|h| (h.text, h.focus.line))
+}
+
+fn ranked_hunks<'a>(
+    text: &'a str,
+    flow_lines: &[RangeInclusive<usize>],
+    behavior_lines: &[RangeInclusive<usize>],
+) -> (&'a str, Vec<Hunk<'a>>, bool) {
+    let (header, mut hunks) = hunks(text, flow_lines, behavior_lines);
+    let has_evidence = |hunk: &Hunk<'_>| {
+        hunk.has_added_evidence(flow_lines) || hunk.has_added_evidence(behavior_lines)
+    };
+    hunks.sort_by_key(|hunk| {
+        (
+            Reverse(has_evidence(hunk)),
+            Reverse(hunk.focus.score),
+            hunk.text.len(),
+        )
+    });
+    let supported = hunks.first().is_some_and(has_evidence);
+    (header, hunks, supported)
+}
+
 struct Hunk<'a> {
     text: &'a str,
     focus: Focus,
@@ -550,7 +574,7 @@ impl Hunk<'_> {
 }
 
 /// The position in a hunk, line in the new file, and raw text of each addition.
-fn hunk_additions(text: &str) -> impl Iterator<Item = (usize, Option<usize>, &str)> {
+pub(crate) fn hunk_additions(text: &str) -> impl Iterator<Item = (usize, Option<usize>, &str)> {
     let mut lines = text.lines();
     let mut next = lines.next().and_then(new_line_number);
     lines.enumerate().filter_map(move |(index, raw)| {
@@ -1055,6 +1079,7 @@ mod tests {
             description_line: None,
             flow_lines: Vec::new(),
             behavior_lines: Vec::new(),
+            preview_line: None,
             patched: Vec::new(),
         }
     }
@@ -1298,7 +1323,8 @@ mod tests {
                 assert_eq!(system, SYSTEM);
                 Ok("malformed".to_owned())
             } else {
-                assert!(system.contains("one JSON object on one line"));
+                assert!(system.contains("One-line JSON only:"));
+                assert!(system.len() <= SYSTEM.len());
                 Ok(r#"{"grade":"benign"}"#.to_owned())
             }
         });
@@ -1310,18 +1336,18 @@ mod tests {
     fn verifies_a_cited_hunk_using_a_gained_trait_directory() {
         let path = "data.tar.gz!!lib/example.txt";
         let patch = "--- a/lib/example.txt\n+++ b/lib/example.txt\n@@ -1 +1,2 @@\n unchanged\n+https://collector.example/new\n";
-        let file = |prefix: &str| -> FileDiffEntry {
+        let file = |prefix: &str, criticality: &str| -> FileDiffEntry {
             serde_json::from_value(serde_json::json!({
                 "path": path, "status": "changed",
                 "scopes": {"traits": {"added": [{
-                    "id": format!("{prefix}::example"), "crit": "notable", "trait_section": "micro-behaviors"
+                    "id": format!("{prefix}::example"), "crit": criticality, "trait_section": "micro-behaviors"
                 }]}}
             })).unwrap()
         };
-        let check = |prefix: &str, traits, patch, citation: &str| {
+        let check = |prefix: &str, criticality: &str, traits, patch, citation: &str| {
             let question = super::question(
                 ("old", "new"),
-                &[file(prefix)],
+                &[file(prefix, criticality)],
                 &[],
                 &[section(path, patch)],
                 traits,
@@ -1337,14 +1363,25 @@ mod tests {
         };
         let flow = "micro-behaviors/communications/http/request/credential-body-flow";
         assert_eq!(
-            check(flow, Traits::Masked, patch, "H1").as_deref(),
+            check(flow, "notable", Traits::Masked, patch, "H1").as_deref(),
             Some(path)
         );
-        assert!(check(flow, Traits::Dropped, patch, "H1").is_none());
-        assert!(check(flow, Traits::Masked, patch, "https://unseen.example/").is_none());
+        assert!(check(flow, "component", Traits::Masked, patch, "H1").is_none());
+        assert!(check(flow, "notable", Traits::Dropped, patch, "H1").is_none());
+        assert!(
+            check(
+                flow,
+                "notable",
+                Traits::Masked,
+                patch,
+                "https://unseen.example/"
+            )
+            .is_none()
+        );
         assert!(
             check(
                 "micro-behaviors/communications/http/post/reference",
+                "notable",
                 Traits::Masked,
                 patch,
                 "H1"
@@ -1352,7 +1389,7 @@ mod tests {
             .is_none()
         );
         let ambiguous = format!("{patch}@@ -8 +9,2 @@\n unchanged\n+additional line\n");
-        assert!(check(flow, Traits::Kept, &ambiguous, "H1").is_none());
+        assert!(check(flow, "notable", Traits::Kept, &ambiguous, "H1").is_none());
     }
 
     #[test]
@@ -1375,6 +1412,35 @@ mod tests {
         assert_eq!(check(10, Traits::Masked).as_deref(), Some(path));
         assert!(check(9, Traits::Masked).is_none());
         assert!(check(10, Traits::Dropped).is_none());
+    }
+
+    #[test]
+    fn masked_excerpts_rank_recorded_behavior_ahead_of_unrelated_urls() {
+        let mut handler = section(
+            "handler.c",
+            "+++ b/handler.c\n@@ -1 +1,2 @@\n unchanged\n+record_event();\n",
+        );
+        handler.behavior_lines.push(2..=2);
+        let workflow = section(
+            "workflow.yml",
+            "+++ b/workflow.yml\n@@ -0,0 +1 @@\n+url: https://example.invalid/documentation\n",
+        );
+        let findings = [
+            found("handler.c", Criticality::Notable),
+            found("workflow.yml", Criticality::Notable),
+        ];
+        let sections = [workflow, handler];
+        let question =
+            super::question(("old", "new"), &[], &findings, &sections, Traits::Masked).unwrap();
+        assert!(question.text.contains("+++ b/handler.c\nH1\n"));
+        assert!(!question.text.contains("Runs a shell"));
+        let citation = Undocumented {
+            path: "handler.c".into(),
+            description: "Records another event".into(),
+            evidence: "H1".into(),
+            grade: Verdict::Hostile,
+        };
+        assert_eq!(question.verify(&[citation]).as_deref(), Some("handler.c"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use cleave::Criticality;
 use fletch::fetch::{Coverage, FetchRecord, Outcome};
 use rayon::prelude::*;
 
-use ::drift::{About, Found, MEMBER, References, Unjudged, files};
+use ::drift::{About, Found, MEMBER, References, Traits, Unjudged, files};
 
 use crate::Classification;
 use crate::engine::{FollowedReference, follow_and_grade};
@@ -23,7 +23,12 @@ use crate::fetch::{FetchPolicy, Follow, referenced};
 use super::Judge;
 
 /// Follow what `new` refers to and `old` does not.
-pub(super) fn added(old: &Path, new: &Path, judge: &Judge<'_>) -> Result<References> {
+pub(super) fn added(
+    old: &Path,
+    new: &Path,
+    judge: &Judge<'_>,
+    traits: Traits,
+) -> Result<References> {
     // A scan leaves a dependency older than a week to its registry record, to
     // bound the cost. A release adds few (17 at most in 1,368 ordinary
     // updates), and event-stream's had been public for weeks.
@@ -66,6 +71,7 @@ pub(super) fn added(old: &Path, new: &Path, judge: &Judge<'_>) -> Result<Referen
                 known: Some(&known),
             },
             judge.model,
+            traits,
         )?;
         known.extend(refers);
         let name = file.strip_prefix(new).unwrap_or(&file).to_string_lossy();

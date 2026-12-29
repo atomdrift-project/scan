@@ -216,6 +216,18 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    /// Cleave's severity hues, adjusted for the active terminal background.
+    pub(crate) fn trait_style(&self, crit: cleave::Criticality) -> (Rgb, bool) {
+        use cleave::Criticality;
+        match crit {
+            Criticality::Hostile => (self.hostile, true),
+            Criticality::Suspicious => (self.suspicious, true),
+            Criticality::Notable => (self.voice, false),
+            Criticality::Baseline => (self.benign, false),
+            _ => (self.header_path, false),
+        }
+    }
+
     const fn dark() -> Self {
         Self {
             hostile: Rgb(239, 91, 54),
@@ -1114,12 +1126,12 @@ pub(crate) fn print_banner(counts: crate::engine::DetectionCounts) {
     );
 }
 
-pub(crate) fn detection_inventory_text(hashes_and_purls: u64, rules: u64) -> String {
-    format!(
-        "\u{00b7} {} hashes \u{00b7} {} rules",
-        with_commas(hashes_and_purls),
-        with_commas(rules),
-    )
+pub(crate) fn detection_inventory_text(hashes_and_purls: Option<u64>, rules: u64) -> String {
+    let rules = format!("· {} rules", with_commas(rules));
+    match hashes_and_purls {
+        Some(n) => format!("· {} hashes {rules}", with_commas(n)),
+        None => rules,
+    }
 }
 
 /// Format an integer with `,` thousands separators (e.g. `1093027` → `1,093,027`).
@@ -1190,7 +1202,7 @@ pub fn print_version(
         fg(p.very_dim, "\u{00b7}"),
         fg(
             p.very_dim,
-            &detection_inventory_text(hashes_and_purls, rules)
+            &detection_inventory_text(Some(hashes_and_purls), rules)
         ),
     )?;
     writeln!(out)?;

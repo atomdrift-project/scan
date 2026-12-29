@@ -1,0 +1,25 @@
+/* Scan Palette and Rgb::over from src/output.rs, including both background mixes. */
+.terminal {
+ --bg:#171310;--text:#f6f1ed;--label:#c8c3bf;--dim:#8a8581;
+ --quiet:#5c5754;--rule:#3b3734;--accent:#eab02f;--voice:#61ade4;
+ --plus:#4cac91;--minus:#ef5b36;--hit:#fdf7f3;--added:#1e2822;
+ --removed:#351d15;--rail:#80611f;--goodrail:#315f50;
+ margin:0; background:var(--bg); color:var(--text); padding:22px 21px;
+ overflow:auto; border-radius:10px; box-shadow:0 8px 22px -15px #301e1280;
+ font:15px/1.44 ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+ font-variant-ligatures:none; -webkit-font-smoothing:antialiased
+}
+.light .terminal {
+ --bg:#fef9f5;--text:#231e1b;--label:#47413d;--dim:#736d69;
+ --quiet:#9d9792;--rule:#c9c3be;--accent:#b67703;--voice:#196ea9;
+ --plus:#207963;--minus:#cb380d;--hit:#110c09;--added:#e3e9e3;
+ --removed:#f7e1d9;--rail:#d6b16f;--goodrail:#83b2a4;
+ box-shadow:0 0 0 1px #dfd9d3}
+.quiet .terminal {--accent:var(--plus);--rail:var(--goodrail)}
+.terminal .muted {color:var(--quiet)}
+.terminal .dim {color:var(--dim)} .label {color:var(--label)} .ink {color:var(--accent)}
+.rail {color:var(--rail)} .voice {color:var(--voice)} .rule {color:var(--rule)}
+.add {color:var(--plus)} .del {color:var(--minus)}
+.ins {color:var(--hit);background:var(--added)} .rem {background:var(--removed)}
+.scope {font-weight:bold; background:#003c37; color:#effdfa}
+.plain .terminal * {background:none;color:inherit;font-weight:normal}

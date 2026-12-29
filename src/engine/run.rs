@@ -1987,14 +1987,15 @@ fn is_attached_sidecar(path: &Path) -> bool {
 /// are SHA-256/PURL signatures; traits, composites, and YARA are actual rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DetectionCounts {
-    pub hashes_and_purls: u64,
+    /// None when this command does not use the signature filters.
+    pub hashes_and_purls: Option<u64>,
     pub rules: u64,
 }
 
 /// Detection inventory after resource load. `cleave::version_info()` loads (or
 /// reuses) shared resources; `hashes_and_purls` comes from the already-loaded
 /// Bloom repository.
-pub(crate) fn detection_counts_from(hashes_and_purls: u64) -> DetectionCounts {
+pub(crate) fn detection_counts_from(hashes_and_purls: Option<u64>) -> DetectionCounts {
     let info = cleave::version_info();
     DetectionCounts {
         hashes_and_purls,
@@ -2005,9 +2006,7 @@ pub(crate) fn detection_counts_from(hashes_and_purls: u64) -> DetectionCounts {
 /// Detection inventory already resident in memory for the scan banner. Shared
 /// by [`run`], [`run_paths`], and `ps` so every scanner reports the same counts.
 pub(crate) fn detection_counts(config: &ScanConfig) -> DetectionCounts {
-    let hashes_and_purls = config
-        .bloom()
-        .map_or(0, crate::bloom_repo::Lookup::rule_count);
+    let hashes_and_purls = config.bloom().map(crate::bloom_repo::Lookup::rule_count);
     detection_counts_from(hashes_and_purls)
 }
 

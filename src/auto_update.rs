@@ -394,11 +394,8 @@ fn refresh() -> Outcome {
 /// signature/rule inventory, newest trait/model bundle date, and what this
 /// refresh downloaded.
 fn print_checkmark(mode: Mode, fetched: Option<&str>) {
-    let hashes_and_purls = if mode == Mode::Slow {
-        0
-    } else {
-        crate::bloom_repo::Lookup::load().rule_count()
-    };
+    let hashes_and_purls =
+        (mode != Mode::Slow).then(|| crate::bloom_repo::Lookup::load().rule_count());
     let counts = crate::engine::detection_counts_from(hashes_and_purls);
 
     let traits_dir = cleave::traits_repo::install_target();
