@@ -33,6 +33,7 @@ To catch suspicious and dual-use files in CI, check `severity` or the
 | `findings` | The strongest evidence, most severe first |
 | `engine_version`, `traits_version` | Scanner build and rules commit |
 | `ingested_at`, `analyzed_at`, `traits_at` | First seen, analyzed, and rules committed (RFC 3339) |
+| `drift` | Present when `--drift` ran on the package: `previous`, `source` (`stored` or `local`), `steered`, and any `heuristic`/`ml`/`llm`/`reason` |
 | `schema` | Decision format version, currently `4` |
 
 The [server](SERVER_API.md) uses the same fields. Results from OpenHash add
@@ -87,10 +88,10 @@ and `clear` leave the verdict unchanged.
 `verdict.class`. A comparison can carry `drift_heuristic`, `drift_llm`, and
 `drift_ml` opinions. A judge's `class` is its own verdict.
 The optional `drift_llm.corroborated` flag informs the combined verdict.
-`drift_ml` scores the changed content with the file model and shares the
-same baseline and patch identifiers as the other drift judges. The blend
-already uses the file model, so this second reading of related bytes
-contributes no additional model weight. For a
+`drift_ml` scores the added and changed content with the file model and shares
+the same baseline and patch identifiers as the other drift judges. It steers
+`verdict` incrementally only when isolating the changes outranks the
+whole-artifact file model, so the file model is never double-counted. For a
 `pe` artifact, `scanners.clamav` can vote even without a comparison.
 When that vote changes the result, `verdict.by` reads `clamav`.
 A `review` can second a hostile vote. Read `verdict.class` and
@@ -104,9 +105,9 @@ recognize as good still get a single `decision` line. Use `--mode slow` to analy
 
 ## Render saved reports locally
 
-`atomscan render report.json -f interpret` previews the [LLM input](LLM.md)
-from a saved cleave report. Give it one compact v8 or v9 report or a raw v3
-snapshot. The full JSON Lines stream above contains multiple records.
+`atomscan render report.jsonl -f interpret` previews the [LLM input](LLM.md)
+from a saved report. Give it a `-f json-full` / OpenHash `?full=1` v8 NDJSON
+result, a compact v8 or v9 cleave report, or a raw v3 snapshot.
 
 This command is experimental. Add `--llm` to send the preview to your
 configured model and get its grade, model name, and reason.

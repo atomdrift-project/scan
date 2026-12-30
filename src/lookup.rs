@@ -125,6 +125,9 @@ pub struct Verdict {
     /// When those traits were committed (RFC 3339), when the install said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traits_at: Option<String>,
+    /// Inline release-drift outcome when `--drift` ran on this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<crate::drift::ScanDrift>,
 }
 
 impl Verdict {
@@ -145,10 +148,15 @@ impl Verdict {
         // A review's account outranks this machine's model; otherwise the
         // local interpretation leads and OpenHash's stands in for none.
         let openhash = result.openhash_reason.clone();
+        let drift_reason = result
+            .drift
+            .as_ref()
+            .filter(|d| d.steered)
+            .and_then(|d| d.reason.clone());
         let why = if label.is_some() {
-            openhash.or(why)
+            openhash.or(why).or(drift_reason)
         } else {
-            why.or(openhash)
+            why.or(drift_reason).or(openhash)
         };
         let fpr_policy = result.fpr_policy;
         Self {
@@ -175,6 +183,7 @@ impl Verdict {
             traits_at: installed
                 .and_then(|traits| traits.committed)
                 .map(crate::civil::rfc3339),
+            drift: result.drift.clone(),
         }
     }
 }
@@ -804,6 +813,7 @@ mod tests {
             traits: None,
             traits_at: None,
             hits: Vec::new(),
+            drift: None,
         }
     }
 
@@ -1244,6 +1254,7 @@ mod pick_verdict_tests {
             traits: None,
             traits_at: None,
             hits: Vec::new(),
+            drift: None,
         }
     }
 

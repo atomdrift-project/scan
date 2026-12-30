@@ -354,6 +354,12 @@ impl<'a> Change<'a> {
         &self.compared
     }
 
+    /// Consume the comparison and return cleave's underlying diff report.
+    #[must_use]
+    pub fn into_compared(self) -> AnalysisReport {
+        self.compared
+    }
+
     /// The changed text, as one unified diff.
     ///
     /// # Errors

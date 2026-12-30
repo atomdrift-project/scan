@@ -1,5 +1,5 @@
 //! Model-local words from rule IDs, descriptions and decoded context windows.
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 use anyhow::Result;
 
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn words_lowercase_like_python_before_splitting() {
-        let mut got = HashSet::new();
+        let mut got = HashSet::default();
         add_words("Hello WORLD hello x1 42 a ab", &mut got);
         // U+212A KELVIN SIGN lowercases to ASCII `k`; U+0130 lowercases to
         // `i` plus a combining dot, which splits the word.

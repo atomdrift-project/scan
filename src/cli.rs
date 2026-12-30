@@ -577,6 +577,29 @@ pub struct GlobalArgs {
     /// or 4 for a web page or script scanned by its URL.
     #[arg(long = "follow-depth", global = true, value_name = "N")]
     pub follow_depth: Option<u8>,
+
+    /// Experimental: run release-drift analysis against the previous release
+    /// whenever scanning a PURL (and any PURLs followed under `--follow`):
+    ///   `off`      — disabled (default);
+    ///   `fast`     — compare against a stored baseline from OpenHash (`?full=1`)
+    ///                or Hopper (behaves like `balanced` under `--local`);
+    ///   `balanced` — try a stored baseline first, escalating to a local fetch
+    ///                if new 4-level trait directories appear (or on miss when
+    ///                S0–S9 or any judge flags suspicious);
+    ///   `slow`     — always fetch and diff the previous release locally.
+    /// Bare `--drift` selects `balanced`. Also settable via `SCAN_DRIFT`.
+    #[arg(
+        long = "drift",
+        global = true,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = crate::DriftMode::Off,
+        default_missing_value = "balanced",
+        env = crate::env::SCAN_DRIFT.name
+    )]
+    pub drift: crate::DriftMode,
 }
 
 impl GlobalArgs {

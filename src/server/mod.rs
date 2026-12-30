@@ -330,6 +330,7 @@ impl AppState {
             interpret: self.config.interpret.clone(),
             fetch: self.config.fetch,
             zip_passwords: self.config.zip_passwords.clone(),
+            drift: self.config.drift,
         }
     }
 

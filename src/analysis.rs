@@ -34,8 +34,12 @@ pub struct Analysis<'a> {
     /// Registry facts collected at fetch time (a queue job's provenance or a
     /// caller's registry map), so the scan reasons over them without refetching.
     pub root_registry: Option<&'a RegistryProvenance>,
+    /// Fetch provenance when the artifact was acquired from a PURL or URL.
+    pub root_fetch: Option<&'a fletch::fetch::FetchRecord>,
     /// Reference-following policy; [`Analysis::new`] takes the bundle's.
     pub follow: FetchPolicy,
+    /// Release-drift analysis mode; [`Analysis::new`] takes the bundle's.
+    pub drift: crate::DriftMode,
     /// Capture each fetched dependency's standalone report, for callers that
     /// renew results on hopper.
     pub deps_for_upload: bool,
@@ -71,7 +75,9 @@ impl<'a> Analysis<'a> {
             cancellation: None,
             phase: None,
             root_registry: None,
+            root_fetch: None,
             follow: resources.fetch,
+            drift: resources.drift,
             deps_for_upload: false,
             upload: false,
             cpu_lease: None,
@@ -170,7 +176,7 @@ fn on_lane(
     let lane = whale_lane_for(len, analysis.background)?;
     let pool = lane
         .as_ref()
-        .and_then(|lane| lane.pool.as_ref())
+        .and_then(|lane| lane.pool.as_ref().map(|(_, pool)| pool))
         .or_else(|| background_pool(len, analysis.background));
     opts.dedicated_pool = pool.is_some();
     analysis.mark("cleave:analyze");
@@ -246,6 +252,8 @@ fn finish(
                 ..OutputNeeds::default()
             },
             root_registry: analysis.root_registry,
+            root_fetch: analysis.root_fetch,
+            drift: analysis.drift,
             phase: analysis.phase.map(RequestPhase::tracker),
             cpu_lease: analysis.cpu_lease,
             root_bytes: bytes,
@@ -458,6 +466,8 @@ pub struct ModelResources {
     pub fetch: crate::fetch::FetchPolicy,
     /// Additional passwords to try for encrypted archives.
     pub zip_passwords: crate::ArchivePasswords,
+    /// Release-drift analysis mode (`--drift`).
+    pub drift: crate::DriftMode,
 }
 
 /// Files shorter than this say nothing: an empty `__init__.py`, a newline, a
@@ -546,11 +556,11 @@ impl Drop for ActiveRequest {
 /// covers both ends: 64 physical cores / 8 in flight = 8 (the small floor),
 /// / 4 = 16, / 2 = 32, alone = everything.
 #[must_use]
-fn lane_threads(floor: usize, physical: usize, active: usize) -> Option<usize> {
+fn lane_threads(floor: usize, usable: usize, active: usize) -> Option<usize> {
     if active <= 1 {
         return None;
     }
-    Some((physical / active).clamp(floor, physical.max(floor)))
+    Some((usable / active).clamp(floor, usable.max(floor)))
 }
 
 struct WhaleConfig {
@@ -558,8 +568,10 @@ struct WhaleConfig {
     threads: usize,
     /// Threads per small payload's pool.
     small_threads: usize,
-    /// Physical cores, the numerator of the per-request share.
+    /// Physical cores, for wide-host background pool thresholds.
     physical: usize,
+    /// Usable CPU threads, the numerator of the per-request share.
+    usable_threads: usize,
     /// Big whales in flight at once.
     slots: usize,
 }
@@ -575,15 +587,18 @@ fn whale_config() -> &'static WhaleConfig {
                     .map(|n| n.get() / 2)
             })
             .unwrap_or(4);
+        let usable_threads = rayon::current_num_threads().max(physical);
         let config = WhaleConfig {
             threads: whale_pool_threads(physical),
             small_threads: small_pool_threads(physical),
             physical,
+            usable_threads,
             slots: whale_slots(physical),
         };
         tracing::info!(
             threads_per_whale = config.threads,
             threads_per_small = config.small_threads,
+            usable_threads = config.usable_threads,
             big_whale_slots = config.slots,
             "analysis lanes ready: every payload runs on a private rayon pool sized to it"
         );
@@ -666,12 +681,53 @@ impl Drop for WhaleSlot {
 /// refused past that count ([`WhaleSlotBusy`]) so a router spreads it over
 /// other hosts instead of oversubscribing this one; the threads are cheap, the
 /// cores are the budget.
+/// Maximum idle private rayon pools retained for reuse across requests.
+/// Reusing pools avoids per-request OS thread spawn/teardown and keeps
+/// cleave's thread-local regex, YARA, and tree-sitter caches warm without
+/// retaining excess per-thread scratch memory across many widths.
+const MAX_WARM_LANE_POOLS: usize = 4;
+
+static WARM_LANE_POOLS: std::sync::Mutex<Vec<(usize, rayon::ThreadPool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_warm_lane_pool(threads: usize) -> Option<rayon::ThreadPool> {
+    let mut pools = WARM_LANE_POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = pools.iter().rposition(|(n, _)| *n == threads)?;
+    Some(pools.swap_remove(pos).1)
+}
+
+fn return_warm_lane_pool(threads: usize, pool: rayon::ThreadPool) {
+    let mut pools = WARM_LANE_POOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pools.len() >= MAX_WARM_LANE_POOLS {
+        // Evict the oldest parked pool so the retained set tracks current
+        // concurrency widths.
+        let evicted = pools.remove(0);
+        pools.push((threads, pool));
+        drop(pools);
+        drop(evicted);
+        return;
+    }
+    pools.push((threads, pool));
+}
+
 #[derive(Debug)]
 struct WhaleLane {
-    /// The private pool, or `None` for the global one.
-    pool: Option<rayon::ThreadPool>,
+    /// The private pool and its width, or `None` for the global one.
+    pool: Option<(usize, rayon::ThreadPool)>,
     /// Held for the lane's life when the payload is a big whale.
     _slot: Option<WhaleSlot>,
+}
+
+impl Drop for WhaleLane {
+    fn drop(&mut self) {
+        if let Some((threads, pool)) = self.pool.take() {
+            return_warm_lane_pool(threads, pool);
+        }
+    }
 }
 
 impl WhaleLane {
@@ -732,10 +788,19 @@ fn whale_lane_for(bytes: u64, background: bool) -> Result<Option<WhaleLane>, Wha
         None
     };
     // Alone on the box, the global pool is the widest lane there is.
-    let Some(threads) = lane_threads(floor, cfg.physical, ACTIVE_REQUESTS.load(Ordering::Acquire))
-    else {
+    let Some(threads) = lane_threads(
+        floor,
+        cfg.usable_threads,
+        ACTIVE_REQUESTS.load(Ordering::Acquire),
+    ) else {
         return Ok(slot.map(WhaleLane::global));
     };
+    if let Some(pool) = take_warm_lane_pool(threads) {
+        return Ok(Some(WhaleLane {
+            pool: Some((threads, pool)),
+            _slot: slot,
+        }));
+    }
     match rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(crate::RAYON_STACK_MB * 1024 * 1024)
@@ -743,7 +808,7 @@ fn whale_lane_for(bytes: u64, background: bool) -> Result<Option<WhaleLane>, Wha
         .build()
     {
         Ok(pool) => Ok(Some(WhaleLane {
-            pool: Some(pool),
+            pool: Some((threads, pool)),
             _slot: slot,
         })),
         Err(e) => {

@@ -377,6 +377,23 @@ fn corroborating_spans(file: &cleave::types::FileDiffEntry) -> Vec<[usize; 2]> {
             }
         }
     }
+    // High-confidence gained `objectives/*` findings (crit >= suspicious,
+    // matching grading's 0.76 confidence bar) on added lines also corroborate
+    // a drift LLM citation on the same hunk (backdoors, RCEs, webshells,
+    // loaders, SSH implants — not just the narrow HTTP/stdin flow whitelist).
+    for gain in file
+        .scopes
+        .traits
+        .iter()
+        .flat_map(|traits| &traits.added)
+        .filter(|gain| {
+            gain.crit >= Criticality::Suspicious
+                && gain.conf >= 0.76
+                && gain.id.starts_with("objectives/")
+        })
+    {
+        spans.extend(trait_spans(gain));
+    }
     spans
 }
 
@@ -879,11 +896,30 @@ struct Opened {
     names: BTreeMap<String, String>,
 }
 
-/// Readers of the two sides of a comparison. A diff calls a directory whose
-/// name holds the version by one name on both sides, so neither side can be
-/// read by its paths without knowing the other.
-pub(crate) fn readers<'a>(old: &'a Path, new: &'a Path) -> Result<(Reader<'a>, Reader<'a>)> {
-    readers_with_debs(old, new, &HashSet::new(), None)
+/// Readers of the two sides of a comparison, opening any `.deb` packages
+/// listed in `diff`.
+pub(crate) fn readers_for<'a>(
+    old: &'a Path,
+    new: &'a Path,
+    diff: &cleave::DiffReportV1,
+) -> Result<(Reader<'a>, Reader<'a>)> {
+    let debs = diff_debs(diff);
+    readers_with_debs(old, new, &debs, None)
+}
+
+/// Reader for the newer side alone, when the older side came from a stored
+/// report rather than bytes on disk.
+pub(crate) fn reader_for_new<'a>(new: &'a Path, diff: &cleave::DiffReportV1) -> Result<Reader<'a>> {
+    let debs = diff_debs(diff);
+    Reader::open(new, None, &debs, None)
+}
+
+fn diff_debs(diff: &cleave::DiffReportV1) -> HashSet<&str> {
+    diff.files
+        .iter()
+        .filter(|file| file.file_type.as_deref() == Some("deb") && !file.path.contains(MEMBER))
+        .map(|file| file.path.as_str())
+        .collect()
 }
 
 fn readers_with_debs<'a>(
@@ -1007,7 +1043,19 @@ impl<'a> Reader<'a> {
         let Some(opened) = self.archives.get(file) else {
             return Ok(Content::Unreadable);
         };
-        let Some(name) = opened.names.get(member) else {
+        let name = opened.names.get(member).or_else(|| {
+            // When `old` came from a stored report, diff paths may use an
+            // aliased wrapper directory (`old-ver/foo` vs `new-ver/foo`).
+            let (_, tail) = member.split_once('/')?;
+            let mut matches = opened.names.iter().filter_map(|(k, v)| {
+                k.split_once('/')
+                    .is_some_and(|(_, k_tail)| k_tail == tail)
+                    .then_some(v)
+            });
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        });
+        let Some(name) = name else {
             return Ok(Content::Unreadable);
         };
         Ok(opened
@@ -1206,6 +1254,21 @@ mod tests {
         assert_eq!(corroborating_spans(&file), [[12, 5]]);
         file.scopes.traits.as_mut().unwrap().added[0].spans.clear();
         assert!(corroborating_spans(&file).is_empty());
+    }
+
+    #[test]
+    fn confident_gained_severe_objectives_corroborate_hunks() {
+        let file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "src/s_bsd.c",
+            "status": "changed",
+            "scopes": {"traits": {"added": [
+                {"id": "objectives/evasion/masquerade/source-review::logging-named-macro-runs-commands", "crit": "hostile", "conf": 0.95, "trait_section": "objectives", "spans": [[40, 12]]},
+                {"id": "objectives/execution/shell::low-conf", "crit": "suspicious", "conf": 0.50, "trait_section": "objectives", "spans": [[60, 8]]},
+                {"id": "micro-behaviors/process/exec::exec", "crit": "suspicious", "conf": 0.95, "trait_section": "micro-behaviors", "spans": [[80, 6]]}
+            ]}}
+        }))
+        .unwrap();
+        assert_eq!(corroborating_spans(&file), [[40, 12]]);
     }
 
     #[test]

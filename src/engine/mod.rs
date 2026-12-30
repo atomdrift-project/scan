@@ -14,7 +14,7 @@ use crate::model::{Classification, Thresholds};
 pub use crate::explain::Reason;
 pub use crate::lookup::Hit;
 
-mod envelope;
+pub(crate) mod envelope;
 #[cfg(feature = "local-gui-canary")]
 mod gui_canary;
 mod hopper;
@@ -49,10 +49,10 @@ pub use self::v8::Stamp as UploadStamp;
 #[cfg(test)]
 pub(crate) use self::v8::fixture_result;
 pub use self::v8::{Juror, OpinionError, Scanner, UploadDoc};
-pub(crate) use self::verdict::trait_floor;
 pub use self::verdict::{
     FloorArm, FloorDecision, level_confidence, level_confidence_for, synthesized_level,
 };
+pub(crate) use self::verdict::{decision_outranks, trait_floor};
 
 pub(crate) use self::hopper::{artifact_filename, collect_leaf_artifacts};
 #[doc(hidden)]
@@ -155,6 +155,7 @@ pub struct ScanConfig {
     bloom: Option<Arc<Lookup>>,
     sidecars: bool,
     members: Members,
+    drift: crate::DriftMode,
 }
 
 /// Which archive members a full result names.
@@ -204,10 +205,11 @@ impl ScanConfig {
             bloom,
             sidecars,
             members,
+            drift,
         } = self;
         format!(
             "{model_dir:?}|{format:?}|{thresholds:?}|{filter:?}|{slow_rule_ms}|{extra}|{level:?}|{lookup_policy:?}|\
-             {interpret:?}|{fetch:?}|{hopper:?}|{no_upload}|{:?}|{mode:?}|{}|{sidecars}|{members:?}",
+             {interpret:?}|{fetch:?}|{hopper:?}|{no_upload}|{:?}|{mode:?}|{}|{sidecars}|{members:?}|{drift:?}",
             zip_passwords.as_slice(),
             bloom.is_some(),
         )
@@ -259,6 +261,7 @@ impl ScanConfig {
             bloom: None,
             sidecars: false,
             members: Members::Kept,
+            drift: crate::DriftMode::Off,
         })
     }
 
@@ -312,6 +315,19 @@ impl ScanConfig {
     #[must_use]
     pub const fn members(&self) -> Members {
         self.members
+    }
+
+    /// Set the release-drift analysis mode (`--drift`).
+    #[must_use]
+    pub const fn with_drift(mut self, drift: crate::DriftMode) -> Self {
+        self.drift = drift;
+        self
+    }
+
+    /// Release-drift analysis mode (`--drift`).
+    #[must_use]
+    pub const fn drift(&self) -> crate::DriftMode {
+        self.drift
     }
 
     /// Add passwords to try when cleave encounters encrypted archives.
@@ -504,10 +520,13 @@ impl ScanConfig {
     }
 
     /// Whether OpenHash's answer may stand in for analyzing a file here. Never
-    /// for the full result, which only an analysis, or a kept one, can give:
-    /// OpenHash is then asked for its second opinion alone.
+    /// for the full result, or when `--drift` is enabled, which need an
+    /// analysis of the artifact itself: OpenHash is then asked for its second
+    /// opinion alone.
     pub(crate) fn takes_remote_answers(&self) -> bool {
-        crate::remote::asking() && self.format() != crate::OutputFormat::JsonFull
+        crate::remote::asking()
+            && self.format() != crate::OutputFormat::JsonFull
+            && !self.drift.is_enabled()
     }
 
     /// The scan execution mode (defaults to [`crate::Mode::Slow`]).

@@ -299,3 +299,4 @@ rust-fs-squashfs = { git = "https://github.com/tstromberg/rust-fs-squashfs", bra
 # move together. A git URL, not a path, so that update-deps can copy this
 # line into every sibling.
 xz2 = { git = "https://github.com/atomdrift-project/filefacts.git" }
+

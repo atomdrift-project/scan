@@ -259,6 +259,60 @@ pub enum Mode {
     Slow,
 }
 
+/// Whether and how a scan runs release-drift analysis on PURLs (`--drift`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DriftMode {
+    /// Do not run release-drift analysis (default).
+    #[default]
+    Off,
+    /// Compare against a stored baseline from OpenHash (`?full=1`) or Hopper.
+    /// Under `--local`, behaves like [`Self::Balanced`].
+    Fast,
+    /// Try a stored baseline first; escalate to fetching the previous release
+    /// locally when new 4-level trait directories (or a drift heuristic) appear.
+    /// On a baseline miss (or `--local`), fetch locally only when the artifact
+    /// lands on the S0–S9 continuum or any judge votes suspicious or hostile.
+    Balanced,
+    /// Always fetch the previous release locally and run full byte-level drift
+    /// analysis (including byte-verified heuristics and `--llm` when configured).
+    Slow,
+}
+
+impl DriftMode {
+    /// Whether release-drift analysis is active.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Resolve this mode against `--local` and `--offline`.
+    ///
+    /// `--offline` forbids all network lookups, disabling drift. `--local`
+    /// disables OpenHash lookups, so [`Self::Fast`] becomes [`Self::Balanced`]
+    /// (gating local previous-release fetches on the S0–S9 / judge cutoff).
+    #[must_use]
+    pub const fn effective(self, local: bool, offline: bool) -> Self {
+        if offline {
+            return Self::Off;
+        }
+        match self {
+            Self::Fast if local => Self::Balanced,
+            other => other,
+        }
+    }
+
+    /// Lowercase wire/display name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Slow => "slow",
+        }
+    }
+}
+
 /// `<platform data directory>/atomdrift/scan`, where the models and filters
 /// are installed.
 ///

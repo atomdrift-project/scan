@@ -144,6 +144,8 @@ pub struct ScanResult {
     /// the run stamp. `None` unless the result was classified for upload.
     /// Never part of the JSON envelope.
     pub upload: Option<UploadDoc>,
+    /// Inline release-drift outcome when `--drift` ran on this artifact.
+    pub drift: Option<crate::drift::ScanDrift>,
 }
 
 /// See [`ScanResult::hopper_route`].
@@ -269,6 +271,8 @@ pub struct DepResult {
     /// standalone report. `None` without a verdict, or when the scan was not
     /// classified for upload.
     pub upload: Option<UploadDoc>,
+    /// Inline release-drift outcome when `--drift` ran on this dependency.
+    pub drift: Option<crate::drift::ScanDrift>,
 }
 
 impl DepResult {
@@ -496,7 +500,7 @@ impl RuleWeight {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn base_result() -> ScanResult {
@@ -545,6 +549,7 @@ pub(super) mod tests {
             warning: None,
             hopper_route: HopperRoute::Normal,
             upload: None,
+            drift: None,
         }
     }
 

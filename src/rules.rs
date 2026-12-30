@@ -33,6 +33,8 @@ pub struct RulesStartup {
     pub fetch: crate::fetch::FetchPolicy,
     /// Passwords to try against encrypted archives.
     pub zip_passwords: crate::ArchivePasswords,
+    /// Release-drift analysis mode (`--drift`).
+    pub drift: crate::DriftMode,
 }
 
 impl RulesStartup {
@@ -56,6 +58,7 @@ impl RulesStartup {
             interpret: self.interpret,
             fetch: self.fetch,
             zip_passwords: self.zip_passwords,
+            drift: self.drift,
         })
     }
 }
@@ -79,6 +82,8 @@ pub struct Rules {
     pub fetch: crate::fetch::FetchPolicy,
     /// Additional passwords to try for encrypted archives.
     pub zip_passwords: crate::ArchivePasswords,
+    /// Release-drift analysis mode (`--drift`).
+    pub drift: crate::DriftMode,
 }
 
 /// How much a refresh prepares beyond installing.

@@ -9,6 +9,9 @@ use anyhow::{Result, bail};
 /// The most a lookup answer may be: a page of records with their findings.
 pub(crate) const LOOKUP_MAX: usize = 1 << 20;
 
+/// Largest stored full result read from OpenHash or Hopper (64 MiB).
+pub(crate) const FULL_RESULT_MAX: usize = 64 * 1024 * 1024;
+
 /// How much of an error body is kept for a log line.
 pub(crate) const EXCERPT_MAX: usize = 4 << 10;
 

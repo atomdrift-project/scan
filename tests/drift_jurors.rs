@@ -53,6 +53,7 @@ composite_rules:
         interpret: None,
         fetch: Default::default(),
         zip_passwords: Default::default(),
+        drift: scan::DriftMode::Off,
     };
     let old = dir.path().join("old.js");
     let new = dir.path().join("new.js");

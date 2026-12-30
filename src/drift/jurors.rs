@@ -54,48 +54,85 @@ pub fn record_measured(
     mut analysis: Analysis<'_>,
     doc: &mut UploadDoc,
 ) -> Result<()> {
+    let options = analysis.options();
+    let cpu_lease = analysis.cpu_lease.take();
+    record_measured_with(
+        change,
+        base,
+        size,
+        MeasuredContext {
+            model: &analysis.resources.model,
+            options: &options,
+            follow: analysis.follow,
+            interpret: analysis.resources.interpret.as_ref(),
+            zip_passwords: analysis.resources.zip_passwords.as_slice(),
+            cancellation: analysis.cancellation.map(std::sync::Arc::as_ref),
+            cpu_lease,
+            background: analysis.background,
+        },
+        doc,
+    )
+}
+
+/// Inputs for recording a full byte-level drift comparison into an [`UploadDoc`].
+pub(super) struct MeasuredContext<'a> {
+    pub(super) model: &'a Model,
+    pub(super) options: &'a cleave::AnalysisOptions,
+    pub(super) follow: crate::fetch::FetchPolicy,
+    pub(super) interpret: Option<&'a crate::interpret::InterpretConfig>,
+    pub(super) zip_passwords: &'a [String],
+    pub(super) cancellation: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) cpu_lease: Option<crate::engine::CpuLease>,
+    pub(super) background: bool,
+}
+
+pub(super) fn record_measured_with(
+    change: &Change<'_>,
+    base: &str,
+    size: u64,
+    mut ctx: MeasuredContext<'_>,
+    doc: &mut UploadDoc,
+) -> Result<()> {
     if doc.verdict().is_none() {
         return Ok(());
     }
-    let model = &analysis.resources.model;
-    let interpret = analysis
-        .resources
+    let model = ctx.model;
+    let interpret = ctx
         .interpret
-        .as_ref()
         .filter(|_| admits_drift_llm(change.compared()));
     let patch = patch_digest(change, interpret.is_some())?;
     record_rules(change, base, &patch, size, model, doc, true)?;
-    record_ml(change, base, &patch, model, &analysis.options(), doc);
+    record_ml(change, base, &patch, model, ctx.options, doc);
 
     if let Some(cfg) = interpret {
         let judge = Judge {
             model,
-            options: &analysis.options(),
-            fetch: analysis.follow,
+            options: ctx.options,
+            fetch: ctx.follow,
             response_fpr: None,
-            zip_passwords: analysis.resources.zip_passwords.as_slice(),
+            zip_passwords: ctx.zip_passwords,
             uploads: None,
         };
         let findings = change.findings(&judge, Traits::Kept)?;
-        drop(analysis.cpu_lease.take());
-        if analysis
+        drop(ctx.cpu_lease.take());
+        if ctx
             .cancellation
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         {
             return Ok(());
         }
-        let caller = if analysis.background {
+        let caller = if ctx.background {
             LlmCaller::Background
         } else {
             LlmCaller::Foreground
         };
         if let Some(answer) = change.consult(&findings, |system, question| {
             ask(cfg, system, question, caller)
-        })? && !analysis
+        })? && !ctx
             .cancellation
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         {
-            record_answer(&answer, base, &patch, model, doc)?;
+            record_answer(change, &answer, base, &patch, model, doc)?;
         }
     }
     Ok(())
@@ -121,6 +158,25 @@ pub fn record_stored_rules(
     }
     let patch = stored_diff_digest(change)?;
     record_rules(change, base, &patch, size, model, doc, false)
+}
+
+/// Record both rule-based and ML drift opinions for a stored-baseline
+/// comparison where the newer artifact's bytes are staged locally.
+pub(super) fn record_stored_with_ml(
+    change: &Change<'_>,
+    base: &str,
+    size: u64,
+    model: &Model,
+    options: &cleave::AnalysisOptions,
+    doc: &mut UploadDoc,
+) -> Result<()> {
+    if doc.verdict().is_none() {
+        return Ok(());
+    }
+    let patch = stored_diff_digest(change)?;
+    record_rules(change, base, &patch, size, model, doc, false)?;
+    record_ml(change, base, &patch, model, options, doc);
+    Ok(())
 }
 
 fn stored_diff_digest(change: &Change<'_>) -> Result<String> {
@@ -215,18 +271,19 @@ pub(super) fn record_ml(
         Ok(classify_report(report, req)?.result.model)
     });
     let result = score.and_then(|score| {
-        if let Some(score) = score {
-            let info = model.info();
-            doc.record_diff_ml(
-                score.class,
-                json!({
-                    "base": base, "patch": patch, "engine": crate::VERSION,
-                    "fires_at": score.level, "prob": score.probability,
-                    "model": format!("v{}.{}", info.version, info.abi_version),
-                }),
-            )?;
-        }
-        Ok(())
+        let info = model.info();
+        let (class, level, prob) = score
+            .map_or((Classification::Benign, Level::Clean, 0.0_f32), |s| {
+                (s.class, s.level, s.probability)
+            });
+        doc.record_diff_ml(
+            class,
+            json!({
+                "base": base, "patch": patch, "engine": crate::VERSION,
+                "fires_at": level, "prob": prob,
+                "model": format!("v{}.{}", info.version, info.abi_version),
+            }),
+        )
     });
     if let Err(error) = result {
         tracing::warn!(%error, "drift ML unavailable");
@@ -234,6 +291,7 @@ pub(super) fn record_ml(
 }
 
 pub(super) fn record_answer(
+    change: &Change<'_>,
     answer: &Answer,
     base: &str,
     patch: &str,
@@ -252,13 +310,20 @@ pub(super) fn record_answer(
     let reason = summary
         .get(..summary.floor_char_boundary(MAX_REASON_BYTES))
         .unwrap_or_default();
+    // Deletion/sabotage releases (`StrippedDistribution`) have no added
+    // malicious file to quote; the deterministic structural heuristic
+    // corroborates the drift LLM without opening a prompt-injection vector.
+    let structural_sabotage = change
+        .heuristic(true)
+        .is_some_and(|h| h.reason == ::drift::HeuristicReason::StrippedDistribution);
+    let corroborated = opinion.verified_hostile_path.is_some() || structural_sabotage;
     doc.record_diff_llm(
         class,
-        opinion.verified_hostile_path.is_some(),
+        corroborated,
         json!({
             "fires_at": synthesized_level(model, class, false),
             "base": base, "patch": patch,
-            "corroborated": opinion.verified_hostile_path.is_some(),
+            "corroborated": corroborated,
             "reason": reason,
         }),
     )

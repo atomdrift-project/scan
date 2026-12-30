@@ -473,6 +473,7 @@ fn a_dependency_carries_the_requests_origin() {
         verdict: None,
         members: crate::engine::MemberEvals::new(),
         upload: None,
+        drift: None,
     };
     uploader.submit_dependencies(vec![dep], "v", "t", Some(&origin));
     let Some(Ok(Job::Dependencies { deps })) = jobs.next() else {
@@ -606,6 +607,7 @@ fn a_refused_job_does_not_leak_the_pending_count() {
         verdict: None,
         members: crate::engine::MemberEvals::new(),
         upload: None,
+        drift: None,
     };
     uploader.submit_dependencies(vec![dep], "v", "t", None);
     uploader.submit_artifacts(
@@ -677,6 +679,7 @@ fn dep_artifact_loads_bytes_lazily_and_is_backfillable() {
         verdict: None,
         members: crate::engine::MemberEvals::new(),
         upload: None,
+        drift: None,
     };
     let art = dep_artifact(&dep, "scan+test", "2026-06-28T00:00:00Z").expect("sidecar builds");
     assert_eq!(art.sha256, "c".repeat(64));
@@ -712,6 +715,7 @@ fn dep_artifact_fetched_by_url_is_named_by_its_release() {
             verdict: None,
             members: crate::engine::MemberEvals::new(),
             upload: None,
+            drift: None,
         };
         let art = dep_artifact(&dep, "scan+test", "2026-06-28T00:00:00Z").expect("sidecar builds");
         serde_json::from_slice(&art.sidecar).unwrap()

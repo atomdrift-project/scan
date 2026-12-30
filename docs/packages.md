@@ -20,6 +20,15 @@ never runs an install script. Above the verdict you get what the registry
 says about the package: its age, publisher, downloads, license, and any
 deprecation notice.
 
+Add `--drift` (`--drift=fast|balanced|slow`, bare `--drift` selects `balanced`)
+to also run release-drift analysis against the previous release and blend its
+jurors into the scan verdict (and onto followed PURL dependencies under
+`--follow`). `fast` diffs against a stored baseline from OpenHash (`?full=1`)
+or Hopper (behaving like `balanced` under `--local`); `balanced` escalates to a
+local previous-release fetch when new 4-level trait directories appear, or on a
+baseline miss when the package lands on S0–S9 or any judge flags suspicious;
+`slow` always fetches and diffs the previous release locally.
+
 ## Scan a download
 
 ```bash

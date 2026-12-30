@@ -332,6 +332,7 @@ impl LlmInput {
             }),
             floor: None,
             upload: Some(upload.into_owned()),
+            drift: None,
         }
     }
 }

@@ -2,6 +2,11 @@
 //! zstd stream of JSON lines, a header, one line per distinct file, then one
 //! line per report.
 //!
+//! Wire contract: every change to the v8 NDJSON layout, placement-key
+//! stripping, or `cite()` rewriting here must stay in sync with Hopper's
+//! `scanresult` and `cleave`'s single canonical v8 decoder (`cleave/src/v8_result.rs`,
+//! shared by `cleave::report_input::decode` and `cleave::diff::DiffInput::from_v8_result`).
+//!
 //! An [`UploadDoc`] is built in two steps. [`UploadDoc::new`] reads the
 //! complete report while it still lists every node: which files the artifact
 //! holds and where, what scan concluded about each, and what the artifact
@@ -16,21 +21,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cleave::Criticality;
 use cleave::types::{CompactFile, CompactReport, CompactTrait};
+use cleave::v8_result::{
+    Contents as WireContents, EncodedReport, Encoder as WireEncoder, FileEntry as WireFileEntry,
+    MAX_FILES, ScanStamp as WireScanStamp, encode_report_line, relative_member_path,
+};
 use fletch::fetch::{FetchRecord, Outcome};
 use fletch::purl::Purl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
 
 use super::retention::{MAX_KEPT_MEMBERS, own_nodes, parents};
 use super::verdict::decision_outranks;
 use super::{ARCHIVE_DELIMITER, ENGINE_VERSION, EmbeddedFile, FloorDecision, MemberEvals, Members};
 use crate::interpret::{Interpretation, LlmAdmission};
 use crate::model::{Classification, Decision, Level, RouteScore, SkippedRoute};
-
-/// The body version this module writes.
-const VERSION: u8 = 8;
 
 // Hopper's limits on a body. It rejects the whole upload when one is
 // exceeded, so each is held here.
@@ -41,8 +46,6 @@ const MAX_OBJECT: usize = 900;
 const MAX_TEXT: usize = 400;
 /// A top finding's description.
 const MAX_DESC: usize = 120;
-/// File lines in one body.
-const MAX_FILES: usize = 1_000_000;
 /// Entries in one container's `contents`: the same number as the files one
 /// artifact keeps, since no container can hold more distinct kept files than
 /// that. Only one file listed under many names reaches it.
@@ -66,14 +69,6 @@ const MAX_LINE: usize = 64 << 20;
 /// The decompressed body. Hopper accepts more; this is the size scan has
 /// always held a result to.
 const MAX_BODY: usize = 512 << 20;
-
-/// The keys of a compact file a report never carries: `sha`, `size`, `type`
-/// and `ident` are on the file line, and the rest say where the file sat or
-/// which run produced it, which would make the same bytes report differently
-/// from different archives.
-const PLACEMENT_KEYS: [&str; 12] = [
-    "id", "pid", "depth", "dp", "path", "rel", "via", "role", "sha", "size", "type", "ident",
-];
 
 /// What scan concluded from one file's own reading, before anything it
 /// contains is folded in.
@@ -233,20 +228,13 @@ struct FileEntry {
     /// `None` when it says nothing.
     ident: Option<Box<RawValue>>,
     top: Vec<Finding>,
-    report: Option<Report>,
+    report: Option<EncodedReport>,
     /// Where each immediate member sits: (path, line), ordered by path and
     /// then by the member's sha256, before any cut.
     members: Vec<(String, usize)>,
     /// Named only because every member was asked for (`--all-members`); an
     /// upload leaves it out.
     extra: bool,
-}
-
-/// A report line and the sha256 its file line names it by.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Report {
-    digest: String,
-    text: String,
 }
 
 /// What scan concluded about a file and everything in it, and where each
@@ -387,6 +375,17 @@ pub enum Scanner {
     Guarddog,
 }
 
+impl Scanner {
+    /// The wire name, as serde spells it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clamav => "clamav",
+            Self::Malcontent => "malcontent",
+            Self::Guarddog => "guarddog",
+        }
+    }
+}
+
 /// Why a juror's or a scanner's object cannot go on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -459,12 +458,6 @@ struct Finding {
     /// and left out when the verdict would not fit with it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     desc: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-struct Contents<'a> {
-    children: Vec<usize>,
-    paths: Vec<&'a str>,
 }
 
 /// Something the artifact points at.
@@ -685,7 +678,7 @@ impl UploadDoc {
             let Some(parent_line) = line_of[parent].filter(|&p| p != child) else {
                 continue;
             };
-            let path = relative(&nodes[i].path, &nodes[parent].path);
+            let path = relative_member_path(&nodes[i].path, &nodes[parent].path);
             if !path.is_empty() {
                 edges[parent_line].push((path.to_owned(), child));
             }
@@ -777,7 +770,7 @@ impl UploadDoc {
         let shas = std::mem::take(&mut self.shas);
         let sha_of = |id: u32| shas.get(&id).map(String::as_str);
         let files = &self.files;
-        let reports: Vec<(usize, String)> = retained
+        let reports: Vec<(usize, EncodedReport)> = retained
             .files
             .iter()
             .filter_map(|file| {
@@ -785,23 +778,26 @@ impl UploadDoc {
                 let &line = report_nodes
                     .get(&file.id)
                     .filter(|&&l| files[l].judged.is_some())?;
-                let text = report_line(file, &sha_of)?;
-                if text.len() > MAX_LINE {
+                let encoded = encode_report_line(file, &sha_of)
+                    .inspect_err(|e| {
+                        tracing::error!(sha256 = %file.sha, error = %e, "upload: report does not serialize");
+                    })
+                    .ok()?;
+                if encoded.text.len() > MAX_LINE {
                     tracing::warn!(
                         sha256 = %file.sha,
-                        bytes = text.len(),
+                        bytes = encoded.text.len(),
                         limit = MAX_LINE,
                         "upload: report longer than one line may be; sent without it",
                     );
                     return None;
                 }
-                Some((line, text))
+                Some((line, encoded))
             })
             .collect();
         let count = reports.len();
-        for (line, text) in reports {
-            let digest = crate::digest::hex(&Sha256::digest(text.as_bytes()));
-            self.files[line].report = Some(Report { digest, text });
+        for (line, encoded) in reports {
+            self.files[line].report = Some(encoded);
         }
         tracing::debug!(
             sha256 = %self.files.first().map_or("", |f| f.sha256.as_str()),
@@ -999,26 +995,23 @@ impl UploadDoc {
         with_reports: bool,
     ) -> Option<Vec<u8>> {
         let (at, written) = self.lines(members);
-        let mut out = Vec::new();
         let committed = self.committed.map(crate::civil::rfc3339);
-        let header = Header {
-            v: VERSION,
-            scan: ScanStamp {
-                engine: ENGINE_VERSION,
-                ruleset: &self.ruleset,
-                ruleset_at: committed.as_deref(),
-                feed: self.feed.as_deref(),
-                fpr_policy: self.fpr_policy,
-                worker: stamp.worker,
-                at: stamp.at,
-                ms: stamp.ms,
-            },
-            files: written,
+        let scan_stamp = WireScanStamp {
+            engine: ENGINE_VERSION,
+            ruleset: &self.ruleset,
+            ruleset_at: committed.as_deref(),
+            feed: self.feed.as_deref(),
+            cutoff: self.fpr_policy.map(|p| p.default_fpr),
+            worker: stamp.worker,
+            at: stamp.at,
+            ms: stamp.ms,
         };
-        push_line(&mut out, &header)?;
-        // The report lines follow in the order of the file lines that named
-        // one, so each is remembered as its file line is written.
-        let mut reports = Vec::new();
+        let mut encoder = WireEncoder::start(&scan_stamp, written)
+            .inspect_err(|e| tracing::error!(error = %e, "upload: header does not serialize"))
+            .ok()?;
+        let root_refs = serde_json::value::to_raw_value(&self.refs)
+            .inspect_err(|e| tracing::error!(error = %e, "upload: refs do not serialize"))
+            .ok()?;
         for (i, file) in self.files.iter().enumerate() {
             if at[i].is_none() {
                 continue;
@@ -1029,22 +1022,40 @@ impl UploadDoc {
             } else {
                 Opinions::default()
             };
-            let mut line = self.file_line(i, key, artifact, stamp.model, with_reports);
-            line.openhash = artifact.openhash.filter(|_| line.verdict.is_some());
-            line.warning = artifact.warning;
-            line.contents = self.contents(i, &at);
-            if line.report.is_some()
-                && let Some(report) = &file.report
-            {
-                reports.push(report.text.as_str());
-            }
-            push_line(&mut out, &line)?;
+            let built = self.file_line(i, key, artifact, stamp.model, with_reports);
+            let entry = WireFileEntry {
+                sha256: key,
+                size: file.size,
+                file_type: &file.file_type,
+                verdict: built.verdict.as_deref(),
+                ml: built.ml.as_deref(),
+                floor: built.floor.as_deref(),
+                llm: built.llm.as_deref(),
+                drift_heuristic: built.drift_heuristic,
+                drift_llm: built.drift_llm,
+                drift_ml: built.drift_ml,
+                openhash: artifact.openhash.filter(|_| built.verdict.is_some()),
+                warning: artifact.warning,
+                scanners: built.scanners,
+                report: built.report,
+                ident: file.ident.as_deref(),
+                contents: self.contents(i, &at),
+                refs: (i == 0).then_some(root_refs.as_ref()),
+            };
+            let report_line = entry
+                .report
+                .and_then(|_| file.report.as_ref().map(|r| r.text.as_str()));
+            encoder
+                .push_file(&entry, report_line)
+                .inspect_err(|e| {
+                    tracing::error!(error = %e, "upload: file line does not serialize");
+                })
+                .ok()?;
         }
-        for report in reports {
-            out.extend_from_slice(report.as_bytes());
-            out.push(b'\n');
-        }
-        Some(out)
+        encoder
+            .finish()
+            .inspect_err(|e| tracing::error!(error = %e, "upload: result body incomplete"))
+            .ok()
     }
 
     /// Each file's line number in a body naming `members`, and how many
@@ -1092,9 +1103,9 @@ impl UploadDoc {
 
     /// File `i`'s `contents` in a body whose line numbers are `at`: its
     /// members written there, cut to what one result may carry.
-    fn contents(&self, i: usize, at: &[Option<usize>]) -> Option<Contents<'_>> {
+    fn contents(&self, i: usize, at: &[Option<usize>]) -> Option<WireContents<'_>> {
         let file = &self.files[i];
-        let mut contents = Contents::default();
+        let mut contents = WireContents::default();
         for (path, child) in self.listed(i, at) {
             let Some(line) = at[child] else { continue };
             contents.children.push(line);
@@ -1130,28 +1141,10 @@ impl UploadDoc {
         opinions: Opinions<'a>,
         model: &'a str,
         with_reports: bool,
-    ) -> FileLine<'a> {
+    ) -> BuiltOpinions<'a> {
         let llm = opinions.llm;
         let file = &self.files[i];
-        let mut line = FileLine {
-            sha256,
-            size: file.size,
-            file_type: &file.file_type,
-            verdict: None,
-            ml: None,
-            floor: None,
-            llm: None,
-            drift_heuristic: None,
-            drift_llm: None,
-            drift_ml: None,
-            openhash: None,
-            warning: None,
-            scanners: None,
-            report: None,
-            ident: file.ident.as_deref(),
-            contents: None,
-            refs: (i == 0).then_some(self.refs.as_slice()),
-        };
+        let mut line = BuiltOpinions::default();
         let Some(judged) = &file.judged else {
             return line;
         };
@@ -1221,7 +1214,7 @@ impl UploadDoc {
             line.scanners = (!self.scanners.is_empty()).then(|| {
                 self.scanners
                     .iter()
-                    .map(|(&scanner, object)| (scanner, &**object))
+                    .map(|(&scanner, object)| (scanner.as_str(), &**object))
                     .collect()
             });
         }
@@ -1399,14 +1392,6 @@ fn listing_layers<'a>(path: &'a str, listed: &HashSet<&str>) -> Vec<&'a str> {
     }
     layers.push(path.get(start..).unwrap_or(path));
     layers
-}
-
-/// Where `child` sits inside `parent`, from their compact paths.
-fn relative<'a>(child: &'a str, parent: &str) -> &'a str {
-    match child.strip_prefix(parent) {
-        Some(rest) => rest.strip_prefix(ARCHIVE_DELIMITER).unwrap_or(rest),
-        None => super::archive_leaf(child),
-    }
 }
 
 /// At most three of a file's findings at crit 4 or above, ranked
@@ -1635,81 +1620,6 @@ impl RefKind {
             "url" | "url_fetch" => Some(Self::UrlFetch),
             _ => None,
         }
-    }
-}
-
-/// A file's report: its findings and facts, with nothing that says where it
-/// sits, and every source in another file cited by that file's sha256. Keys
-/// are sorted at every level so the same findings always give the same bytes.
-fn report_line<'a>(file: &CompactFile, sha_of: &impl Fn(u32) -> Option<&'a str>) -> Option<String> {
-    // Through text, not `serde_json::to_value`: that widens each `f32` to the
-    // nearest `f64` (`0.1` becomes `0.10000000149011612`), where the text keeps
-    // the shortest spelling the compact report itself is written with.
-    let mut value: Value = serde_json::to_string(file)
-        .and_then(|text| serde_json::from_str(&text))
-        .inspect_err(|e| tracing::error!(sha256 = %file.sha, error = %e, "upload: report does not serialize"))
-        .ok()?;
-    let object = value.as_object_mut()?;
-    for key in PLACEMENT_KEYS {
-        object.remove(key);
-    }
-    if let Some(Value::Array(traits)) = object.get_mut("traits") {
-        // A dependency's verdict pinned onto the file is about another
-        // artifact. Pinned last, so dropping it moves no `uses` index.
-        traits.retain(|t| t.get("dep").is_none());
-        for finding in traits.iter_mut() {
-            if let Some(Value::Array(sources)) = finding.get_mut("from") {
-                sources.retain_mut(|source| cite(source, &file.sha, sha_of));
-            }
-        }
-        if traits.is_empty() {
-            object.remove("traits");
-        }
-    }
-    if let Some(Value::Array(refs)) = object.get_mut("refs") {
-        for declared in refs.iter_mut() {
-            cite(declared, &file.sha, sha_of);
-        }
-    }
-    sort_keys(&mut value);
-    serde_json::to_string(&value).ok()
-}
-
-/// Replace the scan-local `file` id in `entry` with the cited file's sha256,
-/// or with nothing when the file is the report's own. Returns `false` when
-/// the id names no file, so the caller can drop the entry.
-fn cite<'a>(entry: &mut Value, own: &str, sha_of: &impl Fn(u32) -> Option<&'a str>) -> bool {
-    let Some(object) = entry.as_object_mut() else {
-        return true;
-    };
-    let Some(id) = object.remove("file") else {
-        return true;
-    };
-    let Some(sha) = id
-        .as_u64()
-        .and_then(|id| u32::try_from(id).ok())
-        .and_then(sha_of)
-    else {
-        return false;
-    };
-    if sha != own {
-        object.insert("sha256".to_owned(), Value::String(sha.to_owned()));
-    }
-    true
-}
-
-fn sort_keys(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (key, mut child) in entries {
-                sort_keys(&mut child);
-                map.insert(key, child);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(sort_keys),
-        _ => {}
     }
 }
 
@@ -1967,78 +1877,18 @@ fn llm_object(llm: &Interpretation) -> Option<Box<RawValue>> {
     }
 }
 
-#[derive(Serialize)]
-struct Header<'a> {
-    v: u8,
-    scan: ScanStamp<'a>,
-    files: usize,
-}
-
-#[derive(Serialize)]
-struct ScanStamp<'a> {
-    engine: &'a str,
-    ruleset: &'a str,
-    /// When the ruleset's traits were committed, RFC 3339, when the install
-    /// kept the time: never a day rounded, which would misorder two commits.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ruleset_at: Option<&'a str>,
-    /// The feed those traits came from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    feed: Option<&'a str>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    fpr_policy: Option<FprPolicy>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    worker: Option<&'a str>,
-    at: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ms: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct FileLine<'a> {
-    sha256: &'a str,
-    size: u64,
-    #[serde(rename = "type")]
-    file_type: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+/// Per-file serialized opinions passed into [`cleave::v8_result::FileEntry`].
+#[derive(Default)]
+struct BuiltOpinions<'a> {
     verdict: Option<Box<RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     ml: Option<Box<RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     floor: Option<Box<RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     llm: Option<Box<RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     drift_heuristic: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     drift_llm: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     drift_ml: Option<&'a RawValue>,
-    /// Atomdrift OpenHash's opinion: in shown output only, never uploaded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    openhash: Option<&'a RawValue>,
-    /// Why there is no such opinion, when OpenHash was wanted and could not
-    /// answer: in shown output only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    warning: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scanners: Option<BTreeMap<Scanner, &'a RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    scanners: Option<BTreeMap<&'static str, &'a RawValue>>,
     report: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ident: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    contents: Option<Contents<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    refs: Option<&'a [Ref]>,
-}
-
-fn push_line(out: &mut Vec<u8>, line: &impl Serialize) -> Option<()> {
-    serde_json::to_writer(&mut *out, line)
-        .inspect_err(|e| tracing::error!(error = %e, "upload: result line does not serialize"))
-        .ok()?;
-    out.push(b'\n');
-    Some(())
 }
 
 /// A benign result for the artifact `report` describes, with its upload

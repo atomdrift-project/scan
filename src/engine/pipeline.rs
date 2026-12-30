@@ -64,6 +64,7 @@ pub(crate) struct ClassifyRequest<'a> {
     pub terminal_card: bool,
     pub interpret: Option<&'a crate::interpret::InterpretConfig>,
     pub fetch: crate::fetch::FetchPolicy,
+    pub drift: crate::DriftMode,
     pub zip_passwords: &'a [String],
     pub needs: OutputNeeds,
     /// The root artifact's own registry metadata (one-shot `pkg:`/`url` path,
@@ -102,6 +103,7 @@ impl<'a> ClassifyRequest<'a> {
             terminal_card: false,
             interpret: None,
             fetch: crate::fetch::FetchPolicy::default(),
+            drift: crate::DriftMode::Off,
             zip_passwords: &[],
             needs: OutputNeeds::default(),
             root_registry: None,
@@ -162,6 +164,8 @@ pub(crate) struct PhaseTimings {
     pub interpret: Duration,
     /// The openhash second opinion on a flagged verdict.
     pub openhash: Duration,
+    /// Inline release-drift comparison (`--drift`).
+    pub drift: Duration,
     /// The terminal/tiny context render.
     pub render: Duration,
     /// Building the hopper body and the retained report.
@@ -173,13 +177,14 @@ impl PhaseTimings {
     /// Each phase under its stable name, in the order they run. They sum to
     /// `total`. `fetch+graft`, `features+model` and `interpret` are the names
     /// the phase tracker shows while each runs.
-    pub(crate) fn parts(&self) -> [(&'static str, Duration); 7] {
+    pub(crate) fn parts(&self) -> [(&'static str, Duration); 8] {
         [
             ("finalize", self.finalize),
             ("fetch+graft", self.fetch),
             ("features+model", self.features),
             ("interpret", self.interpret),
             ("openhash", self.openhash),
+            ("drift", self.drift),
             ("render", self.render),
             ("store", self.store),
         ]
@@ -235,14 +240,21 @@ pub(crate) fn classify_report(
         bail!("analysis cancelled during reference fetching");
     }
     // Fetch discovery is finished; release the retained input before inference
-    // and the potentially slow LLM round trip.
+    // and the potentially slow LLM round trip unless inline `--drift` may need
+    // the raw bytes to stage a local comparison.
     #[cfg(feature = "local-gui-canary")]
     let gui_launcher = req
         .gui_canary
         .then(|| super::gui_canary::verified(&prepared.compact, &req))
         .flatten();
-    drop(req.root_bytes.take());
+    let drift_bytes = if req.drift.is_enabled() {
+        req.root_bytes.take()
+    } else {
+        drop(req.root_bytes.take());
+        None
+    };
     let (mut scored, dependency_results) = score_and_grade(&mut prepared, &req)?;
+    apply_dependency_drift(&mut scored, &dependency_results, &prepared.fetch.records);
     let initial = scored.decisions.combined();
     // Pinned only now, after featurization: a backref is a conclusion about
     // *another* artifact, and fed as a feature of this one it would teach the
@@ -286,58 +298,11 @@ pub(crate) fn classify_report(
         installed.as_ref(),
         &req,
     );
-    let (shown, review) = (jury.shown, jury.review);
+    let (mut shown, review) = (jury.shown, jury.review);
 
-    let response_grade = response_grade(&scored, &decision, &jury, &req);
-    let shown_response = Decision {
-        class: response_grade.map_or(shown.class, |(class, _)| class),
-        ..shown
-    };
-    let render_started = Instant::now();
-    let rendered_context = if req.needs.render_context {
-        // What each cited thing does is in OpenHash's answer for that thing.
-        let known = if jury.citations.is_empty() {
-            HashMap::new()
-        } else {
-            crate::remote::referenced(&jury.citations, crate::output::card::MAX_NESTED)
-        };
-        let card = CardHead {
-            decision: &shown_response,
-            own: response_grade.map_or(scored.root.verdict.class, |(_, budget)| {
-                response_class(
-                    scored.root.verdict,
-                    scored.root.floor.is_some_and(|f| f.raises_model()),
-                    budget,
-                    req.model.grid_max(),
-                )
-            }),
-            settled: jury.settled,
-            review,
-            interpretation: llm.interpretation.as_ref(),
-            openhash_reason: jury.reason.as_deref(),
-            known: &known,
-            citations: &jury.citations,
-            sha256: &sha256,
-            label: req.label,
-            bloom_mark: jury.bloom_mark,
-            default_fpr: req.model.fpr_policy().map(|p| p.default_fpr),
-            provenance: CardProvenance::default(),
-        };
-        render(
-            &prepared,
-            &dependency_results,
-            card,
-            &scored,
-            llm.context.as_deref(),
-            &req,
-        )
-    } else {
-        String::new()
-    };
     let store_started = Instant::now();
-
-    let stored = store(
-        prepared.compact,
+    let mut stored = store(
+        std::mem::take(&mut prepared.compact),
         &prepared.fetch.records,
         &prepared.listed,
         &scored,
@@ -345,19 +310,59 @@ pub(crate) fn classify_report(
         installed.as_ref(),
         &req,
     );
+    let store_elapsed = store_started.elapsed();
 
     #[cfg(feature = "local-gui-canary")]
-    let stored = {
-        let mut stored = stored;
-        if let (Some(doc), Some(level)) = (&mut stored.upload, gui_cap) {
-            doc.decide(
-                Classification::Suspicious,
-                level,
-                super::Juror::PackageContext,
-            );
-        }
-        stored
+    if let (Some(doc), Some(level)) = (&mut stored.upload, gui_cap) {
+        doc.decide(
+            Classification::Suspicious,
+            level,
+            super::Juror::PackageContext,
+        );
+    }
+
+    let drift_started = Instant::now();
+    let drift = run_root_drift(
+        &mut stored,
+        &mut shown,
+        review,
+        &scored,
+        &llm,
+        &jury,
+        &sha256,
+        drift_bytes.as_deref(),
+        &req,
+    );
+    drop(drift_bytes);
+    if !req.needs.upload {
+        stored.upload = None;
+    }
+    let drift_elapsed = drift_started.elapsed();
+
+    let response_grade = if drift.as_ref().is_some_and(|d| d.steered) && review.is_none() {
+        req.response_fpr.map(|budget| (shown.class, budget))
+    } else {
+        response_grade(&scored, &decision, &jury, &req)
     };
+    let shown_response = Decision {
+        class: response_grade.map_or(shown.class, |(class, _)| class),
+        ..shown
+    };
+    let render_started = Instant::now();
+    let rendered_context = render_if_needed(
+        &prepared,
+        &dependency_results,
+        &scored,
+        &llm,
+        &jury,
+        &shown_response,
+        response_grade,
+        review,
+        drift.as_ref(),
+        &sha256,
+        &req,
+    );
+    let render_elapsed = render_started.elapsed();
 
     let ended = Instant::now();
     let phase = PhaseTimings {
@@ -365,9 +370,10 @@ pub(crate) fn classify_report(
         fetch: prepared.fetch_ended.duration_since(prepared.fetch_started),
         features: interpret_started.duration_since(prepared.fetch_ended),
         interpret: openhash_started.duration_since(interpret_started),
-        openhash: render_started.duration_since(openhash_started),
-        render: store_started.duration_since(render_started),
-        store: ended.duration_since(store_started),
+        openhash: store_started.duration_since(openhash_started),
+        drift: drift_elapsed,
+        render: render_elapsed,
+        store: store_elapsed,
         total: ended.duration_since(started),
     };
     Ok(ClassifiedReport {
@@ -414,6 +420,7 @@ pub(crate) fn classify_report(
             model: scored.model,
             floor: scored.floor,
             upload: stored.upload,
+            drift,
         },
     })
 }
@@ -425,6 +432,8 @@ struct Kept {
     file_type: String,
     size_bytes: u64,
     formula: String,
+    root_name: Option<String>,
+    root_purl: Option<String>,
     upload: Option<UploadDoc>,
     settled: bool,
     report: StoredReport,
@@ -447,6 +456,7 @@ fn store(
     let file_type = root.map_or_else(|| "unknown".to_string(), |f| f.file_type.clone());
     let size_bytes = root.map_or(0, |f| f.size);
     let formula = root.and_then(|f| f.formula.clone()).unwrap_or_default();
+    let root_name = root.map(|f| f.path.clone()).filter(|p| !p.is_empty());
     // Retention rubric: everything above — featurization, the model, the
     // embedded pass, renders — consumed the complete report; what remains is
     // what gets stored (hopper bodies, JSON output). Sub-signal member nodes
@@ -459,8 +469,11 @@ fn store(
     });
     // The upload reads the complete report too: every member's reading is
     // folded into its containers before retention drops any of them.
-    let mut upload = if req.needs.upload {
-        let root_purl = root_purl(req, &compact, &sha256);
+    let build_upload = req.needs.upload || req.drift.is_enabled();
+    let root_purl = build_upload
+        .then(|| root_purl(req, &compact, &sha256))
+        .flatten();
+    let mut upload = if build_upload {
         UploadDoc::new(&UploadInputs {
             report: &compact,
             root: scored.root,
@@ -505,6 +518,8 @@ fn store(
         file_type,
         size_bytes,
         formula,
+        root_name,
+        root_purl: root_purl.map(|p| p.to_string()),
         upload,
         settled,
         report,
@@ -539,6 +554,10 @@ fn score_and_grade(
             req.needs.upload,
         );
         let drift_traits = req.drift_traits;
+        let drift = req.drift;
+        let interpret = req.interpret;
+        let follow = req.fetch;
+        let zip_passwords = req.zip_passwords;
         let grading = scope.spawn(move || {
             grade_dependencies(
                 dependencies,
@@ -547,6 +566,10 @@ fn score_and_grade(
                 cancellation,
                 upload,
                 drift_traits,
+                drift,
+                interpret,
+                follow,
+                zip_passwords,
             )
         });
         let scored = score(prepared, req);
@@ -666,7 +689,9 @@ fn prepare(mut report: AnalysisReport, req: &ClassifyRequest<'_>) -> Prepared {
     //
     // Standalone per-dependency captures (and their grading) exist for hopper
     // uploads and the dependency appendix. File interpretation needs neither.
-    let capture_deps = needs.deps_for_upload || (needs.render_context && !needs.llm_view);
+    let capture_deps = needs.deps_for_upload
+        || req.drift.is_enabled()
+        || (needs.render_context && !needs.llm_view);
     if let Some(p) = req.phase {
         p.set("fetch+graft");
     }
@@ -1194,16 +1219,197 @@ fn apply_drift_trait_test(report: &mut CompactReport, traits: ::drift::Traits) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_if_needed(
+    prepared: &Prepared,
+    dependency_results: &[DepResult],
+    scored: &Scored,
+    llm: &super::llm::Interpreted,
+    jury: &Jury,
+    shown_response: &Decision,
+    response_grade: Option<(Classification, u16)>,
+    review: Option<crate::hopper::ReviewLabel>,
+    drift: Option<&crate::drift::ScanDrift>,
+    sha256: &str,
+    req: &ClassifyRequest<'_>,
+) -> String {
+    if !req.needs.render_context {
+        return String::new();
+    }
+    let known = if jury.citations.is_empty() {
+        HashMap::new()
+    } else {
+        crate::remote::referenced(&jury.citations, crate::output::card::MAX_NESTED)
+    };
+    let card = CardHead {
+        decision: shown_response,
+        own: response_grade.map_or(scored.root.verdict.class, |(_, budget)| {
+            response_class(
+                scored.root.verdict,
+                scored.root.floor.is_some_and(|f| f.raises_model()),
+                budget,
+                req.model.grid_max(),
+            )
+        }),
+        settled: jury.settled,
+        review,
+        interpretation: llm.interpretation.as_ref(),
+        openhash_reason: jury.reason.as_deref(),
+        drift,
+        known: &known,
+        citations: &jury.citations,
+        sha256,
+        label: req.label,
+        bloom_mark: jury.bloom_mark,
+        default_fpr: req.model.fpr_policy().map(|p| p.default_fpr),
+        provenance: CardProvenance::default(),
+    };
+    render(
+        prepared,
+        dependency_results,
+        card,
+        scored,
+        llm.context.as_deref(),
+        req,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_root_drift(
+    stored: &mut Kept,
+    shown: &mut Decision,
+    review: Option<crate::hopper::ReviewLabel>,
+    scored: &Scored,
+    llm: &super::llm::Interpreted,
+    jury: &Jury,
+    sha256: &str,
+    drift_bytes: Option<&[u8]>,
+    req: &ClassifyRequest<'_>,
+) -> Option<crate::drift::ScanDrift> {
+    if !req.drift.is_enabled() {
+        return None;
+    }
+    let (Some(doc), Some(purl)) = (&mut stored.upload, stored.root_purl.as_deref()) else {
+        return None;
+    };
+    if let Some(p) = req.phase {
+        p.set("drift");
+    }
+    let signals = crate::drift::FallbackSignals {
+        verdict: *shown,
+        ml: scored.model,
+        floor: scored.floor.map(|f| f.class),
+        file_llm: match &llm.interpretation {
+            Some(Interpretation::Graded(g)) => Some(g.grade.classification()),
+            _ => None,
+        },
+        openhash: jury.openhash.as_ref().map(|o| {
+            o.moved_to.map_or_else(
+                || {
+                    let active = req
+                        .model
+                        .active_level()
+                        .unwrap_or(crate::model::DEFAULT_SEVERITY_LEVEL);
+                    match o.verdict.fires_at {
+                        Level::At(lvl) => {
+                            crate::model::verdict_for_level(lvl, active, req.model.grid_max())
+                        }
+                        _ => Classification::Benign,
+                    }
+                },
+                |(class, _)| class,
+            )
+        }),
+    };
+    let outcome = crate::drift::run_inline(
+        &crate::drift::InlineDrift {
+            mode: req.drift,
+            purl,
+            sha256,
+            size_bytes: stored.size_bytes,
+            label: stored.root_name.as_deref().unwrap_or(req.label),
+            new_path: req.root_path,
+            new_bytes: drift_bytes,
+            model: req.model,
+            interpret: req.interpret,
+            file_llm: llm.interpretation.as_ref(),
+            follow: req.fetch,
+            zip_passwords: req.zip_passwords,
+            cancellation: req.cancellation,
+            signals,
+        },
+        doc,
+    )?;
+    if outcome.steered
+        && review.is_none()
+        && let Some((steered_verdict, _, _)) = doc.artifact_verdict()
+        && decision_outranks(&steered_verdict, shown)
+    {
+        *shown = steered_verdict;
+    }
+    Some(outcome)
+}
+
+fn apply_dependency_drift(scored: &mut Scored, deps: &[DepResult], edges: &[FetchRecord]) {
+    for dep in deps {
+        let Some(scan_drift) = dep.drift.as_ref().filter(|d| d.steered) else {
+            continue;
+        };
+        let Some(verdict) = dep.verdict else {
+            continue;
+        };
+        scored.decisions.include(verdict, true);
+        if verdict.class == Classification::Benign {
+            continue;
+        }
+        let mut updated = false;
+        for backref in &mut scored.backrefs {
+            if backref.dep_sha == dep.sha256 {
+                if verdict.class > backref.class {
+                    backref.class = verdict.class;
+                }
+                if backref.detail.is_none() {
+                    backref.detail = scan_drift.reason.clone();
+                }
+                updated = true;
+            }
+        }
+        if !updated {
+            for edge in edges
+                .iter()
+                .filter(|e| e.content_sha256.as_deref() == Some(dep.sha256.as_str()))
+            {
+                scored.backrefs.push(DepBackref {
+                    source_sha: edge.source_sha256.clone(),
+                    source_offset: edge.source_offset,
+                    source_len: 1,
+                    locator: edge.locator.clone(),
+                    dep_sha: dep.sha256.clone(),
+                    dep_type: "package".to_owned(),
+                    class: verdict.class,
+                    detail: scan_drift.reason.clone(),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn grade_dependencies(
     dependencies: Vec<crate::fetch::FetchedDependency>,
     registries: &[crate::fetch::DependencyRegistry],
     model: &Model,
     cancellation: Option<&Arc<AtomicBool>>,
-    upload: bool,
+    keep_upload: bool,
     drift_traits: ::drift::Traits,
+    drift: crate::DriftMode,
+    interpret: Option<&crate::interpret::InterpretConfig>,
+    follow: crate::fetch::FetchPolicy,
+    zip_passwords: &[String],
 ) -> Result<Vec<DepResult>> {
     use rayon::prelude::*;
-    let installed = upload
+    let build_upload = keep_upload || drift.is_enabled();
+    let installed = build_upload
         .then(crate::corpus_precheck::installed_traits)
         .flatten();
     let provenance_by_locator: HashMap<&str, &crate::provenance::RegistryProvenance> = registries
@@ -1215,62 +1421,106 @@ fn grade_dependencies(
     dependencies
         .into_par_iter()
         .map(|dep| {
-            let (graded, upload) = match serde_json::from_str::<CompactReport>(&dep.raw) {
-                Ok(mut report) => {
-                    apply_drift_trait_test(&mut report, drift_traits);
-                    let graded = classify_dependency(&report, &dep.locator, model, cancellation)?;
-                    let kept = kept_members(&report, |id| {
-                        graded
-                            .as_ref()
-                            .and_then(|g| g.members.get(&u64::from(id)))
-                            .map(|m| m.classification)
-                    });
-                    // Its own upload, read like the root's: from the complete
-                    // report, before retention.
-                    let mut upload = graded
-                        .as_ref()
-                        .filter(|_| upload)
-                        .and_then(|g| {
-                            let root_purl = fletch::purl::Purl::parse(&dep.locator)
-                                .ok()
-                                .or_else(|| fletch::purl::Purl::from_url(&dep.locator));
-                            UploadDoc::new(&UploadInputs {
-                                report: &report,
-                                root: g.root,
-                                root_mods: &g.mods,
-                                root_skip: &g.skip,
-                                members: &g.members,
-                                kept: &kept,
-                                listing: Members::Kept,
-                                listed: &[],
-                                records: &[],
-                                root_purl: root_purl.as_ref(),
-                                level: model.active_level(),
-                                grid_max: model.grid_max(),
-                                fpr_policy: model.fpr_policy(),
-                                traits: installed.as_ref(),
-                            })
+            let (graded, doc, mut dep_drift) =
+                match serde_json::from_str::<CompactReport>(&dep.raw) {
+                    Ok(mut report) => {
+                        apply_drift_trait_test(&mut report, drift_traits);
+                        let graded =
+                            classify_dependency(&report, &dep.locator, model, cancellation)?;
+                        let kept = kept_members(&report, |id| {
+                            graded
+                                .as_ref()
+                                .and_then(|g| g.members.get(&u64::from(id)))
+                                .map(|m| m.classification)
                         });
-                    // Same retention rubric as the root report: grading consumed
-                    // the complete report; the stored body keeps only the nodes
-                    // and facts someone will read again.
-                    apply_report_retention(&mut report, &kept);
-                    report.retain_model_facts();
-                    if let Some(doc) = &mut upload {
-                        doc.attach_reports(&report);
+                        let root_purl = fletch::purl::Purl::parse(&dep.locator)
+                            .ok()
+                            .or_else(|| fletch::purl::Purl::from_url(&dep.locator));
+                        // Its own upload, read like the root's: from the complete
+                        // report, before retention.
+                        let mut doc = graded
+                            .as_ref()
+                            .filter(|_| build_upload)
+                            .and_then(|g| {
+                                UploadDoc::new(&UploadInputs {
+                                    report: &report,
+                                    root: g.root,
+                                    root_mods: &g.mods,
+                                    root_skip: &g.skip,
+                                    members: &g.members,
+                                    kept: &kept,
+                                    listing: Members::Kept,
+                                    listed: &[],
+                                    records: &[],
+                                    root_purl: root_purl.as_ref(),
+                                    level: model.active_level(),
+                                    grid_max: model.grid_max(),
+                                    fpr_policy: model.fpr_policy(),
+                                    traits: installed.as_ref(),
+                                })
+                            });
+                        // Same retention rubric as the root report: grading consumed
+                        // the complete report; the stored body keeps only the nodes
+                        // and facts someone will read again.
+                        apply_report_retention(&mut report, &kept);
+                        report.retain_model_facts();
+                        if let Some(doc) = &mut doc {
+                            doc.attach_reports(&report);
+                        }
+                        let mut dep_drift = None;
+                        if drift.is_enabled()
+                            && let (Some(g), Some(doc), Some(purl)) =
+                                (graded.as_ref(), &mut doc, root_purl.as_ref())
+                        {
+                            let dep_bytes = crate::fetch::open_blob_cache()
+                                .ok()
+                                .and_then(|cache| cache.load(&dep.locator));
+                            let purl_str = purl.to_string();
+                            dep_drift = crate::drift::run_inline(
+                                &crate::drift::InlineDrift {
+                                    mode: drift,
+                                    purl: &purl_str,
+                                    sha256: &dep.content_sha,
+                                    size_bytes: dep.size,
+                                    label: &dep.locator,
+                                    new_path: std::path::Path::new(""),
+                                    new_bytes: dep_bytes.as_deref(),
+                                    model,
+                                    interpret,
+                                    file_llm: None,
+                                    follow,
+                                    zip_passwords,
+                                    cancellation,
+                                    signals: crate::drift::FallbackSignals {
+                                        verdict: g.decision,
+                                        ml: g.root.model,
+                                        floor: g.root.floor.map(|f| f.class),
+                                        file_llm: None,
+                                        openhash: None,
+                                    },
+                                },
+                                doc,
+                            );
+                        }
+                        (graded, doc, dep_drift)
                     }
-                    (graded, upload)
-                }
-                Err(error) => {
-                    // No verdict rather than an invented one; its bytes and
-                    // provenance still go to hopper, which can analyze them.
-                    tracing::warn!(locator = %dep.locator, %error, "dependency report does not parse; not graded");
-                    (None, None)
-                }
-            };
-            let (verdict, members) = graded.map_or((None, MemberEvals::new()), |g| {
+                    Err(error) => {
+                        // No verdict rather than an invented one; its bytes and
+                        // provenance still go to hopper, which can analyze them.
+                        tracing::warn!(locator = %dep.locator, %error, "dependency report does not parse; not graded");
+                        (None, None, None)
+                    }
+                };
+            let (mut verdict, members) = graded.map_or((None, MemberEvals::new()), |g| {
                 (Some(g.decision), g.members)
             });
+            if dep_drift.as_ref().is_some_and(|d| d.steered)
+                && let Some((steered_verdict, _, _)) =
+                    doc.as_ref().and_then(UploadDoc::artifact_verdict)
+                && verdict.is_none_or(|v| decision_outranks(&steered_verdict, &v))
+            {
+                verdict = Some(steered_verdict);
+            }
             Ok(DepResult {
                 verdict,
                 members,
@@ -1281,7 +1531,8 @@ fn grade_dependencies(
                 locator: dep.locator,
                 url: dep.url,
                 size: dep.size,
-                upload,
+                upload: keep_upload.then_some(doc).flatten(),
+                drift: dep_drift.take(),
             })
         })
         .collect()
@@ -1322,6 +1573,10 @@ pub(crate) fn follow_and_grade(
         follow.cancellation,
         false,
         drift_traits,
+        crate::DriftMode::Off,
+        None,
+        follow.policy,
+        follow.zip_passwords,
     )?;
     let analyzed = analyzed.into_iter().filter_map(|dep| {
         Some(FollowedReference {

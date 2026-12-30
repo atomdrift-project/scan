@@ -5,7 +5,7 @@
     reason = "feature values are narrowed to the model's f32 input dtype"
 )]
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fmt::Write as _;
 
 use super::names::{
@@ -21,7 +21,7 @@ use super::{CRIT_NOTABLE, CRIT_SUSPICIOUS, FeatureWriter, trait_path};
 pub(super) fn write_format_hint_features(summaries: &[FileSummary], w: &mut FeatureWriter<'_>) {
     let total_files = summaries.len().max(1) as f32;
     let mut known_files = 0usize;
-    let mut present_groups = HashSet::new();
+    let mut present_groups = HashSet::default();
 
     // Each file's format group, resolved once — the loop below is O(groups × files).
     // `None` for a type filefacts does not identify.
@@ -109,7 +109,7 @@ pub(super) fn relative_depths(files: &[FileSummary]) -> Vec<u32> {
         .collect();
     let mut depths = vec![None; files.len()];
     let mut chain = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for start in 0..files.len() {
         chain.clear();
         seen.clear();
@@ -396,7 +396,7 @@ pub(super) fn write_negative_space_features(
     summaries: &[FileSummary],
     w: &mut FeatureWriter<'_>,
 ) {
-    let mut present_types: HashSet<&str> = HashSet::new();
+    let mut present_types: HashSet<&str> = HashSet::default();
     for s in summaries {
         if !s.file_type.is_empty() {
             present_types.insert(s.file_type.as_str());
@@ -441,7 +441,7 @@ pub(super) type MetricMap = HashMap<String, HashMap<String, f64>>;
 /// The greatest value of each metric among `summaries`.
 pub(super) fn merge_metric_summaries(summaries: &[FileSummary]) -> MetricMap {
     let in_order = |files: &[FileSummary]| {
-        let mut merged = MetricMap::new();
+        let mut merged = MetricMap::default();
         for file in files {
             raise_metrics(&mut merged, &file.metrics);
         }
@@ -466,7 +466,7 @@ pub(super) fn merge_metric_summaries(summaries: &[FileSummary]) -> MetricMap {
 pub(super) fn raise_metrics(merged: &mut MetricMap, more: &MetricMap) {
     for (group, fields) in more {
         if !merged.contains_key(group) {
-            merged.insert(group.clone(), HashMap::new());
+            merged.insert(group.clone(), HashMap::default());
         }
         let Some(group_map) = merged.get_mut(group) else {
             continue;
@@ -733,7 +733,7 @@ pub(super) fn kv_tokens(metrics: Option<&serde_json::Value>) -> Vec<String> {
 /// targets and member chains contribute their name. Tokens shorter than two
 /// characters are dropped.
 pub(super) fn file_symbols(facts: &cleave::types::CompactFacts) -> Vec<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut insert = |raw: &str| {
         let token = normalize_vocab_token(raw, 96);
         if token.chars().count() >= 2 {

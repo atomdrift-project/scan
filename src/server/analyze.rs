@@ -643,7 +643,7 @@ fn classify_purl(
 
     mark("purl:payload");
     let (bytes, name, rec) = fetched?;
-    if let Some(known) = known(&bytes, force) {
+    if let Some(known) = known(&bytes, force || template.drift.is_enabled()) {
         return Ok(known);
     }
     let result = crate::analysis::classify_bytes(
@@ -651,6 +651,7 @@ fn classify_purl(
         Analysis {
             label: &name,
             root_registry: registry_provenance.as_ref(),
+            root_fetch: Some(&rec),
             ..template
         },
     )?;
@@ -697,13 +698,14 @@ fn classify_url(
     // `Display`, which drops the chain and with it the `Unretrievable` a URL
     // fetch failure has to be recognized by.
     let (bytes, name, rec) = crate::fetch::fetch_one(RefLocator::Url(url.to_owned()), false)?;
-    if let Some(known) = known(&bytes, force) {
+    if let Some(known) = known(&bytes, force || template.drift.is_enabled()) {
         return Ok(known);
     }
     let result = crate::analysis::classify_bytes(
         bytes::Bytes::from(bytes),
         Analysis {
             label: &name,
+            root_fetch: Some(&rec),
             ..template
         },
     )?;

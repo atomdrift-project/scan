@@ -502,6 +502,7 @@ fn dep_render_fixture() -> (
         }),
         members: MemberEvals::new(),
         upload: None,
+        drift: None,
     }];
     (vec![edge], deps, report)
 }
@@ -639,6 +640,7 @@ fn provenance_fixture() -> (
         }),
         members: MemberEvals::new(),
         upload: None,
+        drift: None,
     }];
     let registries = vec![crate::fetch::DependencyRegistry {
         locator: "pkg:test/dep@1".to_string(),

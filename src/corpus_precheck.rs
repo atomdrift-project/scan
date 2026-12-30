@@ -90,6 +90,9 @@ const QUOTA_HOLD_MAX_SECS: u64 = 3600;
 /// replica must cost seconds, not the pipeline.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Ceiling on a `?full=1` baseline lookup, matching beamline's `FULL_LOOKUP_TIMEOUT_MS`.
+const FULL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// PURLs per `/v1/lookup` request: hopper's documented cap.
 const PURL_BATCH: usize = 50;
 /// Lookups in flight at once ([`Precheck::ask`]).
@@ -701,6 +704,13 @@ impl Precheck {
     fn http(&self) -> Option<&'static reqwest::blocking::Client> {
         match self.backend {
             Backend::Hopper => crate::hopper::http(),
+            // Unit tests exercise OpenHash against a loopback TcpListener;
+            // production OpenHash bases are fixed HTTPS URLs and always use
+            // the https-only client.
+            #[cfg(test)]
+            Backend::OpenHash(_) if self.base.starts_with("http://127.0.0.1:") => {
+                crate::hopper::http()
+            }
             Backend::OpenHash(_) => crate::remote::http(),
         }
     }
@@ -784,6 +794,49 @@ impl Precheck {
             .ok()?;
         let body = crate::body::blocking(response, crate::body::LOOKUP_MAX).ok()?;
         crate::provenance::artifact_purl(&body, sha)
+    }
+
+    /// Fetch the stored version 8 NDJSON full result for `purl`, when this
+    /// backend holds one.
+    ///
+    /// Against OpenHash/beamline, asks `GET /v1/lookup?purl=...&full=1`; a
+    /// plain JSON decision reply means no full result is held (clean miss).
+    /// Against Hopper, resolves the PURL to its SHA-256 and reads
+    /// `/v1/files/{sha}/result`.
+    pub(crate) fn full_purl(&self, purl: &str) -> Option<Vec<u8>> {
+        if !self.breaker.allows(crate::civil::now_secs()) {
+            return None;
+        }
+        match self.backend {
+            Backend::OpenHash(_) => {
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                query.append_pair("purl", purl);
+                query.append_pair("full", "1");
+                let url = format!("{}/v1/lookup?{}", self.base, query.finish());
+                let request = self.http()?.get(url).timeout(FULL_LOOKUP_TIMEOUT);
+                let resp = self.send(request, "full baseline lookup")?;
+                let status = resp.status();
+                if !self.answered(status, retry_after(&resp), "full baseline lookup") {
+                    return None;
+                }
+                let body = crate::body::blocking(resp, crate::body::FULL_RESULT_MAX).ok()?;
+                is_v8_ndjson(&body).then_some(body)
+            }
+            Backend::Hopper => {
+                let sha = self.purls(&[purl.to_owned()]).remove(purl)?.sha;
+                if sha.is_empty() || !self.breaker.allows(crate::civil::now_secs()) {
+                    return None;
+                }
+                let url = format!("{}/v1/files/{sha}/result", self.base);
+                let request = self.http()?.get(url).timeout(FULL_LOOKUP_TIMEOUT);
+                let resp = self.send(request, "hopper full baseline")?;
+                if resp.status() != reqwest::StatusCode::OK {
+                    return None;
+                }
+                let body = crate::body::blocking(resp, crate::body::FULL_RESULT_MAX).ok()?;
+                is_v8_ndjson(&body).then_some(body)
+            }
+        }
     }
 
     /// Whether to read this answer at all. Every non-200 means "analyze it".
@@ -1276,6 +1329,18 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<u64> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Whether `body` begins with a version 8 result header line (`{"v":8,…}`).
+pub(crate) fn is_v8_ndjson(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        v: u32,
+    }
+    let Some(first) = body.split(|&b| b == b'\n').next() else {
+        return false;
+    };
+    serde_json::from_slice::<Header>(first).is_ok_and(|h| h.v == 8)
 }
 
 /// OpenHash's policy, pure for the same reason as [`standing_of`]: an
@@ -2383,5 +2448,57 @@ mod tests {
         );
         assert_eq!(traits(r#"{"fires_at":25}"#), None);
         assert_eq!(traits(r#"{"fires_at":25,"traits_version":""}"#), None);
+    }
+
+    #[test]
+    fn full_purl_accepts_v8_ndjson_and_treats_plain_decision_as_miss() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            for body in [
+                "{\"v\":8,\"files\":1}\n{\"sha256\":\"aa\"}\n",
+                "{\"decision\":\"allow\",\"severity\":\"benign\",\"fires_at\":-1}\n",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).expect("read");
+                let head = std::str::from_utf8(&req[..n]).expect("utf8");
+                assert!(
+                    head.contains("GET /v1/lookup?purl=pkg%3Anpm%2Ffoo%401.0.0&full=1 "),
+                    "unexpected request: {head}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write");
+            }
+        });
+        let base = format!("http://{addr}");
+        let precheck = Precheck {
+            lookup_url: format!("{base}/v1/lookup"),
+            base,
+            breaker: Breaker::default(),
+            backend: Backend::OpenHash(None),
+            quota_file: None,
+            answers: None,
+            outage: Mutex::default(),
+            unanswered: Mutex::default(),
+        };
+        let hit = precheck
+            .full_purl("pkg:npm/foo@1.0.0")
+            .expect("v8 ndjson should be accepted");
+        assert!(is_v8_ndjson(&hit));
+        assert!(
+            precheck.full_purl("pkg:npm/foo@1.0.0").is_none(),
+            "plain decision reply must be a clean miss"
+        );
+        assert!(
+            precheck.breaker.allows(crate::civil::now_secs()),
+            "a plain decision miss must not open the breaker"
+        );
+        server.join().expect("server");
     }
 }

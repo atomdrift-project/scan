@@ -6,7 +6,7 @@
     reason = "feature values are narrowed to the model's f32 input dtype"
 )]
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rayon::prelude::*;
@@ -479,8 +479,8 @@ impl ParsedReport {
             [file] => Arc::clone(&file.metrics),
             _ => Arc::new(merge_metric_summaries(&summaries)),
         };
-        let mut attack_codes: HashSet<&str> = HashSet::new();
-        let mut mbc_codes: HashSet<&str> = HashSet::new();
+        let mut attack_codes: HashSet<&str> = HashSet::default();
+        let mut mbc_codes: HashSet<&str> = HashSet::default();
         // An empty code is no code: collimator skips it, so counting it here would
         // put one technique or behavior more in every count than the model trained on.
         for finding in summaries.iter().flat_map(|s| s.raw_findings.iter()) {
@@ -632,7 +632,7 @@ impl FileSummary {
         // not its exact binary value promoted to f64. The latter both drops
         // confidence 0.65 at the gate and perturbs soft-presence tree inputs.
         // Cache the small set of distinct confidences within each file.
-        let mut confidences = HashMap::new();
+        let mut confidences = HashMap::default();
         let raw_findings: Vec<RawFinding> = file
             .findings
             .iter()
@@ -784,7 +784,7 @@ pub(super) fn metric_fields(
 
 /// Keep numbers and booleans (`true` → 1.0), dropping strings/nulls.
 pub(super) fn numeric_metrics(source: Option<&serde_json::Value>) -> MetricMap {
-    let mut result = MetricMap::new();
+    let mut result = MetricMap::default();
     for (group, key, value) in metric_fields(source) {
         if let Some(number) = value
             .as_f64()
@@ -826,8 +826,8 @@ pub(super) fn summarize_findings(findings: &[RawFinding]) -> FindingSummary {
 
 fn summarize_findings_at_depth(findings: &[RawFinding], depth: usize) -> FindingSummary {
     let mut summary = FindingSummary::default();
-    let mut suspicious_ids: HashSet<&str> = HashSet::new();
-    let mut hostile_ids: HashSet<&str> = HashSet::new();
+    let mut suspicious_ids: HashSet<&str> = HashSet::default();
+    let mut hostile_ids: HashSet<&str> = HashSet::default();
 
     for finding in findings {
         let fid = finding.id.as_str();
@@ -914,8 +914,8 @@ fn raise<T: Copy>(map: &mut HashMap<String, T>, key: &str, value: T, max: impl F
 /// Distinct top-level categories reached at suspicious and at hostile
 /// criticality.
 pub(super) fn category_breadth(sample_paths: &HashMap<String, u32>) -> (usize, usize) {
-    let mut susp_cats: HashSet<&str> = HashSet::new();
-    let mut host_cats: HashSet<&str> = HashSet::new();
+    let mut susp_cats: HashSet<&str> = HashSet::default();
+    let mut host_cats: HashSet<&str> = HashSet::default();
     for (path, &max_ord) in sample_paths {
         if max_ord >= CRIT_SUSPICIOUS {
             susp_cats.insert(path.split('/').next().unwrap_or(""));
@@ -1127,7 +1127,7 @@ mod tests {
         assert_eq!(summarize_report_summaries(&report.summaries), in_order);
         assert_eq!(**report.combined(), in_order);
 
-        let mut metrics = MetricMap::new();
+        let mut metrics = MetricMap::default();
         for file in &report.summaries {
             super::super::structure::raise_metrics(&mut metrics, &file.metrics);
         }

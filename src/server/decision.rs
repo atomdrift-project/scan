@@ -299,6 +299,9 @@ pub struct V1Decision {
     /// reader may keep the answer grows with it: a sample first seen minutes
     /// ago may yet be found out. `null` when nothing says.
     pub(super) ingested_at: Option<String>,
+    /// Inline release-drift outcome when `--drift` ran on this artifact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) drift: Option<crate::drift::ScanDrift>,
     /// [`SCHEMA`].
     pub(super) schema: u8,
 }
@@ -378,6 +381,7 @@ impl V1Decision {
             ingested_at: None,
             cutoff: None,
             likelihood: None,
+            drift: None,
             schema: SCHEMA,
         }
     }
@@ -500,6 +504,7 @@ impl V1Decision {
             ingested_at: Some(v.at.clone()),
             cutoff: default,
             likelihood: likelihood_of(fires_at, default, v.label),
+            drift: v.drift.clone(),
             schema: SCHEMA,
         }
     }
@@ -569,6 +574,7 @@ impl V1Decision {
             traits_at: r.traits_at.clone(),
             analyzed_at: r.analyzed_at.clone(),
             ingested_at: r.ingested_at.clone(),
+            drift: None,
             schema: SCHEMA,
         }
     }
@@ -617,6 +623,7 @@ impl V1Decision {
             analyzed_at: Some(verdict.at),
             cutoff,
             likelihood: likelihood_of(fires_at, cutoff, review),
+            drift: verdict.drift,
             schema: SCHEMA,
         }
     }
@@ -734,6 +741,7 @@ impl V1Decision {
             ingested_at: verdict.ingested_at.clone(),
             cutoff: verdict.default_fpr,
             likelihood: likelihood_of(fires_at, verdict.default_fpr, verdict.reviewed),
+            drift: None,
             schema: SCHEMA,
         }
     }
@@ -949,6 +957,7 @@ mod tests {
             why: None,
             label: None,
             hits: Vec::new(),
+            drift: None,
         };
         V1Decision::stored_with_policy(&verdict, None, FprSelection::Exact(25))
     }
@@ -1262,5 +1271,31 @@ mod tests {
         .unwrap();
         assert_eq!(openhash["source"], "openhash");
         assert_eq!(openhash["decision"], "block");
+    }
+
+    #[test]
+    fn scanned_decision_surfaces_inline_drift_and_steered_reason() {
+        let mut plain = crate::engine::envelope::tests::base_result();
+        let plain_json = serde_json::to_value(V1Decision::scanned(&plain, "/tmp/x")).unwrap();
+        assert!(plain_json.get("drift").is_none());
+
+        plain.classification = crate::model::Classification::Suspicious;
+        plain.level = Level::At(133);
+        plain.drift = Some(crate::drift::ScanDrift {
+            previous: "pkg:npm/foo@1.0.0".into(),
+            source: "stored".into(),
+            steered: true,
+            heuristic: Some(crate::model::Classification::Hostile),
+            ml: Some(crate::model::Classification::Suspicious),
+            llm: None,
+            reason: Some("Patch adds an automatic install hook".into()),
+        });
+        let with_drift = serde_json::to_value(V1Decision::scanned(&plain, "/tmp/x")).unwrap();
+        assert_eq!(with_drift["drift"]["previous"], "pkg:npm/foo@1.0.0");
+        assert_eq!(with_drift["drift"]["source"], "stored");
+        assert_eq!(with_drift["drift"]["steered"], true);
+        assert_eq!(with_drift["drift"]["heuristic"], "hostile");
+        assert_eq!(with_drift["drift"]["ml"], "suspicious");
+        assert_eq!(with_drift["reason"], "Patch adds an automatic install hook");
     }
 }

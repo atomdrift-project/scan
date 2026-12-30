@@ -26,6 +26,7 @@ async fn versioned_purl_uses_corpus_even_with_a_clean_local_alias() -> anyhow::R
         traits: None,
         traits_at: None,
         hits: Vec::new(),
+        drift: None,
     });
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
@@ -498,6 +499,7 @@ fn every_decision_has_the_same_shape() {
         label: None,
         traits: None,
         traits_at: None,
+        drift: None,
         hits: vec![Hit {
             id: "objectives/c2/backdoor".into(),
             crit: 5,
@@ -645,6 +647,7 @@ fn traits_version_names_the_analyzer_or_is_null() {
         traits: traits.map(str::to_owned),
         traits_at: None,
         hits: Vec::new(),
+        drift: None,
     };
     let corpus = |traits: Option<&str>| Record {
         sha256: Some("a".repeat(64)),
@@ -750,6 +753,7 @@ fn a_decision_is_spelled_the_way_the_caller_asked() {
         traits: None,
         traits_at: None,
         hits: Vec::new(),
+        drift: None,
     };
 
     // Every kind of decision, since a caller correlating a list of fifty
@@ -812,6 +816,7 @@ fn only_the_strongest_few_findings_reach_the_wire() {
         label: None,
         traits: None,
         traits_at: None,
+        drift: None,
         hits: (0..10)
             .map(|i| hit(&format!("testing/harness::{i}"), 3))
             .collect(),
@@ -991,6 +996,7 @@ async fn a_url_lookup_answers_from_the_bytes_it_last_served() -> anyhow::Result<
         traits: None,
         traits_at: None,
         hits: Vec::new(),
+        drift: None,
     });
     for url in [
         "https://registry.npmjs.org/url-alias-test/-/url-alias-test-1.0.0.tgz",
@@ -1286,6 +1292,7 @@ fn a_decision_says_when_its_bytes_were_first_received() {
         traits: None,
         traits_at: None,
         hits: Vec::new(),
+        drift: None,
     };
     assert_eq!(
         wire(&V1Decision::stored(&stored, None, 25)),

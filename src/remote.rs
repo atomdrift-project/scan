@@ -584,6 +584,10 @@ pub(crate) fn public_purl(purl: &str) -> bool {
     }) {
         return false;
     }
+    if kind.eq_ignore_ascii_case("deb") {
+        let distro = path.split('/').next().unwrap_or("");
+        return distro.eq_ignore_ascii_case("debian") || distro.eq_ignore_ascii_case("ubuntu");
+    }
     MAINSTREAM.iter().any(|m| m.eq_ignore_ascii_case(kind))
 }
 
@@ -883,6 +887,32 @@ pub(crate) fn known_purl(purl: &str) -> Option<(String, Verdict)> {
         }
         _ => None,
     }
+}
+
+/// Fetch a stored version 8 full result for `purl`, for `--drift=fast`/`balanced`.
+///
+/// Prefers the configured `--hopper` (if any), then asks OpenHash (`?full=1`)
+/// when asking is active and `purl` names a package on a mainstream public
+/// registry. Never sends private or non-public PURLs to OpenHash.
+pub(crate) fn full_purl(purl: &str) -> Option<Vec<u8>> {
+    if let Some(hopper) = crate::corpus_precheck::hopper()
+        && let Some(body) = hopper.full_purl(purl)
+    {
+        return Some(body);
+    }
+    if !asking() {
+        return None;
+    }
+    if !public_purl(purl) {
+        tracing::debug!(
+            event = "remote.withheld",
+            kind = "purl_full",
+            reason = "not_public",
+            purl
+        );
+        return None;
+    }
+    crate::corpus_precheck::openhash()?.full_purl(purl)
 }
 
 #[cfg(test)]

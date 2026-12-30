@@ -19,6 +19,8 @@ const DRIFT_RULES_S: u32 = 2;
 const DRIFT_RULES_H: u32 = 6;
 const DRIFT_LLM_S: u32 = 2;
 const DRIFT_LLM_H: u32 = 6;
+const DRIFT_ML_S: u32 = 2;
+const DRIFT_ML_H: u32 = 6;
 const CLAMAV_S: u32 = 2;
 const CLAMAV_H: u32 = 8;
 const FLOOR_CORROBORATE: u32 = 2;
@@ -34,6 +36,8 @@ pub(super) struct Panel {
     llm: Option<Classification>,
     #[serde(default)]
     llm_uncorroborated: bool,
+    #[serde(default)]
+    ml: Option<Classification>,
     grid_max: u16,
 }
 
@@ -74,6 +78,7 @@ impl UploadDoc {
         self.panel.rules = Some(rules);
         self.panel.llm = None;
         self.panel.llm_uncorroborated = false;
+        self.panel.ml = None;
         Ok(())
     }
 
@@ -94,7 +99,9 @@ impl UploadDoc {
         class: Classification,
         object: Value,
     ) -> anyhow::Result<()> {
-        self.record_diff_opinion(Juror::DriftMl, class, object)
+        self.record_diff_opinion(Juror::DriftMl, class, object)?;
+        self.panel.ml = Some(class);
+        Ok(())
     }
 
     fn record_diff_opinion(
@@ -121,7 +128,7 @@ impl UploadDoc {
         Ok(())
     }
 
-    pub(super) fn artifact_verdict(&self) -> Option<(Decision, Juror, Option<&str>)> {
+    pub(crate) fn artifact_verdict(&self) -> Option<(Decision, Juror, Option<&str>)> {
         let j = self.files.first()?.judged.as_ref()?;
         let ordinary = (j.verdict, j.by, j.verdict_in.as_deref());
         if !self.panel.active() {
@@ -149,6 +156,37 @@ impl UploadDoc {
             file
         })
     }
+
+    /// Recorded drift opinions (`drift_heuristic`, `drift_ml`, `drift_llm`)
+    /// and the strongest juror's reason string, if any.
+    pub(crate) fn drift_opinions(
+        &self,
+    ) -> (
+        Option<Classification>,
+        Option<Classification>,
+        Option<Classification>,
+        Option<String>,
+    ) {
+        let reason_for = |target: Juror| {
+            self.drift
+                .iter()
+                .find(|(juror, _)| *juror == target)
+                .and_then(|(_, raw)| serde_json::from_str::<Value>(raw.get()).ok())
+                .and_then(|v| v.get("reason")?.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
+        };
+        let reason = match (self.panel.llm, self.panel.rules) {
+            (Some(llm), Some(rules)) if llm >= rules && llm != Classification::Benign => {
+                reason_for(Juror::DriftLlm).or_else(|| reason_for(Juror::DriftHeuristic))
+            }
+            (_, Some(rules)) if rules != Classification::Benign => {
+                reason_for(Juror::DriftHeuristic).or_else(|| reason_for(Juror::DriftLlm))
+            }
+            (Some(llm), _) if llm != Classification::Benign => reason_for(Juror::DriftLlm),
+            _ => None,
+        };
+        (self.panel.rules, self.panel.ml, self.panel.llm, reason)
+    }
 }
 
 impl Panel {
@@ -157,6 +195,7 @@ impl Panel {
             rules: None,
             llm: None,
             llm_uncorroborated: false,
+            ml: None,
             clamav: None,
             grid_max,
         }
@@ -170,6 +209,7 @@ impl Panel {
         self.rules = None;
         self.llm = None;
         self.llm_uncorroborated = false;
+        self.ml = None;
     }
 
     /// Steer `base` upward using independent corroborating jurors.
@@ -187,6 +227,7 @@ impl Panel {
         let file_llm = file_llm.unwrap_or(Benign);
         let diff_llm = self.llm.unwrap_or(Benign);
         let diff_llm_hostile = diff_llm == Hostile && !self.llm_uncorroborated;
+        let diff_ml = self.ml.unwrap_or(Benign);
         let rules = self.rules.unwrap_or(Benign);
         let clamav = self.clamav.unwrap_or(Benign);
 
@@ -208,7 +249,16 @@ impl Panel {
             (Benign, false) if diff_llm != Benign => DRIFT_LLM_S,
             _ => 1,
         };
-        let panel_alarm = rules_k > 1 || diff_llm_k > 1 || clamav_k > 1;
+        // Both models score the artifact's bytes: if whole-artifact `ml` already
+        // reached `drift_ml`'s class, add nothing; only apply the incremental
+        // lift when isolating changed members unmasked a stronger class.
+        let diff_ml_k = match (ml.class, diff_ml) {
+            (Benign, Hostile) => DRIFT_ML_H,
+            (Suspicious, Hostile) => DRIFT_ML_H / DRIFT_ML_S,
+            (Benign, Suspicious) => DRIFT_ML_S,
+            _ => 1,
+        };
+        let panel_alarm = rules_k > 1 || diff_llm_k > 1 || diff_ml_k > 1 || clamav_k > 1;
         // Avoid double-counting `floor` when it already lifted `base`.
         let floor_k = match floor {
             Hostile if ml.class == Hostile => FLOOR_CORROBORATE,
@@ -216,12 +266,13 @@ impl Panel {
             _ => 1,
         };
 
-        let combined = rules_k * diff_llm_k * clamav_k * floor_k;
+        let combined = rules_k * diff_llm_k * diff_ml_k * clamav_k * floor_k;
         if combined <= 1 {
             return None;
         }
         let by = [
             (floor_k, Juror::Floor),
+            (diff_ml_k, Juror::DriftMl),
             (diff_llm_k, Juror::DriftLlm),
             (rules_k, Juror::DriftHeuristic),
             (clamav_k, Juror::Clamav),
@@ -234,6 +285,7 @@ impl Panel {
             || file_llm == Hostile
             || rules == Hostile
             || diff_llm_hostile
+            || diff_ml == Hostile
             || clamav == Hostile
             || floor == Hostile;
 
@@ -289,6 +341,7 @@ mod tests {
             clamav: None,
             llm,
             llm_uncorroborated: false,
+            ml: None,
             grid_max: 32767,
         }
     }
@@ -383,6 +436,40 @@ mod tests {
                 Some(S)
             ),
             Some((S, At(391), Juror::DriftLlm))
+        );
+    }
+
+    #[test]
+    fn drift_ml_steers_incrementally_without_double_counting_file_ml() {
+        let with_ml =
+            |rules: Classification, llm: Option<Classification>, diff_ml: Classification| {
+                let mut panel = comparison(rules, llm);
+                panel.ml = Some(diff_ml);
+                panel
+            };
+        // Whole-artifact ML already H: drift_ml=H adds nothing (no double-counting).
+        assert_eq!(
+            with_ml(B, None, H).placement(Some(207), ml(H, At(50)), ml(H, At(50)), None, None),
+            None
+        );
+        // Whole-artifact ML already S: drift_ml=S adds nothing; drift_ml=H adds 3x.
+        assert_eq!(
+            with_ml(B, None, S).placement(Some(207), ml(S, At(600)), ml(S, At(600)), None, None),
+            None
+        );
+        assert_eq!(
+            with_ml(B, None, H).placement(Some(207), ml(S, At(600)), ml(S, At(600)), None, None),
+            Some((H, At(200), Juror::DriftMl))
+        );
+        // Clean base + lone drift_ml=H lands in S (never solo-blocks).
+        assert_eq!(
+            with_ml(B, None, H).placement(Some(207), ml(B, Clean), ml(B, Clean), None, None),
+            Some((S, At(1104), Juror::DriftMl))
+        );
+        // Clean base + drift_ml=H corroborated by floor(S) + drift_heuristic(S) + drift_llm(S) crosses into H.
+        assert_eq!(
+            with_ml(S, Some(S), H).placement(Some(207), ml(B, Clean), ml(B, Clean), Some(S), None),
+            Some((H, At(138), Juror::DriftMl))
         );
     }
 

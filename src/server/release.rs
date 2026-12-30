@@ -361,6 +361,7 @@ mod tests {
             why: None,
             label: None,
             hits: Vec::new(),
+            drift: None,
         };
         V1Decision::stored_with_policy(&verdict, None, FprSelection::Exact(25))
     }

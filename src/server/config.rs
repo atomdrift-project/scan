@@ -70,6 +70,8 @@ pub struct ServerConfig {
     pub hopper_replica: Option<String>,
     /// Passwords to try against encrypted archives.
     pub zip_passwords: crate::ArchivePasswords,
+    /// Release-drift analysis mode (`--drift`).
+    pub drift: crate::DriftMode,
 }
 
 impl Default for ServerConfig {
@@ -94,6 +96,7 @@ impl Default for ServerConfig {
             hopper: None,
             hopper_replica: None,
             zip_passwords: crate::ArchivePasswords::default(),
+            drift: crate::DriftMode::Off,
         }
     }
 }
@@ -252,6 +255,7 @@ impl Startup {
             hopper,
             hopper_replica,
             zip_passwords: rules.zip_passwords,
+            drift: rules.drift,
         };
         config.validate()?;
         Ok(config)

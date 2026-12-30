@@ -219,6 +219,67 @@ fn follow_depth_counts_levels_and_zero_follows_nothing() -> Result<()> {
 }
 
 #[test]
+fn drift_flag_defaults_and_local_fallback() -> Result<()> {
+    let parse = |args: &[&str]| -> Result<Cli> {
+        Cli::try_parse_from(with_default_subcommand(args.iter().copied()))
+            .context("command line should parse")
+    };
+
+    assert_eq!(
+        parse(&["scan", "purl", "npm/foo@1.0.0"])?.global.drift,
+        scan::DriftMode::Off
+    );
+    assert_eq!(
+        parse(&["scan", "--drift", "purl", "npm/foo@1.0.0"])?
+            .global
+            .drift,
+        scan::DriftMode::Balanced
+    );
+    assert_eq!(
+        parse(&["scan", "--drift", "/tmp/a"])?.global.drift,
+        scan::DriftMode::Balanced
+    );
+    assert_eq!(
+        parse(&["scan", "--drift=fast", "purl", "npm/foo@1.0.0"])?
+            .global
+            .drift,
+        scan::DriftMode::Fast
+    );
+    assert_eq!(
+        parse(&["scan", "--drift=slow", "serve"])?.global.drift,
+        scan::DriftMode::Slow
+    );
+    assert_eq!(
+        parse(&["scan", "--drift=off", "purl", "npm/foo@1.0.0"])?
+            .global
+            .drift,
+        scan::DriftMode::Off
+    );
+
+    assert_eq!(
+        scan::DriftMode::Fast.effective(false, false),
+        scan::DriftMode::Fast
+    );
+    assert_eq!(
+        scan::DriftMode::Fast.effective(true, false),
+        scan::DriftMode::Balanced
+    );
+    assert_eq!(
+        scan::DriftMode::Balanced.effective(true, false),
+        scan::DriftMode::Balanced
+    );
+    assert_eq!(
+        scan::DriftMode::Slow.effective(true, false),
+        scan::DriftMode::Slow
+    );
+    assert_eq!(
+        scan::DriftMode::Slow.effective(false, true),
+        scan::DriftMode::Off
+    );
+    Ok(())
+}
+
+#[test]
 fn bare_paths_default_to_scan_shorthand() -> Result<()> {
     let cli = Cli::try_parse_from(with_default_subcommand(["scan", "/tmp/a", "/tmp/b"]))
         .context("parse should work")?;

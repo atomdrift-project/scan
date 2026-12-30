@@ -138,6 +138,8 @@ pub(super) struct CardHead<'a> {
     /// OpenHash's reason, when no LLM interpretation was asked for, or when a
     /// review stands behind it.
     pub(super) openhash_reason: Option<&'a str>,
+    /// Inline release-drift outcome when `--drift` ran on this artifact.
+    pub(super) drift: Option<&'a crate::drift::ScanDrift>,
     /// What OpenHash holds for the things `citations` point at
     /// ([`crate::remote::referenced`]).
     pub(super) known: &'a HashMap<String, crate::corpus_precheck::Verdict>,
@@ -176,6 +178,10 @@ impl CardHead<'_> {
         {
             return Some(reason);
         }
+        let drift_reason = self
+            .drift
+            .filter(|d| d.steered)
+            .and_then(|d| d.reason.as_deref());
         match self.interpretation {
             Some(Interpretation::Graded(graded)) => {
                 let read = match graded.grade {
@@ -183,10 +189,14 @@ impl CardHead<'_> {
                     LlmGrade::Suspicious => Classification::Suspicious,
                     LlmGrade::Hostile => Classification::Hostile,
                 };
-                (read >= self.decision.class).then_some(graded.interpretation.as_str())
+                (read >= self.decision.class)
+                    .then_some(graded.interpretation.as_str())
+                    .or(drift_reason)
             }
-            Some(Interpretation::Failed(_)) => None,
-            None => self.openhash_reason.filter(|_| self.citations.is_empty()),
+            Some(Interpretation::Failed(_)) => drift_reason,
+            None => {
+                drift_reason.or_else(|| self.openhash_reason.filter(|_| self.citations.is_empty()))
+            }
         }
     }
 }
@@ -1226,6 +1236,16 @@ pub(super) fn terminal_card(
     head.sha256.clone_into(&mut card.sha256);
     card.size = root.map_or(0, |root| root.size);
     card.notes.extend(head.provenance.registry.clone());
+    if let Some(drift) = head.drift {
+        let mut note = format!("drift vs {} ({})", drift.previous, drift.source);
+        if let Some(reason) = drift.reason.as_deref()
+            && head.said() != Some(reason)
+        {
+            note.push_str(" \u{00b7} ");
+            note.push_str(reason);
+        }
+        card.notes.push(note);
+    }
     if labelled_bad && verdict == Classification::Benign {
         card.notes.push("labelled malware".to_owned());
     }
@@ -1443,6 +1463,22 @@ pub(super) fn dependency_cards(
             Some(registry) => card.notes.extend(registry_notes(registry, signals, false)),
             None if !signals.is_empty() => card.notes.push(signals.join(" \u{b7} ")),
             None => {}
+        }
+        if let Some(drift) = fetched
+            .deps
+            .iter()
+            .find(|dep| {
+                dep.locator == rec.locator
+                    && rec.content_sha256.as_deref() == Some(dep.sha256.as_str())
+            })
+            .and_then(|dep| dep.drift.as_ref())
+        {
+            let mut note = format!("drift vs {} ({})", drift.previous, drift.source);
+            if let Some(reason) = drift.reason.as_deref() {
+                note.push_str(" \u{00b7} ");
+                note.push_str(reason);
+            }
+            card.notes.push(note);
         }
         card.evidence = evidence(&view, Criticality::Suspicious);
         let class = verdict.map_or(Classification::Benign, |v| v.class);
@@ -2386,6 +2422,7 @@ mod tests {
             settled: None,
             interpretation: None,
             openhash_reason: None,
+            drift: None,
             known: &NOTHING_KNOWN,
             citations: &[],
             sha256: "root",

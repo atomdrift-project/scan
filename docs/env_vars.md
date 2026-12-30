@@ -12,6 +12,7 @@ Normal configuration is done via the command line (`atomscan --help`).
 | `SCAN_UPLOAD` | Legacy Hopper URL list. Used when `--hopper` and `SCAN_HOPPER` are unset. |
 | `SCAN_HOPPER_REPLICA` | `--hopper-replica` |
 | `SCAN_FOLLOW` | `--follow` |
+| `SCAN_DRIFT` | `--drift`: release-drift mode for PURL scans (`off`, the default, or `fast`, `balanced`, `slow`). |
 | `SCAN_REGISTRY_MAP` | `--registry-map` |
 | `SCAN_TOKEN` | An Atomdrift sign-in token, in place of `atomscan login`: how CI reaches the paid feeds and OpenHash with no saved sign-in. |
 | `SCAN_LOCAL` | `--local`: never ask Atomdrift OpenHash, from a scan or `serve`; a configured hopper or LLM and rule updates still run. |

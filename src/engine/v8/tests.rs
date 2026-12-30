@@ -1,5 +1,10 @@
 use super::*;
 use crate::engine::FloorArm;
+use sha2::{Digest, Sha256};
+
+const PLACEMENT_KEYS: [&str; 12] = [
+    "id", "pid", "depth", "dp", "path", "rel", "via", "role", "sha", "size", "type", "ident",
+];
 
 fn sha(c: char) -> String {
     c.to_string().repeat(64)

@@ -9,7 +9,7 @@ use cleave::Criticality;
 use cleave::types::FileStatus;
 use rayon::prelude::*;
 
-use crate::patch::{Content, DECODED, readers};
+use crate::patch::{Content, DECODED, reader_for_new, readers_for};
 use crate::{About, Found, MEMBER, ROOT, Scanner, Score, Traits, Verdict, shown_path};
 
 /// One file's grade, and its suspicious and hostile findings by id.
@@ -103,10 +103,14 @@ pub(crate) fn with_changes<T>(
         return Ok(None);
     }
     let dir = tempfile::Builder::new().prefix("drift-").tempdir()?;
-    let path = dir.path().join("changes.tar");
-    let mut archive = tar::Builder::new(std::fs::File::create(&path)?);
-    let (_, reader) = readers(old, new)?;
-    let mut members = 0_usize;
+    let reader = if old.exists() {
+        readers_for(old, new, diff)?.1
+    } else if new.exists() {
+        reader_for_new(new, diff)?
+    } else {
+        return Ok(None);
+    };
+    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for file in material {
         let Content::Bytes(bytes) = reader.read(&file.path)? else {
             tracing::debug!(path = %file.path, "change not scored: inside a nested archive");
@@ -118,17 +122,34 @@ pub(crate) fn with_changes<T>(
             .components()
             .filter(|part| matches!(part, Component::Normal(_)))
             .collect();
+        entries.push((name, bytes.into_owned()));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    // Grade a single added/changed member directly as its own file type (e.g.
+    // `.js`, `.py`, `.so`, `.sh`) rather than wrapping it in a synthetic tar,
+    // which would misroute it through generic archive calibration.
+    if entries.len() == 1 {
+        let (rel, bytes) = &entries[0];
+        let file_name = rel
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| std::ffi::OsStr::new("changed"));
+        let path = dir.path().join(file_name);
+        std::fs::write(&path, bytes)?;
+        return read(&path).map(Some);
+    }
+    let path = dir.path().join("changes.tar");
+    let mut archive = tar::Builder::new(std::fs::File::create(&path)?);
+    for (name, bytes) in &entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
-        archive.append_data(&mut header, &name, bytes.as_ref())?;
-        members += 1;
+        archive.append_data(&mut header, name, bytes.as_slice())?;
     }
     archive.finish()?;
     drop(archive);
-    if members == 0 {
-        return Ok(None);
-    }
     read(&path).map(Some)
 }
 

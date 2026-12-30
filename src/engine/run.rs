@@ -1616,6 +1616,7 @@ impl Classifier<'_> {
                 terminal_card: wants_terminal_card(config),
                 interpret: config.interpret(),
                 fetch: config.fetch_policy(),
+                drift: config.drift(),
                 zip_passwords: config.zip_passwords(),
                 needs: config.output_needs(),
                 root_registry: origin.registry,

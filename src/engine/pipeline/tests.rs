@@ -162,8 +162,19 @@ fn declines_to_grade_an_unparseable_report() {
         size: 1,
         raw: "{not json".to_string(),
     };
-    let graded = grade_dependencies(vec![dep], &[], &model, None, false, ::drift::Traits::Kept)
-        .expect("not cancelled");
+    let graded = grade_dependencies(
+        vec![dep],
+        &[],
+        &model,
+        None,
+        false,
+        ::drift::Traits::Kept,
+        crate::DriftMode::Off,
+        None,
+        crate::fetch::FetchPolicy::default(),
+        &[],
+    )
+    .expect("not cancelled");
     assert!(
         graded[0].verdict.is_none(),
         "an unparseable report must yield no verdict",

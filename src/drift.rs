@@ -25,12 +25,15 @@ use crate::{Classification, OutputFormat, ScanSummary};
 mod card;
 mod jurors;
 mod references;
+mod scan;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 mod upload;
 
 pub use jurors::{record, record_measured, record_stored_rules};
+pub(crate) use scan::{FallbackSignals, InlineDrift, run_inline};
+pub use scan::{ScanDrift, should_escalate_stored, stored_diff};
 
 /// The longest reply asked of a model.
 const REPLY_TOKENS: u32 = 4096;

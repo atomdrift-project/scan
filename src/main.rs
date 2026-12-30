@@ -1255,7 +1255,7 @@ fn scan_config(
     let level = scan::cli::operating_level(None, false, &model_dir);
     // No hopper under `--offline`, whatever `--hopper` or `SCAN_HOPPER` says.
     let hopper = resolve_hopper(hopper).filter(|_| !global.offline);
-    scan::ScanConfig::new(model_dir, global.format, None)?
+    let config = scan::ScanConfig::new(model_dir, global.format, None)?
         .with_filter(global.display_filter())
         .with_extra(global.extra)
         .with_level(level)
@@ -1264,7 +1264,9 @@ fn scan_config(
         .with_fetch(fetch)
         .with_zip_passwords(global.zip_passwords.clone())
         .with_hopper(hopper)
-        .with_all_members(global.all_members)
+        .with_all_members(global.all_members)?
+        .with_drift(global.drift.effective(global.local, global.offline));
+    Ok(config)
 }
 
 /// `atomscan path`: scan files and directories.
@@ -1429,6 +1431,7 @@ fn serve(
             interpret,
             fetch,
             zip_passwords: global.zip_passwords.into(),
+            drift: global.drift.effective(global.local, global.offline),
         },
     }
     .resolve()?;

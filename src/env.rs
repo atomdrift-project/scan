@@ -48,6 +48,7 @@ vars! {
     SCAN_UPLOAD: Text, "Legacy Hopper base URL(s), when `SCAN_HOPPER` is not set.";
     SCAN_HOPPER_REPLICA: Text, "Hopper replica URL(s), when `--hopper-replica` is not given.";
     SCAN_FOLLOW: Text, "Reference categories to follow, when `--follow` is not given.";
+    SCAN_DRIFT: Text, "Release-drift mode for PURL scans, when `--drift` is not given: off (default), fast, balanced, or slow.";
     SCAN_REGISTRY_MAP: Text, "Registry metadata map file, when `--registry-map` is not given.";
     SCAN_FEED: Text, "Rule feed for this run, when `--feed` is not given: auto (default), zero-day, supporter, or oss.";
     SCAN_LOCAL: Flag, "Keep analysis on this machine, when `--local` is not given.";

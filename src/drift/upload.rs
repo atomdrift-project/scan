@@ -155,7 +155,7 @@ impl<'a> Plan<'a> {
             jurors::record_rules(change, base, &patch, size, model, doc, true)?;
             jurors::record_ml(change, base, &patch, model, judge.options, doc);
             if let Some(answer) = &report.llm {
-                jurors::record_answer(answer, base, &patch, model, doc)?;
+                jurors::record_answer(change, answer, base, &patch, model, doc)?;
             }
             return Ok(());
         }
@@ -174,7 +174,7 @@ impl<'a> Plan<'a> {
             if let Some(answer) = pair.consult(&findings, |system, question| {
                 ask(cfg, system, question, LlmCaller::Foreground)
             })? {
-                jurors::record_answer(&answer, base, &patch, model, doc)?;
+                jurors::record_answer(&pair, &answer, base, &patch, model, doc)?;
             }
         }
         Ok(())
