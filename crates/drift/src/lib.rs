@@ -40,6 +40,7 @@ use cleave::types::FileStatus;
 use cleave::{AnalysisOptions, AnalysisReport, Criticality, DiffReportV1, DiffSummary, Release};
 use serde::{Deserialize, Serialize};
 
+mod config_delta;
 mod grade;
 mod heuristics;
 mod interdiff;
@@ -287,6 +288,26 @@ impl<'a> Change<'a> {
         )
     }
 
+    /// Whether a stored comparison leaves an agent settings edit that needs
+    /// source bytes to compare its configured origins.
+    #[must_use]
+    pub fn needs_config_sources(&self) -> bool {
+        self.compared
+            .diff
+            .as_ref()
+            .is_some_and(|diff| config_delta::needs_sources(diff, self.new.path))
+    }
+
+    /// Whether gained objective evidence in an existing source file needs
+    /// byte-level verification before it can contribute a vote.
+    #[must_use]
+    pub fn needs_objective_sources(&self) -> bool {
+        self.compared
+            .diff
+            .as_ref()
+            .is_some_and(|diff| heuristics::changed_objectives(diff).next().is_some())
+    }
+
     /// Compare `old` with `new`, analyzing both with `options`.
     ///
     /// # Errors
@@ -335,6 +356,7 @@ impl<'a> Change<'a> {
         options: &'a AnalysisOptions,
         mut compared: AnalysisReport,
     ) -> Self {
+        config_delta::record(&mut compared, old.path, new.path);
         // The sides were read from wherever they are kept; say what was asked.
         if let Some(diff) = &mut compared.diff {
             (diff.old_root, diff.new_root) = (old.name.to_owned(), new.name.to_owned());

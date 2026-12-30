@@ -679,6 +679,29 @@ fn behavior_vote(
 }
 
 #[test]
+fn changed_objective_requires_new_bytes_at_the_reported_site() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("old.py");
+    let new = dir.path().join("new.py");
+    let marker = "new-source-evidence";
+    std::fs::write(&new, marker)?;
+    let report = compared(json!([{
+        "path": "<root>", "status": "changed", "file_type": "python",
+        "scopes": {"traits": {"added": [{
+            "id": "objectives/exfiltration/example/source::fixture", "crit": "hostile",
+            "trait_section": "objectives", "conf": 0.96, "spans": [[0, marker.len()]]
+        }]}}
+    }]));
+    std::fs::write(&old, format!("# {marker}\n"))?;
+    assert!(heuristics::assess(&report, Some((&old, &new))).is_none());
+    std::fs::write(&old, "original source\n")?;
+    let vote = heuristics::assess(&report, Some((&old, &new))).unwrap();
+    assert_eq!(vote.reason, HeuristicReason::ChangedFileObjective);
+    assert_eq!(vote.verdict, Verdict::Hostile);
+    Ok(())
+}
+
+#[test]
 fn new_objective_requires_one_confident_trait_with_distinct_nonempty_sites() {
     let group = "objectives/example/operation/target";
     let micro = "micro-behaviors/example/operation/target";

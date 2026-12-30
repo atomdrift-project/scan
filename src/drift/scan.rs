@@ -193,7 +193,7 @@ pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Option<S
                             tracing::info!(
                                 purl = req.purl,
                                 previous = %previous,
-                                "inline drift: new trait directories detected in stored diff; escalating to local fetch"
+                                "inline drift: stored diff warrants a local baseline fetch"
                             );
                             if run_local(req, &previous, &options, doc) {
                                 "local"
@@ -588,12 +588,15 @@ fn qualifies_for_local_fallback_at(signals: &FallbackSignals, s9: u16) -> bool {
 
 /// Whether a stored-report diff warrants escalating to a full local byte diff
 /// in [`DriftMode::Balanced`]: a new top-4-level behavioral trait directory was
-/// added, a stored drift heuristic fired, or a suspicious/hostile diff rule
-/// fired.
+/// added, a stored drift heuristic or severe diff rule fired, or candidate
+/// evidence needs source comparison.
 #[must_use]
 pub fn should_escalate_stored(change: &Change<'_>) -> bool {
     let compared = change.compared();
-    if has_new_trait_directory(compared) {
+    if has_new_trait_directory(compared)
+        || change.needs_config_sources()
+        || change.needs_objective_sources()
+    {
         return true;
     }
     if change.heuristic(false).is_some() {

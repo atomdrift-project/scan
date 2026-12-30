@@ -43,6 +43,10 @@ pub struct Heuristic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
+    /// A new file contains direct evidence of a new severe objective.
+    AddedFileObjective,
+    /// An existing source file gains byte-verified severe behavior.
+    ChangedFileObjective,
     /// A high-confidence objective new to the release cites multiple locations.
     NewObjective,
     /// Two such objective families share evidence within one view of a file.
@@ -123,6 +127,10 @@ impl Reason {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
+            Self::AddedFileObjective => "New file adds a high-confidence objective",
+            Self::ChangedFileObjective => {
+                "Changed source adds evidence of a high-confidence objective"
+            }
             Self::NewObjective => "New objective matched at multiple locations",
             Self::LinkedObjectives => "Two new objective families share a match",
             Self::BehaviorExpansion => "At least half of behavior families are new",
@@ -300,7 +308,12 @@ impl<'a> Objectives<'a> {
         compared: &AnalysisReport,
         sources: Option<(&Path, &Path)>,
     ) -> Option<Heuristic> {
-        let hit = verified(&self.thefts, compared, Some(sources?))?;
+        let hit = verified(
+            &self.thefts,
+            compared,
+            Some(sources?),
+            Verification::Repeated,
+        )?;
         let reason = if hit.requests.is_some() {
             Reason::RepeatedCredentialPost
         } else if hit.support?.id.starts_with("objectives/credential-access/") {
@@ -337,7 +350,8 @@ impl<'a> Objectives<'a> {
         self.linked
             .map(|o| o.vote(Reason::LinkedObjectives))
             .or_else(|| {
-                verified(&self.singles, compared, sources).map(|o| o.vote(Reason::NewObjective))
+                verified(&self.singles, compared, sources, Verification::Repeated)
+                    .map(|o| o.vote(Reason::NewObjective))
             })
     }
 
@@ -468,13 +482,7 @@ impl<'a> Objective<'a> {
                         .is_some_and(|s| s.eq_ignore_ascii_case(host))
                 });
         }
-        self.two_sites(|[offset, len]| {
-            let (Ok(start), Ok(len)) = (usize::try_from(offset), usize::try_from(len)) else {
-                return false;
-            };
-            new.get(start..start.saturating_add(len))
-                .is_some_and(|bytes| memchr::memmem::find(old, bytes).is_none())
-        })
+        self.two_sites(|span| new_span(old, new, span))
     }
 
     fn vote(self, reason: Reason) -> Heuristic {
@@ -482,7 +490,9 @@ impl<'a> Objective<'a> {
             verdict: if matches!(
                 reason,
                 Reason::CredentialTheft | Reason::TheftUpload | Reason::RepeatedCredentialPost
-            ) {
+            ) || (reason == Reason::ChangedFileObjective
+                && self.primary.crit == Criticality::Hostile)
+            {
                 Verdict::Hostile
             } else {
                 Verdict::Suspicious
@@ -501,12 +511,27 @@ impl<'a> Objective<'a> {
     }
 }
 
+fn new_span(old: &[u8], new: &[u8], [start, len]: [u64; 2]) -> bool {
+    let (Ok(start), Ok(len)) = (usize::try_from(start), usize::try_from(len)) else {
+        return false;
+    };
+    new.get(start..start.saturating_add(len))
+        .is_some_and(|bytes| memchr::memmem::find(old, bytes).is_none())
+}
+
+#[derive(Clone, Copy)]
+enum Verification {
+    Repeated,
+    NewSpan,
+}
+
 // Reopen only the members that could change the decision. The patch reader
 // resolves renamed archive roots and recovers omitted baseline members.
 fn verified<'a>(
     candidates: &[Objective<'a>],
     compared: &AnalysisReport,
     sources: Option<(&Path, &Path)>,
+    verification: Verification,
 ) -> Option<Objective<'a>> {
     use patch::Content;
     if candidates.is_empty() {
@@ -548,9 +573,22 @@ fn verified<'a>(
             };
             if let Some(Content::Bytes(new)) = after {
                 for &profile in profiles {
-                    if best.is_none_or(|prior| prior.primary.conf < profile.primary.conf)
-                        && profile.new_sites(old, &new)
-                    {
+                    let key = |e: Objective<'_>| match verification {
+                        Verification::Repeated => (Criticality::Notable, e.primary.conf),
+                        Verification::NewSpan => (e.primary.crit, e.primary.conf),
+                    };
+                    if best.is_some_and(|prior| key(prior) >= key(profile)) {
+                        continue;
+                    }
+                    let confirmed = match verification {
+                        Verification::Repeated => profile.new_sites(old, &new),
+                        Verification::NewSpan => profile
+                            .primary
+                            .spans
+                            .iter()
+                            .any(|&span| span[1] >= 8 && new_span(old, &new, span)),
+                    };
+                    if confirmed {
                         best = Some(profile);
                     }
                 }
@@ -562,6 +600,75 @@ fn verified<'a>(
         tracing::debug!(%error, "could not verify new evidence");
     }
     best
+}
+
+pub(crate) fn changed_objectives(
+    diff: &cleave::DiffReportV1,
+) -> impl Iterator<Item = (&str, &TraitChange)> {
+    diff.files
+        .iter()
+        .filter(|file| {
+            file.status == FileStatus::Changed
+                && !file.path.contains(DECODED)
+                && file
+                    .file_type
+                    .as_deref()
+                    .and_then(cleave::FileType::from_label)
+                    .is_some_and(|kind| kind.is_source_code())
+        })
+        .flat_map(|file| {
+            file.scopes
+                .traits
+                .iter()
+                .flat_map(|traits| {
+                    traits.added.iter().chain(
+                        traits
+                            .changed
+                            .iter()
+                            .filter(|change| change.new.crit > change.old.crit)
+                            .map(|change| &change.new),
+                    )
+                })
+                .filter(|gain| {
+                    gain.crit >= Criticality::Suspicious
+                        && gain.conf >= 0.9
+                        && (gain.id.starts_with("objectives/exfiltration/")
+                            || gain
+                                .id
+                                .starts_with("objectives/impact/crypto-manipulation/clipboard/"))
+                        && gain.spans.iter().any(|span| span[1] >= 8)
+                })
+                .map(|gain| (file.path.as_str(), gain))
+        })
+}
+
+fn changed_file_objective(
+    compared: &AnalysisReport,
+    sources: Option<(&Path, &Path)>,
+) -> Option<Heuristic> {
+    let sources = sources?;
+    let diff = compared.diff.as_ref()?;
+    let mut candidates = changed_objectives(diff).peekable();
+    candidates.peek()?;
+    // A finding that moved from another file already belonged to the release.
+    let removed: HashSet<_> = diff
+        .files
+        .iter()
+        .filter(|file| file.path != ROOT)
+        .filter_map(|file| file.scopes.traits.as_ref())
+        .flat_map(|traits| traits.removed.iter().map(|gain| gain.id.as_str()))
+        .collect();
+    let candidates: Vec<_> = candidates
+        .filter(|(_, gain)| !removed.contains(gain.id.as_str()))
+        .map(|(path, primary)| Objective {
+            path,
+            primary,
+            support: None,
+            requests: None,
+        })
+        .collect();
+    verified(&candidates, compared, Some(sources), Verification::NewSpan)
+        .map(|hit| hit.vote(Reason::ChangedFileObjective))
 }
 
 // Each directory must cite the very same location in the same file.
@@ -879,6 +986,166 @@ fn has_members(files: &[FileDiffEntry]) -> bool {
     })
 }
 
+struct ScanState<'a> {
+    archive: bool,
+    more_unused: bool,
+    new_families: HashSet<&'a str>,
+    carriers: BTreeMap<&'a str, Carrier<'a>>,
+    trigger: Option<&'a str>,
+    install_profile: bool,
+    objectives: Objectives<'a>,
+    added_file_objective: Option<(&'a str, &'a TraitChange)>,
+    best: Option<Heuristic>,
+}
+
+fn consider_vote(
+    best: &mut Option<Heuristic>,
+    verdict: Verdict,
+    reason: Reason,
+    path: &str,
+    profile: Option<&TraitChange>,
+    hook: Option<&str>,
+) {
+    if best
+        .as_ref()
+        .is_none_or(|vote| (verdict, reason) > (vote.verdict, vote.reason))
+    {
+        *best = Some(Heuristic {
+            verdict,
+            reason,
+            path: shown_path(path),
+            profile: profile.map(|g| g.id.clone()),
+            supporting_profile: None,
+            detail: None,
+            trigger_path: hook.map(shown_path),
+        });
+    }
+}
+
+impl<'a> ScanState<'a> {
+    fn scan_file(&mut self, file: &'a FileDiffEntry) {
+        if !matches!(file.status, FileStatus::Added | FileStatus::Changed) {
+            return;
+        }
+        let Some(traits) = &file.scopes.traits else {
+            return;
+        };
+        // The wrapper can establish package facts, never co-location of code.
+        if file.path == ROOT {
+            self.install_profile = traits.added.iter().any(|g| {
+                g.crit >= Criticality::Notable
+                    && g.conf >= 0.9
+                    && g.id
+                        .starts_with("objectives/supply-chain/trojanized/package/install-hook/")
+            });
+            if self.archive {
+                return;
+            }
+        }
+        let path = file
+            .path
+            .split_once(DECODED)
+            .map_or(file.path.as_str(), |(path, _)| path);
+        let mut local = 0;
+        // Raw and decoded views share a carrier, never a coordinate system.
+        let mut sites = HashMap::new();
+        if self.new_families.contains(CREDENTIAL)
+            && let Some(profile) = self.objectives.credential_posts(&file.path, &traits.added)
+        {
+            consider_vote(
+                &mut self.best,
+                Verdict::Suspicious,
+                Reason::CredentialPost,
+                path,
+                Some(profile),
+                None,
+            );
+        }
+        let carrier = self.carriers.entry(path).or_default();
+        for gain in &traits.added {
+            // Only the added-file objective below uses higher severity directly.
+            if gain.crit < Criticality::Notable || gain.conf < 0.75 {
+                continue;
+            }
+            let group = family(&gain.id);
+            let novel = self.new_families.contains(group);
+            // A new file can establish an objective with one file-local match.
+            // Release-wide novelty excludes an objective already in the baseline.
+            if file.status == FileStatus::Added
+                && file.path == path
+                && novel
+                && group.starts_with("objectives/")
+                && gain.crit >= Criticality::Suspicious
+                && gain.conf >= 0.9
+                && gain.spans.iter().any(|span| span[1] > 0)
+                && self
+                    .added_file_objective
+                    .is_none_or(|(_, prior)| (gain.crit, gain.conf) > (prior.crit, prior.conf))
+            {
+                self.added_file_objective = Some((path, gain));
+            }
+            if gain.conf >= 0.9
+                && ((novel && group.starts_with("objectives/"))
+                    || group.starts_with("objectives/exfiltration/stealer/"))
+                && multiple_sites(gain)
+            {
+                self.objectives.record(
+                    &file.path,
+                    gain,
+                    group,
+                    &mut sites,
+                    &traits.added,
+                    &self.new_families,
+                );
+            }
+            if (novel && group == "objectives/execution/trigger/package")
+                || (group == "metadata/package/scripts/lifecycle"
+                    && gain.conf >= 0.95
+                    && gain.spans.iter().any(|s| s[1] > 0))
+            {
+                self.trigger = Some(self.trigger.map_or(path, |previous| previous.min(path)));
+            }
+            if self.more_unused
+                && novel
+                && group == "objectives/supply-chain/impersonation/typosquat"
+                && gain.conf >= 0.9
+            {
+                consider_vote(
+                    &mut self.best,
+                    Verdict::Suspicious,
+                    Reason::UnusedDependency,
+                    path,
+                    Some(gain),
+                    None,
+                );
+            }
+            local |= signal(group, novel);
+            carrier.record(gain, group, novel);
+            if novel
+                && let Some((verdict, reason)) =
+                    linked_vote(file, &traits.added, gain, group, &self.new_families)
+            {
+                consider_vote(&mut self.best, verdict, reason, path, Some(gain), None);
+            }
+        }
+        carrier.flags |= local;
+        const NATIVE: u16 = NATIVE_LAUNCH | NATIVE_HTTP | HIDDEN_STRING;
+        if local & NATIVE == NATIVE
+            && matches!(file.file_type.as_deref(), Some("macho" | "elf" | "pe"))
+            && let Some(profile) = native_implant(&traits.added, &self.new_families)
+        {
+            consider_vote(
+                &mut self.best,
+                Verdict::Hostile,
+                Reason::NativeImplant,
+                path,
+                Some(profile),
+                None,
+            );
+        }
+    }
+}
+
 pub(crate) fn assess(
     compared: &AnalysisReport,
     sources: Option<(&Path, &Path)>,
@@ -901,13 +1168,14 @@ pub(crate) fn assess(
         Unit::Patch | Unit::Same | Unit::Prerelease
     );
     if new_families.is_empty() {
-        return narrow
+        let shape = narrow
             .then(|| shape::assess(compared, &new_families, sources))
             .flatten();
+        return changed_file_objective(compared, sources)
+            .into_iter()
+            .chain(shape)
+            .max_by_key(|vote| vote.verdict);
     }
-    let mut carriers = BTreeMap::<&str, Carrier<'_>>::new();
-    let mut trigger = None;
-    let mut install_profile = false;
     let more_unused = narrow
         && new_families.contains("objectives/supply-chain/impersonation/typosquat")
         && diff
@@ -915,149 +1183,68 @@ pub(crate) fn assess(
             .iter()
             .find(|file| file.path == ROOT)
             .is_some_and(more_unused_dependencies);
-    let mut objectives = Objectives::default();
-    let mut best = None;
-    let mut consider =
-        |verdict, reason, path: &str, profile: Option<&TraitChange>, hook: Option<&str>| {
-            if best
-                .as_ref()
-                .is_none_or(|vote: &Heuristic| (verdict, reason) > (vote.verdict, vote.reason))
-            {
-                best = Some(Heuristic {
-                    verdict,
-                    reason,
-                    path: shown_path(path),
-                    profile: profile.map(|g| g.id.clone()),
-                    supporting_profile: None,
-                    detail: None,
-                    trigger_path: hook.map(shown_path),
-                });
-            }
-        };
+    let mut state = ScanState {
+        archive,
+        more_unused,
+        new_families,
+        carriers: BTreeMap::new(),
+        trigger: None,
+        install_profile: false,
+        objectives: Objectives::default(),
+        added_file_objective: None,
+        best: None,
+    };
     for file in &diff.files {
-        if !matches!(file.status, FileStatus::Added | FileStatus::Changed) {
-            continue;
-        }
-        let Some(traits) = &file.scopes.traits else {
-            continue;
-        };
-        // The wrapper can establish package facts, never co-location of code.
-        if file.path == ROOT {
-            install_profile = traits.added.iter().any(|g| {
-                g.crit >= Criticality::Notable
-                    && g.conf >= 0.9
-                    && g.id
-                        .starts_with("objectives/supply-chain/trojanized/package/install-hook/")
-            });
-            if archive {
-                continue;
-            }
-        }
-        let path = file
-            .path
-            .split_once(DECODED)
-            .map_or(file.path.as_str(), |(path, _)| path);
-        let mut local = 0;
-        // Raw and decoded views share a carrier, never a coordinate system.
-        let mut sites = HashMap::new();
-        if new_families.contains(CREDENTIAL)
-            && let Some(profile) = objectives.credential_posts(&file.path, &traits.added)
-        {
-            consider(
-                Verdict::Suspicious,
-                Reason::CredentialPost,
-                path,
-                Some(profile),
-                None,
-            );
-        }
-        let carrier = carriers.entry(path).or_default();
-        for gain in &traits.added {
-            // Severity above notable never strengthens the vote.
-            if gain.crit < Criticality::Notable || gain.conf < 0.75 {
-                continue;
-            }
-            let group = family(&gain.id);
-            let novel = new_families.contains(group);
-            if gain.conf >= 0.9
-                && ((novel && group.starts_with("objectives/"))
-                    || group.starts_with("objectives/exfiltration/stealer/"))
-                && multiple_sites(gain)
-            {
-                objectives.record(
-                    &file.path,
-                    gain,
-                    group,
-                    &mut sites,
-                    &traits.added,
-                    &new_families,
-                );
-            }
-            if (novel && group == "objectives/execution/trigger/package")
-                || (group == "metadata/package/scripts/lifecycle"
-                    && gain.conf >= 0.95
-                    && gain.spans.iter().any(|s| s[1] > 0))
-            {
-                trigger = Some(trigger.map_or(path, |previous: &str| previous.min(path)));
-            }
-            if more_unused
-                && novel
-                && group == "objectives/supply-chain/impersonation/typosquat"
-                && gain.conf >= 0.9
-            {
-                consider(
-                    Verdict::Suspicious,
-                    Reason::UnusedDependency,
-                    path,
-                    Some(gain),
-                    None,
-                );
-            }
-            local |= signal(group, novel);
-            carrier.record(gain, group, novel);
-            if novel
-                && let Some((verdict, reason)) =
-                    linked_vote(file, &traits.added, gain, group, &new_families)
-            {
-                consider(verdict, reason, path, Some(gain), None);
-            }
-        }
-        carrier.flags |= local;
-        const NATIVE: u16 = NATIVE_LAUNCH | NATIVE_HTTP | HIDDEN_STRING;
-        if local & NATIVE == NATIVE
-            && matches!(file.file_type.as_deref(), Some("macho" | "elf" | "pe"))
-            && let Some(profile) = native_implant(&traits.added, &new_families)
-        {
-            consider(
-                Verdict::Hostile,
-                Reason::NativeImplant,
-                path,
-                Some(profile),
-                None,
-            );
-        }
+        state.scan_file(file);
     }
-    for (path, evidence) in carriers {
+    for (path, evidence) in state.carriers {
         if let Some((verdict, reason, profile)) =
-            evidence.vote(narrow, trigger.is_some(), install_profile)
+            evidence.vote(narrow, state.trigger.is_some(), state.install_profile)
         {
             let hook = match reason {
                 Reason::ConcealedProxyLaunch
                 | Reason::HookAndTransformedExecution
-                | Reason::CredentialPropagation => trigger,
+                | Reason::CredentialPropagation => state.trigger,
                 _ => None,
             };
-            consider(verdict, reason, path, profile, hook);
+            consider_vote(&mut state.best, verdict, reason, path, profile, hook);
         }
     }
-    if best.as_ref().is_some_and(|v| v.verdict == Verdict::Hostile) {
-        return best;
+    if state
+        .best
+        .as_ref()
+        .is_some_and(|v| v.verdict == Verdict::Hostile)
+    {
+        return state.best;
     }
-    objectives
+    let specific = state
+        .objectives
         .theft_vote(compared, sources)
-        .or(best)
-        .or_else(|| corroboration::added_credential_post(&diff.files, &new_families))
-        .or_else(|| objectives.review(compared, &new_families, narrow, sources))
+        .or(state.best)
+        .or_else(|| corroboration::added_credential_post(&diff.files, &state.new_families))
+        .or_else(|| {
+            state
+                .objectives
+                .review(compared, &state.new_families, narrow, sources)
+        });
+    let added = state.added_file_objective.map(|(path, gain)| Heuristic {
+        verdict: if gain.crit == Criticality::Hostile {
+            Verdict::Hostile
+        } else {
+            Verdict::Suspicious
+        },
+        reason: Reason::AddedFileObjective,
+        path: shown_path(path),
+        profile: Some(gain.id.clone()),
+        detail: None,
+        trigger_path: None,
+        supporting_profile: None,
+    });
+    added
+        .into_iter()
+        .chain(changed_file_objective(compared, sources))
+        .chain(specific)
+        .max_by_key(|vote| vote.verdict)
 }
 
 // The host query alone is weak. Require one high-confidence composite

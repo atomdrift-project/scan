@@ -208,6 +208,7 @@ struct Aggregate {
 pub(crate) struct MemberInput<'a> {
     pub(crate) file: &'a cleave::types::CompactFile,
     pub(super) summary: Option<&'a FileSummary>,
+    pub(super) depth: usize,
 }
 
 impl MemberInput<'_> {
@@ -216,10 +217,11 @@ impl MemberInput<'_> {
         let summary = self
             .summary
             .cloned()
-            .unwrap_or_else(|| FileSummary::from_compact(file, needs));
-        ParsedReport::from_summaries(
+            .unwrap_or_else(|| FileSummary::from_compact_at_depth(file, needs, self.depth));
+        ParsedReport::from_summaries_at_depth(
             vec![summary],
             Some((file.formula.as_deref().unwrap_or(""), file.risk)),
+            self.depth,
         )
     }
 }
@@ -238,9 +240,10 @@ impl ParsedReport {
         let mut file = file.clone();
         file.depth = 0;
         file.parent = None;
-        Some(Self::from_summaries(
+        Some(Self::from_summaries_at_depth(
             vec![file],
             Some((&self.formula_str, self.sample_score)),
+            self.trait_path_depth,
         ))
     }
 
@@ -389,6 +392,15 @@ impl ParsedReport {
         needs: RawNeeds,
         keep: Option<&HashSet<String>>,
     ) -> Self {
+        Self::from_compact_report_at_depth(report, needs, keep, BASE_TRAIT_PATH_DEPTH)
+    }
+
+    pub(crate) fn from_compact_report_at_depth(
+        report: &cleave::types::CompactReport,
+        needs: RawNeeds,
+        keep: Option<&HashSet<String>>,
+        depth: usize,
+    ) -> Self {
         let files: Vec<&cleave::types::CompactFile> = match keep {
             Some(shas) => report
                 .files
@@ -397,7 +409,7 @@ impl ParsedReport {
                 .collect(),
             None => report.files.iter().collect(),
         };
-        Self::from_compact_files(&files, needs)
+        Self::from_compact_files_at_depth(&files, needs, depth)
     }
 
     /// Featurize a single compact file entry (an archive member) on its own.
@@ -407,6 +419,7 @@ impl ParsedReport {
         MemberInput {
             file,
             summary: None,
+            depth: BASE_TRAIT_PATH_DEPTH,
         }
         .parse(needs)
     }
@@ -425,6 +438,7 @@ impl ParsedReport {
             .map(|file| MemberInput {
                 file,
                 summary: summaries.next_if(|s| s.id == Some(file.id)),
+                depth: self.trait_path_depth,
             })
             .collect()
     }
@@ -433,17 +447,29 @@ impl ParsedReport {
     /// every input `needs` names: one parse that several routes then project.
     #[must_use]
     pub fn from_compact_files(files: &[&cleave::types::CompactFile], needs: RawNeeds) -> Self {
+        Self::from_compact_files_at_depth(files, needs, BASE_TRAIT_PATH_DEPTH)
+    }
+
+    /// Like [`Self::from_compact_files`], summarizing findings at `depth` so
+    /// routes trained at `depth` (such as the general route) read them directly
+    /// without rebuilding a depth variant.
+    #[must_use]
+    pub(crate) fn from_compact_files_at_depth(
+        files: &[&cleave::types::CompactFile],
+        needs: RawNeeds,
+        depth: usize,
+    ) -> Self {
         // Small warm-cache reports are cheaper to summarize serially than to fan
         // out into rayon jobs.
         let file_summaries: Vec<FileSummary> = if files.len() < PARALLEL_FILES {
             files
                 .iter()
-                .map(|&f| FileSummary::from_compact(f, needs))
+                .map(|&f| FileSummary::from_compact_at_depth(f, needs, depth))
                 .collect()
         } else {
             files
                 .par_iter()
-                .map(|&f| FileSummary::from_compact(f, needs))
+                .map(|&f| FileSummary::from_compact_at_depth(f, needs, depth))
                 .collect()
         };
         let primary = files
@@ -451,10 +477,18 @@ impl ParsedReport {
             .copied()
             .find(|f| f.depth == 0)
             .map(|f| (f.formula.as_deref().unwrap_or(""), f.risk));
-        Self::from_summaries(file_summaries, primary)
+        Self::from_summaries_at_depth(file_summaries, primary, depth)
     }
 
     fn from_summaries(file_summaries: Vec<FileSummary>, primary: Option<(&str, i64)>) -> Self {
+        Self::from_summaries_at_depth(file_summaries, primary, BASE_TRAIT_PATH_DEPTH)
+    }
+
+    fn from_summaries_at_depth(
+        file_summaries: Vec<FileSummary>,
+        primary: Option<(&str, i64)>,
+        trait_path_depth: usize,
+    ) -> Self {
         let summaries = if file_summaries.is_empty() {
             vec![FileSummary::default()]
         } else {
@@ -499,7 +533,7 @@ impl ParsedReport {
         let attack_codes = sorted(attack_codes);
         let mbc_codes = sorted(mbc_codes);
         Self {
-            trait_path_depth: BASE_TRAIT_PATH_DEPTH,
+            trait_path_depth,
             depth_variants: Mutex::default(),
             summaries,
             aggregate: OnceLock::new(),
@@ -626,8 +660,17 @@ impl ParsedReport {
 }
 
 impl FileSummary {
-    /// Summarize one compact file entry.
+    /// Summarize one compact file entry at [`BASE_TRAIT_PATH_DEPTH`].
     pub(super) fn from_compact(file: &cleave::types::CompactFile, needs: RawNeeds) -> Self {
+        Self::from_compact_at_depth(file, needs, BASE_TRAIT_PATH_DEPTH)
+    }
+
+    /// Summarize one compact file entry at `depth`.
+    pub(super) fn from_compact_at_depth(
+        file: &cleave::types::CompactFile,
+        needs: RawNeeds,
+        depth: usize,
+    ) -> Self {
         // Python reads Cleave's shortest decimal JSON rendering of each f32,
         // not its exact binary value promoted to f64. The latter both drops
         // confidence 0.65 at the gate and perturbs soft-presence tree inputs.
@@ -652,7 +695,7 @@ impl FileSummary {
             })
             .collect();
         let facts = &file.facts;
-        let findings = summarize_findings(&raw_findings);
+        let findings = summarize_findings_at_depth(&raw_findings, depth);
 
         let size_bytes = file.size as f64;
         let size_kb = (size_bytes / 1024.0).max(1.0) as f32;
@@ -820,6 +863,7 @@ pub(super) fn import_tokens_from_parts(lib: &str, name: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 pub(super) fn summarize_findings(findings: &[RawFinding]) -> FindingSummary {
     summarize_findings_at_depth(findings, BASE_TRAIT_PATH_DEPTH)
 }
@@ -1045,7 +1089,11 @@ pub(super) fn runs_apart<'a, T: Sync, U: Send>(
     f: impl Fn(&'a [T]) -> U + Sync,
 ) -> Vec<U> {
     const THREADS: usize = 16;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+    let threads = if rayon::current_thread_index().is_some() {
+        rayon::current_num_threads().min(THREADS)
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS))
+    };
     let run = items.len().div_ceil(threads).max(least).max(1);
     if items.len() <= run {
         return vec![f(items)];

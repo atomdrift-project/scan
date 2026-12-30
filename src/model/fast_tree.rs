@@ -301,32 +301,117 @@ impl FastTreeBackend {
 
 impl CompactLeq {
     #[inline]
+    fn step_no_nan(nodes: &[CompactNode], features: &[f32], idx: usize) -> usize {
+        let node = nodes[idx];
+        let feature = features[node.feature_id()];
+        std::hint::select_unpredictable(feature <= node.value, idx + 1, node.false_id as usize)
+    }
+
+    #[inline]
+    fn step_with_nan(nodes: &[CompactNode], features: &[f32], idx: usize) -> usize {
+        let node = nodes[idx];
+        let feature = features[node.feature_id()];
+        // Every threshold in CompactLeq is non-NaN, so:
+        // - nan_is_true == false: `feature <= threshold` is false on NaN.
+        // - nan_is_true == true: `!(feature > threshold)` is true on NaN.
+        #[expect(
+            clippy::neg_cmp_op_on_partial_ord,
+            reason = "intentional NaN-as-true: !(NaN > threshold) is true with a single fcmp"
+        )]
+        let leq_nan_true = !(feature > node.value);
+        let go_true = std::hint::select_unpredictable(
+            node.nan_is_true(),
+            leq_nan_true,
+            feature <= node.value,
+        );
+        std::hint::select_unpredictable(go_true, idx + 1, node.false_id as usize)
+    }
+
+    #[inline]
     fn accumulate(&self, features: &[f32]) -> f32 {
         let mut score = 0.0f32;
         let nodes = &self.nodes;
-        for &root in &self.trees {
-            let mut idx = root as usize;
-            loop {
-                let node = nodes[idx];
-                if node.is_leaf() {
-                    score += node.value;
-                    break;
+        let no_nan = features.iter().all(|v| !v.is_nan());
+        let (chunks, remainder) = self.trees.as_chunks::<4>();
+        if no_nan {
+            for &batch in chunks {
+                let mut i0 = batch[0] as usize;
+                let mut i1 = batch[1] as usize;
+                let mut i2 = batch[2] as usize;
+                let mut i3 = batch[3] as usize;
+                loop {
+                    let l0 = nodes[i0].is_leaf();
+                    let l1 = nodes[i1].is_leaf();
+                    let l2 = nodes[i2].is_leaf();
+                    let l3 = nodes[i3].is_leaf();
+                    if l0 & l1 & l2 & l3 {
+                        break;
+                    }
+                    if !l0 {
+                        i0 = Self::step_no_nan(nodes, features, i0);
+                    }
+                    if !l1 {
+                        i1 = Self::step_no_nan(nodes, features, i1);
+                    }
+                    if !l2 {
+                        i2 = Self::step_no_nan(nodes, features, i2);
+                    }
+                    if !l3 {
+                        i3 = Self::step_no_nan(nodes, features, i3);
+                    }
                 }
-                let feature = features[node.feature_id()];
-                // Every threshold in CompactLeq is non-NaN, so:
-                // - nan_is_true == false: `feature <= threshold` is false on NaN.
-                // - nan_is_true == true: `!(feature > threshold)` is true on NaN.
-                #[expect(
-                    clippy::neg_cmp_op_on_partial_ord,
-                    reason = "intentional NaN-as-true: !(NaN > threshold) is true with a single fcmp"
-                )]
-                let leq_nan_true = !(feature > node.value);
-                let go_true = std::hint::select_unpredictable(
-                    node.nan_is_true(),
-                    leq_nan_true,
-                    feature <= node.value,
-                );
-                idx = std::hint::select_unpredictable(go_true, idx + 1, node.false_id as usize);
+                // Sum in exact tree order so floating-point rounding matches the
+                // scalar traversal bit-for-bit.
+                score += nodes[i0].value;
+                score += nodes[i1].value;
+                score += nodes[i2].value;
+                score += nodes[i3].value;
+            }
+            for &root in remainder {
+                let mut idx = root as usize;
+                while !nodes[idx].is_leaf() {
+                    idx = Self::step_no_nan(nodes, features, idx);
+                }
+                score += nodes[idx].value;
+            }
+        } else {
+            for &batch in chunks {
+                let mut i0 = batch[0] as usize;
+                let mut i1 = batch[1] as usize;
+                let mut i2 = batch[2] as usize;
+                let mut i3 = batch[3] as usize;
+                loop {
+                    let l0 = nodes[i0].is_leaf();
+                    let l1 = nodes[i1].is_leaf();
+                    let l2 = nodes[i2].is_leaf();
+                    let l3 = nodes[i3].is_leaf();
+                    if l0 & l1 & l2 & l3 {
+                        break;
+                    }
+                    if !l0 {
+                        i0 = Self::step_with_nan(nodes, features, i0);
+                    }
+                    if !l1 {
+                        i1 = Self::step_with_nan(nodes, features, i1);
+                    }
+                    if !l2 {
+                        i2 = Self::step_with_nan(nodes, features, i2);
+                    }
+                    if !l3 {
+                        i3 = Self::step_with_nan(nodes, features, i3);
+                    }
+                }
+                score += nodes[i0].value;
+                score += nodes[i1].value;
+                score += nodes[i2].value;
+                score += nodes[i3].value;
+            }
+            for &root in remainder {
+                let mut idx = root as usize;
+                while !nodes[idx].is_leaf() {
+                    idx = Self::step_with_nan(nodes, features, idx);
+                }
+                score += nodes[idx].value;
             }
         }
         score + self.base_value

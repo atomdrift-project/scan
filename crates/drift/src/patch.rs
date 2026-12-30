@@ -465,20 +465,31 @@ fn native_strings(
 pub(crate) fn gained_flows(
     file: &cleave::types::FileDiffEntry,
 ) -> impl Iterator<Item = &cleave::types::TraitChange> {
+    const SHELL_PIPELINE: &str = "micro-behaviors/process/deploy/interpreter-stdin/network";
     const DIRECTORIES: &[&str] = &[
         "micro-behaviors/communications/http/request/credential-body-flow",
         "micro-behaviors/communications/http/request/environment-body-flow",
         "micro-behaviors/communications/http/request/header-body-flow",
-        "micro-behaviors/process/deploy/interpreter-stdin/network",
+        SHELL_PIPELINE,
         "objectives/execution/interpreter-stdin/network/shell/process-call",
     ];
     file.scopes
         .traits
         .iter()
         .flat_map(|traits| &traits.added)
-        .filter(|gain| gain.crit >= Criticality::Notable)
+        .filter(|gain| gain.crit >= Criticality::Notable && gain.conf >= 0.76)
         .filter(|gain| {
             DIRECTORIES.iter().any(|prefix| {
+                // Broad pipeline traits also match command strings printed by
+                // programs. Outside shell source, require a process-call flow.
+                if *prefix == SHELL_PIPELINE
+                    && !matches!(
+                        file.file_type.as_deref(),
+                        Some("shell" | "batch" | "powershell")
+                    )
+                {
+                    return false;
+                }
                 gain.id
                     .strip_prefix(prefix)
                     .is_some_and(|rest| rest.starts_with('/') || rest.starts_with("::"))
@@ -1269,6 +1280,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(corroborating_spans(&file), [[40, 12]]);
+    }
+
+    #[test]
+    fn printed_pipeline_traits_need_a_process_call_outside_shell_source() {
+        let mut file: cleave::types::FileDiffEntry = serde_json::from_value(serde_json::json!({
+            "path": "src/index.js", "status": "added", "file_type": "javascript",
+            "scopes": {"traits": {"added": [
+                {"id": "micro-behaviors/process/deploy/interpreter-stdin/network::curl-pipe-shell", "crit": "notable", "conf": 0.95, "trait_section": "micro-behaviors", "spans": [[20, 24]]},
+                {"id": "objectives/execution/interpreter-stdin/network/shell/process-call::fixture", "crit": "notable", "conf": 0.95, "trait_section": "objectives", "spans": [[40, 30]]}
+            ]}}
+        })).unwrap();
+        assert_eq!(flow_spans(&file), [[40, 30]]);
+        file.file_type = Some("shell".to_owned());
+        assert_eq!(flow_spans(&file), [[20, 24], [40, 30]]);
     }
 
     #[test]

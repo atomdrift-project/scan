@@ -766,35 +766,38 @@ impl UploadDoc {
     /// Add a report line for each judged file `retained` kept. `retained` is
     /// the same report [`Self::new`] read, after retention.
     pub(super) fn attach_reports(&mut self, retained: &CompactReport) {
+        use rayon::prelude::*;
+
         let report_nodes = std::mem::take(&mut self.report_nodes);
         let shas = std::mem::take(&mut self.shas);
         let sha_of = |id: u32| shas.get(&id).map(String::as_str);
         let files = &self.files;
-        let reports: Vec<(usize, EncodedReport)> = retained
-            .files
-            .iter()
-            .filter_map(|file| {
-                // Hopper reads a report only beside a verdict.
-                let &line = report_nodes
-                    .get(&file.id)
-                    .filter(|&&l| files[l].judged.is_some())?;
-                let encoded = encode_report_line(file, &sha_of)
-                    .inspect_err(|e| {
-                        tracing::error!(sha256 = %file.sha, error = %e, "upload: report does not serialize");
-                    })
-                    .ok()?;
-                if encoded.text.len() > MAX_LINE {
-                    tracing::warn!(
-                        sha256 = %file.sha,
-                        bytes = encoded.text.len(),
-                        limit = MAX_LINE,
-                        "upload: report longer than one line may be; sent without it",
-                    );
-                    return None;
-                }
-                Some((line, encoded))
-            })
-            .collect();
+        let encode_one = |file: &CompactFile| -> Option<(usize, EncodedReport)> {
+            // Hopper reads a report only beside a verdict.
+            let &line = report_nodes
+                .get(&file.id)
+                .filter(|&&l| files[l].judged.is_some())?;
+            let encoded = encode_report_line(file, &sha_of)
+                .inspect_err(|e| {
+                    tracing::error!(sha256 = %file.sha, error = %e, "upload: report does not serialize");
+                })
+                .ok()?;
+            if encoded.text.len() > MAX_LINE {
+                tracing::warn!(
+                    sha256 = %file.sha,
+                    bytes = encoded.text.len(),
+                    limit = MAX_LINE,
+                    "upload: report longer than one line may be; sent without it",
+                );
+                return None;
+            }
+            Some((line, encoded))
+        };
+        let reports: Vec<(usize, EncodedReport)> = if retained.files.len() >= 16 {
+            retained.files.par_iter().filter_map(encode_one).collect()
+        } else {
+            retained.files.iter().filter_map(encode_one).collect()
+        };
         let count = reports.len();
         for (line, encoded) in reports {
             self.files[line].report = Some(encoded);

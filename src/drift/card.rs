@@ -186,7 +186,9 @@ impl Card {
                 |vote| {
                     if matches!(
                         vote.reason,
-                        ::drift::HeuristicReason::NewObjective
+                        ::drift::HeuristicReason::AddedFileObjective
+                            | ::drift::HeuristicReason::ChangedFileObjective
+                            | ::drift::HeuristicReason::NewObjective
                             | ::drift::HeuristicReason::LinkedObjectives
                     ) && let Some(profile) = vote.profile.as_deref()
                         && let Some(finding) = report

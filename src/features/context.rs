@@ -53,7 +53,7 @@ pub struct ExtractContext {
     pub(super) relative_structure: bool,
     pub(super) explicit_metrics: bool,
     pub(super) metric_reference_year: u32,
-    pub(super) trait_path_depth: usize,
+    pub(crate) trait_path_depth: usize,
     pub(super) tiered_min_crit: [u32; 3],
     pub(super) tiered_branch_min_crit: HashMap<String, u32>,
     pub(super) presence_lookup: NameIndex,
@@ -78,7 +78,7 @@ pub struct ExtractContext {
     pub(super) symbol_trigrams: bool,
     pub(super) suspicious_ngram_counts: bool,
     pub(super) optional_finding_features: bool,
-    pub(super) tiered_slots: Vec<(usize, Vec<String>)>,
+    pub(super) tiered_index: TieredIndex,
     /// Every `crit:` token the spec's crit vocabularies name, alone or inside
     /// a pair or triple: the only ones that can reach a feature. Read from the
     /// bundle, so which trait categories count is the trainer's choice alone.
@@ -166,7 +166,7 @@ impl ExtractContext {
             symbols: has_prefix("symbol:") || has_prefix("symbol_bi:") || has_prefix("symbol_tri:"),
             symbol_bigrams: has_prefix("symbol_bi:"),
             symbol_trigrams: has_prefix("symbol_tri:"),
-            tiered_slots: tiered_slots(spec),
+            tiered_index: TieredIndex::build(spec),
             crit_tokens,
             optional_finding_features: has_prefix("mbc:")
                 || has_prefix("agg:docobf_")
@@ -283,11 +283,8 @@ impl ExtractContext {
         self.write_formula_features(parsed, w); // G8–G10, G12–G14
         self.write_bigram_features(summaries, w, &self.bigram_slots); // G11
         for (index, order) in [2, 3, 4].into_iter().enumerate() {
-            if !self
-                .tiered_slots
-                .iter()
-                .any(|(_, parts)| parts.len() == order)
-            {
+            let by_first = &self.tiered_index.by_order[index];
+            if by_first.is_empty() {
                 continue;
             }
             let tokens = ranked_tiered_path_tokens(
@@ -296,11 +293,34 @@ impl ExtractContext {
                 &self.tiered_branch_min_crit,
                 order,
             );
-            for (slot, parts) in &self.tiered_slots {
-                if parts.len() == order
-                    && parts.iter().all(|part| tokens.binary_search(part).is_ok())
-                {
-                    w.set_slot(*slot, 1.0);
+            if tokens.len() < order {
+                continue;
+            }
+            let mut ids: Vec<u32> = tokens
+                .iter()
+                .filter_map(|t| self.tiered_index.token_to_id.get(t.as_str()).copied())
+                .collect();
+            if ids.len() < order {
+                continue;
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() < order {
+                continue;
+            }
+            let rest_len = order - 1;
+            for (pos, &first) in ids.iter().enumerate() {
+                let Some(rules) = by_first.get(&first) else {
+                    continue;
+                };
+                let tail = &ids[pos..];
+                for &(slot, rest) in rules {
+                    if rest[..rest_len]
+                        .iter()
+                        .all(|id| tail.binary_search(id).is_ok())
+                    {
+                        w.set_slot(slot, 1.0);
+                    }
                 }
             }
         }
@@ -649,22 +669,69 @@ fn keyword_slots(
         .collect()
 }
 
-/// The `tierbi:`/`tiertri:`/`tierquad:` features: each slot with the
-/// `tier:path` tokens that must all be present to set it.
-fn tiered_slots(spec: &FeatureSpec) -> Vec<(usize, Vec<String>)> {
-    spec.feature_names
-        .iter()
-        .enumerate()
-        // Few of a million names are of these families: told by their first
-        // letters, before any is searched for its colon.
-        .filter(|(_, name)| name.starts_with("tier"))
-        .filter_map(|(slot, name)| {
-            let (family, value) = name.split_once(':')?;
-            ["tierbi", "tiertri", "tierquad"]
-                .contains(&family)
-                .then(|| (slot, value.split(" + ").map(str::to_owned).collect()))
-        })
-        .collect()
+/// Inverted index for `tierbi:`/`tiertri:`/`tierquad:` features, keyed by
+/// interned `u32` token IDs and partitioned by order (`[2, 3, 4]`).
+///
+/// A route can carry up to 10,000 tiered features while a single file emits
+/// only a handful of ranked tiered tokens. Indexing each rule by its smallest
+/// token ID avoids scanning all 10,000 rules with string `binary_search` on
+/// every archive member.
+type TierOrderMap = FxHashMap<u32, Vec<(usize, [u32; 3])>>;
+
+#[derive(Debug, Default)]
+pub(super) struct TieredIndex {
+    token_to_id: FxHashMap<String, u32>,
+    /// `by_order[order - 2]` maps `first_id` to `(feature_slot, remaining_ids)`
+    /// (only the first `order - 1` entries of `remaining_ids` are used).
+    by_order: [TierOrderMap; 3],
+}
+
+impl TieredIndex {
+    fn build(spec: &FeatureSpec) -> Self {
+        let mut token_to_id: FxHashMap<String, u32> = FxHashMap::default();
+        let mut by_order: [TierOrderMap; 3] = Default::default();
+        for (slot, name) in spec.feature_names.iter().enumerate() {
+            if !name.starts_with("tier") {
+                continue;
+            }
+            let Some((family, value)) = name.split_once(':') else {
+                continue;
+            };
+            let order = match family {
+                "tierbi" => 2,
+                "tiertri" => 3,
+                "tierquad" => 4,
+                _ => continue,
+            };
+            let mut ids = [0u32; 4];
+            let mut count = 0usize;
+            for part in value.split(" + ") {
+                if count >= 4 {
+                    count = usize::MAX;
+                    break;
+                }
+                let next = u32::try_from(token_to_id.len()).unwrap_or(u32::MAX);
+                let id = *token_to_id.entry(part.to_owned()).or_insert(next);
+                ids[count] = id;
+                count += 1;
+            }
+            if count != order {
+                continue;
+            }
+            ids[..order].sort_unstable();
+            let first = ids[0];
+            let mut rest = [0u32; 3];
+            rest[..order - 1].copy_from_slice(&ids[1..order]);
+            by_order[order - 2]
+                .entry(first)
+                .or_default()
+                .push((slot, rest));
+        }
+        Self {
+            token_to_id,
+            by_order,
+        }
+    }
 }
 
 /// Resolve the `metrics:` family to slots: every [`KEY_METRICS`] entry, then

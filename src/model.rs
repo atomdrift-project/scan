@@ -437,6 +437,13 @@ impl Model {
         }
     }
 
+    /// The general route's trait-path truncation depth, used as the initial
+    /// summary depth when parsing reports for this model.
+    #[must_use]
+    pub(crate) fn trait_path_depth(&self) -> usize {
+        self.tables.ctx.trait_path_depth
+    }
+
     /// Force every registered specialist route to load and validate.
     ///
     /// Normal scanning initializes specialist ONNX graphs on demand from the
@@ -866,7 +873,7 @@ impl Model {
     /// are not built yet. A specialist is a bundle read from disk (the archive
     /// group's feature spec alone is tens of megabytes), and one not built
     /// when its first report arrives is built while that report waits.
-    pub(crate) fn warm<'a>(&self, file_types: impl IntoIterator<Item = &'a str>) {
+    pub fn warm<'a>(&self, file_types: impl IntoIterator<Item = &'a str>) {
         self.routes.warm(file_types);
     }
 

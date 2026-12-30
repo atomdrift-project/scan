@@ -235,21 +235,29 @@ pub(super) fn record_rules(
         })
     };
     let heuristic = change.heuristic(has_sources);
-    let mut reason = None;
-    let (class, level) = heuristic.as_ref().map_or((class, level), |vote| {
-        let independent = classification(vote.verdict);
-        if independent >= class && independent != Classification::Benign {
-            reason = Some(vote.reason.description());
-            (independent, synthesized_level(model, independent, true))
-        } else {
-            (class, level)
-        }
+    let heuristic = heuristic.as_ref().filter(|vote| {
+        let vote = classification(vote.verdict);
+        vote >= class && vote != Classification::Benign
+    });
+    let (class, level) = heuristic.map_or((class, level), |vote| {
+        let class = classification(vote.verdict);
+        (class, synthesized_level(model, class, true))
     });
     let mut stamp = json!({
         "fires_at": level, "base": base, "patch": patch, "engine": crate::VERSION,
     });
-    if let Some(reason) = reason {
-        stamp["reason"] = json!(reason);
+    if let Some(vote) = heuristic {
+        stamp["reason"] = json!(vote.reason.description());
+        stamp["path"] = json!(bounded(&vote.path, 512));
+        if let Some(profile) = &vote.profile {
+            stamp["trait_id"] = json!(bounded(profile, 512));
+        }
+    } else if class != Classification::Benign
+        && let Some((path, finding)) = strongest_diff_finding(change.compared())
+    {
+        stamp["reason"] = json!(bounded(&finding.desc, MAX_REASON_BYTES));
+        stamp["path"] = json!(bounded(path, 512));
+        stamp["trait_id"] = json!(bounded(&finding.id, 512));
     }
     doc.record_diff_rules(model, class, stamp)
 }
@@ -307,9 +315,7 @@ pub(super) fn record_answer(
     }
     let class = classification(answer.verdict());
     let summary = opinion.summary.trim();
-    let reason = summary
-        .get(..summary.floor_char_boundary(MAX_REASON_BYTES))
-        .unwrap_or_default();
+    let reason = bounded(summary, MAX_REASON_BYTES);
     // Deletion/sabotage releases (`StrippedDistribution`) have no added
     // malicious file to quote; the deterministic structural heuristic
     // corroborates the drift LLM without opening a prompt-injection vector.
@@ -327,6 +333,32 @@ pub(super) fn record_answer(
             "reason": reason,
         }),
     )
+}
+
+fn bounded(text: &str, bytes: usize) -> &str {
+    text.get(..text.floor_char_boundary(bytes))
+        .unwrap_or_default()
+}
+
+fn strongest_diff_finding(report: &AnalysisReport) -> Option<(&str, &cleave::Finding)> {
+    report
+        .diff
+        .as_ref()?
+        .files
+        .iter()
+        .flat_map(|file| {
+            file.findings
+                .iter()
+                .map(|finding| (file.path.as_str(), finding))
+        })
+        .filter(|(_, finding)| finding.crit >= Criticality::Suspicious)
+        .max_by(|(path_a, a), (path_b, b)| {
+            a.crit
+                .cmp(&b.crit)
+                .then(a.conf.total_cmp(&b.conf))
+                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| path_b.cmp(path_a))
+        })
 }
 
 /// Use the same evidence gate for interactive and background comparisons.

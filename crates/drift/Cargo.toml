@@ -26,6 +26,7 @@ similar = { version = "3", default-features = false, features = ["std", "text", 
 tar = "0.4.47"
 tempfile = "3"
 tracing = "0.1"
+url = "2.5"
 walkdir = "2.5"
 
 [lints]

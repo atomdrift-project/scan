@@ -560,7 +560,7 @@ fn lane_threads(floor: usize, usable: usize, active: usize) -> Option<usize> {
     if active <= 1 {
         return None;
     }
-    Some((usable / active).clamp(floor, usable.max(floor)))
+    Some(usable.div_ceil(active).clamp(floor, usable.max(floor)))
 }
 
 struct WhaleConfig {
@@ -772,10 +772,19 @@ pub fn whale_slot_usage() -> (usize, usize) {
 /// worker in fifteen minutes, every payload downloaded and then discarded).
 /// It would also hold one of the few slots for a whole slow run, turning
 /// interactive whales away. The worker's own gates bound what it runs.
+/// Very large archives (>= 32 MiB) routinely outlive any short/medium requests
+/// that happened to be active when they entered `whale_lane_for`. Give them a
+/// wider floor so they do not stay stranded on a narrow lane once the box goes
+/// quiet, while keeping 8–32 MiB packages on fair lanes so they do not
+/// oversubscribe concurrent medium requests.
+const WIDE_WHALE_MIN_BYTES: u64 = 32 * 1024 * 1024;
+
 fn whale_lane_for(bytes: u64, background: bool) -> Result<Option<WhaleLane>, WhaleSlotBusy> {
     let cfg = whale_config();
     let floor = if bytes <= SMALL_JOB_MAX_BYTES {
         cfg.small_threads
+    } else if bytes >= WIDE_WHALE_MIN_BYTES && !background {
+        (cfg.physical / cfg.slots).max(cfg.threads)
     } else {
         cfg.threads
     };

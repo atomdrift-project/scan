@@ -912,6 +912,7 @@ fn score(prepared: &Prepared, req: &ClassifyRequest<'_>) -> Result<Scored> {
         &external,
         &fixture_ids,
         root_for_scoring.as_deref(),
+        model.trait_path_depth(),
     );
     // The cleave file_type drives ensemble routing.
     let root = compact.files.first();
@@ -1649,6 +1650,7 @@ fn classify_dependency(
         &HashSet::new(),
         &fixture_ids,
         root_for_scoring.as_deref(),
+        model.trait_path_depth(),
     );
     let mut features = ctx.extract_from_parsed(&parsed);
     if features.len() != model.spec().total_features() {
@@ -1794,9 +1796,10 @@ fn parent_features(
     external: &HashSet<u32>,
     fixture_ids: &HashSet<u32>,
     root: Option<&CompactFile>,
+    depth: usize,
 ) -> ParsedReport {
     if fixture_ids.is_empty() && external.is_empty() {
-        return ParsedReport::from_compact_report(report, needs, None);
+        return ParsedReport::from_compact_report_at_depth(report, needs, None, depth);
     }
     let files: Vec<_> = root
         .into_iter()
@@ -1808,7 +1811,7 @@ fn parent_features(
                 .filter(|file| !fixture_ids.contains(&file.id) && !external.contains(&file.id)),
         )
         .collect();
-    ParsedReport::from_compact_files(&files, needs)
+    ParsedReport::from_compact_files_at_depth(&files, needs, depth)
 }
 
 /// Every analyzed embedded node receives an individual model verdict.
