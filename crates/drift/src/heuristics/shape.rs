@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use cleave::types::{FileDiffEntry, FileStatus, SymbolKind, TraitChange};
-use cleave::{AnalysisReport, Criticality};
+use cleave::types::{DiffReportV1, FileDiffEntry, FileStatus, SymbolKind, TraitChange};
+use cleave::{AnalysisReport, Criticality, Unit};
 use serde_json::Value;
 
-use super::{Heuristic, Reason, Verdict, family};
+use super::{Heuristic, ROOT, Reason, Verdict, family};
 use crate::{
     diff_path,
     patch::{self, Content, DECODED},
@@ -26,12 +26,47 @@ fn review(reason: Reason, path: &str, detail: String) -> Heuristic {
     }
 }
 
+pub(super) fn stripped_distribution(
+    diff: &DiffReportV1,
+    families: &HashSet<&str>,
+) -> Option<Heuristic> {
+    const DEGRADE: &str = "objectives/impact/degrade/dependency";
+    const DIST: &str = "objectives/supply-chain/trojanized/dist";
+    if !families.contains(DEGRADE) || !families.contains(DIST) {
+        return None;
+    }
+    let s = &diff.summary;
+    let retained = s.files_changed.saturating_add(s.files_unchanged);
+    if s.files_removed < 16 || s.files_removed < retained.saturating_mul(4) || s.files_added != 0 {
+        return None;
+    }
+    let root = diff.files.iter().find(|f| f.path == ROOT)?;
+    let gains = &root.scopes.traits.as_ref()?.added;
+    let reported = |group| {
+        gains
+            .iter()
+            .any(|g| g.crit >= Criticality::Notable && g.conf >= 0.9 && family(&g.id) == group)
+    };
+    (reported(DEGRADE) && reported(DIST)).then(|| {
+        review(
+            Reason::StrippedDistribution,
+            ROOT,
+            format!("{} files removed · {retained} retained", s.files_removed),
+        )
+    })
+}
+
 pub(super) fn assess(
     compared: &AnalysisReport,
     families: &HashSet<&str>,
     sources: Option<(&Path, &Path)>,
 ) -> Option<Heuristic> {
     let diff = compared.diff.as_ref()?;
+    if diff.release.unit == Unit::Patch
+        && let Some(hit) = added_install_hook(&diff.files)
+    {
+        return Some(hit);
+    }
     let delta = compared.values_tree.as_deref()?.get("delta")?;
     let summary = &diff.summary;
     // Isomer's compact-change bound. Larger rewrites need specific evidence.
@@ -42,6 +77,9 @@ pub(super) fn assess(
         > 16
     {
         return None;
+    }
+    if let Some(hit) = hidden_build_dependency(&diff.files, families) {
+        return Some(hit);
     }
     for entry in delta
         .get("entrypoints")
@@ -74,7 +112,66 @@ pub(super) fn assess(
             return Some(hit);
         }
     }
-    disproportion(delta, families.len()).or_else(|| concentrated(compared, families, sources?))
+    disproportion(delta, families).or_else(|| concentrated(compared, families, sources?))
+}
+
+fn added_install_hook(files: &[FileDiffEntry]) -> Option<Heuristic> {
+    // Read the manifest diff: trait families can already exist elsewhere in
+    // the archive, and a changed command is different from a new hook.
+    for file in files {
+        if file.status != FileStatus::Changed || file.file_type.as_deref() != Some("package.json") {
+            continue;
+        }
+        let Some(kv) = &file.scopes.kv else {
+            continue;
+        };
+        for field in &kv.added {
+            if let Some(hook @ ("preinstall" | "install" | "postinstall")) =
+                field.path.strip_prefix("scripts.")
+                && field
+                    .value
+                    .as_str()
+                    .is_some_and(|cmd| !cmd.trim().is_empty())
+            {
+                return Some(review(
+                    Reason::NewInstallHook,
+                    &file.path,
+                    format!("New npm {hook} script"),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn hidden_build_dependency(files: &[FileDiffEntry], families: &HashSet<&str>) -> Option<Heuristic> {
+    const LOOKALIKE: &str = "objectives/supply-chain/impersonation/typosquat";
+    const HIDDEN: &str = "objectives/supply-chain/trojanized/hidden-dependency";
+    if !families.contains(LOOKALIKE) || !families.contains(HIDDEN) {
+        return None;
+    }
+    let has_lookalike = |file: &FileDiffEntry| {
+        matches!(file.status, FileStatus::Added | FileStatus::Changed)
+            && evidence(file).any(|gain| gain.conf >= 0.9 && family(&gain.id) == LOOKALIKE)
+    };
+    let manifest = files.iter().find(|file| {
+        let path = Path::new(diff_path(&file.path));
+        path.file_name().is_some_and(|name| name == "Cargo.toml")
+            && has_lookalike(file)
+            && files.iter().any(|lock| {
+                let lock_path = Path::new(diff_path(&lock.path));
+                lock_path
+                    .file_name()
+                    .is_some_and(|name| name == "Cargo.lock")
+                    && lock_path.parent() == path.parent()
+                    && has_lookalike(lock)
+            })
+    })?;
+    Some(review(
+        Reason::HiddenBuildDependency,
+        &manifest.path,
+        "New impersonation evidence in both Cargo.toml and Cargo.lock".into(),
+    ))
 }
 
 fn source_file(file: &FileDiffEntry) -> bool {
@@ -89,17 +186,20 @@ fn source_file(file: &FileDiffEntry) -> bool {
 
 // Count families, not individual rules, repeated members or severity. A
 // replacement that retires much of the old behavior isn't an additive change.
-fn disproportion(delta: &Value, added: usize) -> Option<Heuristic> {
+fn disproportion(delta: &Value, families: &HashSet<&str>) -> Option<Heuristic> {
+    let added = families.len();
+    if added < 8
+        || !families
+            .iter()
+            .any(|group| group.starts_with("objectives/"))
+    {
+        return None;
+    }
     let before = delta.get("behavior_families_before")?.as_u64()?;
     let after = delta.get("behavior_families_after")?.as_u64()?;
     let gained = u64::try_from(added).ok()?;
     let lost = before.checked_add(gained)?.checked_sub(after)?;
-    if before == 0
-        || gained < 8
-        || gained > after
-        || gained < after.div_ceil(2)
-        || lost > gained / 2
-    {
+    if before == 0 || gained > after || gained < after.div_ceil(2) || lost > gained / 2 {
         return None;
     }
     Some(review(

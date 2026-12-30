@@ -14,7 +14,7 @@ use ::drift::{Answer, Change};
 use super::{Judge, Side, Traits, ask, classification};
 use crate::Classification;
 use crate::analysis::Analysis;
-use crate::engine::{UploadDoc, synthesized_level, trait_floor};
+use crate::engine::{ClassifyRequest, UploadDoc, classify_report, synthesized_level, trait_floor};
 use crate::interpret::{FindingSeverity, LlmCaller};
 use crate::model::{Decision, Level, Model};
 
@@ -64,7 +64,8 @@ pub fn record_measured(
         .as_ref()
         .filter(|_| admits_drift_llm(change.compared()));
     let patch = patch_digest(change, interpret.is_some())?;
-    record_rules(change, base, &patch, size, model, doc)?;
+    record_rules(change, base, &patch, size, model, doc, true)?;
+    record_ml(change, base, &patch, model, &analysis.options(), doc);
 
     if let Some(cfg) = interpret {
         let judge = Judge {
@@ -119,7 +120,7 @@ pub fn record_stored_rules(
         return Ok(());
     }
     let patch = stored_diff_digest(change)?;
-    record_rules(change, base, &patch, size, model, doc)
+    record_rules(change, base, &patch, size, model, doc, false)
 }
 
 fn stored_diff_digest(change: &Change<'_>) -> Result<String> {
@@ -147,6 +148,7 @@ pub(super) fn record_rules(
     size: u64,
     model: &Model,
     doc: &mut UploadDoc,
+    has_sources: bool,
 ) -> Result<()> {
     let Some(decision) = doc.verdict() else {
         return Ok(());
@@ -176,14 +178,59 @@ pub(super) fn record_rules(
             (f.class, f.level)
         })
     };
-    doc.record_diff_rules(
-        model,
-        class,
-        json!({
-            "fires_at": level,
-            "base": base, "patch": patch, "engine": crate::VERSION,
-        }),
-    )
+    let heuristic = change.heuristic(has_sources);
+    let mut reason = None;
+    let (class, level) = heuristic.as_ref().map_or((class, level), |vote| {
+        let independent = classification(vote.verdict);
+        if independent >= class && independent != Classification::Benign {
+            reason = Some(vote.reason.description());
+            (independent, synthesized_level(model, independent, true))
+        } else {
+            (class, level)
+        }
+    });
+    let mut stamp = json!({
+        "fires_at": level, "base": base, "patch": patch, "engine": crate::VERSION,
+    });
+    if let Some(reason) = reason {
+        stamp["reason"] = json!(reason);
+    }
+    doc.record_diff_rules(model, class, stamp)
+}
+
+pub(super) fn record_ml(
+    change: &Change<'_>,
+    base: &str,
+    patch: &str,
+    model: &Model,
+    options: &cleave::AnalysisOptions,
+    doc: &mut UploadDoc,
+) {
+    let score = change.with_changed_members(|path| {
+        let report = cleave::analyze_file(path, options)?;
+        let req = ClassifyRequest {
+            cancellation: options.cancellation.as_ref(),
+            ..ClassifyRequest::new("changed release members", path, model)
+        };
+        Ok(classify_report(report, req)?.result.model)
+    });
+    let result = score.and_then(|score| {
+        if let Some(score) = score {
+            let info = model.info();
+            doc.record_diff_ml(
+                score.class,
+                json!({
+                    "base": base, "patch": patch, "engine": crate::VERSION,
+                    "fires_at": score.level, "prob": score.probability,
+                    "model": format!("v{}.{}", info.version, info.abi_version),
+                }),
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "drift ML unavailable");
+    }
 }
 
 pub(super) fn record_answer(
@@ -207,9 +254,11 @@ pub(super) fn record_answer(
         .unwrap_or_default();
     doc.record_diff_llm(
         class,
+        opinion.verified_hostile_path.is_some(),
         json!({
             "fires_at": synthesized_level(model, class, false),
-            "base": base, "patch": patch, "grade": opinion.grade,
+            "base": base, "patch": patch,
+            "corroborated": opinion.verified_hostile_path.is_some(),
             "reason": reason,
         }),
     )

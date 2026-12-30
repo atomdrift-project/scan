@@ -128,6 +128,11 @@ composite_rules:
             "d3adcfb561893e55dd5119240e331df155b283bf9000f5167cd487e572292d9f"
         );
         assert_eq!(juror["patch"].as_str().map(str::len), Some(64));
+        let ml = &recorded["drift_ml"];
+        assert_eq!(ml["base"], juror["base"]);
+        assert_eq!(ml["patch"], juror["patch"]);
+        assert_eq!(ml["class"], ordinary["ml"]["class"]);
+        assert_eq!(ml["prob"], ordinary["ml"]["prob"]);
         assert!(recorded.get("drift_llm").is_none());
     }
     Ok(())

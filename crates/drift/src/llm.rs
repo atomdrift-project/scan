@@ -1016,15 +1016,24 @@ fn parse(reply: &str) -> Option<Opinion> {
 }
 
 impl Answer {
-    /// The model's verdict after checking its cited evidence.
+    /// The classification returned by the model.
     #[must_use]
     pub fn verdict(&self) -> Verdict {
-        if matches!(self, Self::Opinion(opinion) if opinion.verified_hostile_path.is_some()) {
-            Verdict::Hostile
-        } else if self.alarmed() {
-            Verdict::Suspicious
-        } else {
-            Verdict::Benign
+        match self {
+            Self::Opinion(opinion) => opinion.grade,
+            Self::Error(_) => Verdict::Benign,
+        }
+    }
+
+    /// How much the cited evidence may move the combined verdict.
+    pub(crate) fn blend_vote(&self) -> Verdict {
+        match self {
+            Self::Opinion(opinion)
+                if opinion.grade == Verdict::Hostile && opinion.verified_hostile_path.is_none() =>
+            {
+                Verdict::Suspicious
+            }
+            _ => self.verdict(),
         }
     }
 
@@ -1295,10 +1304,13 @@ mod tests {
         let opinion = parse(reply).unwrap();
         assert_eq!(opinion.changes[0].description, "opens\\u{1b}[31m a socket");
         assert_eq!(opinion.changes[0].grade, Verdict::Hostile);
-        assert!(
-            Answer::Opinion(opinion).alarmed(),
-            "one grave change is enough"
-        );
+        let answer = Answer::Opinion(opinion);
+        assert!(answer.alarmed(), "one grave change warrants attention");
+        assert_eq!(answer.blend_vote(), Verdict::Benign);
+
+        let hostile = Answer::Opinion(parse(r#"{"grade":"hostile"}"#).unwrap());
+        assert_eq!(hostile.verdict(), Verdict::Hostile);
+        assert_eq!(hostile.blend_vote(), Verdict::Suspicious);
 
         let calm = parse(r#"{"grade":"benign"}"#).unwrap();
         assert!(!Answer::Opinion(calm).alarmed());

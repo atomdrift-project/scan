@@ -76,22 +76,38 @@ pub(crate) fn changes(
     options: &cleave::AnalysisOptions,
     scanner: &dyn Scanner,
 ) -> Result<Option<Grade>> {
+    with_changes(old, new, compared, |path| {
+        grade(path, "", traits, options, scanner).context("grading the changes")
+    })
+}
+
+pub(crate) fn with_changes<T>(
+    old: &Path,
+    new: &Path,
+    compared: &cleave::AnalysisReport,
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<Option<T>> {
     let Some(diff) = &compared.diff else {
         return Ok(None);
     };
+    let mut material = diff
+        .files
+        .iter()
+        .filter(|file| {
+            matches!(file.status, FileStatus::Added | FileStatus::Changed)
+                && file.path != ROOT
+                && !file.path.contains(DECODED)
+        })
+        .peekable();
+    if material.peek().is_none() {
+        return Ok(None);
+    }
     let dir = tempfile::Builder::new().prefix("drift-").tempdir()?;
     let path = dir.path().join("changes.tar");
     let mut archive = tar::Builder::new(std::fs::File::create(&path)?);
     let (_, reader) = readers(old, new)?;
     let mut members = 0_usize;
-    for file in &diff.files {
-        // An artifact that is one file is its own change.
-        if !matches!(file.status, FileStatus::Added | FileStatus::Changed)
-            || file.path == ROOT
-            || file.path.contains(DECODED)
-        {
-            continue;
-        }
+    for file in material {
         let Content::Bytes(bytes) = reader.read(&file.path)? else {
             tracing::debug!(path = %file.path, "change not scored: inside a nested archive");
             continue;
@@ -113,13 +129,7 @@ pub(crate) fn changes(
     if members == 0 {
         return Ok(None);
     }
-    let graded = grade(&path, "", traits, options, scanner).context("grading the changes")?;
-    tracing::debug!(
-        members,
-        probability = graded.score.probability,
-        "changes graded on their own"
-    );
-    Ok(Some(graded))
+    read(&path).map(Some)
 }
 
 fn grade(

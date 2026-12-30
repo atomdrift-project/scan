@@ -83,8 +83,14 @@ one hostile trait or two suspicious traits on a file warrant a suspicious
 reading. A file below both thresholds reads benign. In standalone scans, `review`
 and `clear` leave the verdict unchanged.
 
-[Artifact grading](grading.md) combines `ml`, `floor` and `llm` with
-`drift_heuristic` and `drift_llm` when a comparison is attached. For a
+[Artifact grading](grading.md) blends the file and drift evidence into
+`verdict.class`. A comparison can carry `drift_heuristic`, `drift_llm`, and
+`drift_ml` opinions. A judge's `class` is its own verdict.
+The optional `drift_llm.corroborated` flag informs the combined verdict.
+`drift_ml` scores the changed content with the file model and shares the
+same baseline and patch identifiers as the other drift judges. The blend
+already uses the file model, so this second reading of related bytes
+contributes no additional model weight. For a
 `pe` artifact, `scanners.clamav` can vote even without a comparison.
 When that vote changes the result, `verdict.by` reads `clamav`.
 A `review` can second a hostile vote. Read `verdict.class` and

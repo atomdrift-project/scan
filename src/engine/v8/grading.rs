@@ -32,6 +32,8 @@ pub(super) struct Panel {
     rules: Option<Classification>,
     pub(super) clamav: Option<Classification>,
     llm: Option<Classification>,
+    #[serde(default)]
+    llm_uncorroborated: bool,
     grid_max: u16,
 }
 
@@ -54,7 +56,7 @@ impl UploadDoc {
         }
     }
 
-    /// A fresh pair replaces both votes even if its LLM is skipped or cancelled.
+    /// A fresh pair replaces its previous votes even if some judges abstain.
     pub(crate) fn record_diff_rules(
         &mut self,
         model: &Model,
@@ -71,11 +73,33 @@ impl UploadDoc {
         self.drift.push((Juror::DriftHeuristic, raw));
         self.panel.rules = Some(rules);
         self.panel.llm = None;
+        self.panel.llm_uncorroborated = false;
         Ok(())
     }
 
     pub(crate) fn record_diff_llm(
         &mut self,
+        class: Classification,
+        corroborated: bool,
+        object: Value,
+    ) -> anyhow::Result<()> {
+        self.record_diff_opinion(Juror::DriftLlm, class, object)?;
+        self.panel.llm = Some(class);
+        self.panel.llm_uncorroborated = !corroborated;
+        Ok(())
+    }
+
+    pub(crate) fn record_diff_ml(
+        &mut self,
+        class: Classification,
+        object: Value,
+    ) -> anyhow::Result<()> {
+        self.record_diff_opinion(Juror::DriftMl, class, object)
+    }
+
+    fn record_diff_opinion(
+        &mut self,
+        juror: Juror,
         class: Classification,
         mut object: Value,
     ) -> anyhow::Result<()> {
@@ -92,9 +116,8 @@ impl UploadDoc {
         );
         object["class"] = class.as_str().into();
         let raw = opinion(object)?;
-        self.drift.truncate(1);
-        self.drift.push((Juror::DriftLlm, raw));
-        self.panel.llm = Some(class);
+        self.drift.retain(|(existing, _)| *existing != juror);
+        self.drift.push((juror, raw));
         Ok(())
     }
 
@@ -133,6 +156,7 @@ impl Panel {
         Self {
             rules: None,
             llm: None,
+            llm_uncorroborated: false,
             clamav: None,
             grid_max,
         }
@@ -145,6 +169,7 @@ impl Panel {
     pub(super) fn clear_drift(&mut self) {
         self.rules = None;
         self.llm = None;
+        self.llm_uncorroborated = false;
     }
 
     /// Steer `base` upward using independent corroborating jurors.
@@ -161,6 +186,7 @@ impl Panel {
         let floor = floor.unwrap_or(Benign);
         let file_llm = file_llm.unwrap_or(Benign);
         let diff_llm = self.llm.unwrap_or(Benign);
+        let diff_llm_hostile = diff_llm == Hostile && !self.llm_uncorroborated;
         let rules = self.rules.unwrap_or(Benign);
         let clamav = self.clamav.unwrap_or(Benign);
 
@@ -176,12 +202,11 @@ impl Panel {
         };
         // Both interpreters read publisher-controlled text: if file_llm already
         // escalated `base`, only apply any incremental strength from diff_llm.
-        let diff_llm_k = match (file_llm, diff_llm) {
-            (Suspicious, Hostile) => DRIFT_LLM_H / DRIFT_LLM_S,
-            (file, diff) if diff <= file => 1,
-            (_, Hostile) => DRIFT_LLM_H,
-            (_, Suspicious) => DRIFT_LLM_S,
-            (_, Benign) => 1,
+        let diff_llm_k = match (file_llm, diff_llm_hostile) {
+            (Suspicious, true) => DRIFT_LLM_H / DRIFT_LLM_S,
+            (Benign, true) => DRIFT_LLM_H,
+            (Benign, false) if diff_llm != Benign => DRIFT_LLM_S,
+            _ => 1,
         };
         let panel_alarm = rules_k > 1 || diff_llm_k > 1 || clamav_k > 1;
         // Avoid double-counting `floor` when it already lifted `base`.
@@ -208,7 +233,7 @@ impl Panel {
         let any_hostile = base.class == Hostile
             || file_llm == Hostile
             || rules == Hostile
-            || diff_llm == Hostile
+            || diff_llm_hostile
             || clamav == Hostile
             || floor == Hostile;
 
@@ -263,6 +288,7 @@ mod tests {
             rules: Some(rules),
             clamav: None,
             llm,
+            llm_uncorroborated: false,
             grid_max: 32767,
         }
     }
@@ -436,7 +462,7 @@ mod tests {
                     Juror::DriftHeuristic,
                     opinion(stamp.clone()).expect("rules"),
                 ));
-                doc.record_diff_llm(H, stamp.clone())
+                doc.record_diff_llm(H, true, stamp.clone())
                     .expect("verified grade");
             };
             let mut reverse = doc.clone();
@@ -552,6 +578,35 @@ mod tests {
     }
 
     #[test]
+    fn drift_judges_keep_their_classes_and_share_one_comparison() {
+        let mut doc = document(ml(B, Clean));
+        doc.panel = comparison(B, None);
+        let stamp = serde_json::json!({"base":"before", "patch":"change"});
+        doc.drift.push((
+            Juror::DriftHeuristic,
+            opinion(serde_json::json!({"base":"before", "patch":"change", "class":"benign"}))
+                .expect("rules"),
+        ));
+        doc.record_diff_ml(B, stamp.clone()).expect("model");
+        doc.record_diff_llm(H, false, stamp.clone())
+            .expect("uncorroborated assessment");
+        assert_eq!(doc.verdict(), Some(ml(S, At(3312))));
+        doc.record_diff_llm(H, true, stamp)
+            .expect("corroborated assessment");
+        assert_eq!(doc.verdict(), Some(ml(S, At(1104))));
+        assert_eq!(doc.drift.len(), 3);
+        for (juror, object) in &doc.drift {
+            let object: Value = serde_json::from_str(object.get()).expect("object");
+            if *juror == Juror::DriftLlm {
+                assert_eq!(object["class"], "hostile");
+                assert!(object.get("grade").is_none());
+            } else if *juror == Juror::DriftMl {
+                assert_eq!(object["class"], "benign");
+            }
+        }
+    }
+
+    #[test]
     fn a_different_patch_or_baseline_cannot_second_an_opinion() {
         let mut doc = document(ml(B, Clean));
         doc.panel = comparison(H, None);
@@ -563,10 +618,11 @@ mod tests {
         for key in ["base", "patch"] {
             let mut other = stamp.clone();
             other[key] = "different".into();
-            assert!(doc.record_diff_llm(S, other).is_err());
+            assert!(doc.record_diff_llm(S, false, other).is_err());
             assert_eq!(doc.verdict(), Some(ml(S, At(1104))));
         }
-        doc.record_diff_llm(H, stamp).expect("matching opinion");
+        doc.record_diff_llm(H, true, stamp)
+            .expect("matching opinion");
         assert_eq!(doc.verdict(), Some(ml(H, At(184))));
     }
 }

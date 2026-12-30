@@ -537,6 +537,21 @@ fn embedded_shell(
     strings
 }
 
+/// Parse a bounded HTTP literal beginning at the supplied offset.
+pub(super) fn http_literal(rest: &[u8]) -> Option<(&str, &str)> {
+    if !rest.starts_with(b"https://") && !rest.starts_with(b"http://") {
+        return None;
+    }
+    let end = rest
+        .iter()
+        .take(181)
+        .position(|b| !matches!(b, b'!'..=b'~') || matches!(b, b'"' | b'\'' | b'<' | b'>'))?;
+    let url = std::str::from_utf8(&rest[..end]).ok()?;
+    let (_, destination) = url.split_once("://")?;
+    let host = destination.split(['/', '?', '#', ':']).next()?;
+    host.contains('.').then_some((url, host))
+}
+
 /// A binary can contain a URL even when a reported leaf has no direct text
 /// at its offset. A URL is a lead for interpretation, with no execution claim.
 fn new_http_urls(old: &[u8], new: &[u8]) -> Vec<String> {
@@ -544,20 +559,9 @@ fn new_http_urls(old: &[u8], new: &[u8]) -> Vec<String> {
     memchr::memmem::find_iter(new, b"http")
         .take(32)
         .filter_map(|offset| {
-            let rest = &new[offset..];
-            if !rest.starts_with(b"https://") && !rest.starts_with(b"http://") {
-                return None;
-            }
-            let end = rest.iter().take(181).position(|b| {
-                !matches!(b, b'!'..=b'~') || matches!(b, b'"' | b'\'' | b'<' | b'>')
-            })?;
-            let url = std::str::from_utf8(&rest[..end]).ok()?;
-            let (_, destination) = url.split_once("://")?;
-            let host = destination.split(['/', '?', '#', ':']).next()?;
-            (host.contains('.')
-                && seen.insert(url)
-                && memchr::memmem::find(old, url.as_bytes()).is_none())
-            .then(|| url.to_owned())
+            let (url, _) = http_literal(&new[offset..])?;
+            (seen.insert(url) && memchr::memmem::find(old, url.as_bytes()).is_none())
+                .then(|| url.to_owned())
         })
         .take(4)
         .collect()

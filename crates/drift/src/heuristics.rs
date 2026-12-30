@@ -1,5 +1,6 @@
 //! A deterministic vote based on combinations of newly recorded capabilities.
 
+mod corroboration;
 mod shape;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,6 +49,8 @@ pub enum Reason {
     LinkedObjectives,
     /// An unusually large share of the artifact's capabilities is new.
     BehaviorExpansion,
+    /// The published package lost most of its contents and its entrypoint.
+    StrippedDistribution,
     /// A few changed lines add execution and other capabilities.
     ConcentratedExecution,
     /// A package entrypoint gains platform-specific download, write and launch behavior.
@@ -56,6 +59,20 @@ pub enum Reason {
     DependencyApi,
     /// A narrow release adds dependency impersonation evidence and more unused dependencies.
     UnusedDependency,
+    /// Cargo manifest and lockfile both gain evidence of a hidden lookalike dependency.
+    HiddenBuildDependency,
+    /// A dependency disguise and a nested package install cite the same hook.
+    NestedInstall,
+    /// A package runner and new window controls are part of one task.
+    PackageTask,
+    /// A new credential theft profile cites header fields inside a POST request.
+    CredentialPost,
+    /// A new file sends credentials in a request and suppresses request failure.
+    SuppressedCredentialPost,
+    /// A new lifecycle hook pipes a network download into an interpreter.
+    DownloadedHook,
+    /// A patch adds a script that runs automatically during installation.
+    NewInstallHook,
     /// Remote code loading appears alongside concealed access to application state.
     ConcealedScriptLoading,
     /// A backdoor profile shares a location with a new execution trigger.
@@ -74,6 +91,10 @@ pub enum Reason {
     MinerLaunch,
     /// Hidden content accompanies remote evaluation and persistence.
     HiddenRemoteExecution,
+    /// An added decoded script injects remote code and captures browser input.
+    ScriptInjectionAndTheft,
+    /// Added decoded code rewrites transfers through an obfuscated interceptor.
+    ObfuscatedTransferHijack,
     /// Build-time and transformed execution cite the same shell invocation.
     BuildExecution,
     /// Independent sites corroborate a server execution profile.
@@ -82,10 +103,14 @@ pub enum Reason {
     MaskedBackdoor,
     /// A less trusted replacement gains raw disk access and wiping.
     DestructiveReplacement,
+    /// A build recipe adds a recursive root deletion command.
+    DestructiveBuild,
     /// A theft profile shares new evidence with credential access.
     CredentialTheft,
     /// A theft profile shares new evidence with an outbound transfer.
     TheftUpload,
+    /// Two credential value profiles cite separate requests to one new host.
+    RepeatedCredentialPost,
     /// Concealed credential access, theft and propagation occur together.
     CredentialPropagation,
     /// A new implant profile cites the shell, HTTP and host query imports
@@ -101,12 +126,28 @@ impl Reason {
             Self::NewObjective => "New objective matched at multiple locations",
             Self::LinkedObjectives => "Two new objective families share a match",
             Self::BehaviorExpansion => "At least half of behavior families are new",
+            Self::StrippedDistribution => {
+                "Published package stripped most files and lost its runtime entrypoint"
+            }
             Self::ConcentratedExecution => {
                 "New execution and related behavior in at most three lines"
             }
             Self::RuntimeDelivery => "Entrypoint adds downloads, file writes and process launch",
             Self::DependencyApi => "New public API matches a floating pre-1.0 dependency",
             Self::UnusedDependency => "New lookalike dependency and more unused dependencies",
+            Self::HiddenBuildDependency => {
+                "Cargo manifest and lockfile gain a hidden lookalike dependency"
+            }
+            Self::NestedInstall => {
+                "Dependency masquerade pattern overlaps a nested package install"
+            }
+            Self::PackageTask => "Package runner task adds window controls",
+            Self::CredentialPost => "New credential theft pattern in HTTP POST headers",
+            Self::SuppressedCredentialPost => {
+                "New file posts credentials and suppresses request failure"
+            }
+            Self::DownloadedHook => "New lifecycle hook pipes a download into an interpreter",
+            Self::NewInstallHook => "Patch adds an automatic install hook",
             Self::ConcealedScriptLoading => {
                 "Obfuscated remote script loading and data theft indicators"
             }
@@ -118,14 +159,22 @@ impl Reason {
             Self::HiddenRemoteExecution => {
                 "New hidden payload, remote code execution and persistence"
             }
+            Self::ScriptInjectionAndTheft => {
+                "New hidden script injects remote code and steals input"
+            }
+            Self::ObfuscatedTransferHijack => "New obfuscated interceptor rewrites transfers",
             Self::BuildExecution => "Build now executes transformed input through a shell",
             Self::GatedExecution => "New web shell execution backed by three distinct source sites",
             Self::MaskedBackdoor => "New file-triggered backdoor with log masking",
             Self::DestructiveReplacement => {
                 "Signature trust fell as raw disk access and wiping appeared"
             }
+            Self::DestructiveBuild => "Build recipe adds recursive filesystem deletion",
             Self::CredentialTheft => "New credential access and theft patterns share evidence",
             Self::TheftUpload => "New data theft and upload patterns share evidence",
+            Self::RepeatedCredentialPost => {
+                "Two credential theft patterns in POST headers to the same new host"
+            }
             Self::CredentialPropagation => "Concealed credential theft and package propagation",
             Self::NativeImplant => "New HTTP, shell and hostname APIs with concealed strings",
             Self::NativeShellAndHttp => "New HTTP client, shell execution API, and hidden strings",
@@ -176,7 +225,16 @@ fn signal(family: &str, novel: bool) -> u16 {
 // A composite and its underlying atoms can appear in the same directory.
 // Count distinct nonempty sites, never the number of matching trait names.
 fn multiple_sites(gain: &TraitChange) -> bool {
-    let mut offsets = gain.spans.iter().filter(|s| s[1] != 0).map(|s| s[0]);
+    two_sites(gain, |_| true)
+}
+
+fn two_sites(gain: &TraitChange, mut include: impl FnMut([u64; 2]) -> bool) -> bool {
+    let mut offsets = gain
+        .spans
+        .iter()
+        .copied()
+        .filter(|s| s[1] != 0 && include(*s))
+        .map(|s| s[0]);
     offsets
         .next()
         .is_some_and(|first| offsets.any(|next| next != first))
@@ -195,16 +253,57 @@ struct Objective<'a> {
     path: &'a str,
     primary: &'a TraitChange,
     support: Option<&'a TraitChange>,
+    requests: Option<[&'a [u64; 2]; 2]>,
 }
 
+const CREDENTIAL: &str = "objectives/exfiltration/stealer/credential";
+
 impl<'a> Objectives<'a> {
+    // A single request warrants review. Only distinct credential value
+    // profiles in disjoint POSTs can trigger a destination check.
+    fn credential_posts(
+        &mut self,
+        path: &'a str,
+        gains: &'a [TraitChange],
+    ) -> Option<&'a TraitChange> {
+        let mut first = None;
+        let mut posts: Vec<(&TraitChange, &[u64; 2])> = Vec::new();
+        for gain in strong_in(gains, CREDENTIAL) {
+            let Some(request) = credential_post(gain, gains) else {
+                continue;
+            };
+            first.get_or_insert(gain);
+            if path.contains(DECODED)
+                || !gain
+                    .id
+                    .starts_with("objectives/exfiltration/stealer/credential/value/")
+            {
+                continue;
+            }
+            for &(other, prior) in &posts {
+                if other.id != gain.id && disjoint(*prior, *request) {
+                    self.thefts.push(Objective {
+                        path,
+                        primary: gain,
+                        support: Some(other),
+                        requests: Some([prior, request]),
+                    });
+                }
+            }
+            posts.push((gain, request));
+        }
+        first
+    }
+
     fn theft_vote(
         &self,
         compared: &AnalysisReport,
         sources: Option<(&Path, &Path)>,
     ) -> Option<Heuristic> {
         let hit = verified(&self.thefts, compared, Some(sources?))?;
-        let reason = if hit.support?.id.starts_with("objectives/credential-access/") {
+        let reason = if hit.requests.is_some() {
+            Reason::RepeatedCredentialPost
+        } else if hit.support?.id.starts_with("objectives/credential-access/") {
             Reason::CredentialTheft
         } else {
             Reason::TheftUpload
@@ -219,6 +318,9 @@ impl<'a> Objectives<'a> {
         narrow: bool,
         sources: Option<(&Path, &Path)>,
     ) -> Option<Heuristic> {
+        if let Some(vote) = shape::stripped_distribution(compared.diff.as_ref()?, families) {
+            return Some(vote);
+        }
         if narrow && let Some(vote) = shape::assess(compared, families, sources) {
             // Retain the most useful file and profiles for a release-wide shift.
             if vote.reason == Reason::BehaviorExpansion
@@ -252,6 +354,7 @@ impl<'a> Objectives<'a> {
             path,
             primary: gain,
             support: None,
+            requests: None,
         };
         if group.starts_with("objectives/exfiltration/stealer/") && !path.contains(DECODED) {
             self.thefts.extend(
@@ -259,6 +362,18 @@ impl<'a> Objectives<'a> {
                     .iter()
                     .filter_map(|other| candidate.theft(other, novel)),
             );
+        }
+        // A new theft trait can share a family with unrelated baseline code.
+        // Only its verified pairing above may use an existing family.
+        if !novel.contains(group) {
+            return;
+        }
+        // Template delimiters can match multiple sites in ordinary templates.
+        // Require the source-template profile to be supported by distinct atoms.
+        if group == "objectives/command-and-control/webshell/source-template"
+            && !corroborated_execution(gain, gains)
+        {
+            return;
         }
         for &span in gain.spans.iter().filter(|s| s[1] > 0) {
             let previous = sites.entry(span).or_insert((group, gain));
@@ -275,7 +390,9 @@ impl<'a> Objectives<'a> {
             }
         }
         if candidate.support.is_none() {
-            if self.linked.is_none() {
+            // Collection is often a legitimate application feature. Require
+            // another objective at the same site to call its addition suspicious.
+            if self.linked.is_none() && !group.starts_with("objectives/collection/") {
                 self.singles.push(candidate);
             }
             return;
@@ -311,13 +428,12 @@ impl<'a> Objective<'a> {
         {
             return None;
         }
-        let independent = self.primary.spans.iter().any(|&[start, len]| {
-            len > 0
-                && support.spans.iter().all(|&[other, size]| {
-                    size == 0
-                        || start >= other.saturating_add(size)
-                        || other >= start.saturating_add(len)
-                })
+        let independent = self.primary.spans.iter().any(|&span| {
+            span[1] > 0
+                && support
+                    .spans
+                    .iter()
+                    .all(|&other| other[1] == 0 || disjoint(span, other))
         });
         let candidate = Self {
             support: Some(support),
@@ -329,23 +445,29 @@ impl<'a> Objective<'a> {
     // A newly matched composite can cite old code at shifted offsets. For
     // theft, both profiles must cite the same two new, nonempty ranges.
     fn two_sites(self, mut include: impl FnMut([u64; 2]) -> bool) -> bool {
-        let mut offsets = self
-            .primary
-            .spans
-            .iter()
-            .copied()
-            .filter(|span| {
-                span[1] != 0
-                    && self.support.is_none_or(|other| other.spans.contains(span))
-                    && include(*span)
-            })
-            .map(|span| span[0]);
-        offsets
-            .next()
-            .is_some_and(|first| offsets.any(|next| next != first))
+        two_sites(self.primary, |span| {
+            self.support.is_none_or(|other| other.spans.contains(&span)) && include(span)
+        })
     }
 
     fn new_sites(self, old: &[u8], new: &[u8]) -> bool {
+        if let Some([first, second]) = self.requests {
+            let Some(host) = request_host(new, *first) else {
+                return false;
+            };
+            return request_host(new, *second)
+                .is_some_and(|other| other.eq_ignore_ascii_case(host))
+                && !memchr::memchr2_iter(
+                    host[0].to_ascii_uppercase(),
+                    host[0].to_ascii_lowercase(),
+                    old,
+                )
+                .any(|at| {
+                    old[at..]
+                        .get(..host.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(host))
+                });
+        }
         self.two_sites(|[offset, len]| {
             let (Ok(start), Ok(len)) = (usize::try_from(offset), usize::try_from(len)) else {
                 return false;
@@ -357,7 +479,10 @@ impl<'a> Objective<'a> {
 
     fn vote(self, reason: Reason) -> Heuristic {
         Heuristic {
-            verdict: if matches!(reason, Reason::CredentialTheft | Reason::TheftUpload) {
+            verdict: if matches!(
+                reason,
+                Reason::CredentialTheft | Reason::TheftUpload | Reason::RepeatedCredentialPost
+            ) {
                 Verdict::Hostile
             } else {
                 Verdict::Suspicious
@@ -455,6 +580,71 @@ fn linked(profile: &TraitChange, gains: &[TraitChange], groups: &[&str]) -> bool
     })
 }
 
+fn strong_in<'a>(
+    gains: &'a [TraitChange],
+    group: &'static str,
+) -> impl Iterator<Item = &'a TraitChange> {
+    gains
+        .iter()
+        .filter(move |g| g.crit >= Criticality::Notable && g.conf >= 0.9 && family(&g.id) == group)
+}
+
+fn disjoint([a, len]: [u64; 2], [b, size]: [u64; 2]) -> bool {
+    a.saturating_add(len) <= b || b.saturating_add(size) <= a
+}
+
+fn encloses([start, len]: [u64; 2], [site, size]: [u64; 2]) -> bool {
+    size > 0 && site >= start && site - start <= len && size <= len - (site - start)
+}
+
+// Require two shared command sites and a separate task setting. Proximity
+// in a bundled file alone says little about which task controls a window.
+fn package_task(window: &TraitChange, gains: &[TraitChange]) -> bool {
+    strong_in(gains, "micro-behaviors/process/work/task").any(|task| {
+        task.spans.iter().any(|&setting| {
+            window.spans.iter().any(|&range| encloses(range, setting))
+                && strong_in(gains, "micro-behaviors/os/package-manager/run").any(|run| {
+                    run.spans
+                        .iter()
+                        .all(|&range| range[1] == 0 || disjoint(range, setting))
+                        && two_sites(task, |site| run.spans.contains(&site))
+                })
+        })
+    })
+}
+
+// Individual tokens can be common in the baseline. Require two exact
+// header matches inside a single gained request.
+fn credential_post<'a>(profile: &TraitChange, gains: &'a [TraitChange]) -> Option<&'a [u64; 2]> {
+    strong_in(gains, "micro-behaviors/communications/http/header").find_map(|header| {
+        let shared = |site| header.spans.contains(&site);
+        if !two_sites(profile, shared) {
+            return None;
+        }
+        strong_in(gains, "micro-behaviors/communications/http/post")
+            .flat_map(|post| &post.spans)
+            .find(|&&request| two_sites(profile, |site| shared(site) && encloses(request, site)))
+    })
+}
+
+// Require a single literal destination inside the recorded POST. Avoid
+// interpreting dynamic names, userinfo or unrelated URLs elsewhere in a file.
+fn request_host(bytes: &[u8], [offset, len]: [u64; 2]) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let request = bytes.get(start..start.checked_add(usize::try_from(len).ok()?)?)?;
+    let at = memchr::memmem::find(request, b"http")?;
+    let quote = *request.get(at.checked_sub(1)?)?;
+    let (url, host) = patch::http_literal(&request[at..])?;
+    (matches!(quote, b'\'' | b'"')
+        && request.get(at + url.len()) == Some(&quote)
+        && memchr::memmem::find(&request[at + 4..], b"http").is_none()
+        && !url.contains('@')
+        && host.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    .then_some(host.as_bytes())
+}
+
 fn corroborated_execution(profile: &TraitChange, gains: &[TraitChange]) -> bool {
     let mut sites = [0; 3];
     let mut count = 0;
@@ -493,16 +683,58 @@ fn linked_vote(
     const SHELL: &str = "micro-behaviors/process/create/shell";
     const MARKER: &str = "objectives/execution/trigger/file-marker";
     const MASK: &str = "objectives/evasion/indicator-removal/logs";
+    const INSTALL: &str = "micro-behaviors/os/package-manager/hook-install";
+    const SETUP: &str = "micro-behaviors/os/package-manager/dependency-setup";
+    const HOOK: &str = "metadata/package/scripts/lifecycle";
 
+    if group == "objectives/execution/interpreter-stdin/pipe"
+        && profile.conf >= 0.9
+        && corroboration::downloaded_hook(profile, gains, novel)
+    {
+        return Some((Verdict::Suspicious, Reason::DownloadedHook));
+    }
     if !multiple_sites(profile) {
         return None;
     }
     let strong = profile.conf >= 0.9;
+    if strong
+        && file.status == FileStatus::Added
+        && file.path.contains(DECODED)
+        && let Some(reason) = corroboration::decoded(profile, group, gains, novel)
+    {
+        return Some((Verdict::Hostile, reason));
+    }
     let reason = match group {
+        "objectives/evasion/masquerade/dependency"
+            if strong
+                && novel.contains(INSTALL)
+                && novel.contains(SETUP)
+                && linked(profile, gains, &[INSTALL, SETUP, HOOK]) =>
+        {
+            return Some((Verdict::Suspicious, Reason::NestedInstall));
+        }
+        "micro-behaviors/ui/window/control" if strong && package_task(profile, gains) => {
+            return Some((Verdict::Suspicious, Reason::PackageTask));
+        }
         "objectives/command-and-control/webshell/exec"
             if strong && corroborated_execution(profile, gains) =>
         {
             Reason::GatedExecution
+        }
+        "objectives/impact/destroy/build-recipe"
+            if strong
+                && novel.contains("objectives/impact/system/directory")
+                && novel.contains("micro-behaviors/fs/delete/directory")
+                && linked(
+                    profile,
+                    gains,
+                    &[
+                        "objectives/impact/system/directory",
+                        "micro-behaviors/fs/delete/directory",
+                    ],
+                ) =>
+        {
+            Reason::DestructiveBuild
         }
         "objectives/impact/wipe/disk"
             if strong && novel.contains(RAW) && linked(profile, gains, &[RAW]) =>
@@ -635,6 +867,18 @@ impl<'a> Carrier<'a> {
     }
 }
 
+fn has_members(files: &[FileDiffEntry]) -> bool {
+    // A standalone file can have decoded views under <root>!!path##...
+    // Only a real member makes the root an aggregate.
+    files.iter().any(|file| {
+        !file.path.contains(DECODED)
+            && file
+                .path
+                .strip_prefix(ROOT)
+                .is_some_and(|rest| rest.starts_with(MEMBER))
+    })
+}
+
 pub(crate) fn assess(
     compared: &AnalysisReport,
     sources: Option<(&Path, &Path)>,
@@ -642,8 +886,8 @@ pub(crate) fn assess(
     let diff = compared.diff.as_ref()?;
     let families = compared
         .values_tree
-        .as_deref()?
-        .pointer("/delta/behavior_families_added")
+        .as_deref()
+        .and_then(|values| values.pointer("/delta/behavior_families_added"))
         .and_then(serde_json::Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let new_families: HashSet<_> = families
@@ -651,15 +895,7 @@ pub(crate) fn assess(
         .filter_map(serde_json::Value::as_str)
         .collect();
 
-    // A standalone file can have decoded views under <root>!!path##...
-    // Only a real member makes the root an aggregate.
-    let archive = diff.files.iter().any(|file| {
-        !file.path.contains(DECODED)
-            && file
-                .path
-                .strip_prefix(ROOT)
-                .is_some_and(|rest| rest.starts_with(MEMBER))
-    });
+    let archive = has_members(&diff.files);
     let narrow = matches!(
         diff.release.unit,
         Unit::Patch | Unit::Same | Unit::Prerelease
@@ -724,6 +960,17 @@ pub(crate) fn assess(
         let mut local = 0;
         // Raw and decoded views share a carrier, never a coordinate system.
         let mut sites = HashMap::new();
+        if new_families.contains(CREDENTIAL)
+            && let Some(profile) = objectives.credential_posts(&file.path, &traits.added)
+        {
+            consider(
+                Verdict::Suspicious,
+                Reason::CredentialPost,
+                path,
+                Some(profile),
+                None,
+            );
+        }
         let carrier = carriers.entry(path).or_default();
         for gain in &traits.added {
             // Severity above notable never strengthens the vote.
@@ -732,7 +979,10 @@ pub(crate) fn assess(
             }
             let group = family(&gain.id);
             let novel = new_families.contains(group);
-            if novel && group.starts_with("objectives/") && gain.conf >= 0.9 && multiple_sites(gain)
+            if gain.conf >= 0.9
+                && ((novel && group.starts_with("objectives/"))
+                    || group.starts_with("objectives/exfiltration/stealer/"))
+                && multiple_sites(gain)
             {
                 objectives.record(
                     &file.path,
@@ -806,6 +1056,7 @@ pub(crate) fn assess(
     objectives
         .theft_vote(compared, sources)
         .or(best)
+        .or_else(|| corroboration::added_credential_post(&diff.files, &new_families))
         .or_else(|| objectives.review(compared, &new_families, narrow, sources))
 }
 

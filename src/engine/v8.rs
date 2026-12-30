@@ -343,6 +343,8 @@ pub enum Juror {
     DriftHeuristic,
     /// The interpreter of that difference.
     DriftLlm,
+    /// The model's classification of the added and changed members.
+    DriftMl,
     /// A ClamAV finding on a PE artifact, recorded under `scanners.clamav`.
     Clamav,
     /// Atomdrift OpenHash, when its juror moved scan's verdict. Only ever in a
@@ -364,6 +366,7 @@ impl Juror {
             Self::Llm => "llm",
             Self::DriftHeuristic => "drift_heuristic",
             Self::DriftLlm => "drift_llm",
+            Self::DriftMl => "drift_ml",
             Self::Clamav => "clamav",
             Self::OpenHash => "openhash",
         }
@@ -832,7 +835,10 @@ impl UploadDoc {
     /// # Errors
     /// `juror` is one of scan's own, or the object is not one hopper accepts.
     pub fn set_juror(&mut self, juror: Juror, object: Value) -> Result<(), OpinionError> {
-        if !matches!(juror, Juror::DriftHeuristic | Juror::DriftLlm) {
+        if !matches!(
+            juror,
+            Juror::DriftHeuristic | Juror::DriftLlm | Juror::DriftMl
+        ) {
             return Err(OpinionError::NotSettable(juror));
         }
         let raw = opinion(object)?;
@@ -1137,6 +1143,7 @@ impl UploadDoc {
             llm: None,
             drift_heuristic: None,
             drift_llm: None,
+            drift_ml: None,
             openhash: None,
             warning: None,
             scanners: None,
@@ -1205,6 +1212,7 @@ impl UploadDoc {
                 match juror {
                     Juror::DriftHeuristic => line.drift_heuristic = Some(object),
                     Juror::DriftLlm => line.drift_llm = Some(object),
+                    Juror::DriftMl => line.drift_ml = Some(object),
                     #[cfg(feature = "local-gui-canary")]
                     Juror::PackageContext => {}
                     Juror::Ml | Juror::Floor | Juror::Llm | Juror::Clamav | Juror::OpenHash => {}
@@ -2004,6 +2012,8 @@ struct FileLine<'a> {
     drift_heuristic: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drift_llm: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drift_ml: Option<&'a RawValue>,
     /// Atomdrift OpenHash's opinion: in shown output only, never uploaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     openhash: Option<&'a RawValue>,

@@ -713,6 +713,52 @@ fn new_objective_requires_one_confident_trait_with_distinct_nonempty_sites() {
 }
 
 #[test]
+fn collection_needs_corroboration_from_another_objective() {
+    let collection = "objectives/collection/app-data/session";
+    let transfer = "objectives/exfiltration/http/payload";
+    let vote = |support: Option<&str>| {
+        let mut gains = vec![notable_gain(collection, &[10, 20])];
+        let mut families = vec![collection];
+        if let Some(other) = support {
+            gains.push(notable_gain(other, &[20, 30]));
+            families.push(other);
+        }
+        behavior_vote(
+            json!([{"path":"module","status":"changed","scopes":{"traits":{"added":gains}}}]),
+            &families,
+            cleave::Unit::Major,
+        )
+    };
+    assert!(vote(None).is_none());
+    assert_eq!(
+        vote(Some(transfer)).unwrap().reason,
+        HeuristicReason::LinkedObjectives
+    );
+}
+
+#[test]
+fn repeated_template_delimiters_need_independent_execution_evidence() {
+    let template = "objectives/command-and-control/webshell/source-template";
+    let vote = |atoms: &[usize]| {
+        let mut added = vec![notable_gain(template, &[10, 20, 30])];
+        for (i, &site) in atoms.iter().enumerate() {
+            added.push(notable_gain(&format!("{template}/atom-{i}"), &[site]));
+        }
+        behavior_vote(
+            json!([{"path":"template","status":"changed","scopes":{"traits":{"added":added}}}]),
+            &[template],
+            cleave::Unit::Major,
+        )
+    };
+    assert!(vote(&[]).is_none());
+    assert!(vote(&[10, 20, 20]).is_none());
+    assert_eq!(
+        vote(&[10, 20, 30]).unwrap().reason,
+        HeuristicReason::NewObjective
+    );
+}
+
+#[test]
 fn a_single_objective_needs_two_new_matches_even_if_the_old_code_moved() -> Result<()> {
     let group = "objectives/example/operation/target";
     let dir = tempfile::tempdir()?;
@@ -739,6 +785,321 @@ fn a_single_objective_needs_two_new_matches_even_if_the_old_code_moved() -> Resu
 }
 
 #[test]
+fn dependency_disguise_requires_a_new_nested_install_at_the_hook() {
+    let disguise = "objectives/evasion/masquerade/dependency";
+    let install = "micro-behaviors/os/package-manager/hook-install";
+    let setup = "micro-behaviors/os/package-manager/dependency-setup";
+    let hook = "metadata/package/scripts/lifecycle";
+    let vote = |site, families: &[&str]| {
+        let gains = [
+            notable_gain(disguise, &[10, 30]),
+            notable_gain(install, &[10]),
+            notable_gain(setup, &[10]),
+            notable_gain(hook, &[site]),
+        ];
+        behavior_vote(
+            json!([{"path":"manifest","status":"changed","scopes":{"traits":{"added":gains}}}]),
+            families,
+            cleave::Unit::Minor,
+        )
+        .unwrap()
+    };
+    let all = [disguise, install, setup];
+    let hit = vote(10, &all);
+    assert_eq!(hit.reason, HeuristicReason::NestedInstall);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert_eq!(vote(30, &all).reason, HeuristicReason::NewObjective);
+    assert_eq!(vote(10, &all[..2]).reason, HeuristicReason::NewObjective);
+}
+
+#[test]
+fn package_task_needs_two_command_sites_and_a_separate_window_setting() {
+    let window = "micro-behaviors/ui/window/control";
+    let vote = |run: &[usize], setting: usize, view: bool| {
+        let gains = [
+            notable_gain("micro-behaviors/process/work/task", &[10, 20, 30]),
+            notable_gain("micro-behaviors/os/package-manager/run", run),
+        ];
+        let mut control = notable_gain(window, &[]);
+        control["spans"] = json!([[setting, 5], [60, 2]]);
+        let mut added = gains.to_vec();
+        let mut decoded = vec![control];
+        if !view {
+            added.append(&mut decoded);
+        }
+        behavior_vote(
+            json!([
+                {"path":"app","status":"changed","scopes":{"traits":{"added":added}}},
+                {"path":"app##decoded","status":"added","scopes":{"traits":{"added":decoded}}}
+            ]),
+            &[window],
+            cleave::Unit::Minor,
+        )
+    };
+    let hit = vote(&[10, 20], 29, false).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::PackageTask);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote(&[10, 10], 29, false).is_none());
+    assert!(vote(&[10, 20], 10, false).is_none());
+    assert!(vote(&[10, 20], 31, false).is_none());
+    assert!(vote(&[10, 20], 29, true).is_none());
+}
+
+#[test]
+fn credential_header_sites_must_belong_to_one_post() {
+    let theft = "objectives/exfiltration/stealer/credential";
+    let vote = |sites: &[usize], ranges: &[[usize; 2]]| {
+        let mut post = notable_gain("micro-behaviors/communications/http/post", &[]);
+        post["spans"] = json!(ranges);
+        let gains = [
+            notable_gain(theft, &[10, 20, 30]),
+            notable_gain("micro-behaviors/communications/http/header", sites),
+            post,
+        ];
+        behavior_vote(
+            json!([{"path":"app","status":"changed","scopes":{"traits":{"added":gains}}}]),
+            &[theft],
+            cleave::Unit::Patch,
+        )
+        .unwrap()
+    };
+    let hit = vote(&[10, 20], &[[10, 13]]);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert_eq!(hit.reason, HeuristicReason::CredentialPost);
+    for weaker in [
+        vote(&[10, 20], &[[10, 12], [20, 10]]),
+        vote(&[10, 10], &[[10, 13]]),
+        vote(&[10, 21], &[[10, 14]]),
+    ] {
+        assert_eq!(weaker.reason, HeuristicReason::NewObjective);
+    }
+}
+
+#[test]
+fn added_credential_post_requires_nearby_failure_suppression_in_the_same_file() {
+    let post = "micro-behaviors/communications/http/post";
+    let vote = |location, stop: &str, same_file: bool, families: &[&str]| {
+        let mut flow = notable_gain(
+            "micro-behaviors/communications/http/request/credential-body-flow",
+            &[0],
+        );
+        flow["conf"] = json!(0.98);
+        let body = notable_gain("micro-behaviors/communications/http/request/payload", &[20]);
+        let suppression = notable_gain(
+            "micro-behaviors/data/control-flow/error-handling/suppress",
+            &[location],
+        );
+        let gains = if same_file {
+            vec![flow, body, suppression.clone()]
+        } else {
+            vec![flow, body]
+        };
+        behavior_vote(
+            json!([
+                {"path":"helper","status":stop,"scopes":{"traits":{"added":gains}}},
+                {"path":"unrelated","status":"added","scopes":{"traits":{"added":[suppression]}}}
+            ]),
+            families,
+            cleave::Unit::Patch,
+        )
+    };
+    let hit = vote(33, "added", true, &[post]).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::SuppressedCredentialPost);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote(200, "added", true, &[post]).is_none());
+    assert!(vote(10, "added", true, &[post]).is_none());
+    assert!(vote(33, "changed", true, &[post]).is_none());
+    assert!(vote(33, "added", false, &[post]).is_none());
+    assert!(vote(33, "added", true, &[]).is_none());
+}
+
+#[test]
+fn downloaded_hook_requires_the_pipe_and_download_at_one_lifecycle_hook() {
+    let pipe = "objectives/execution/interpreter-stdin/pipe";
+    let download = "micro-behaviors/communications/http/download";
+    let vote = |pipe_site, hook_site, families: &[&str]| {
+        let mut transfer = notable_gain(download, &[30]);
+        transfer["conf"] = json!(0.8);
+        behavior_vote(
+            json!([{"path":"manifest","status":"changed","scopes":{"traits":{"added":[
+                notable_gain(pipe, &[pipe_site]),
+                transfer,
+                notable_gain("metadata/package/scripts/lifecycle", &[hook_site]),
+            ]}}}]),
+            families,
+            cleave::Unit::Downgrade,
+        )
+    };
+    let hit = vote(29, 30, &[pipe, download]).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::DownloadedHook);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote(80, 30, &[pipe, download]).is_none());
+    assert!(vote(30, 80, &[pipe, download]).is_none());
+    assert!(vote(30, 30, &[pipe]).is_none());
+}
+
+#[test]
+fn destructive_build_needs_both_root_wipe_and_removal_at_the_recipe_site() {
+    let build = "objectives/impact/destroy/build-recipe";
+    let wipe = "objectives/impact/system/directory";
+    let remove = "micro-behaviors/fs/delete/directory";
+    let vote = |site, families: &[&str]| {
+        behavior_vote(
+            json!([{"path":"recipe","status":"changed","scopes":{"traits":{"added":[
+                notable_gain(build, &[10, 50]),
+                notable_gain(wipe, &[10]),
+                notable_gain(remove, &[site]),
+            ]}}}]),
+            families,
+            cleave::Unit::Same,
+        )
+        .unwrap()
+    };
+    let hit = vote(10, &[build, wipe, remove]);
+    assert_eq!(hit.reason, HeuristicReason::DestructiveBuild);
+    assert_eq!(hit.verdict, Verdict::Hostile);
+    assert_eq!(
+        vote(11, &[build, wipe, remove]).verdict,
+        Verdict::Suspicious
+    );
+    assert_eq!(vote(10, &[build, wipe]).verdict, Verdict::Suspicious);
+}
+
+#[test]
+fn hidden_cargo_dependency_needs_lookalike_evidence_in_both_package_files() {
+    let lookalike = "objectives/supply-chain/impersonation/typosquat";
+    let hidden = "objectives/supply-chain/trojanized/hidden-dependency";
+    let vote = |lock: &str, families: &[&str], sites: &[usize]| {
+        behavior_vote(
+            json!([
+                {"path":"<root>!!member/Cargo.toml","status":"changed","scopes":{
+                    "traits":{"added":[notable_gain(lookalike, &[10])]}
+                }},
+                {"path":lock,"status":"changed","scopes":{
+                    "traits":{"added":[notable_gain(lookalike, sites)]}
+                }}
+            ]),
+            families,
+            cleave::Unit::Patch,
+        )
+    };
+    let families = [lookalike, hidden];
+    let lock = "<root>!!member/Cargo.lock";
+    let hit = vote(lock, &families, &[10]).unwrap();
+    assert_eq!(hit.reason, HeuristicReason::HiddenBuildDependency);
+    assert_eq!(hit.verdict, Verdict::Suspicious);
+    assert!(vote("<root>!!other/Cargo.lock", &families, &[10]).is_none());
+    assert!(vote(lock, &[lookalike], &[10]).is_none());
+    assert!(vote(lock, &families, &[]).is_none());
+}
+
+#[test]
+fn new_decoded_payload_needs_linked_behavior_and_independent_evidence() {
+    for (primary, linked, independent, reason) in [
+        (
+            "objectives/impact/infect/script",
+            "objectives/execution/payload/network-script-eval",
+            "objectives/exfiltration/stealer/input",
+            HeuristicReason::ScriptInjectionAndTheft,
+        ),
+        (
+            "objectives/impact/crypto-manipulation/hijack-transfer",
+            "micro-behaviors/communications/http/intercept",
+            "objectives/anti-static/obfuscation/obfuscator",
+            HeuristicReason::ObfuscatedTransferHijack,
+        ),
+    ] {
+        let vote =
+            |status: &str, shared: &[usize], separate: &[usize], other_view: bool, novel: bool| {
+                let mut gains = vec![
+                    notable_gain(primary, &[10, 20, 30]),
+                    notable_gain(linked, shared),
+                ];
+                let mut other = vec![notable_gain(independent, separate)];
+                if !other_view {
+                    gains.append(&mut other);
+                }
+                let mut families = vec![primary, linked];
+                if novel {
+                    families.push(independent);
+                }
+                behavior_vote(json!([
+                {"path":"module##decoded","status":status,"scopes":{"traits":{"added":gains}}},
+                {"path":"module##other","status":"added","scopes":{"traits":{"added":other}}}
+            ]), &families, cleave::Unit::Patch).unwrap()
+            };
+        let hit = vote("added", &[10, 20], &[40, 50], false, true);
+        assert_eq!(hit.verdict, Verdict::Hostile);
+        assert_eq!(hit.reason, reason);
+        for weaker in [
+            vote("changed", &[10, 20], &[40, 50], false, true),
+            vote("added", &[10], &[40, 50], false, true),
+            vote("added", &[10, 20], &[30, 50], false, true),
+            vote("added", &[10, 20], &[40, 50], true, true),
+            vote("added", &[10, 20], &[40, 50], false, false),
+        ] {
+            assert_eq!(weaker.verdict, Verdict::Suspicious);
+        }
+    }
+}
+
+#[test]
+fn distinct_credential_posts_must_share_one_verified_new_host() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let family = "objectives/exfiltration/stealer/credential";
+    let vote = |baseline: &str, second: &str, distinct: bool, sources: bool| {
+        let first = "send('https://new.example/a', first)";
+        let next = format!("send('{second}', second)");
+        std::fs::write(&old, baseline).unwrap();
+        std::fs::write(&new, format!("{first}{next}")).unwrap();
+        let mut post = notable_gain("micro-behaviors/communications/http/post", &[]);
+        post["spans"] = json!([[0, first.len()], [first.len(), next.len()]]);
+        let mut gains = vec![post];
+        for (start, name) in [
+            (0, "one"),
+            (first.len(), if distinct { "two" } else { "one" }),
+        ] {
+            let sites = [start, start + 30];
+            gains.push(notable_gain(&format!("{family}/value/{name}"), &sites));
+            gains.push(notable_gain(
+                "micro-behaviors/communications/http/header",
+                &sites,
+            ));
+        }
+        let mut report = compared(json!([{
+            "path":"<root>", "status":"changed", "scopes":{"traits":{"added":gains}}
+        }]));
+        report.values_tree = Some(Box::new(
+            json!({"delta":{"behavior_families_added":[family]}}),
+        ));
+        heuristics::assess(&report, sources.then_some((&old, &new))).unwrap()
+    };
+    let target = "https://new.example/b";
+    let hit = vote("old", target, true, true);
+    assert_eq!(hit.reason, HeuristicReason::RepeatedCredentialPost);
+    assert_eq!(hit.verdict, Verdict::Hostile);
+    assert_ne!(hit.profile, hit.supporting_profile);
+    for weaker in [
+        vote("NEW.example", target, true, true),
+        vote("old", "https://other.example/b", true, true),
+        vote("old", "https://new.example@other.example/b", true, true),
+        vote(
+            "old",
+            "https://new.example/b?ref=https://other.example",
+            true,
+            true,
+        ),
+        vote("old", target, false, true),
+        vote("old", target, true, false),
+    ] {
+        assert_eq!(weaker.reason, HeuristicReason::CredentialPost);
+        assert_eq!(weaker.verdict, Verdict::Suspicious);
+    }
+    Ok(())
+}
+
+#[test]
 fn theft_needs_two_shared_new_ranges_and_a_separate_site_in_one_view() -> Result<()> {
     let theft = "objectives/exfiltration/stealer/file";
     let secret = "objectives/credential-access/files/collection";
@@ -757,7 +1118,10 @@ fn theft_needs_two_shared_new_ranges_and_a_separate_site_in_one_view() -> Result
             {"path":"<root>","status":"changed","scopes":{"traits":{"added":added}}},
             {"path":"<root>!!script##decoded","status":"added","scopes":{"traits":{"added":decoded}}}
         ]));
-        let groups = if novel {
+        let groups = if novel && other == upload {
+            // The baseline has a different theft trait in the same family.
+            vec![other]
+        } else if novel {
             vec![theft, other]
         } else {
             vec![theft]
@@ -1080,6 +1444,66 @@ fn maintenance(files: serde_json::Value, delta: serde_json::Value) -> AnalysisRe
 }
 
 #[test]
+fn a_patch_can_gain_an_install_hook_without_gaining_a_trait_family() {
+    let vote = |key: &str, command: &str, status: &str, unit, added: bool| {
+        let field = json!({"path":key,"namespace":"scripts","value":command});
+        let kv = if added {
+            json!({"added":[field]})
+        } else {
+            json!({"changed":[{"old":field,"new":field}]})
+        };
+        let mut report = compared(json!([{
+            "path":"<root>!!package/package.json","status":status,
+            "file_type":"package.json","scopes":{"kv":kv}
+        }]));
+        report.diff.as_mut().unwrap().release.unit = unit;
+        heuristics::assess(&report, None)
+    };
+    use cleave::Unit::{Minor, Patch};
+    for hook in [
+        "scripts.preinstall",
+        "scripts.install",
+        "scripts.postinstall",
+    ] {
+        let hit = vote(hook, "node setup.js", "changed", Patch, true).unwrap();
+        assert_eq!(hit.reason, HeuristicReason::NewInstallHook);
+        assert_eq!(hit.verdict, Verdict::Suspicious);
+    }
+    assert!(vote("scripts.test", "npm test", "changed", Patch, true).is_none());
+    assert!(vote("scripts.install", " ", "changed", Patch, true).is_none());
+    assert!(vote("scripts.install", "node setup.js", "changed", Minor, true).is_none());
+    assert!(vote("scripts.install", "node setup.js", "added", Patch, true).is_none());
+    assert!(vote("scripts.install", "node setup.js", "changed", Patch, false).is_none());
+}
+
+#[test]
+fn stripped_distribution_needs_runtime_loss_and_large_file_removal() {
+    let degrade = "objectives/impact/degrade/dependency";
+    let dist = "objectives/supply-chain/trojanized/dist";
+    let mut report = maintenance(
+        json!([{"path":"<root>","status":"changed","scopes":{"traits":{"added":[
+            notable_gain(degrade, &[]), notable_gain(dist, &[])
+        ]}}}]),
+        json!({"behavior_families_added":[degrade, dist]}),
+    );
+    let diff = report.diff.as_mut().unwrap();
+    diff.release.unit = cleave::Unit::Major;
+    diff.summary.files_removed = 40;
+    assert_eq!(
+        heuristics::assess(&report, None).unwrap().reason,
+        HeuristicReason::StrippedDistribution
+    );
+    report.diff.as_mut().unwrap().summary.files_added = 1;
+    assert!(heuristics::assess(&report, None).is_none());
+    report.diff.as_mut().unwrap().summary.files_added = 0;
+    report.diff.as_mut().unwrap().summary.files_removed = 8;
+    assert!(heuristics::assess(&report, None).is_none());
+    report.diff.as_mut().unwrap().summary.files_removed = 40;
+    report.values_tree.as_mut().unwrap()["delta"]["behavior_families_added"] = json!([dist]);
+    assert!(heuristics::assess(&report, None).is_none());
+}
+
+#[test]
 fn behavior_expansion_needs_a_complete_net_addition_in_a_small_release() {
     let families: Vec<_> = (0..8)
         .map(|i| format!("micro-behaviors/fs/write/{i}"))
@@ -1092,6 +1516,9 @@ fn behavior_expansion_needs_a_complete_net_addition_in_a_small_release() {
         }),
     );
     let vote = |r: &AnalysisReport| heuristics::assess(r, None);
+    assert!(vote(&report).is_none());
+    report.values_tree.as_mut().unwrap()["delta"]["behavior_families_added"][0] =
+        json!("objectives/impact/destroy/build-recipe");
     let hit = vote(&report).unwrap();
     assert_eq!(hit.reason, HeuristicReason::BehaviorExpansion);
     assert_eq!(hit.verdict, Verdict::Suspicious);

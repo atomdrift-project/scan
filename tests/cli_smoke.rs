@@ -1488,6 +1488,7 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
     );
     let raised = run(&[&alarm], &[package], 2);
     assert_eq!(raised["verdict"], "suspicious");
+    assert_eq!(raised["llm"]["opinion"]["grade"], "hostile");
     assert_eq!(raised["llm"]["opinion"]["changes"][0]["path"], "index.js");
     let question = questions.recv_timeout(Duration::from_secs(5)).unwrap();
     let (log, patch) = question.split_once("== PATCH EXCERPTS").unwrap();
@@ -1500,12 +1501,13 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
         "{question}"
     );
 
-    // The card shows the checked verdict alongside the model's summary.
+    // The card shows the combined verdict and the model's own assessment.
     let mut cmd = command(&["--local", &alarm, "drift", package]);
     let card = String::from_utf8(f.run(&mut cmd, 2, Duration::from_secs(60)).stdout).unwrap();
     for expected in [
         "npm/drift-quiet  1.10.0 → 1.11.0  minor",
-        "LLM suspicious · undocumented",
+        "Suspicious · This release needs review",
+        "LLM hostile · undocumented",
         "Possible undocumented security fix",
         "+ const quiet = JSON.stringify(",
     ] {
@@ -1703,6 +1705,7 @@ traits:
         assert_eq!(baseline["llm"]["class"], "hostile");
         assert!(baseline.get("drift_heuristic").is_none());
         assert!(baseline.get("drift_llm").is_none());
+        assert!(baseline.get("drift_ml").is_none());
         let updated = results
             .iter()
             .find(|r| r["sha256"] == newer_digest)
@@ -1710,11 +1713,19 @@ traits:
         assert_eq!(updated["llm"]["class"], "hostile");
         assert_eq!(updated["drift_heuristic"]["base"], older_digest);
         assert_eq!(updated["drift_llm"]["base"], older_digest);
-        assert_eq!(updated["drift_llm"]["grade"], "benign");
+        assert_eq!(updated["drift_llm"]["class"], "benign");
+        assert!(updated["drift_llm"].get("grade").is_none());
         assert_eq!(
             updated["drift_llm"]["patch"],
             updated["drift_heuristic"]["patch"]
         );
+        assert_eq!(updated["drift_ml"]["base"], older_digest);
+        assert_eq!(
+            updated["drift_ml"]["patch"],
+            updated["drift_heuristic"]["patch"]
+        );
+        assert_eq!(updated["drift_ml"]["class"], updated["ml"]["class"]);
+        assert_eq!(updated["drift_ml"]["prob"], updated["ml"]["prob"]);
     }
 
     // Test prompts must work even when an uploader is configured in the shell.

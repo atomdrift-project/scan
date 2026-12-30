@@ -152,7 +152,8 @@ impl<'a> Plan<'a> {
         let model = judge.model;
         if old == self.before.path && new == self.after.path {
             let patch = jurors::patch_digest(change, report.llm.is_some())?;
-            jurors::record_rules(change, base, &patch, size, model, doc)?;
+            jurors::record_rules(change, base, &patch, size, model, doc, true)?;
+            jurors::record_ml(change, base, &patch, model, judge.options, doc);
             if let Some(answer) = &report.llm {
                 jurors::record_answer(answer, base, &patch, model, doc)?;
             }
@@ -166,7 +167,8 @@ impl<'a> Plan<'a> {
             .interpret
             .filter(|_| jurors::admits_drift_llm(pair.compared()));
         let patch = jurors::patch_digest(&pair, interpret.is_some())?;
-        jurors::record_rules(&pair, base, &patch, size, model, doc)?;
+        jurors::record_rules(&pair, base, &patch, size, model, doc, true)?;
+        jurors::record_ml(&pair, base, &patch, model, judge.options, doc);
         if let Some(cfg) = interpret {
             let findings = pair.findings(judge, Traits::Kept)?;
             if let Some(answer) = pair.consult(&findings, |system, question| {

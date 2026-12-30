@@ -83,15 +83,22 @@ can establish a package change. It cannot establish that two operations occur
 in the same file.
 
 For a patch, prerelease or same-version change touching at most 16 files,
-Drift also checks four patterns. Each warrants **suspicious** at most.
+Drift also checks these patterns. Each warrants **suspicious** at most.
 A stronger, more specific verdict takes priority.
+
+A patch that introduces a nonempty npm `preinstall`, `install` or
+`postinstall` script in an existing manifest also warrants review. Drift
+checks the manifest directly, so this works even when behavior families
+stay the same. Go build constraints select source files and require
+evidence of what the selected code does.
 
 | Pattern | Evidence required |
 |---|---|
-| Behavioral expansion | At least eight new behavior families account for at least half the new artifact's families. Removals number at most half the additions. Both sides need whole-artifact counts, including unchanged members. |
+| Behavioral expansion | At least eight new behavior families, including an objective, account for at least half the new artifact's families. Removals number at most half the additions. Both sides need whole-artifact counts, including unchanged members. |
 | Concentrated execution | A single edit of up to three lines introduces execution and at least two other new families in the edited lines of an existing source file. The original must have at least 40 lines. Each side of the edit is limited to 1 KiB and each file to 1 MiB. |
 | Runtime delivery | The same package entrypoint gains a download operation, file writes, process launch and a platform check. A literal URL alone is insufficient. These operations need review because an installer can also perform them legitimately. |
 | Public API expansion | A newly declared runtime dependency uses a floating pre-1.0 range such as `^0.4.2` or `~0.8.1`. The same package's public entrypoint adds both an import of that dependency and a matching export. A matching name suggests a connection without proving data flow. |
+| Hidden build dependency | Both the Cargo manifest and its sibling lockfile gain source evidence of dependency impersonation. Dependency impersonation and a hidden dependency must both be new to the release. |
 
 `heuristic.detail` shows the counts, source location, entrypoint declaration
 or dependency and export names behind these decisions. The API check can
@@ -109,18 +116,59 @@ version of that file. Moving old code to new offsets does not count.
 Decoded views have their own offsets and remain eligible for review
 without comparing them to the encoded file.
 
+Web shell source templates need three separate corroborating matches in
+the same family. Repeated template delimiters on their own are insufficient.
+Collection objectives also require a second objective family that matches
+the same site, since applications may legitimately collect data.
+
 Drift favors two qualifying families that cite the same byte range, then
 higher confidence. The JSON identifies the primary trait in
 `heuristic.profile` and the second, when present, in
 `heuristic.supporting_profile`. Shared evidence can describe a single
 behavior, so this vote alone cannot make a release hostile.
 
+Drift also checks these combinations in a single file view for any release
+size. Each warrants **suspicious** on its own, even when individual words or
+API names already occurred elsewhere in the old file.
+
+| Pattern | Evidence required |
+|---|---|
+| Nested install | A new dependency masquerade pattern, lifecycle hook, package install and dependency setup all cite the same range. The two install behaviors must be new to the release. |
+| Package task | A task and a package runner share two distinct matches. A separate setting in that task falls inside a new window control match. |
+| Credential POST | A new credential theft pattern and an HTTP header trait share two distinct matches inside one added POST request. |
+| Downloaded hook | A gained network download matches a lifecycle hook at the same location, and a gained pipe to an interpreter overlaps that location. |
+| Suppressed credential POST | The release gains HTTP POST behavior and adds a file that sends a credential in the request body. A nearby failure suppression match supports review. |
+
+Drift raises the credential POST vote to **hostile** when two distinct
+credential value theft traits match separate, nonoverlapping requests to
+the same new host. It reads the recorded request ranges in the original
+file or archive member and checks that each contains a single literal HTTP
+or HTTPS destination. The hostname must be absent from the baseline member,
+ignoring ASCII case. A repeated match for one trait, a decoded view alone
+or an unavailable source cannot establish this stronger vote.
+
+A newly added decoded view can also vote **hostile** when all three
+behaviors are new to the release. Script injection must share two ranges
+with remote code loading and cite separate evidence of browser input
+theft. Transfer hijacking must share two ranges with an HTTP interceptor
+and appear alongside separate evidence of obfuscation. The third behavior
+must cite two distinct sites outside the primary finding in the same view.
+
 A stronger combination can vote **hostile** even with downgraded traits.
-A new data theft profile and a new credential access, HTTP exfiltration or
-cloud exfiltration profile must cite the same two new byte ranges at
-distinct offsets in one file. The theft profile must also cite a separate
+A newly gained data theft trait and a new credential access, HTTP exfiltration
+or cloud exfiltration family must cite the same two new byte ranges at
+distinct offsets in one file. An older trait in the same theft family does
+not rule out this combination. The theft trait must also cite a separate
 location outside the supporting profile. Drift verifies the shared bytes
 against the baseline. Decoded views alone cannot establish this combination.
+
+Drift also votes **hostile** when a new destructive build recipe, a new
+root filesystem wipe finding and a new directory deletion trait all cite
+the same range in the recipe. The recipe finding must cite a second site.
+
+A distribution that removes at least 16 files, at least four times the
+number retained, and adds no files warrants review when the package gains
+both a degraded dependency and a broken distribution objective.
 
 For example, a newly detected file trigger sharing a location with a backdoor
 pattern warrants review. If a strong backdoor finding also shares that site

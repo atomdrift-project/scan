@@ -40,8 +40,9 @@ Dividing `fires_at` by `k` multiplies the implied odds `4 × Ld / L` by `k`.
 
 | Juror | Input | `S` (`k`) | `H` (`k`) |
 | --- | --- | ---: | ---: |
-| `drift_heuristic` | Distinct diff rules only. H for any crit-5, else S for confident crit-4s in ≥3 families, else benign | `2×` | `6×` |
-| `drift_llm` | [Verified class](../crates/drift/src/llm.rs). H requires a corroborated addition on the cited path. Unverified alarms count at most as S | `2×` | `6×` |
+| `drift_heuristic` | Stronger class from the deterministic drift heuristic and the diff rules | `2×` | `6×` |
+| `drift_llm` | [Model class](../crates/drift/src/llm.rs). A hostile class gets the `6×` weight when the cited addition is corroborated and the `2×` weight otherwise | `2×` | `6×` |
+| `drift_ml` | File model's class for the changed content. The blend already uses the file model via `L_base` | `1×` | `1×` |
 | `scanners.clamav` | On a PE artifact, use Postdoc's class. Malware signatures give H; PUA, heuristic and grayware findings give S | `2×` | `8×` |
 | `floor` | File heuristic below. Corroboration only: `H` when ML is also `H`, or `review` (`S`) when a drift or ClamAV alarm fires | `2×` | `2×` |
 

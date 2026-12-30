@@ -250,6 +250,43 @@ pub struct Findings {
 }
 
 impl<'a> Change<'a> {
+    /// Run a scorer over the added and changed content. For a standalone file,
+    /// pass the new file directly. For a package, stage the changed members in
+    /// a temporary archive available during the callback.
+    ///
+    /// # Errors
+    /// When the change cannot be read or the callback fails.
+    pub fn with_changed_members<T>(
+        &self,
+        read: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.new.path.is_file()
+            && self.compared.diff.as_ref().is_some_and(|diff| {
+                diff.summary.files_changed == 1
+                    && diff.summary.files_unchanged == 0
+                    && diff.summary.files_added == 0
+                    && diff.summary.files_removed == 0
+                    && diff
+                        .files
+                        .iter()
+                        .any(|file| file.path == ROOT && file.status == FileStatus::Changed)
+            })
+        {
+            return read(self.new.path).map(Some);
+        }
+        grade::with_changes(self.old.path, self.new.path, &self.compared, read)
+    }
+
+    /// The same deterministic vote used in the CLI. Pass false for a
+    /// comparison available only as stored reports.
+    #[must_use]
+    pub fn heuristic(&self, has_sources: bool) -> Option<Heuristic> {
+        heuristics::assess(
+            &self.compared,
+            has_sources.then_some((self.old.path, self.new.path)),
+        )
+    }
+
     /// Compare `old` with `new`, analyzing both with `options`.
     ///
     /// # Errors
@@ -642,7 +679,7 @@ impl<'a> Report<'a> {
     ) -> Result<()> {
         self.llm = change.ask(&self.findings, self.traits, ask)?;
         if let Some(answer) = &self.llm {
-            self.verdict = self.verdict.max(answer.verdict());
+            self.verdict = self.verdict.max(answer.blend_vote());
         }
         Ok(())
     }
