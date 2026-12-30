@@ -574,6 +574,81 @@ fn missing_registry_does_not_mutate_fetched_dependency() {
     assert_eq!(captured.files[0].findings[0].id, "artifact/seed");
 }
 
+#[test]
+fn code_host_html_pages_are_not_captured_for_hopper_while_dropper_hosts_are() {
+    let make_payload = |file_type: &str| Analyzed {
+        content_sha: "e".repeat(64),
+        sub: Some(
+            serde_json::from_value(serde_json::json!({
+                "version": "3",
+                "files": [{
+                    "id": 0,
+                    "path": "v0.7.3",
+                    "depth": 0,
+                    "file_type": file_type,
+                    "sha256": "e".repeat(64),
+                    "size": 128u64
+                }]
+            }))
+            .expect("sub report"),
+        ),
+        next_from_bytes: Vec::new(),
+        corpus: None,
+    };
+    let make_rec = |locator: &str, final_url: &str| FetchRecord {
+        locator: locator.to_owned(),
+        resolved_url: Some(locator.to_owned()),
+        final_url: Some(final_url.to_owned()),
+        size: Some(128),
+        ..fetched_record()
+    };
+
+    let html = make_payload("html");
+    for (locator, final_url) in [
+        (
+            "https://github.com/legeling/PromptHub/releases/latest",
+            "https://github.com/legeling/PromptHub/releases/tag/v0.7.3",
+        ),
+        ("https://github.com/", "https://github.com/"),
+        (
+            "https://github.com/xtermjs/xterm.js",
+            "https://github.com/xtermjs/xterm.js",
+        ),
+        (
+            "https://gitlab.com/o/r/-/releases/v1.0",
+            "https://gitlab.com/o/r/-/releases/v1.0",
+        ),
+    ] {
+        assert!(
+            Captured::new(&make_rec(locator, final_url), &html).is_none(),
+            "code-host HTML page should not be captured: {final_url}"
+        );
+    }
+
+    // Raw code-host files, gists, paste/dropper hosts, and non-HTML release
+    // assets stay captured.
+    for (url, payload) in [
+        (
+            "https://github.com/o/r/raw/main/phish.html",
+            make_payload("html"),
+        ),
+        (
+            "https://gist.github.com/user/deadbeef/raw/phish.html",
+            make_payload("html"),
+        ),
+        ("https://jsonkeeper.com/b/ABCD", make_payload("html")),
+        (
+            "https://github.com/o/r/releases/download/v1.0/tool.exe",
+            make_payload("pe"),
+        ),
+    ] {
+        assert!(
+            Captured::new(&make_rec(url, url), &payload).is_some(),
+            "legitimate fetched dependency should still be captured: {url}"
+        );
+    }
+}
+
 /// npm resolves a versionless or ranged declaration to a concrete holder
 /// release. Registry metadata remains keyed by the declaration; the fetch
 /// record carries the resolved coordinate. The package pass must join on

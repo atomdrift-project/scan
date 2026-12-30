@@ -718,27 +718,65 @@ fn embedded_command_tokenization_handles_edge_cases_without_false_positives() {
 }
 
 #[test]
-fn code_host_blob_viewer_pages_are_skipped_while_raw_links_stay_fetchable() {
-    for html_page in [
+fn code_host_web_pages_are_skipped_while_downloads_and_dropper_hosts_stay_fetchable() {
+    for web_page in [
         "https://github.com/o/r/blob/main/install.sh",
         "https://github.com/o/r/blob/main/Makefile",
+        "https://github.com/o/r/tree/main/scripts.sh",
+        "https://github.com/legeling/PromptHub/releases/latest",
+        "https://github.com/legeling/PromptHub/releases/tag/v0.7.3",
+        "https://github.com/vercel/next.js/releases/tag/v14.2.0-canary.43",
+        "https://github.com/o/r/releases/tag/v1",
+        "https://github.com/o/r/releases/download/v1.0",
+        "https://github.com/o/r/releases/latest/download",
+        "https://github.com/xtermjs/xterm.js",
+        "https://github.com/MarcelRoozekrans/Rag.NET",
+        "https://github.com/groue/GRDB.swift",
+        "https://api.github.com/repos/o/r/releases/latest",
+        "https://api.github.com/repos/o/r/releases/tags/v1",
+        "https://api.github.com/repos/o/r/releases/tags/v1.0-alpha.1",
+        "https://api.github.com/repos/o/r/releases/assets/12345",
+        "https://api.github.com/repos/o/r/releases/12345/assets",
         "https://gitlab.com/o/r/-/blob/main/stage.py",
+        "https://gitlab.com/o/r.js",
+        "https://gitlab.com/group/sub/r.js",
+        "https://gitlab.com/o/r/-/releases/v1.0",
+        "https://example.test/releases/latest",
         "https://example.test/blob/extensionless",
     ] {
         assert!(
-            !dropper(html_page),
-            "HTML blob page was accepted: {html_page}"
+            !dropper(web_page),
+            "HTML/API page was accepted as download: {web_page}"
         );
     }
-    for raw_url in [
+    for download_url in [
         "https://github.com/o/r/blob/main/install.sh?raw=1",
         "https://github.com/o/r/blob/main/install.sh?raw=true",
         "https://github.com/o/r/raw/main/install.sh",
+        "https://github.com/o/r/archive/refs/tags/v1.0.tar.gz",
+        "https://github.com/o/r/releases/download/v1.0/tool.exe",
+        "https://github.com/o/r/releases/download/v1.0/tool",
+        "https://github.com/o/r/releases/latest/download/tool.exe",
+        "https://github.com/o/r/releases/latest/download/tool",
+        "https://github.com/o/r/files/123456/payload.zip",
+        "https://github.com/user-attachments/files/123456/payload.zip",
+        "https://github.com/user-attachments/files/123456/payload",
         "https://raw.githubusercontent.com/o/r/main/install.sh",
+        "https://gist.github.com/user/deadbeef/raw/stage.sh",
+        "https://gist.github.com/user/deadbeef/raw/rev123/stage",
+        "https://gist.githubusercontent.com/user/deadbeef/raw/stage.sh",
         "https://gitlab.com/o/r/-/raw/main/stage.py",
+        "https://gitlab.com/o/r/-/blob/main/stage.py?raw=1",
+        "https://gitlab.com/o/r/-/archive/main/r-main.tar.gz",
+        "https://gitlab.com/o/r/uploads/deadbeef/payload.bin",
+        "https://gitlab.com/o/r/-/releases/v1.0/downloads/tool",
         "https://v17.next.forgejo.org/logical/agent/raw/branch/master/dataset.pkl",
+        "https://jsonkeeper.com/b/stage.sh",
     ] {
-        assert!(dropper(raw_url), "raw download URL was rejected: {raw_url}");
+        assert!(
+            dropper(download_url),
+            "download URL was rejected: {download_url}"
+        );
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use cleave::{AnalysisOptions, AnalysisReport, Finding};
+use filefacts::FileType;
 use fletch::fetch::{BlobCache, FetchRecord, Outcome, Served};
 use fletch::{Reference, find};
 
@@ -20,7 +21,8 @@ use super::imports::{is_python_import_candidate, static_es_module_refs};
 use super::render::{delivered_bytes, fetch_target};
 use super::session::Landed;
 use super::urls::{
-    is_browser_script_reference, mark_redirect_destinations, resolve_relative_browser_scripts,
+    is_browser_script_reference, is_code_host_web_page_str, mark_redirect_destinations,
+    resolve_relative_browser_scripts,
 };
 use super::{FetchedDependency, Group, found, locator, report_file_type};
 
@@ -291,9 +293,23 @@ impl Captured {
     /// the body limit). `None` when there is nothing to upload.
     pub(super) fn new(rec: &FetchRecord, analyzed: &Analyzed) -> Option<Self> {
         let sub = analyzed.sub.as_ref()?;
+        let url = rec.source_url().unwrap_or_default();
+        // Code-host HTML pages reached via explicit `ast-fetch-call` (e.g. an
+        // updater checking `/releases/latest`) or a redirect still graft their
+        // findings into the parent report, but are never mirrored into hopper
+        // as standalone samples.
+        if !url.is_empty()
+            && sub
+                .files
+                .first()
+                .is_some_and(|root| report_file_type(&root.file_type) == FileType::Html)
+            && is_code_host_web_page_str(url)
+        {
+            return None;
+        }
         Some(Self {
             locator: rec.locator.clone(),
-            url: rec.source_url().unwrap_or_default().to_owned(),
+            url: url.to_owned(),
             content_sha: analyzed.content_sha.clone(),
             size: rec.size.unwrap_or(0),
             report: cleave::types::compact::compact_from_files(

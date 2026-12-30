@@ -118,8 +118,11 @@ const NON_PAYLOAD_URL_EXTENSIONS: &[&str] = &[
 /// allow extensionless payload names and file routes on otherwise API-shaped
 /// hosts, while a bare `/download` still fails the basename check.
 ///
-/// Deliberately excludes `blob`: on GitHub, GitLab, and Forgejo, `/blob/...`
-/// serves an HTML viewer page rather than raw file bytes.
+/// Deliberately excludes `blob` and `release`/`releases`: on code hosts
+/// `/blob/...` is an HTML viewer and `/releases/latest` or `/releases/tag/...`
+/// (and `/repos/.../releases/latest` on API hosts) are release pages/metadata
+/// rather than file downloads. Actual release assets still carry `download` or
+/// a payload file extension.
 const DOWNLOAD_URL_PATH_COMPONENTS: &[&str] = &[
     "archive",
     "archives",
@@ -130,8 +133,6 @@ const DOWNLOAD_URL_PATH_COMPONENTS: &[&str] = &[
     "file",
     "files",
     "raw",
-    "release",
-    "releases",
     "resolve",
 ];
 
@@ -148,29 +149,109 @@ const RAW_CONTENT_HOSTS: &[&str] = &[
     "hastebin.com",
 ];
 
-/// Whether `url` is an HTML web-viewer `/blob/` page on a code host rather than
-/// a raw file download (unless the query explicitly requests raw bytes via
-/// `?raw=1` / `?raw=true`).
-fn is_code_host_blob_viewer(url: &Url, components: &[&str]) -> bool {
+/// Whether `url` carries `?raw`, `?raw=1`, or `?raw=true`, which turns a
+/// code-host `/blob/` viewer into a raw file download.
+fn has_raw_query(url: &Url) -> bool {
+    url.query_pairs().any(|(k, v)| {
+        k.eq_ignore_ascii_case("raw")
+            && (v.is_empty() || v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Whether `url` is a GitHub or GitLab HTML web page rather than a raw file,
+/// archive, attachment, or release-asset download route.
+///
+/// Scoped strictly to `github.com` / `gitlab.com` (and `www.`): raw/content
+/// hosts (`raw.githubusercontent.com`, `gist.github.com`,
+/// `gist.githubusercontent.com`, `codeload.github.com`, paste/dropper hosts,
+/// self-hosted forges) are left untouched.
+pub(super) fn is_code_host_web_page(url: &Url, components: &[&str]) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let code_host = matches!(
-        host.to_ascii_lowercase().as_str(),
-        "github.com" | "www.github.com" | "gitlab.com" | "www.gitlab.com"
-    );
-    if !code_host {
+    if host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com") {
+        return !is_github_file_route(url, components);
+    }
+    if host.eq_ignore_ascii_case("gitlab.com") || host.eq_ignore_ascii_case("www.gitlab.com") {
+        return !is_gitlab_file_route(url, components);
+    }
+    false
+}
+
+/// String wrapper around [`is_code_host_web_page`] for post-redirect URLs.
+pub(super) fn is_code_host_web_page_str(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let components: Vec<&str> = url
+        .path()
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    is_code_host_web_page(&url, &components)
+}
+
+fn is_github_file_route(url: &Url, components: &[&str]) -> bool {
+    match components {
+        // Issue/PR/comment attachments: `/user-attachments/{files|assets}/...`
+        [first, second, _, ..]
+            if first.eq_ignore_ascii_case("user-attachments")
+                && (second.eq_ignore_ascii_case("files")
+                    || second.eq_ignore_ascii_case("assets")) =>
+        {
+            true
+        }
+        // `/{owner}/{repo}/archive/...`, `/tarball/...`, `/zipball/...`
+        [_, _, route, _, ..]
+            if route.eq_ignore_ascii_case("archive")
+                || route.eq_ignore_ascii_case("tarball")
+                || route.eq_ignore_ascii_case("zipball") =>
+        {
+            true
+        }
+        // `/{owner}/{repo}/raw/{ref}/{file...}` or `/files/{id}/{file...}`
+        [_, _, route, _, _, ..]
+            if route.eq_ignore_ascii_case("raw") || route.eq_ignore_ascii_case("files") =>
+        {
+            true
+        }
+        // `/{owner}/{repo}/blob/{ref}/{file...}?raw=1|true`
+        [_, _, route, _, _, ..] if route.eq_ignore_ascii_case("blob") => has_raw_query(url),
+        // `/{owner}/{repo}/releases/download/{tag}/{file...}`
+        [_, _, releases, download, _, _, ..]
+            if releases.eq_ignore_ascii_case("releases")
+                && download.eq_ignore_ascii_case("download") =>
+        {
+            true
+        }
+        // `/{owner}/{repo}/releases/latest/download/{file...}`
+        [_, _, releases, latest, download, _, ..]
+            if releases.eq_ignore_ascii_case("releases")
+                && latest.eq_ignore_ascii_case("latest")
+                && download.eq_ignore_ascii_case("download") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_gitlab_file_route(url: &Url, components: &[&str]) -> bool {
+    // GitLab supports nested groups, so file routes sit under `/{ns}/{proj}/...`
+    // (at least 4 path components including the filename).
+    if components.len() < 4 {
         return false;
     }
-    let has_blob = components
-        .iter()
-        .any(|component| component.eq_ignore_ascii_case("blob"));
-    if !has_blob {
+    let Some((_, prefix)) = components.split_last() else {
         return false;
-    }
-    !url.query_pairs().any(|(k, v)| {
-        k.eq_ignore_ascii_case("raw")
-            && (v.is_empty() || v == "1" || v.eq_ignore_ascii_case("true"))
+    };
+    prefix.iter().any(|c| {
+        c.eq_ignore_ascii_case("raw")
+            || c.eq_ignore_ascii_case("archive")
+            || c.eq_ignore_ascii_case("uploads")
+            || c.eq_ignore_ascii_case("download")
+            || c.eq_ignore_ascii_case("downloads")
+            || (c.eq_ignore_ascii_case("blob") && has_raw_query(url))
     })
 }
 
@@ -335,7 +416,7 @@ fn url_file_shape(url: &Url) -> Option<UrlFileShape<'_>> {
         .filter(|component| !component.is_empty())
         .collect();
     let filename = *components.last()?;
-    if is_code_host_blob_viewer(url, &components)
+    if is_code_host_web_page(url, &components)
         || filename == "."
         || filename == ".."
         || is_version_shaped(filename)
