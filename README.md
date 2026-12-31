@@ -5,7 +5,7 @@
 [![SLSA 3](https://slsa.dev/images/gh-badge-level3.svg)](https://slsa.dev)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/atomdrift-project/scan/badge)](https://scorecard.dev/viewer/?uri=github.com/atomdrift-project/scan)
 
-Atomdrift Scan is a ML-based malware scanner designed to detect 0-day attacks against the software supply-chain, supporting 170+ file formats: from C to Lua to NPM to ELF. As of December 2026 - it detects [95% of zero-day attacks](https://atomdrift.org/compare/) (30%+ more than any other scanner, commercial or OSS). It's designed to be used by everyone from end-users to software and security engineers.
+Atomdrift Scan is a ML-based malware scanner designed to detect 0-day attacks against the software supply-chain, supporting 170+ file formats: from C to Lua to NPM to ELF. As of December 2026 - it detects [95% of zero-day attacks](https://atomdrift.org/compare/) (20%+ more than any other scanner, commercial or OSS). It's designed to be used by everyone from end-users to software and security engineers.
 
 <p align="center">
   <img src="docs/media/screenshot.png" alt="Atomdrift Scan terminal output" width="760">
