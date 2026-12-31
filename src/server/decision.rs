@@ -1341,6 +1341,7 @@ mod tests {
             previous: "pkg:npm/foo@1.0.0".into(),
             source: "stored".into(),
             steered: true,
+            traits: Some(crate::model::Classification::Benign),
             heuristic: Some(crate::model::Classification::Hostile),
             ml: Some(crate::model::Classification::Suspicious),
             llm: None,
@@ -1350,6 +1351,7 @@ mod tests {
         assert_eq!(with_drift["drift"]["previous"], "pkg:npm/foo@1.0.0");
         assert_eq!(with_drift["drift"]["source"], "stored");
         assert_eq!(with_drift["drift"]["steered"], true);
+        assert_eq!(with_drift["drift"]["traits"], "benign");
         assert_eq!(with_drift["drift"]["heuristic"], "hostile");
         assert_eq!(with_drift["drift"]["ml"], "suspicious");
         assert_eq!(with_drift["reason"], "Patch adds an automatic install hook");

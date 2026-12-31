@@ -85,8 +85,10 @@ reading. A file below both thresholds reads benign. In standalone scans, `review
 and `clear` leave the verdict unchanged.
 
 [Artifact grading](grading.md) blends the file and drift evidence into
-`verdict.class`. A comparison can carry `drift_heuristic`, `drift_llm`, and
-`drift_ml` opinions. A judge's `class` is its own verdict.
+`verdict.class`. A comparison can carry `drift_traits`,
+`drift_heuristic`, `drift_llm`, and `drift_ml` opinions. `drift_traits` is what
+cleave's diff rules found, and `drift_heuristic` is the built-in heuristic.
+A judge's `class` is its own verdict.
 The optional `drift_llm.corroborated` flag informs the combined verdict.
 `drift_ml` scores the added and changed content with the file model and shares
 the same baseline and patch identifiers as the other drift judges. It steers

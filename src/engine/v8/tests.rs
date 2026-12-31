@@ -1004,6 +1004,11 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
     )
     .unwrap();
     doc.set_juror(
+        Juror::DriftTraits,
+        serde_json::json!({"class": "suspicious", "trait_id": "a::gains-hook"}),
+    )
+    .unwrap();
+    doc.set_juror(
         Juror::DriftLlm,
         serde_json::json!({"class": "suspicious", "model": "m", "reason": "adds a post\u{0}install hook"}),
     )
@@ -1013,6 +1018,7 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
     let lines = lines(&doc, None);
     let root = &lines[1];
     assert_eq!(root["drift_heuristic"]["base"], sha('7'));
+    assert_eq!(root["drift_traits"]["trait_id"], "a::gains-hook");
     assert_eq!(
         root["drift_llm"]["reason"], "adds a postinstall hook",
         "NULs removed"
@@ -1024,7 +1030,9 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
         "the drift juror read the release itself"
     );
     for member in &lines[2..=4] {
-        assert!(member.get("drift_heuristic").is_none() && member.get("drift_llm").is_none());
+        for juror in ["drift_traits", "drift_heuristic", "drift_llm"] {
+            assert!(member.get(juror).is_none(), "{juror}");
+        }
     }
 
     assert_eq!(
@@ -1040,8 +1048,10 @@ fn drift_jurors_and_a_decided_verdict_reach_the_artifacts_line() {
         Juror::Ml,
         Juror::Floor,
         Juror::Llm,
+        Juror::DriftTraits,
         Juror::DriftHeuristic,
         Juror::DriftLlm,
+        Juror::DriftMl,
         Juror::Clamav,
         Juror::OpenHash,
     ] {

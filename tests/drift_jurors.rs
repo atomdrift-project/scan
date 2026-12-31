@@ -159,12 +159,16 @@ traits:
             let level = if heuristic == "suspicious" { 66 } else { 133 };
             assert_eq!(recorded["verdict"]["class"], "suspicious", "{recorded}");
             assert_eq!(recorded["verdict"]["fires_at"], level);
-            assert_eq!(recorded["verdict"]["by"], "drift_heuristic");
+            assert_eq!(recorded["verdict"]["by"], "drift_traits");
         } else {
             assert_eq!(recorded["verdict"], ordinary["verdict"]);
         }
         assert_eq!(recorded["floor"], ordinary["floor"]);
-        let juror = &recorded["drift_heuristic"];
+        let builtin = &recorded["drift_heuristic"];
+        assert_eq!(builtin["class"], "benign", "{recorded}");
+        let juror = &recorded["drift_traits"];
+        assert_eq!(builtin["base"], juror["base"]);
+        assert_eq!(builtin["patch"], juror["patch"]);
         assert_eq!(juror["class"], expected, "{recorded}");
         if expected == "hostile" {
             assert_eq!(juror["trait_id"], "objectives/test::gains-marker");
@@ -209,7 +213,7 @@ fn check_changed_objectives(dir: &Path, resources: &ModelResources) -> Result<()
     ] {
         let modified = format!("{existing}{added}");
         write_package(&new, "2.0.0", Some((path, &modified)))?;
-        let (stored, local, escalates) = package_votes(&old, &new, resources)?;
+        let (stored, local, escalates) = package_votes(&old, &new, resources, "drift_heuristic")?;
         assert_eq!(stored["class"], "benign", "{stored}");
         assert_eq!(local["class"], class, "{local}");
         assert_eq!(escalates, profile.is_some());
@@ -239,7 +243,7 @@ fn check_added_file_objectives(dir: &Path, resources: &ModelResources) -> Result
         write_package(&old, "1.0.0", old_member)?;
         write_package(&new, "2.0.0", Some(("package/new.js", &source)))?;
 
-        let (stored, local, _) = package_votes(&old, &new, resources)?;
+        let (stored, local, _) = package_votes(&old, &new, resources, "drift_heuristic")?;
         for vote in [stored, local] {
             assert_eq!(vote["class"], expected, "{marker}: {vote}");
         }
@@ -282,7 +286,7 @@ fn check_config_deltas(dir: &Path, resources: &ModelResources) -> Result<()> {
             "2.0.0",
             Some((name, &settings(new_origin, "synthetic-token"))),
         )?;
-        let (stored, local, escalates) = package_votes(&old, &new, resources)?;
+        let (stored, local, escalates) = package_votes(&old, &new, resources, "drift_traits")?;
         assert!(escalates, "settings edits need source comparison");
         assert_eq!(stored["class"], stored_class, "{new_origin}: {stored}");
         assert_eq!(local["class"], local_class, "{new_origin}: {local}");
@@ -294,6 +298,7 @@ fn package_votes(
     old: &Path,
     new: &Path,
     resources: &ModelResources,
+    juror: &str,
 ) -> Result<(Value, Value, bool)> {
     let old_purl = "pkg:npm/fixture@1.0.0";
     let new_purl = "pkg:npm/fixture@2.0.0";
@@ -347,9 +352,8 @@ fn package_votes(
         analysis(new_purl),
         &mut local,
     )?;
-    let vote = |doc| -> Result<Value> {
-        Ok(upload_root(doc, &new_result.sha256, &stamp)?["drift_heuristic"].take())
-    };
+    let vote =
+        |doc| -> Result<Value> { Ok(upload_root(doc, &new_result.sha256, &stamp)?[juror].take()) };
     Ok((vote(&stored)?, vote(&local)?, escalates))
 }
 

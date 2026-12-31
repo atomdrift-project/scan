@@ -44,6 +44,13 @@ pub struct ScanDrift {
     pub source: String,
     /// Whether drift steered the artifact's final verdict upward.
     pub steered: bool,
+    /// Verdict of `drift_traits`, when recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_class_name"
+    )]
+    pub traits: Option<Classification>,
     /// Verdict of `drift_heuristic`, when recorded.
     #[serde(
         default,
@@ -246,15 +253,16 @@ pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Option<S
 
     let after = doc.verdict()?;
     let steered = crate::engine::decision_outranks(&after, &before);
-    let (heuristic, ml, llm, reason) = doc.drift_opinions();
+    let votes = doc.drift_opinions();
     Some(ScanDrift {
         previous,
         source: source.to_owned(),
         steered,
-        heuristic,
-        ml,
-        llm,
-        reason,
+        traits: votes.traits,
+        heuristic: votes.heuristic,
+        ml: votes.ml,
+        llm: votes.llm,
+        reason: votes.reason,
     })
 }
 

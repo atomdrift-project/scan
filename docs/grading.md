@@ -40,11 +40,18 @@ Dividing `fires_at` by `k` multiplies the implied odds `4 × Ld / L` by `k`.
 
 | Juror | Input | `S` (`k`) | `H` (`k`) |
 | --- | --- | ---: | ---: |
-| `drift_heuristic` | Stronger class from the deterministic drift heuristic and the diff rules | `2×` | `6×` |
+| `drift_traits` | Trait floor over the findings of cleave's diff rules (`gained:`, `lost:`, `delta.`). One hostile rule gives H | `2×` | `6×` |
+| `drift_heuristic` | Class from the [built-in combinations](../crates/drift/src/heuristics.rs) of gained capabilities | `2×` | `6×` |
 | `drift_llm` | [Model class](../crates/drift/src/llm.rs). A hostile class gets the `6×` weight when the cited addition or a structural sabotage heuristic (`StrippedDistribution`) is corroborated, and `2×` otherwise | `2×` | `6×` |
 | `drift_ml` | File model's class for the added/changed content alone. Applied incrementally only when stronger than whole-artifact `ml` (`B→S: 2×`, `S→H: 3×`, `B→H: 6×`; `1×` when `drift_ml <= ml`) so the file model is never double-counted | `2×` | `6×` |
 | `scanners.clamav` | On a PE artifact, use Postdoc's class. Malware signatures give H; PUA, heuristic and grayware findings give S | `2×` | `8×` |
 | `floor` | File heuristic below. Corroboration only: `H` when ML is also `H`, or `review` (`S`) when a drift or ClamAV alarm fires | `2×` | `2×` |
+
+**Diff rules and the heuristic vote separately.** Both read the traits a
+release gained, so they can agree on the same evidence, and two H votes reach
+hostile from a clean ML reading. On a tie `verdict.by` names `drift_traits`,
+which cites a rule. Records written before the split hold the stronger of
+the two as `drift_heuristic`.
 
 **Injection guard.** Both LLMs can read the same [injected instructions](https://genai.owasp.org/llmrisk/llm01-prompt-injection/).
 If an eligible `file_llm` already escalated the base verdict, `drift_llm` adds
@@ -87,11 +94,12 @@ estimates](../src/engine/verdict.rs) (`P = 4 × Ld / (4 × Ld + L)`):
 | Lone ML `H` (`L = 10`) + quiet diff | `H` (10) | `1×` | `H` (10) | 99% |
 | `num2words` (`ML = H 94`, `floor = H`, diff benign) | `H` (94) | `2×` | `H` (47) | 95% |
 | `ML = H` (41) + `clamav = S` | `H` (41) | `2×` | `H` (20) | 98% |
-| `node-ipc` (`ML = S 257`, `drift_heuristic = H`) | `S` (257) | `6×` | `H` (42) | 95% |
+| `node-ipc` (`ML = S 257`, `drift_traits = H`) | `S` (257) | `6×` | `H` (42) | 95% |
 | Mid ML `S` (1000) + `drift_llm = H` | `S` (1000) | `6×` | `H` (166) | 83% |
 | Weak ML `S` (3000) + `drift_llm = H` | `S` (3000) | `6×` | `S` (500) | 62% |
 | ML `Clean` + lone `drift_heuristic = H` | `B` (6624) | `6×` | `S` (1104) | 43% |
 | ML `Clean` + lone `clamav = H` | `B` (6624) | `8×` | `S` (828) | 50% |
+| ML `Clean` + `drift_traits = H` + `drift_heuristic = H` | `B` (6624) | `36×` | `H` (184) | 82% |
 | ML `Clean` + `drift_heuristic = H` + `drift_llm = H` | `B` (6624) | `36×` | `H` (184) | 82% |
 | ML `Clean` + lone `drift_heuristic = S` | `B` (6624) | `2×` | `S` (3312) | 20% |
 | ML `Clean` + `drift_heuristic = S` + `drift_llm = S` | `B` (6624) | `4×` | `S` (1656) | 33% |

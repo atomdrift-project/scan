@@ -1703,6 +1703,7 @@ traits:
             .unwrap();
         assert!(baseline["verdict"].is_object());
         assert_eq!(baseline["llm"]["class"], "hostile");
+        assert!(baseline.get("drift_traits").is_none());
         assert!(baseline.get("drift_heuristic").is_none());
         assert!(baseline.get("drift_llm").is_none());
         assert!(baseline.get("drift_ml").is_none());
@@ -1712,6 +1713,11 @@ traits:
             .unwrap();
         assert_eq!(updated["llm"]["class"], "hostile");
         assert_eq!(updated["drift_heuristic"]["base"], older_digest);
+        assert_eq!(updated["drift_traits"]["base"], older_digest);
+        assert_eq!(
+            updated["drift_traits"]["patch"],
+            updated["drift_heuristic"]["patch"]
+        );
         assert_eq!(updated["drift_llm"]["base"], older_digest);
         assert_eq!(updated["drift_llm"]["class"], "benign");
         assert!(updated["drift_llm"].get("grade").is_none());

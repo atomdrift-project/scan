@@ -15,8 +15,10 @@ use serde_json::Value;
 /// `Level::Clean` is anchored at `suspicious_ceiling` (`32 * Ld`), so no single
 /// juror can solo-block from `Clean`, while two independent hostile jurors
 /// (`>= 36x`) can.
-const DRIFT_RULES_S: u32 = 2;
-const DRIFT_RULES_H: u32 = 6;
+const DRIFT_TRAITS_S: u32 = 2;
+const DRIFT_TRAITS_H: u32 = 6;
+const DRIFT_HEURISTIC_S: u32 = 2;
+const DRIFT_HEURISTIC_H: u32 = 6;
 const DRIFT_LLM_S: u32 = 2;
 const DRIFT_LLM_H: u32 = 6;
 const DRIFT_ML_S: u32 = 2;
@@ -30,8 +32,13 @@ const MANUAL_BLOCK_FACTOR: u32 = 32;
 /// against it even after the first comparison was posted to Hopper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Panel {
-    // None means no comparison. A benign comparison still activates grading.
-    rules: Option<Classification>,
+    // Both None means no comparison. A benign comparison still activates grading.
+    #[serde(default)]
+    traits: Option<Classification>,
+    // Before the two votes were split, `rules` held the stronger of them and
+    // was written as `drift_heuristic`.
+    #[serde(alias = "rules")]
+    heuristic: Option<Classification>,
     pub(super) clamav: Option<Classification>,
     llm: Option<Classification>,
     #[serde(default)]
@@ -60,22 +67,29 @@ impl UploadDoc {
         }
     }
 
-    /// A fresh pair replaces its previous votes even if some judges abstain.
+    /// Record what cleave's diff rules and the built-in heuristic each say of
+    /// one comparison. A fresh pair replaces its previous votes even if some
+    /// judges abstain.
     pub(crate) fn record_diff_rules(
         &mut self,
         model: &Model,
-        rules: Classification,
-        mut object: Value,
+        (traits, mut traits_object): (Classification, Value),
+        (heuristic, mut heuristic_object): (Classification, Value),
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.level == model.active_level(),
             "drift sensitivity differs from scan"
         );
-        object["class"] = rules.as_str().into();
-        let raw = opinion(object)?;
+        traits_object["class"] = traits.as_str().into();
+        heuristic_object["class"] = heuristic.as_str().into();
+        let opinions = [
+            (Juror::DriftTraits, opinion(traits_object)?),
+            (Juror::DriftHeuristic, opinion(heuristic_object)?),
+        ];
         self.drift.clear();
-        self.drift.push((Juror::DriftHeuristic, raw));
-        self.panel.rules = Some(rules);
+        self.drift.extend(opinions);
+        self.panel.traits = Some(traits);
+        self.panel.heuristic = Some(heuristic);
         self.panel.llm = None;
         self.panel.llm_uncorroborated = false;
         self.panel.ml = None;
@@ -110,7 +124,9 @@ impl UploadDoc {
         class: Classification,
         mut object: Value,
     ) -> anyhow::Result<()> {
-        let (Some(_), Some((Juror::DriftHeuristic, raw))) = (self.panel.rules, self.drift.first())
+        // The rule votes are recorded first, and name the comparison.
+        let Some((Juror::DriftTraits | Juror::DriftHeuristic, raw)) =
+            self.drift.first().filter(|_| self.panel.compared())
         else {
             anyhow::bail!("missing drift rules for comparison");
         };
@@ -157,42 +173,55 @@ impl UploadDoc {
         })
     }
 
-    /// Recorded drift opinions (`drift_heuristic`, `drift_ml`, `drift_llm`)
-    /// and the strongest juror's reason string, if any.
-    pub(crate) fn drift_opinions(
-        &self,
-    ) -> (
-        Option<Classification>,
-        Option<Classification>,
-        Option<Classification>,
-        Option<String>,
-    ) {
-        let reason_for = |target: Juror| {
-            self.drift
-                .iter()
-                .find(|(juror, _)| *juror == target)
-                .and_then(|(_, raw)| serde_json::from_str::<Value>(raw.get()).ok())
-                .and_then(|v| v.get("reason")?.as_str().map(str::to_owned))
-                .filter(|s| !s.is_empty())
-        };
-        let reason = match (self.panel.llm, self.panel.rules) {
-            (Some(llm), Some(rules)) if llm >= rules && llm != Classification::Benign => {
-                reason_for(Juror::DriftLlm).or_else(|| reason_for(Juror::DriftHeuristic))
-            }
-            (_, Some(rules)) if rules != Classification::Benign => {
-                reason_for(Juror::DriftHeuristic).or_else(|| reason_for(Juror::DriftLlm))
-            }
-            (Some(llm), _) if llm != Classification::Benign => reason_for(Juror::DriftLlm),
-            _ => None,
-        };
-        (self.panel.rules, self.panel.ml, self.panel.llm, reason)
+    /// The recorded drift votes, and the strongest one's reason, if any.
+    pub(crate) fn drift_opinions(&self) -> DriftOpinions {
+        let Panel {
+            traits,
+            heuristic,
+            llm,
+            ml,
+            ..
+        } = self.panel;
+        let mut votes = [
+            (llm, Juror::DriftLlm),
+            (traits, Juror::DriftTraits),
+            (heuristic, Juror::DriftHeuristic),
+        ];
+        // Stable, so a tie keeps the order above.
+        votes.sort_by_key(|&(class, _)| std::cmp::Reverse(class));
+        let reason = votes
+            .into_iter()
+            .filter(|&(class, _)| class.is_some_and(|c| c != Classification::Benign))
+            .find_map(|(_, juror)| {
+                let (_, raw) = self.drift.iter().find(|(j, _)| *j == juror)?;
+                let object: Value = serde_json::from_str(raw.get()).ok()?;
+                let reason = object.get("reason")?.as_str()?;
+                (!reason.is_empty()).then(|| reason.to_owned())
+            });
+        DriftOpinions {
+            traits,
+            heuristic,
+            ml,
+            llm,
+            reason,
+        }
     }
+}
+
+/// What each drift juror said of one comparison ([`UploadDoc::drift_opinions`]).
+pub(crate) struct DriftOpinions {
+    pub(crate) traits: Option<Classification>,
+    pub(crate) heuristic: Option<Classification>,
+    pub(crate) ml: Option<Classification>,
+    pub(crate) llm: Option<Classification>,
+    pub(crate) reason: Option<String>,
 }
 
 impl Panel {
     pub(super) fn new(grid_max: u16) -> Self {
         Self {
-            rules: None,
+            traits: None,
+            heuristic: None,
             llm: None,
             llm_uncorroborated: false,
             ml: None,
@@ -202,11 +231,17 @@ impl Panel {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.rules.is_some() || self.clamav.is_some()
+        self.compared() || self.clamav.is_some()
+    }
+
+    /// Whether a comparison's rule votes were recorded.
+    const fn compared(&self) -> bool {
+        self.traits.is_some() || self.heuristic.is_some()
     }
 
     pub(super) fn clear_drift(&mut self) {
-        self.rules = None;
+        self.traits = None;
+        self.heuristic = None;
         self.llm = None;
         self.llm_uncorroborated = false;
         self.ml = None;
@@ -228,12 +263,18 @@ impl Panel {
         let diff_llm = self.llm.unwrap_or(Benign);
         let diff_llm_hostile = diff_llm == Hostile && !self.llm_uncorroborated;
         let diff_ml = self.ml.unwrap_or(Benign);
-        let rules = self.rules.unwrap_or(Benign);
+        let traits = self.traits.unwrap_or(Benign);
+        let heuristic = self.heuristic.unwrap_or(Benign);
         let clamav = self.clamav.unwrap_or(Benign);
 
-        let rules_k = match rules {
-            Hostile => DRIFT_RULES_H,
-            Suspicious => DRIFT_RULES_S,
+        let traits_k = match traits {
+            Hostile => DRIFT_TRAITS_H,
+            Suspicious => DRIFT_TRAITS_S,
+            Benign => 1,
+        };
+        let heuristic_k = match heuristic {
+            Hostile => DRIFT_HEURISTIC_H,
+            Suspicious => DRIFT_HEURISTIC_S,
             Benign => 1,
         };
         let clamav_k = match clamav {
@@ -258,7 +299,9 @@ impl Panel {
             (Benign, Suspicious) => DRIFT_ML_S,
             _ => 1,
         };
-        let panel_alarm = rules_k > 1 || diff_llm_k > 1 || diff_ml_k > 1 || clamav_k > 1;
+        let panel_alarm = [traits_k, heuristic_k, diff_llm_k, diff_ml_k, clamav_k]
+            .into_iter()
+            .any(|k| k > 1);
         // Avoid double-counting `floor` when it already lifted `base`.
         let floor_k = match floor {
             Hostile if ml.class == Hostile => FLOOR_CORROBORATE,
@@ -266,7 +309,7 @@ impl Panel {
             _ => 1,
         };
 
-        let combined = rules_k * diff_llm_k * diff_ml_k * clamav_k * floor_k;
+        let combined = traits_k * heuristic_k * diff_llm_k * diff_ml_k * clamav_k * floor_k;
         if combined <= 1 {
             return None;
         }
@@ -274,7 +317,9 @@ impl Panel {
             (floor_k, Juror::Floor),
             (diff_ml_k, Juror::DriftMl),
             (diff_llm_k, Juror::DriftLlm),
-            (rules_k, Juror::DriftHeuristic),
+            (heuristic_k, Juror::DriftHeuristic),
+            // On a tie the diff rule is named, since it cites a trait.
+            (traits_k, Juror::DriftTraits),
             (clamav_k, Juror::Clamav),
         ]
         .into_iter()
@@ -283,7 +328,8 @@ impl Panel {
 
         let any_hostile = base.class == Hostile
             || file_llm == Hostile
-            || rules == Hostile
+            || traits == Hostile
+            || heuristic == Hostile
             || diff_llm_hostile
             || diff_ml == Hostile
             || clamav == Hostile
@@ -335,9 +381,10 @@ mod tests {
     use Classification::{Benign as B, Hostile as H, Suspicious as S};
     use Level::{At, Clean, Manual};
 
-    fn comparison(rules: Classification, llm: Option<Classification>) -> Panel {
+    fn comparison(heuristic: Classification, llm: Option<Classification>) -> Panel {
         Panel {
-            rules: Some(rules),
+            traits: Some(B),
+            heuristic: Some(heuristic),
             clamav: None,
             llm,
             llm_uncorroborated: false,
@@ -410,6 +457,48 @@ mod tests {
         assert_eq!(
             comparison(S, Some(S)).placement(Some(207), ml(B, Clean), ml(B, Clean), None, None),
             Some((S, At(1656), Juror::DriftHeuristic))
+        );
+    }
+
+    #[test]
+    fn diff_rules_and_the_heuristic_each_steer() {
+        let place = |traits, heuristic, base| {
+            let mut panel = comparison(heuristic, None);
+            panel.traits = Some(traits);
+            panel.placement(Some(207), base, base, None, None)
+        };
+        let clean = ml(B, Clean);
+        // Either alone has the weight the merged vote had.
+        assert_eq!(place(H, B, clean), Some((S, At(1104), Juror::DriftTraits)));
+        assert_eq!(
+            place(B, H, clean),
+            Some((S, At(1104), Juror::DriftHeuristic))
+        );
+        // Together they multiply, and the rule is named on a tie.
+        assert_eq!(place(H, H, clean), Some((H, At(184), Juror::DriftTraits)));
+        assert_eq!(
+            place(S, H, clean),
+            Some((S, At(552), Juror::DriftHeuristic))
+        );
+        // Two S votes never cross into hostile.
+        assert_eq!(place(S, S, clean), Some((S, At(1656), Juror::DriftTraits)));
+        assert_eq!(
+            place(S, S, ml(S, At(310))),
+            Some((S, At(208), Juror::DriftTraits))
+        );
+        assert_eq!(place(B, B, clean), None);
+    }
+
+    #[test]
+    fn a_panel_saved_before_the_split_keeps_its_merged_vote() {
+        let saved = serde_json::json!({
+            "rules": H, "clamav": null, "llm": null, "grid_max": 32767
+        });
+        let panel: Panel = serde_json::from_value(saved).expect("older panel");
+        assert_eq!((panel.traits, panel.heuristic), (None, Some(H)));
+        assert_eq!(
+            panel.placement(Some(207), ml(B, Clean), ml(B, Clean), None, None),
+            Some((S, At(1104), Juror::DriftHeuristic))
         );
     }
 
@@ -544,7 +633,7 @@ mod tests {
             let hit = json!({"class":class, "signature":signature});
             let stamp = json!({"base":"before", "patch":"change", "class":"benign"});
             let attach = |doc: &mut UploadDoc| {
-                doc.panel.rules = Some(B);
+                doc.panel.heuristic = Some(B);
                 doc.drift.push((
                     Juror::DriftHeuristic,
                     opinion(stamp.clone()).expect("rules"),

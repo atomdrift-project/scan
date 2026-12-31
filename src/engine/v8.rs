@@ -327,7 +327,9 @@ pub enum Juror {
     Floor,
     /// Scan's per-file interpreter.
     Llm,
-    /// The trait floor over findings from rules about the difference.
+    /// The trait floor over findings from cleave's rules about the difference.
+    DriftTraits,
+    /// The drift crate's built-in combinations of gained capabilities.
     DriftHeuristic,
     /// The interpreter of that difference.
     DriftLlm,
@@ -352,6 +354,7 @@ impl Juror {
             Self::PackageContext => "package_context",
             Self::Floor => "floor",
             Self::Llm => "llm",
+            Self::DriftTraits => "drift_traits",
             Self::DriftHeuristic => "drift_heuristic",
             Self::DriftLlm => "drift_llm",
             Self::DriftMl => "drift_ml",
@@ -836,7 +839,7 @@ impl UploadDoc {
     pub fn set_juror(&mut self, juror: Juror, object: Value) -> Result<(), OpinionError> {
         if !matches!(
             juror,
-            Juror::DriftHeuristic | Juror::DriftLlm | Juror::DriftMl
+            Juror::DriftTraits | Juror::DriftHeuristic | Juror::DriftLlm | Juror::DriftMl
         ) {
             return Err(OpinionError::NotSettable(juror));
         }
@@ -1034,6 +1037,7 @@ impl UploadDoc {
                 ml: built.ml.as_deref(),
                 floor: built.floor.as_deref(),
                 llm: built.llm.as_deref(),
+                drift_traits: built.drift_traits,
                 drift_heuristic: built.drift_heuristic,
                 drift_llm: built.drift_llm,
                 drift_ml: built.drift_ml,
@@ -1206,6 +1210,7 @@ impl UploadDoc {
         if i == 0 {
             for (juror, object) in &self.drift {
                 match juror {
+                    Juror::DriftTraits => line.drift_traits = Some(object),
                     Juror::DriftHeuristic => line.drift_heuristic = Some(object),
                     Juror::DriftLlm => line.drift_llm = Some(object),
                     Juror::DriftMl => line.drift_ml = Some(object),
@@ -1887,6 +1892,7 @@ struct BuiltOpinions<'a> {
     ml: Option<Box<RawValue>>,
     floor: Option<Box<RawValue>>,
     llm: Option<Box<RawValue>>,
+    drift_traits: Option<&'a RawValue>,
     drift_heuristic: Option<&'a RawValue>,
     drift_llm: Option<&'a RawValue>,
     drift_ml: Option<&'a RawValue>,

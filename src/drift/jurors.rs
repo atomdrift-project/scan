@@ -210,7 +210,7 @@ pub(super) fn record_rules(
         return Ok(());
     };
     let findings = diff_findings(change.compared());
-    // A single hostile diff rule gives this judge H. The artifact still
+    // A single hostile diff rule gives the traits judge H. The artifact still
     // needs another vote to cross the hostile boundary.
     let class = Classification::Hostile;
     let (class, level) = if findings
@@ -234,32 +234,37 @@ pub(super) fn record_rules(
             (f.class, f.level)
         })
     };
-    let heuristic = change.heuristic(has_sources);
-    let heuristic = heuristic.as_ref().filter(|vote| {
-        let vote = classification(vote.verdict);
-        vote >= class && vote != Classification::Benign
-    });
-    let (class, level) = heuristic.map_or((class, level), |vote| {
-        let class = classification(vote.verdict);
-        (class, synthesized_level(model, class, true))
-    });
-    let mut stamp = json!({
-        "fires_at": level, "base": base, "patch": patch, "engine": crate::VERSION,
-    });
-    if let Some(vote) = heuristic {
-        stamp["reason"] = json!(vote.reason.description());
-        stamp["path"] = json!(bounded(&vote.path, 512));
-        if let Some(profile) = &vote.profile {
-            stamp["trait_id"] = json!(bounded(profile, 512));
-        }
-    } else if class != Classification::Benign
+    let stamp = |level| {
+        json!({
+            "fires_at": level, "base": base, "patch": patch, "engine": crate::VERSION,
+        })
+    };
+    let mut traits = stamp(level);
+    if class != Classification::Benign
         && let Some((path, finding)) = strongest_diff_finding(change.compared())
     {
-        stamp["reason"] = json!(bounded(&finding.desc, MAX_REASON_BYTES));
-        stamp["path"] = json!(bounded(path, 512));
-        stamp["trait_id"] = json!(bounded(&finding.id, 512));
+        traits["reason"] = json!(bounded(&finding.desc, MAX_REASON_BYTES));
+        traits["path"] = json!(bounded(path, 512));
+        traits["trait_id"] = json!(bounded(&finding.id, 512));
     }
-    doc.record_diff_rules(model, class, stamp)
+
+    let vote = change
+        .heuristic(has_sources)
+        .map(|vote| (classification(vote.verdict), vote))
+        .filter(|(class, _)| *class != Classification::Benign);
+    let (heuristic_class, heuristic) = match vote {
+        Some((class, vote)) => {
+            let mut object = stamp(synthesized_level(model, class, true));
+            object["reason"] = json!(vote.reason.description());
+            object["path"] = json!(bounded(&vote.path, 512));
+            if let Some(profile) = &vote.profile {
+                object["trait_id"] = json!(bounded(profile, 512));
+            }
+            (class, object)
+        }
+        None => (Classification::Benign, stamp(Level::Clean)),
+    };
+    doc.record_diff_rules(model, (class, traits), (heuristic_class, heuristic))
 }
 
 pub(super) fn record_ml(
