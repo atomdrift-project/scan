@@ -15,8 +15,11 @@ name = "drift"
 [dependencies]
 # Compares two versions, and says what the rules find in the difference.
 cleave = { git = "https://github.com/atomdrift-project/cleave.git", default-features = false }
+filefacts = { git = "https://github.com/atomdrift-project/filefacts.git" }
 anyhow = "1"
 ar = "0.9"
+# Write the changed members back in the format of the package.
+flate2 = "1"
 memchr = "2"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +31,7 @@ tempfile = "3"
 tracing = "0.1"
 url = "2.5"
 walkdir = "2.5"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

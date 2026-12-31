@@ -63,6 +63,8 @@ pub enum Reason {
     DependencyApi,
     /// A narrow release adds dependency impersonation evidence and more unused dependencies.
     UnusedDependency,
+    /// A manifest gains a dependency known to carry the attack for it.
+    KnownMalware,
     /// Cargo manifest and lockfile both gain evidence of a hidden lookalike dependency.
     HiddenBuildDependency,
     /// A dependency disguise and a nested package install cite the same hook.
@@ -143,6 +145,7 @@ impl Reason {
             Self::RuntimeDelivery => "Entrypoint adds downloads, file writes and process launch",
             Self::DependencyApi => "New public API matches a floating pre-1.0 dependency",
             Self::UnusedDependency => "New lookalike dependency and more unused dependencies",
+            Self::KnownMalware => "New finding matches known malware",
             Self::HiddenBuildDependency => {
                 "Cargo manifest and lockfile gain a hidden lookalike dependency"
             }
@@ -650,14 +653,7 @@ fn changed_file_objective(
     let diff = compared.diff.as_ref()?;
     let mut candidates = changed_objectives(diff).peekable();
     candidates.peek()?;
-    // A finding that moved from another file already belonged to the release.
-    let removed: HashSet<_> = diff
-        .files
-        .iter()
-        .filter(|file| file.path != ROOT)
-        .filter_map(|file| file.scopes.traits.as_ref())
-        .flat_map(|traits| traits.removed.iter().map(|gain| gain.id.as_str()))
-        .collect();
+    let removed = removed_by_members(diff);
     let candidates: Vec<_> = candidates
         .filter(|(_, gain)| !removed.contains(gain.id.as_str()))
         .map(|(path, primary)| Objective {
@@ -669,6 +665,57 @@ fn changed_file_objective(
         .collect();
     verified(&candidates, compared, Some(sources), Verification::NewSpan)
         .map(|hit| hit.vote(Reason::ChangedFileObjective))
+}
+
+/// What some file of the release lost. A finding that moved from another file
+/// already belonged to the release.
+fn removed_by_members(diff: &cleave::DiffReportV1) -> HashSet<&str> {
+    diff.files
+        .iter()
+        .filter(|file| file.path != ROOT)
+        .filter_map(|file| file.scopes.traits.as_ref())
+        .flat_map(|traits| traits.removed.iter().map(|gain| gain.id.as_str()))
+        .collect()
+}
+
+/// A finding the release gained names malware already known: a family, or a
+/// dependency that carries one. A release can bring its attack in one new
+/// dependency and change no code of its own. The match is all there is to
+/// cite, so this asks for a review.
+fn known_malware(diff: &cleave::DiffReportV1) -> Option<Heuristic> {
+    const CARRIERS: [&str; 3] = [
+        "objectives/supply-chain/trojanized/hidden-dependency/",
+        "objectives/supply-chain/trojanized/library/hidden-dep/",
+        "objectives/supply-chain/security-hold/dependency",
+    ];
+    const FAMILIES: &str = "well-known/malware/";
+    let removed = removed_by_members(diff);
+    diff.files
+        .iter()
+        .filter(|file| file.status == FileStatus::Changed)
+        .filter_map(|file| Some((file, file.scopes.traits.as_ref()?)))
+        .flat_map(|(file, traits)| traits.added.iter().map(move |gain| (file, gain)))
+        .filter(|(_, gain)| {
+            let named = gain.crit >= Criticality::Suspicious
+                && CARRIERS.iter().any(|prefix| gain.id.starts_with(prefix))
+                || gain.crit == Criticality::Hostile && gain.id.starts_with(FAMILIES);
+            named && gain.conf >= 0.9 && !removed.contains(gain.id.as_str())
+        })
+        // Name the manifest over the archive that pools its findings.
+        .max_by(|(a, x), (b, y)| {
+            (a.path != ROOT, x.crit)
+                .cmp(&(b.path != ROOT, y.crit))
+                .then(x.conf.total_cmp(&y.conf))
+        })
+        .map(|(file, gain)| Heuristic {
+            verdict: Verdict::Suspicious,
+            reason: Reason::KnownMalware,
+            path: shown_path(&file.path),
+            detail: None,
+            trigger_path: None,
+            profile: Some(gain.id.clone()),
+            supporting_profile: None,
+        })
 }
 
 // Each directory must cite the very same location in the same file.
@@ -1173,6 +1220,7 @@ pub(crate) fn assess(
             .flatten();
         return changed_file_objective(compared, sources)
             .into_iter()
+            .chain(known_malware(diff))
             .chain(shape)
             .max_by_key(|vote| vote.verdict);
     }
@@ -1243,6 +1291,7 @@ pub(crate) fn assess(
     added
         .into_iter()
         .chain(changed_file_objective(compared, sources))
+        .chain(known_malware(diff))
         .chain(specific)
         .max_by_key(|vote| vote.verdict)
 }

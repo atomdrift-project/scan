@@ -34,7 +34,7 @@ const HUNK_BYTES: usize = 1_300;
 /// New strings and symbols shown of one binary, whose patch cannot be read.
 const BINARY_ROWS: usize = 40;
 /// A line this long is shown only where it changed, with this much around it.
-const LONG_LINE: usize = 2000;
+pub(crate) const LONG_LINE: usize = 2000;
 const LINE_CONTEXT: usize = 200;
 /// The most of any sentence of a reply that is kept.
 const SENTENCE: usize = 300;
@@ -403,6 +403,30 @@ pub(crate) fn question(
         let can_corroborate = traits != Traits::Dropped && !is_documentation(path);
         let file_end = text_end.min(out.len() + FILE_BYTES);
         let mut header = Some(header);
+        for window in section.windows.iter().filter(|_| traits != Traits::Dropped) {
+            let name = escape_control_chars(header.unwrap_or_default());
+            let text = format!(
+                "{}H{}\n@@ part of long line {} @@\n+",
+                cut(&name, 300).0,
+                regions.len() + 1,
+                window.line,
+            );
+            let added = escape_control_chars(&window.text);
+            if out.len() + text.len() + added.len() + 1 > file_end {
+                omitted = true;
+                break;
+            }
+            header = None;
+            out.push_str(&text);
+            let start = out.len() - 1;
+            out.push_str(&added);
+            regions.push(Region {
+                path: escape_control_chars(path).into_owned(),
+                bytes: start..out.len(),
+                corroborated: can_corroborate && window.corroborates,
+            });
+            out.push('\n');
+        }
         for hunk in hunks {
             let name = escape_control_chars(header.unwrap_or_default());
             let name = cut(&name, 300).0;
@@ -1103,6 +1127,7 @@ mod tests {
             description_line: None,
             flow_lines: Vec::new(),
             behavior_lines: Vec::new(),
+            windows: Vec::new(),
             preview_line: None,
             patched: Vec::new(),
         }

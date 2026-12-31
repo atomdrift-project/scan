@@ -29,6 +29,13 @@ pub(crate) const DECODED: &str = "##";
 /// which still turn the old file into the new one.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 
+/// The most excerpts of long lines taken from one file.
+const WINDOWS: usize = 3;
+/// How much of one piece of evidence such an excerpt shows, and of the line
+/// on each side of it.
+const WINDOW_EVIDENCE: usize = 240;
+const WINDOW_CONTEXT: usize = 120;
+
 /// One file's part of the patch, by its path as a reader knows it.
 #[derive(Debug)]
 pub(crate) struct Section {
@@ -46,11 +53,22 @@ pub(crate) struct Section {
     pub(crate) flow_lines: Vec<RangeInclusive<usize>>,
     /// New-side lines supporting a strong finding about the change.
     pub(crate) behavior_lines: Vec<RangeInclusive<usize>>,
+    /// New evidence inside lines too long to show, the gravest first.
+    pub(crate) windows: Vec<Window>,
     /// Location for readers only. Never counts as model corroboration.
     pub(crate) preview_line: Option<usize>,
     /// When the file is itself a patch, its change told for each file it
     /// patches. Easier to follow than `text`, which is then a diff of a diff.
     pub(crate) patched: Vec<Section>,
+}
+
+/// The text around new evidence in one long line, as a minified bundle has.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    pub(crate) line: usize,
+    pub(crate) text: String,
+    /// Whether a citation of it can corroborate an opinion.
+    pub(crate) corroborates: bool,
 }
 
 /// The unified diff of every changed, added and removed text file, by file.
@@ -202,6 +220,16 @@ fn sections_for(
             ),
             _ => (Vec::new(), Vec::new(), None),
         };
+        let windows = match (file, &after) {
+            (Some(file), Some(Content::Bytes(new))) if selected.is_none() => {
+                let old = match &before {
+                    Some(Content::Bytes(old)) => &old[..],
+                    _ => &[],
+                };
+                evidence_windows(file, old, new)
+            }
+            _ => Vec::new(),
+        };
         let description_line = package_description_line(name, after.as_ref());
         let shown = changed(
             name,
@@ -220,6 +248,7 @@ fn sections_for(
                 description_line,
                 flow_lines,
                 behavior_lines,
+                windows,
                 preview_line,
                 patched,
             });
@@ -527,6 +556,55 @@ fn evidence_lines(bytes: &[u8], spans: &[[usize; 2]]) -> Vec<RangeInclusive<usiz
         .collect()
 }
 
+/// Show what the gravest new findings rest on where their line is too long for
+/// an excerpt of the patch. Evidence the older file also has is left out.
+fn evidence_windows(file: &FileDiffEntry, old: &[u8], new: &[u8]) -> Vec<Window> {
+    if is_binary(new) {
+        return Vec::new();
+    }
+    let mut gains: Vec<_> = file
+        .scopes
+        .traits
+        .iter()
+        .flat_map(|traits| &traits.added)
+        .filter(|gain| gain.crit >= Criticality::Suspicious)
+        .collect();
+    if gains.is_empty() {
+        return Vec::new();
+    }
+    gains.sort_by(|a, b| b.crit.cmp(&a.crit).then(b.conf.total_cmp(&a.conf)));
+    let corroborating: HashSet<_> = corroborating_spans(file).into_iter().collect();
+    let mut windows = Vec::new();
+    let mut shown: Vec<std::ops::Range<usize>> = Vec::new();
+    for span in gains.into_iter().flat_map(trait_spans).take(64) {
+        let [start, len] = span;
+        let end = start.saturating_add(len.min(WINDOW_EVIDENCE));
+        let Some(evidence) = new.get(start..end).filter(|bytes| !bytes.is_empty()) else {
+            continue;
+        };
+        let line = memchr::memrchr(b'\n', &new[..start]).map_or(0, |at| at + 1);
+        let stop = memchr::memchr(b'\n', &new[start..]).map_or(new.len(), |at| start + at);
+        if stop - line <= crate::llm::LONG_LINE
+            || shown.iter().any(|range| range.contains(&start))
+            || memchr::memmem::find(old, evidence).is_some()
+        {
+            continue;
+        }
+        let range = start.saturating_sub(WINDOW_CONTEXT).max(line)
+            ..end.saturating_add(WINDOW_CONTEXT).min(stop);
+        windows.push(Window {
+            line: memchr::memchr_iter(b'\n', &new[..start]).count() + 1,
+            text: String::from_utf8_lossy(&new[range.clone()]).into_owned(),
+            corroborates: corroborating.contains(&span),
+        });
+        shown.push(range);
+        if windows.len() == WINDOWS {
+            break;
+        }
+    }
+    windows
+}
+
 /// Read a plain, NUL-terminated string at a leaf offset reported by Cleave.
 /// Reject old copies at any offset, since linking can move a string unchanged.
 fn embedded_shell(
@@ -819,6 +897,7 @@ fn patched_files(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec
                 description_line: None,
                 flow_lines: Vec::new(),
                 behavior_lines: Vec::new(),
+                windows: Vec::new(),
                 preview_line: None,
                 patched: Vec::new(),
             }

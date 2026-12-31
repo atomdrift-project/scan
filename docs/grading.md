@@ -40,10 +40,10 @@ Dividing `fires_at` by `k` multiplies the implied odds `4 × Ld / L` by `k`.
 
 | Juror | Input | `S` (`k`) | `H` (`k`) |
 | --- | --- | ---: | ---: |
-| `drift_traits` | Trait floor over the findings of cleave's diff rules (`gained:`, `lost:`, `delta.`). One hostile rule gives H | `2×` | `6×` |
+| `drift_traits` | Trait floor over the findings of cleave's diff rules (`gained:`, `lost:`, `delta.`). One hostile rule gives H; one suspicious rule with confidence ≥ 0.76 gives S | `2×` | `6×` |
 | `drift_heuristic` | Class from the [built-in combinations](../crates/drift/src/heuristics.rs) of gained capabilities | `2×` | `6×` |
-| `drift_llm` | [Model class](../crates/drift/src/llm.rs). A hostile class gets the `6×` weight when the cited addition or a structural sabotage heuristic (`StrippedDistribution`) is corroborated, and `2×` otherwise | `2×` | `6×` |
-| `drift_ml` | File model's class for the added/changed content alone. Applied incrementally only when stronger than whole-artifact `ml` (`B→S: 2×`, `S→H: 3×`, `B→H: 6×`; `1×` when `drift_ml <= ml`) so the file model is never double-counted | `2×` | `6×` |
+| `drift_llm` | [Model class](../crates/drift/src/llm.rs). A hostile class gets the `6×` weight when the cited addition or a structural sabotage heuristic (`StrippedDistribution`) is corroborated, and `2×` otherwise. An opinion formed without any readable code counts as S at most, and cannot clear | `2×` | `6×` |
+| `drift_ml` | File model's class for the added/changed content alone, rebuilt with its manifest as a package of the release's own format. Its cuts are for a file met alone, so a benign class becomes S when the release gained a hostile finding or a diff rule finds the change suspicious, the score is ≥ 0.5 and its odds are at least 20 times those of the same files before. Applied incrementally only when stronger than whole-artifact `ml` (`B→S: 2×`, `S→H: 3×`, `B→H: 6×`; `1×` when `drift_ml <= ml`) so the file model is never double-counted | `2×` | `6×` |
 | `scanners.clamav` | On a PE artifact, use Postdoc's class. Malware signatures give H; PUA, heuristic and grayware findings give S | `2×` | `8×` |
 | `floor` | File heuristic below. Corroboration only: `H` when ML is also `H`, or `review` (`S`) when a drift or ClamAV alarm fires | `2×` | `2×` |
 

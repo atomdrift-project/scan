@@ -52,7 +52,7 @@ pub use self::v8::{Juror, OpinionError, Scanner, UploadDoc};
 pub use self::verdict::{
     FloorArm, FloorDecision, level_confidence, level_confidence_for, synthesized_level,
 };
-pub(crate) use self::verdict::{decision_outranks, trait_floor};
+pub(crate) use self::verdict::{TRAIT_FLOOR_MIN_CONFIDENCE, decision_outranks, trait_floor};
 
 pub(crate) use self::hopper::{artifact_filename, collect_leaf_artifacts};
 #[doc(hidden)]

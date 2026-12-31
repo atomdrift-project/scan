@@ -101,6 +101,10 @@ checks the manifest directly, so this works even when behavior families
 stay the same. Go build constraints select source files and require
 evidence of what the selected code does.
 
+A release that gains a finding naming known malware also warrants review:
+a malware family, or a dependency known to carry malware. The dependency
+may be the only thing the release changed.
+
 | Pattern | Evidence required |
 |---|---|
 | Behavioral expansion | At least eight new behavior families, including an objective, account for at least half the new artifact's families. Removals number at most half the additions. Both sides need whole-artifact counts, including unchanged members. |

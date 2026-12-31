@@ -2,15 +2,16 @@
 //! and a scan of the same release therefore cannot disagree about it.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use cleave::Criticality;
 use cleave::types::FileStatus;
+use filefacts::FileType;
 use rayon::prelude::*;
 
 use crate::patch::{Content, DECODED, reader_for_new, readers_for};
-use crate::{About, Found, MEMBER, ROOT, Scanner, Score, Traits, Verdict, shown_path};
+use crate::{About, Found, MEMBER, ROOT, Scanner, Score, Traits, Verdict, pack, shown_path};
 
 /// One file's grade, and its suspicious and hostile findings by id.
 #[derive(Debug, Clone)]
@@ -76,15 +77,24 @@ pub(crate) fn changes(
     options: &cleave::AnalysisOptions,
     scanner: &dyn Scanner,
 ) -> Result<Option<Grade>> {
-    with_changes(old, new, compared, |path| {
+    with_changes(old, new, compared, Version::New, |path| {
         grade(path, "", traits, options, scanner).context("grading the changes")
     })
+}
+
+/// Which version of the changed files to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// As they were: only those that were there before.
+    Old,
+    New,
 }
 
 pub(crate) fn with_changes<T>(
     old: &Path,
     new: &Path,
     compared: &cleave::AnalysisReport,
+    version: Version,
     read: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<Option<T>> {
     let Some(diff) = &compared.diff else {
@@ -94,7 +104,8 @@ pub(crate) fn with_changes<T>(
         .files
         .iter()
         .filter(|file| {
-            matches!(file.status, FileStatus::Added | FileStatus::Changed)
+            (file.status == FileStatus::Changed
+                || (file.status == FileStatus::Added && version == Version::New))
                 && file.path != ROOT
                 && !file.path.contains(DECODED)
         })
@@ -104,52 +115,60 @@ pub(crate) fn with_changes<T>(
     }
     let dir = tempfile::Builder::new().prefix("drift-").tempdir()?;
     let reader = if old.exists() {
-        readers_for(old, new, diff)?.1
-    } else if new.exists() {
+        let (before, after) = readers_for(old, new, diff)?;
+        match version {
+            Version::Old => before,
+            Version::New => after,
+        }
+    } else if new.exists() && version == Version::New {
         reader_for_new(new, diff)?
     } else {
         return Ok(None);
     };
-    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut members: Vec<pack::Member> = Vec::new();
     for file in material {
         let Content::Bytes(bytes) = reader.read(&file.path)? else {
             tracing::debug!(path = %file.path, "change not scored: inside a nested archive");
             continue;
         };
-        // The names are the artifact's. None is to lead out of the archive.
-        let name = shown_path(&file.path).replace(MEMBER, "/");
-        let name: PathBuf = Path::new(&name)
-            .components()
-            .filter(|part| matches!(part, Component::Normal(_)))
-            .collect();
-        entries.push((name, bytes.into_owned()));
+        members.push((shown_path(&file.path), bytes.into_owned()));
     }
-    if entries.is_empty() {
+    let Some((first, _)) = members.first() else {
         return Ok(None);
-    }
-    // Grade a single added/changed member directly as its own file type (e.g.
-    // `.js`, `.py`, `.so`, `.sh`) rather than wrapping it in a synthetic tar,
-    // which would misroute it through generic archive calibration.
-    if entries.len() == 1 {
-        let (rel, bytes) = &entries[0];
-        let file_name = rel
-            .file_name()
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| std::ffi::OsStr::new("changed"));
-        let path = dir.path().join(file_name);
-        std::fs::write(&path, bytes)?;
+    };
+    // Rebuilt in the format of the release. A plain archive says nothing of
+    // what it holds, and the model's cut for a zip is far stricter, so those
+    // go in a tar, as do a directory and a format that cannot be written.
+    let side = match version {
+        Version::Old => old,
+        Version::New => new,
+    };
+    let kind = diff
+        .files
+        .iter()
+        .find(|file| file.path == ROOT)
+        .and_then(|file| file.file_type.as_deref())
+        .and_then(FileType::from_label)
+        .filter(|&kind| side.is_file() && pack::writes(kind) && !pack::is_plain(kind))
+        .unwrap_or(FileType::Tar);
+    // A single member of a plain archive is graded as its own type (`.js`,
+    // `.so`): the archive says nothing more of it, and would misroute it
+    // through generic archive calibration.
+    if members.len() == 1 && kind == FileType::Tar {
+        let name = Path::new(first).file_name();
+        let path = dir.path().join(name.unwrap_or("changed".as_ref()));
+        std::fs::write(&path, &members[0].1)?;
         return read(&path).map(Some);
     }
-    let path = dir.path().join("changes.tar");
-    let mut archive = tar::Builder::new(std::fs::File::create(&path)?);
-    for (name, bytes) in &entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        archive.append_data(&mut header, name, bytes.as_slice())?;
+    if let Some(manifest) = pack::manifest(kind, first)
+        && members.iter().all(|(path, _)| *path != manifest)
+        && let Content::Bytes(bytes) = reader.read(&format!("{ROOT}{MEMBER}{manifest}"))?
+    {
+        members.push((manifest, bytes.into_owned()));
     }
-    archive.finish()?;
-    drop(archive);
+    let name = side.file_name().filter(|_| kind != FileType::Tar);
+    let path = dir.path().join(name.unwrap_or("changes.tar".as_ref()));
+    std::fs::write(&path, pack::package(kind, members)?)?;
     read(&path).map(Some)
 }
 

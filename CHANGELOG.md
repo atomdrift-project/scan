@@ -1,25 +1,37 @@
 # Changelog
 
-All notable changes to Atomdrift Scan (atomscan, formerly litmus). Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
+Notable changes to Atomdrift Scan (atomscan)
 
-## 3.5.0 (2026-12-28)
+## 3.5.0 (2027-01-01)
+
+### Security
+
+- Compressed tarballs now refuse decompression bombs mid-stream, and deeply nested JSON no longer burns gigabytes.
 
 ### Features
 
-- The new experimental `drift` subcommand judges what a release added over the last one, optionally against its changelog.
-- Multi-judge drift grading combines ML, rule, and LLM votes, with prompt-injection guards so bad text cannot steer verdicts.
-- ClamAV findings on PE uploads now count toward severity and confidence, even without a previous release to compare.
-- Package lookups on `/v1/lookup` now list every file in the release and promote the worst file's verdict.
+- The new experimental `drift` subcommand judges what a release added over the last one, by rule, model, and LLM vote.
+- Add `--drift` to a package scan to judge it against its previous release; it is experimental and off by default.
 - Packages depending on a release withdrawn as malware are now flagged hostile in both scans and drift checks.
+- Package lookups on `/v1/lookup` now list every file in the release and promote the worst file's verdict.
+- ClamAV findings on PE uploads now count toward severity and confidence, even without a previous release to compare.
 - Set `SCAN_LLM_TIMEOUT_SECS` to override the LLM response deadline, or set it to zero to disable it.
 
 ### Fixes
 
+- An LLM that finds a package innocent can no longer talk its hostile dependencies out of their verdict.
+- A file cleared by human review stays cleared when the rules change, instead of being tried again.
+- JARs inside encrypted or nested archives now join their own findings with their members' in archive-wide rules.
+- PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
+- The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
 - Empty 7z archives with a folder and no packed streams no longer panic during extraction.
 
 ### Optimizations
 
 - Release diffs compare already-scanned artifacts in memory and reuse unchanged tarball members instead of reading them twice.
+- The model now walks four decision trees at once, and the scores match the old ones bit for bit.
+- Identical files shipped in both a wheel and an sdist are analyzed once, not twice.
+- Text, CSV, and JSON files over 64 MiB are analyzed by head and tail, while every byte is still hashed.
 
 ## 3.4.2 (2026-12-26)
 

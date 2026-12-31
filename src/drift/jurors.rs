@@ -1,6 +1,7 @@
 //! Drift opinions for the upload of an already-scanned artifact.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -14,7 +15,10 @@ use ::drift::{Answer, Change};
 use super::{Judge, Side, Traits, ask, classification};
 use crate::Classification;
 use crate::analysis::Analysis;
-use crate::engine::{ClassifyRequest, UploadDoc, classify_report, synthesized_level, trait_floor};
+use crate::engine::{
+    ClassifyRequest, TRAIT_FLOOR_MIN_CONFIDENCE, UploadDoc, classify_report, synthesized_level,
+    trait_floor,
+};
 use crate::interpret::{FindingSeverity, LlmCaller};
 use crate::model::{Decision, Level, Model};
 
@@ -197,6 +201,24 @@ pub(super) fn patch_digest(change: &Change<'_>, retain: bool) -> Result<String> 
     Ok(crate::digest::hex(&hash.finalize()))
 }
 
+/// Whether one confident rule about the change calls it suspicious.
+fn states_a_suspicion(findings: &[CompactTrait]) -> bool {
+    findings.iter().any(|finding| {
+        finding.criticality == Criticality::Suspicious.rank()
+            && finding.confidence >= TRAIT_FLOOR_MIN_CONFIDENCE
+    })
+}
+
+/// How far an LLM's opinion counts. Strings, symbols and scanner findings can
+/// support a suspicion. They cannot show what the code does, or clear it.
+fn supported_class(class: Classification, opaque: bool) -> Option<Classification> {
+    match class {
+        class if !opaque => Some(class),
+        Classification::Benign => None,
+        _ => Some(Classification::Suspicious),
+    }
+}
+
 pub(super) fn record_rules(
     change: &Change<'_>,
     base: &str,
@@ -230,9 +252,14 @@ pub(super) fn record_rules(
             model.cutoff(),
             size,
         )
-        .map_or((Classification::Benign, Level::Clean), |f| {
-            (f.class, f.level)
+        .map(|floor| (floor.class, floor.level))
+        // The floor asks for several families, and rules about a release
+        // mostly share one. Each already states a change worth a review.
+        .or_else(|| {
+            let class = Classification::Suspicious;
+            states_a_suspicion(&findings).then(|| (class, synthesized_level(model, class, true)))
         })
+        .unwrap_or((Classification::Benign, Level::Clean))
     };
     let stamp = |level| {
         json!({
@@ -275,20 +302,34 @@ pub(super) fn record_ml(
     options: &cleave::AnalysisOptions,
     doc: &mut UploadDoc,
 ) {
-    let score = change.with_changed_members(|path| {
+    let score = |path: &Path| {
         let report = cleave::analyze_file(path, options)?;
         let req = ClassifyRequest {
             cancellation: options.cancellation.as_ref(),
             ..ClassifyRequest::new("changed release members", path, model)
         };
         Ok(classify_report(report, req)?.result.model)
-    });
-    let result = score.and_then(|score| {
+    };
+    let result = change.with_changed_members(score).and_then(|scored| {
         let info = model.info();
-        let (class, level, prob) = score
+        let (mut class, mut level, prob) = scored
             .map_or((Classification::Benign, Level::Clean, 0.0_f32), |s| {
                 (s.class, s.level, s.probability)
             });
+        // The model's cuts are for a file met alone. Behind a hostile finding
+        // the release gained, or a rule against the change itself, a sharp
+        // climb is news at a lower score.
+        if class == Classification::Benign
+            && change
+                .score_climbed(prob, |path| Ok(score(path)?.probability))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "old content not scored; keeping the model's class");
+                    false
+                })
+        {
+            class = Classification::Suspicious;
+            level = synthesized_level(model, class, true);
+        }
         doc.record_diff_ml(
             class,
             json!({
@@ -314,11 +355,10 @@ pub(super) fn record_answer(
     let Answer::Opinion(opinion) = answer else {
         return Ok(());
     };
-    if opinion.opaque {
+    let Some(class) = supported_class(classification(answer.verdict()), opinion.opaque) else {
         tracing::warn!("drift LLM abstained: no readable patch evidence");
         return Ok(());
-    }
-    let class = classification(answer.verdict());
+    };
     let summary = opinion.summary.trim();
     let reason = bounded(summary, MAX_REASON_BYTES);
     // Deletion/sabotage releases (`StrippedDistribution`) have no added
@@ -447,6 +487,31 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_opinion_without_readable_code_can_only_raise_a_suspicion() {
+        use Classification::{Benign, Hostile, Suspicious};
+        for class in [Benign, Suspicious, Hostile] {
+            assert_eq!(supported_class(class, false), Some(class));
+        }
+        assert_eq!(supported_class(Benign, true), None);
+        assert_eq!(supported_class(Suspicious, true), Some(Suspicious));
+        assert_eq!(supported_class(Hostile, true), Some(Suspicious));
+    }
+
+    #[test]
+    fn one_confident_suspicious_rule_states_a_suspicion() {
+        let rule = |crit: Criticality, conf: f32| {
+            serde_json::from_value::<CompactTrait>(json!({
+                "id": "objectives/example::gains", "crit": crit.rank(), "conf": conf,
+            }))
+            .unwrap()
+        };
+        assert!(states_a_suspicion(&[rule(Criticality::Suspicious, 0.85)]));
+        assert!(!states_a_suspicion(&[rule(Criticality::Suspicious, 0.5)]));
+        assert!(!states_a_suspicion(&[rule(Criticality::Notable, 0.99)]));
+        assert!(!states_a_suspicion(&[]));
+    }
 
     #[test]
     fn drift_review_requires_new_evidence() {

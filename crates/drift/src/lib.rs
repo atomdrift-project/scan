@@ -45,6 +45,7 @@ mod grade;
 mod heuristics;
 mod interdiff;
 mod llm;
+mod pack;
 mod patch;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -261,21 +262,67 @@ impl<'a> Change<'a> {
         &self,
         read: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.with_members(grade::Version::New, read)
+    }
+
+    /// Whether `scored`, the model's score of the changed content, backs a
+    /// hostile finding the release gained, or a rule that finds the change
+    /// itself suspicious: it leans malicious, and its odds climbed as
+    /// [`CLIMB`] asks. Alone a climb is no evidence, since small
+    /// ordinary updates climb too. `score_old` is asked only when it matters.
+    ///
+    /// # Errors
+    /// When the old content cannot be read or scored.
+    pub fn score_climbed(
+        &self,
+        scored: f32,
+        score_old: impl FnOnce(&Path) -> Result<f32>,
+    ) -> Result<bool> {
+        let backed = || {
+            let mut files = self.compared.diff.iter().flat_map(|diff| &diff.files);
+            files.any(|file| {
+                let mut gains = file.scopes.traits.iter().flat_map(|traits| &traits.added);
+                gains.any(|gain| gain.crit == Criticality::Hostile)
+                    || (file.findings.iter()).any(|rule| rule.crit >= Criticality::Suspicious)
+            })
+        };
+        if scored < 0.5 || !backed() {
+            return Ok(false);
+        }
+        // Files the release added had no score.
+        let old = self
+            .with_members(grade::Version::Old, score_old)?
+            .unwrap_or(0.0);
+        Ok(log_odds(scored) - log_odds(old) >= CLIMB)
+    }
+
+    fn with_members<T>(
+        &self,
+        version: grade::Version,
+        read: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<Option<T>> {
+        // What was decoded out of a standalone file is listed beside it, but
+        // only an archive has members to stage.
         if self.new.path.is_file()
             && self.compared.diff.as_ref().is_some_and(|diff| {
-                diff.summary.files_changed == 1
-                    && diff.summary.files_unchanged == 0
-                    && diff.summary.files_added == 0
-                    && diff.summary.files_removed == 0
-                    && diff
-                        .files
-                        .iter()
-                        .any(|file| file.path == ROOT && file.status == FileStatus::Changed)
+                diff.files.iter().any(|file| {
+                    file.path == ROOT
+                        && file.status == FileStatus::Changed
+                        && !file
+                            .file_type
+                            .as_deref()
+                            .and_then(filefacts::FileType::from_label)
+                            .is_some_and(|kind| kind.is_archive())
+                })
             })
         {
-            return read(self.new.path).map(Some);
+            let path = match version {
+                grade::Version::Old => self.old.path,
+                grade::Version::New => self.new.path,
+            };
+            return read(path).map(Some);
         }
-        grade::with_changes(self.old.path, self.new.path, &self.compared, read)
+        grade::with_changes(self.old.path, self.new.path, &self.compared, version, read)
     }
 
     /// The same deterministic vote used in the CLI. Pass false for a
@@ -729,12 +776,13 @@ fn worst(findings: &[Found]) -> Verdict {
     }
 }
 
+fn log_odds(p: f32) -> f64 {
+    let p = f64::from(p).clamp(1e-6, 1.0 - 1e-6);
+    (p / (1.0 - p)).ln()
+}
+
 /// Whether the odds of `new` are far enough above those of `old` to be news.
 fn climbed(old: f32, new: f32) -> bool {
-    let log_odds = |p: f32| {
-        let p = f64::from(p).clamp(1e-6, 1.0 - 1e-6);
-        (p / (1.0 - p)).ln()
-    };
     new > old && (old >= HIGH || log_odds(new) - log_odds(old) >= CLIMB)
 }
 

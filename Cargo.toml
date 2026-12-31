@@ -50,7 +50,7 @@ too_many_lines = "warn"
 
 [package]
 name = "atomdrift-scan"
-version = "3.4.2"
+version = "3.5.0"
 default-run = "atomscan"
 edition = "2024"
 # Raise deliberately: it drives the MSRV-aware resolver.

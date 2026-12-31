@@ -331,7 +331,7 @@ pub(super) fn trait_family(id: &str) -> &str {
 /// findings), so the floor only acts on evidence cleave is sure about. The
 /// cut sits below the confidence cleave gives its definite severe matches and
 /// above the speculative ones that system binaries carry.
-const TRAIT_FLOOR_MIN_CONFIDENCE: f32 = 0.76;
+pub(crate) const TRAIT_FLOOR_MIN_CONFIDENCE: f32 = 0.76;
 
 /// Confidence at which one hostile finding blocks alone. A rule states it only
 /// when a false positive is impossible, and cleave's validation asks two kinds
