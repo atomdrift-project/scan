@@ -89,7 +89,7 @@ The default sensitivity level is 5, calibrated as of December 2026 to 1161 false
 
 ### Optional LLM (interpretation)
 
-For an additional opinion, users can provide access to an LLM via the `--llm` flag, which adds interpretation of results, and edge-case steering. It can be a local server or, with your own API key, `--llm=claude`, `gemini`, `openai` or `openrouter`. See [LLM support](docs/LLM.md).
+For an additional opinion, users can provide access to an LLM via the `--llm` flag, which adds interpretation of results, and edge-case steering. It can be a local server or, with your own API key, `--llm=claude`, `gemini`, `openai`, `openrouter` or `trustedrouter`. See [LLM support](docs/LLM.md).
 
 ## Documentation
 

@@ -999,7 +999,7 @@ fn vendor_home() -> Result<tempfile::TempDir> {
     let home = tempfile::tempdir()?;
     let tok = home.path().join(".tok");
     std::fs::create_dir(&tok)?;
-    for name in ["claude", "gemini", "openai", "openrouter"] {
+    for name in ["claude", "gemini", "openai", "openrouter", "trustedrouter"] {
         std::fs::write(tok.join(name), format!("{name}-key\n"))?;
     }
     Ok(home)
@@ -1011,7 +1011,7 @@ fn vendor_names_need_only_a_key() -> Result<()> {
     // Claude's default is its newest Haiku, which only Anthropic can name, so
     // a version is given here to stay off the network.
     let resolved = resolve_llm(
-        &["--llm=claude:haiku-5.5,gemini,openai,openrouter"],
+        &["--llm=claude:haiku-5.5,gemini,openai,openrouter,trustedrouter"],
         &llm_env(Some(home.path())),
     )?;
     let expected = [
@@ -1030,6 +1030,11 @@ fn vendor_names_need_only_a_key() -> Result<()> {
             "https://openrouter.ai/api/v1",
             "openrouter/auto",
             "openrouter-key",
+        ),
+        (
+            "https://api.trustedrouter.com/v1",
+            "trustedrouter/auto",
+            "trustedrouter-key",
         ),
     ]
     .map(|(url, model, key)| (url.to_owned(), model.to_owned(), Some(key.to_owned())));
@@ -1079,6 +1084,7 @@ fn inline_models_and_efforts_resolve() -> Result<()> {
         ("claude:claude-opus-5-5@high", "claude-opus-5-5@high"),
         ("openai@low", "gpt-6-luna@low"),
         ("openrouter:qwen/qwen3:free", "qwen/qwen3:free"),
+        ("trustedrouter:qwen/qwen3.8-27b@low", "qwen/qwen3.8-27b@low"),
     ] {
         assert_eq!(
             models(resolve_llm(&["--llm", target], &env)?),

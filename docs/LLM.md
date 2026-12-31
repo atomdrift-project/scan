@@ -22,6 +22,7 @@ Curious what gets sent? [See for yourself](#what-the-llm-sees).
 | `gemini` | `gemini-flash-lite-latest` | `~/.tok/gemini` |
 | `openai` | `gpt-6-luna` | `~/.tok/openai` |
 | `openrouter` | `openrouter/auto` | `~/.tok/openrouter` |
+| `trustedrouter` | `trustedrouter/auto` | `~/.tok/trustedrouter` |
 | `local`, or no value | the largest one served | `~/.tok/llm`, if your server wants one |
 | `https://host/v1` | the largest one served | `~/.tok/llm`, if your server wants one |
 
@@ -43,8 +44,10 @@ A key only ever goes to the service it belongs to.
 Add a model, an effort, or both: `NAME:MODEL@EFFORT`.
 
 - **Model** is the service's own name for it: `openai:gpt-6-luna`,
-  `openrouter:qwen/qwen3.8-27b`. Claude takes short names too: `opus-5.5` means
-  `claude-opus-5-5`, and `opus` means the newest Opus.
+  `openrouter:qwen/qwen3.8-27b`. TrustedRouter's are
+  [listed here](https://api.trustedrouter.com/v1/models). Claude takes short
+  names too: `opus-5.5` means `claude-opus-5-5`, and `opus` means the newest
+  Opus.
 - **Effort** is `low`, `medium`, `high`, `xhigh`, or `max`, though not every
   model takes every level. Leave it off and Claude, Gemini, and OpenAI models
   use their defaults; everything else skips thinking.

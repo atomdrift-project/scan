@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::breaker::{Admit, BREAKER_COOLDOWN, BREAKER_TRIP_AFTER, BREAKERS, Breakers, IN_FLIGHT};
 use super::provider::{Effort, split_effort};
 use super::{
-    Attempt, HIGH_EFFORT_MIN_TIMEOUT_SECS, HOSTED_MIN_TIMEOUT_SECS, InterpretConfig,
-    LLM_CONNECT_TIMEOUT, LlmCaller, LlmGrade, MAX_TOKENS, OPENROUTER_AUTO_MIN_TOKENS,
-    OPENROUTER_DEFAULT_MODEL, Provider, THINKING_MIN_TOKENS,
+    AUTO_MIN_TOKENS, Attempt, HIGH_EFFORT_MIN_TIMEOUT_SECS, HOSTED_MIN_TIMEOUT_SECS,
+    InterpretConfig, LLM_CONNECT_TIMEOUT, LlmCaller, LlmGrade, MAX_TOKENS,
+    OPENROUTER_DEFAULT_MODEL, Provider, THINKING_MIN_TOKENS, TRUSTEDROUTER_DEFAULT_MODEL,
 };
 use crate::output::strip_ansi;
 
@@ -68,6 +68,7 @@ pub(super) struct ChatRequest<'a> {
     max_completion_tokens: Option<u32>,
     stream: bool,
     /// The effort asked for, where the endpoint takes it in OpenAI's spelling.
+    /// TrustedRouter also takes `none` here, for no thinking at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     /// Chat-template switch (vLLM and compatible servers) that turns off a
@@ -92,12 +93,17 @@ impl ChatRequest<'_> {
     /// and say what it was. `None` when there is nothing of the kind.
     ///
     /// A vLLM not started with `--scheduling-policy priority` refuses any
-    /// queue priority, and some models behind OpenRouter cannot be told not to
+    /// queue priority, and some models behind a router cannot be told not to
     /// think. Neither is a reason to give up on a sample, or to fall over to a
     /// paid endpoint for it.
     pub(super) fn relent(&mut self) -> Option<&'static str> {
         if self.priority.take().is_some() {
             return Some("queue priority");
+        }
+        if self.reasoning_effort == Some(NO_THINKING) {
+            self.reasoning_effort = None;
+            self.max_tokens = self.max_tokens.map(|max| max.max(THINKING_MIN_TOKENS));
+            return Some("no thinking");
         }
         let reasoning = self.reasoning.as_mut()?;
         reasoning.enabled.take()?;
@@ -106,6 +112,9 @@ impl ChatRequest<'_> {
         Some("no thinking")
     }
 }
+
+/// The `reasoning_effort` that asks a model behind TrustedRouter not to think.
+const NO_THINKING: &str = "none";
 
 /// Either disables reasoning outright (for a pinned model known to accept
 /// that) or, when the underlying model isn't known in advance, caps it to
@@ -542,7 +551,10 @@ pub(super) fn request_body<'a>(
 ) -> Body<'a> {
     let (model, effort) = split_effort(model);
     let effort = effort.map(Effort::as_str);
-    let auto_routed = model == OPENROUTER_DEFAULT_MODEL;
+    let auto_routed = matches!(
+        model,
+        OPENROUTER_DEFAULT_MODEL | TRUSTEDROUTER_DEFAULT_MODEL
+    );
     // Never shrink a caller's larger request. A vendor's model thinks unless
     // told otherwise, and any model does once given an effort. `auto`'s "low"
     // below is only a hint some providers ignore, so it too gets room left to
@@ -550,7 +562,7 @@ pub(super) fn request_body<'a>(
     let max_tokens = if provider.is_vendor() || effort.is_some() {
         max_tokens.max(THINKING_MIN_TOKENS)
     } else if auto_routed {
-        max_tokens.max(OPENROUTER_AUTO_MIN_TOKENS)
+        max_tokens.max(AUTO_MIN_TOKENS)
     } else {
         max_tokens
     };
@@ -583,6 +595,12 @@ pub(super) fn request_body<'a>(
             effort,
         }
     });
+    // TrustedRouter takes the same two requests in OpenAI's spelling.
+    let effort = if provider == Provider::TrustedRouter {
+        effort.or(Some(if auto_routed { "low" } else { NO_THINKING }))
+    } else {
+        effort
+    };
     let compatible = provider == Provider::Compatible;
     let openai = provider == Provider::OpenAi;
     Body::Chat(ChatRequest {

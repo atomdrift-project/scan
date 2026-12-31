@@ -6,7 +6,10 @@
 
 use anyhow::{Result, bail};
 
-use super::{DEFAULT_BASE_URL, OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_MODEL};
+use super::{
+    DEFAULT_BASE_URL, OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_MODEL, TRUSTEDROUTER_BASE_URL,
+    TRUSTEDROUTER_DEFAULT_MODEL,
+};
 
 /// Who answers at an LLM endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum Provider {
     OpenAi,
     /// OpenRouter, a billed router over many vendors' models.
     OpenRouter,
+    /// TrustedRouter, another billed router over many vendors' models.
+    TrustedRouter,
     /// Any other OpenAI-compatible server: vLLM, Ollama, a gateway.
     Compatible,
 }
@@ -31,6 +36,7 @@ impl Provider {
             "gemini" | "google" => Self::Gemini,
             "openai" => Self::OpenAi,
             "openrouter" => Self::OpenRouter,
+            "trustedrouter" => Self::TrustedRouter,
             "local" => Self::Compatible,
             _ => return None,
         })
@@ -51,6 +57,7 @@ impl Provider {
             ("https", Some("generativelanguage.googleapis.com")) => Self::Gemini,
             ("https", Some("api.openai.com")) => Self::OpenAi,
             ("https", Some("openrouter.ai")) => Self::OpenRouter,
+            ("https", Some("api.trustedrouter.com")) => Self::TrustedRouter,
             _ => Self::Compatible,
         }
     }
@@ -63,6 +70,7 @@ impl Provider {
             Self::Gemini => "Gemini",
             Self::OpenAi => "OpenAI",
             Self::OpenRouter => "OpenRouter",
+            Self::TrustedRouter => "TrustedRouter",
             Self::Compatible => "local",
         }
     }
@@ -74,6 +82,7 @@ impl Provider {
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
             Self::OpenAi => "https://api.openai.com/v1",
             Self::OpenRouter => OPENROUTER_BASE_URL,
+            Self::TrustedRouter => TRUSTEDROUTER_BASE_URL,
             Self::Compatible => DEFAULT_BASE_URL,
         }
     }
@@ -93,6 +102,7 @@ impl Provider {
             Self::Gemini => Some("gemini-flash-lite-latest"),
             Self::OpenAi => Some("gpt-6-luna"),
             Self::OpenRouter => Some(OPENROUTER_DEFAULT_MODEL),
+            Self::TrustedRouter => Some(TRUSTEDROUTER_DEFAULT_MODEL),
             Self::Compatible => None,
         }
     }
@@ -105,6 +115,7 @@ impl Provider {
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
+            Self::TrustedRouter => "trustedrouter",
             Self::Compatible => "llm",
         }
     }
@@ -228,8 +239,8 @@ fn parse_target(raw: &str) -> Result<LlmTarget> {
     let (name, rest) = raw.split_at(raw.find([':', '@']).unwrap_or(raw.len()));
     let Some(provider) = Provider::from_name(name) else {
         bail!(
-            "unknown LLM {raw:?}: use claude, gemini, openai, openrouter, local, \
-             or a base URL such as http://localhost:8000/v1"
+            "unknown LLM {raw:?}: use claude, gemini, openai, openrouter, trustedrouter, \
+             local, or a base URL such as http://localhost:8000/v1"
         );
     };
     let model = rest.strip_prefix(':').unwrap_or(rest);
