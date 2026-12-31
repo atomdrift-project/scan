@@ -570,6 +570,12 @@ pub struct Record {
     pub severity_is_fixed: bool,
     pub severity: Option<String>,
     #[serde(default)]
+    pub verdict_source: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub evidence_truncated: bool,
+    #[serde(default)]
     pub uncorroborated_sighting: bool,
     /// The scanner build that analyzed it.
     #[serde(default)]
@@ -873,6 +879,8 @@ pub enum State {
     Analyzed,
     /// The bytes are held, but nothing has analyzed them yet.
     Pending,
+    /// Evidence about exact bytes from outside the sample corpus.
+    Reference,
     /// A state this build does not know.
     #[serde(other)]
     Unknown,

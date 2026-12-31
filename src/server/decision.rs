@@ -282,6 +282,10 @@ pub struct V1Decision {
     /// outranks what was measured, and `reason` and `findings` still say what
     /// that was. `null` when no review settled them.
     pub(super) label: Option<crate::hopper::ReviewLabel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) verdict_source: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) evidence: Vec<serde_json::Value>,
     pub(super) findings: Vec<V1Finding>,
     pub(super) engine_version: Option<String>,
     /// The traits revision the verdict was reached under: equal to a reader's
@@ -382,6 +386,8 @@ impl V1Decision {
             cutoff: None,
             likelihood: None,
             drift: None,
+            verdict_source: None,
+            evidence: Vec::new(),
             schema: SCHEMA,
         }
     }
@@ -505,6 +511,8 @@ impl V1Decision {
             cutoff: default,
             likelihood: likelihood_of(fires_at, default, v.label),
             drift: v.drift.clone(),
+            verdict_source: None,
+            evidence: Vec::new(),
             schema: SCHEMA,
         }
     }
@@ -537,7 +545,28 @@ impl V1Decision {
         } else {
             GRID_MAX
         };
-        let (decided, severity) = reviewed_as(decide_with_max(fires_at, budget, maximum), review);
+        let (decided, severity) = if r.state == Some(crate::hopper::State::Reference)
+            && r.verdict_source.is_some()
+            && r.severity.as_deref() == Some("benign")
+        {
+            (Decision::Allow, Severity::Benign)
+        } else {
+            reviewed_as(decide_with_max(fires_at, budget, maximum), review)
+        };
+        let evidence = r
+            .evidence
+            .iter()
+            .map(|item| {
+                if item.get("reference").is_some()
+                    || item.get("source").and_then(serde_json::Value::as_str) == Some("clamav-db")
+                {
+                    return item.clone();
+                }
+                // Private feeds already contribute to the public assessment.
+                // Publish their claim without republishing the vendor's details.
+                serde_json::json!({"claim": item.get("claim"), "basis": item.get("basis")})
+            })
+            .collect();
         Self {
             decision: decided,
             purl: r.purl.clone().or_else(|| purl.map(str::to_owned)),
@@ -575,6 +604,8 @@ impl V1Decision {
             analyzed_at: r.analyzed_at.clone(),
             ingested_at: r.ingested_at.clone(),
             drift: None,
+            verdict_source: r.verdict_source.clone(),
+            evidence,
             schema: SCHEMA,
         }
     }
@@ -624,6 +655,8 @@ impl V1Decision {
             cutoff,
             likelihood: likelihood_of(fires_at, cutoff, review),
             drift: verdict.drift,
+            verdict_source: None,
+            evidence: Vec::new(),
             schema: SCHEMA,
         }
     }
@@ -742,6 +775,8 @@ impl V1Decision {
             cutoff: verdict.default_fpr,
             likelihood: likelihood_of(fires_at, verdict.default_fpr, verdict.reviewed),
             drift: None,
+            verdict_source: None,
+            evidence: Vec::new(),
             schema: SCHEMA,
         }
     }
@@ -1103,6 +1138,27 @@ mod tests {
                 assert_eq!(severity, expected_severity, "level={level} budget={budget}");
             }
         }
+    }
+
+    #[test]
+    fn benign_catalog_evidence_answers_lookup_without_replacing_analysis() {
+        let record: crate::hopper::Record = serde_json::from_value(serde_json::json!({
+            "state": "reference",
+            "severity": "benign",
+            "verdict_source": "nsrl",
+            "evidence": [
+                {"source": "nsrl", "reference": {"release": "2026.12.1"}},
+                {"source": "private-vendor", "note": "private text", "claim": "vulnerable"}
+            ],
+        }))
+        .unwrap();
+        let answer = V1Decision::corpus(&record, None, None, 25);
+        assert_eq!(answer.severity, Some(Severity::Benign));
+        assert_eq!(answer.verdict_source.as_deref(), Some("nsrl"));
+        assert!(!answer.is_answerable());
+        assert_eq!(answer.fires_at, Level::Manual);
+        assert_eq!(answer.evidence[0]["source"], "nsrl");
+        assert!(answer.evidence[1].get("source").is_none());
     }
 
     /// The CLI's decision is the class scan graded the result at, so its JSON
