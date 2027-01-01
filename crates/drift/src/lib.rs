@@ -36,7 +36,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context as _, Result};
 use cleave::diff::{ScopeMask, diff_paths};
-use cleave::types::FileStatus;
+use cleave::types::{FileStatus, TraitChange};
 use cleave::{AnalysisOptions, AnalysisReport, Criticality, DiffReportV1, DiffSummary, Release};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,7 @@ mod interdiff;
 mod llm;
 mod pack;
 mod patch;
+mod proof;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
@@ -54,7 +55,10 @@ mod tests;
 pub use grade::files;
 pub use heuristics::{Heuristic, Reason as HeuristicReason};
 pub use llm::{Answer, Opinion, Undocumented};
-pub use patch::{DiffLine, EvidenceLocation, FindingContext, FindingContexts};
+pub use patch::{
+    Delta, DiffLine, EvidenceLocation, FileChange, FindingContext, FindingContexts, MatchedLine,
+};
+pub use proof::{Behavior, Hidden, Hosts, Matches, Place, Proof, Quote, added_hook, hook_target};
 
 /// What the root of an archive is called in a diff.
 const ROOT: &str = "<root>";
@@ -121,6 +125,22 @@ pub struct Score {
     pub verdict: Verdict,
     /// Its model's probability.
     pub probability: f32,
+    /// What a reviewer said of these very bytes, which `verdict` already
+    /// reflects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
+}
+
+/// A person's word on a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ruling {
+    /// It does no harm.
+    Good,
+    /// It is malware.
+    Bad,
+    /// It is legitimate, and open to misuse.
+    DualUse,
 }
 
 /// What came of following the release's new references.
@@ -159,6 +179,38 @@ pub struct Found {
     pub path: String,
     /// What kind of thing it is about.
     pub about: About,
+    /// Whether it is behavior the older side had nothing like, and not one
+    /// more rule about behavior it already had. See [`behavior`].
+    pub new: bool,
+}
+
+/// Whether the rule `id` is about what a file does. The rest describe what a
+/// file is, and only a severe one of those says it misbehaves.
+#[must_use]
+pub fn tells_behavior(id: &str, crit: Criticality) -> bool {
+    in_taxonomy(id) || crit >= Criticality::Suspicious
+}
+
+/// Whether cleave compares the directory of `id` across the two sides.
+pub(crate) fn in_taxonomy(id: &str) -> bool {
+    id.starts_with("micro-behaviors/") || id.starts_with("objectives/")
+}
+
+/// The directories that tell one behavior from another in a rule's `id`. Four
+/// can distinguish an HTTP upload from a download without treating another
+/// language or client as a new behavior, and are what cleave compares. A
+/// third-party rule's directories name its author, so its whole id counts.
+#[must_use]
+pub fn behavior(id: &str) -> &str {
+    if id.starts_with("third_party/") {
+        return id;
+    }
+    let directory = id.split_once("::").map_or(id, |(directory, _)| directory);
+    directory
+        .match_indices('/')
+        .nth(3)
+        .and_then(|(end, _)| directory.get(..end))
+        .unwrap_or(directory)
 }
 
 /// What a finding is about, the least telling first.
@@ -240,6 +292,17 @@ pub struct EmbeddedVersion {
     pub old: String,
     /// Newly observed version string.
     pub new: String,
+}
+
+/// How many symbols one image of a universal binary imports.
+#[derive(Debug, Serialize)]
+pub struct Imports {
+    /// Its architecture.
+    pub arch: String,
+    /// Before.
+    pub old: u64,
+    /// Now.
+    pub new: u64,
 }
 
 /// Everything found in what a release added, worst first.
@@ -499,8 +562,24 @@ impl<'a> Change<'a> {
     /// # Errors
     /// When `scanner` cannot grade a side.
     pub fn judge(&self, scanner: &dyn Scanner, findings: Findings) -> Result<Report<'a>> {
-        let grade = |side: Side<'_>| grade::side(side.path, findings.traits, self.options, scanner);
-        let (before, after) = (grade(self.old)?, grade(self.new)?);
+        let grade = |side: Side<'_>, wanted: &BTreeSet<&str>| {
+            grade::side(side.path, findings.traits, self.options, scanner, wanted)
+        };
+        let before = grade(self.old, &BTreeSet::new())?;
+        // A rule about the change matched nothing itself, but the rules it is
+        // made of did.
+        let rules = self.compared.diff.iter().flat_map(|diff| &diff.files);
+        let parts = rules
+            .flat_map(|file| &file.findings)
+            .flat_map(|rule| rule.trait_refs.iter().map(cleave::types::Istr::as_str));
+        let wanted = (findings.all.iter().map(|f| f.id.as_str()))
+            .chain(parts)
+            .collect();
+        let mut after = grade(self.new, &wanted)?;
+        let mut matches = Matches::default();
+        for file in after.values_mut() {
+            matches.extend(std::mem::take(&mut file.matches));
+        }
         let changes = if undecided(&findings.all, &before, &after) {
             grade::changes(
                 (self.old.path, self.new.path),
@@ -512,7 +591,7 @@ impl<'a> Change<'a> {
         } else {
             None
         };
-        let report = Report::of(
+        let mut report = Report::of(
             (self.old.name, self.new.name),
             &self.compared,
             findings,
@@ -520,6 +599,7 @@ impl<'a> Change<'a> {
             changes.as_ref(),
             Some((self.old.path, self.new.path)),
         )?;
+        report.matches = matches;
         tracing::info!(
             old = self.old.name,
             new = self.new.name,
@@ -600,9 +680,13 @@ pub struct Report<'a> {
     pub old_grade: Score,
     /// The same of the newer side.
     pub new_grade: Score,
-    /// Changed version banners in the artifact itself.
+    /// Version banners in the artifact itself, of each component that changed
+    /// in any image of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub embedded_versions: Vec<EmbeddedVersion>,
+    /// Imports of each image of a universal binary, when any changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<Imports>,
     /// What a scan says of the added and changed files alone. Asked only when
     /// the verdict turns on it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -625,10 +709,19 @@ pub struct Report<'a> {
     pub llm: Option<Answer>,
     /// How many files it touched.
     pub files: Files,
+    /// How much of what the two sides do differs, from 0 to 1, as the release
+    /// history at atomdrift.net has it. Each [`behavior`] weighs the severity
+    /// times the confidence of its strongest finding, so that a suspicious gain
+    /// outweighs many routine ones. Absent when neither side shows any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behavior_change: Option<f32>,
     /// What the release added.
     pub findings: Vec<Found>,
     /// The suspicious and hostile findings both sides have.
     pub existing: Vec<Found>,
+    /// What the findings matched, for [`Change::proof`].
+    #[serde(skip)]
+    pub matches: Matches,
 }
 
 /// How many files the release touched, and left alone.
@@ -645,7 +738,8 @@ pub struct Files {
 }
 
 impl Files {
-    /// cleave's counts, less the archive itself when its members are counted.
+    /// cleave's counts, less the archive itself when its members are counted
+    /// and what was decoded out of a file, which is no file of its own.
     fn of(diff: &DiffReportV1) -> Self {
         let DiffSummary {
             files_added: added,
@@ -654,19 +748,30 @@ impl Files {
             files_unchanged: unchanged,
             ..
         } = diff.summary;
-        let root = diff.files.iter().find(|file| file.path == ROOT);
-        let opened = diff.files.iter().any(|file| {
-            file.path
-                .strip_prefix(ROOT)
-                .is_some_and(|rest| !rest.is_empty())
-        });
-        let itself = u32::from(opened && root.is_some_and(|r| r.status == FileStatus::Changed));
-        Self {
+        let mut files = Self {
             added,
             removed,
-            changed: changed.saturating_sub(itself),
+            changed,
             unchanged,
+        };
+        let opened = diff.files.iter().any(|file| {
+            (file.path.strip_prefix(ROOT))
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains(patch::DECODED))
+        });
+        for file in &diff.files {
+            let itself = opened && file.path == ROOT && file.status == FileStatus::Changed;
+            if !itself && !file.path.contains(patch::DECODED) {
+                continue;
+            }
+            let count = match file.status {
+                FileStatus::Added => &mut files.added,
+                FileStatus::Removed => &mut files.removed,
+                FileStatus::Changed => &mut files.changed,
+                FileStatus::Unchanged => &mut files.unchanged,
+            };
+            *count = count.saturating_sub(1);
         }
+        files
     }
 }
 
@@ -718,6 +823,9 @@ impl<'a> Report<'a> {
         if let Some(vote) = &heuristic {
             verdict = verdict.max(vote.verdict);
         }
+        if new_grade.ruling == Some(Ruling::Good) {
+            verdict = verdict.min(new_grade.verdict);
+        }
         Ok(Self {
             old,
             new,
@@ -726,6 +834,7 @@ impl<'a> Report<'a> {
             old_grade,
             new_grade,
             embedded_versions: grade::changed_versions(before, after),
+            imports: grade::changed_imports(before, after),
             changes_grade: changes.map(|grade| grade.score),
             heuristic,
             release: diff.release,
@@ -734,8 +843,10 @@ impl<'a> Report<'a> {
             unjudged,
             llm: None,
             files: Files::of(diff),
+            behavior_change: grade::behavior_change(before, after),
             findings,
             existing,
+            matches: Matches::default(),
         })
     }
 
@@ -752,11 +863,19 @@ impl<'a> Report<'a> {
         change: &Change<'_>,
         ask: impl Fn(&str, &str) -> Result<String>,
     ) -> Result<()> {
-        self.llm = change.ask(&self.findings, self.traits, ask)?;
-        if let Some(answer) = &self.llm {
-            self.verdict = self.verdict.max(answer.blend_vote());
+        if let Some(answer) = change.ask(&self.findings, self.traits, ask)? {
+            self.heed(answer);
         }
         Ok(())
+    }
+
+    /// Weigh what a language model made of the change, as [`Self::consult`]
+    /// does. A reviewer who cleared these bytes has the last word.
+    pub fn heed(&mut self, answer: Answer) {
+        if self.new_grade.ruling != Some(Ruling::Good) {
+            self.verdict = self.verdict.max(answer.blend_vote());
+        }
+        self.llm = Some(answer);
     }
 
     /// The worst thing found in what the release added, whether or not
@@ -842,6 +961,19 @@ fn gained(compared: &AnalysisReport) -> Vec<Found> {
         .filter_map(|file| file.scopes.traits.as_ref())
         .flat_map(|traits| traits.removed.iter().map(|t| t.id.as_str()))
         .collect();
+    // cleave checks these against the whole older side, unchanged files too.
+    let added: BTreeSet<&str> = compared
+        .values_tree
+        .as_deref()
+        .and_then(|values| values.pointer("/delta/behavior_families_added"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let new = |t: &TraitChange| {
+        tells_behavior(&t.id, t.crit) && (!in_taxonomy(&t.id) || added.contains(behavior(&t.id)))
+    };
     let own = diff.files.iter().flat_map(|file| {
         file.scopes
             .traits
@@ -855,6 +987,7 @@ fn gained(compared: &AnalysisReport) -> Vec<Found> {
                 conf: t.conf,
                 path: shown_path(&file.path),
                 about: About::File,
+                new: new(t),
             })
     });
     let about_the_change = diff.files.iter().flat_map(|file| {
@@ -865,6 +998,7 @@ fn gained(compared: &AnalysisReport) -> Vec<Found> {
             conf: finding.conf,
             path: shown_path(&file.path),
             about: About::Change,
+            new: true,
         })
     });
     let mut findings: BTreeMap<String, Found> = BTreeMap::new();

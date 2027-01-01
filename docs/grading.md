@@ -112,7 +112,7 @@ Use the [first match](../src/engine/verdict.rs) per file. Confident means
 | Arm | Requirement | Vote |
 | --- | --- | --- |
 | `certain` | Dependency withdrawn as malware, or crit-5 at 1.0 in a file ≤16 KiB | H |
-| `crit5` | ≥3 confident crit-4/5 findings across ≥3 families, including ≥2 crit-5 (≥3 for recognized software) | H |
+| `crit5` | ≥3 confident crit-4/5 findings across ≥3 families, including ≥2 crit-5 (≥3 for a binary with a verified signer) | H |
 | `crit4` | Confident crit-4 findings in ≥3 families | S |
 | `review` | Any crit-5 or ≥2 crit-4 at any confidence | S for agreement only |
 | `clear` | Otherwise | Benign |

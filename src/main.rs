@@ -213,6 +213,7 @@ use anyhow::{Context, Result};
 use clap::builder::TypedValueParser as _;
 use clap::{CommandFactory, Parser, Subcommand};
 use scan::cli::GlobalArgs;
+use scan::drift::EX_UNAVAILABLE;
 use scan::interpret::InterpretConfig;
 use scan::memory::{MaxRssPolicy, log_max_rss_resolution};
 use std::ffi::OsString;
@@ -243,6 +244,16 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+impl Cli {
+    /// Whether the command holds a release against an earlier one, and so
+    /// exits as a comparison does.
+    fn compares(&self) -> bool {
+        matches!(&self.command, Some(Commands::Run(command))
+            if matches!(command, Run::Drift { .. })
+                || (command.is_scan() && self.global.drift.is_enabled()))
+    }
 }
 
 /// Publish the known-good/known-bad filters process-wide, so
@@ -546,8 +557,12 @@ enum Run {
     /// metric changes across all files, up to ten new symbols and up to ten
     /// new strings. Use -f json-full for the full comparison.
     ///
-    /// Exits 1 for new hostile behavior or 2 for suspicious behavior. Exits
-    /// 5 or 6 if the same risk was already present and nothing worse was added.
+    /// Exits 0 if there is nothing to report. Otherwise the first digit says
+    /// whether it is new and the second how bad it is: 21 dual-use, 22
+    /// suspicious or 23 hostile when new, and 11, 12 or 13 when the older
+    /// release was the same. 64 and up mean there is no answer: 64 wrong
+    /// usage, 66 no such file or release, 69 network or service down, 70
+    /// internal error or missing rules.
     Drift {
         /// The older and the newer release (e.g. npm/left-pad@1.2.0
         /// npm/left-pad@1.3.0), or a newer package alone
@@ -768,13 +783,32 @@ fn main() -> ExitCode {
     // CI supplies a sign-in as `SCAN_TOKEN`, scan's own variable.
     cleave::feed::set_token_env(scan::env::SCAN_TOKEN.name);
 
-    let cli = Cli::parse_from(with_default_subcommand(std::env::args_os()));
-    exit_code(run(cli))
+    let args = with_default_subcommand(std::env::args_os());
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() && names_drift(&args) => {
+            let _ = e.print();
+            return ExitCode::from(scan::drift::EX_USAGE);
+        }
+        Err(e) => e.exit(),
+    };
+    let drift = cli.compares();
+    exit_code(run(cli), drift)
+}
+
+/// Whether a command line clap refused asked for a comparison, as far as it
+/// can be read.
+fn names_drift(args: &[OsString]) -> bool {
+    let named = |arg: &OsString| {
+        arg == "drift" || arg.to_str().is_some_and(|arg| arg.starts_with("--drift"))
+    };
+    args.iter().skip(1).any(named)
+        || scan::env::text(scan::env::SCAN_DRIFT).is_some_and(|mode| mode != "off")
 }
 
 /// The process's exit status for how `run` ended, saying why on stderr when
-/// it failed.
-fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
+/// it failed. `drift` is [`Cli::compares`].
+fn exit_code(outcome: Result<ExitCode>, drift: bool) -> ExitCode {
     match outcome {
         Ok(code) => code,
         // The reader went away (`atomscan … | head`) before anything was
@@ -793,6 +827,13 @@ fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
         // What `main() -> Result` printed, so scripts see the same text.
         Err(e) => {
             eprintln!("Error: {e:?}");
+            if drift {
+                return ExitCode::from(scan::drift::failure_status(&e));
+            }
+            // The LLM endpoint the run was given cannot be used, so nothing was
+            // scanned. `ExitCode::FAILURE` is 1, which is also a hostile
+            // verdict. Not `EX_TEMPFAIL`: a rejected key or a wrong address
+            // fails the same way, and retrying fixes neither.
             if e.is::<scan::cli::LlmUnavailable>() {
                 return ExitCode::from(EX_UNAVAILABLE);
             }
@@ -803,12 +844,6 @@ fn exit_code(outcome: Result<ExitCode>) -> ExitCode {
 
 /// The exit status of a scan whose reader went away before it finished.
 const CLOSED_PIPE: u8 = 141;
-
-/// `sysexits.h`'s "a service is unavailable": the LLM endpoint the run was
-/// given cannot be used, so nothing was scanned. `ExitCode::FAILURE` is 1,
-/// which is also a hostile verdict. Not `EX_TEMPFAIL`: a rejected key or a
-/// wrong address fails the same way, and retrying fixes neither.
-const EX_UNAVAILABLE: u8 = 69;
 
 /// Whether an I/O error of `kind` appears anywhere in `e`'s cause chain.
 fn caused_by(e: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
@@ -822,6 +857,7 @@ fn caused_by(e: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
 /// Set up the process for `command`, then run it.
 fn run(cli: Cli) -> Result<ExitCode> {
     scan::env::check()?;
+    let drift = cli.compares();
     let Cli { global, command } = cli;
     // Bare paths already became `fs` in `with_default_subcommand`, so a missing
     // subcommand here means an empty command line: print the help and stop.
@@ -848,7 +884,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 | Run::Login
         )
     {
-        anyhow::bail!("this command needs the network, which --offline forbids");
+        anyhow::bail!(scan::drift::Fault::new(
+            EX_UNAVAILABLE,
+            "this command needs the network, which --offline forbids"
+        ));
     }
     let interpret = bootstrap(&global, &command)?;
     let fetch = fetch_policy(&global, &command);
@@ -861,19 +900,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let config = scan_config(&global, interpret, fetch, hopper.hopper)?
                 .with_sidecars(enable_sidecar);
-            scan_paths(&global, config, &paths, registry_map.as_deref())
+            scan_paths(&global, config, &paths, registry_map.as_deref(), drift)
         }
         Run::Ps => {
             let config =
                 with_bloom_filters(scan_config(&global, interpret, fetch, None)?, global.mode);
-            Ok(finish_scan(&scan::ps::run(&config)?))
+            Ok(finish_scan(&scan::ps::run(&config)?, drift))
         }
         // `sys` is `ps` plus a walk of staging directories; both phases want
         // the filters a plain `ps` or `fs` gets.
         Run::Sys => {
             let config =
                 with_bloom_filters(scan_config(&global, interpret, fetch, None)?, global.mode);
-            Ok(finish_scan(&scan::sys::run(&config)?))
+            Ok(finish_scan(&scan::sys::run(&config)?, drift))
         }
         // `url` and `purl` name one artifact, so neither gets `with_bloom`: the
         // thing the operator asked about is always fetched and scanned, never
@@ -884,12 +923,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Run::Url { url, hopper } => {
             let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             publish_bloom_filters(global.mode);
-            Ok(finish_scan(&scan::pkg::run_url(&url, &config)?))
+            Ok(finish_scan(&scan::pkg::run_url(&url, &config)?, drift))
         }
         Run::Purl { purl, hopper } => {
             let config = scan_config(&global, interpret, fetch, hopper.hopper)?;
             publish_bloom_filters(global.mode);
-            Ok(finish_scan(&scan::pkg::run_pkg(&purl, &config)?))
+            Ok(finish_scan(&scan::pkg::run_pkg(&purl, &config)?, drift))
         }
         Run::Drift {
             releases,
@@ -914,8 +953,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 prompt: test_prompt,
             };
             let patch = patch.as_deref();
-            let outcome = scan::drift::run(old, new, patch, &testing, global.offline, &config)?;
-            Ok(ExitCode::from(drift_status(&outcome)))
+            let summary = scan::drift::run(old, new, patch, &testing, global.offline, &config)?;
+            Ok(finish_scan(&summary, drift))
         }
         Run::Serve(args) => serve(global, args, interpret, fetch),
         Run::Rules {
@@ -1275,6 +1314,7 @@ fn scan_paths(
     config: scan::ScanConfig,
     paths: &[PathBuf],
     registry_map: Option<&Path>,
+    drift: bool,
 ) -> Result<ExitCode> {
     // Applies to the files found by walking a directory the operator named; a
     // path named directly on the command line is always analyzed — see
@@ -1305,34 +1345,12 @@ fn scan_paths(
     // Explicit files are analyzed as one parallel batch and each directory is
     // streamed; run_paths shares one model load and verdict tally across all.
     let summary = scan::engine::run_paths(paths, &config, registry_map.as_ref())?;
-    Ok(finish_scan(&summary))
+    Ok(finish_scan(&summary, drift))
 }
 
-/// Report a degraded YARA engine, then pick the exit status from the scan's
-/// worst outcome: 1 hostile, 4 degraded, 2 suspicious, 3 errors, else 0.
-///
-/// A degraded engine (panic breaker tripped, or rule sources that failed to
-/// compile at runtime) outranks everything but a hostile verdict: the verdicts
-/// were made with fewer rules than the trait set defines, so the run must not
-/// look like a clean scan. A hostile verdict stands even degraded, since rules
-/// only add detections.
-fn finish_scan(summary: &scan::ScanSummary) -> ExitCode {
-    ExitCode::from(scan_status(summary))
-}
-
-/// A comparison's exit status: a scan's, for what the release added, and
-/// otherwise one of its own for what was there before. A gate that ignores
-/// those two still sees everything new.
-fn drift_status(outcome: &scan::drift::Outcome) -> u8 {
-    match (scan_status(&outcome.summary), outcome.existing) {
-        (0, scan::Classification::Hostile) => 5,
-        (0, scan::Classification::Suspicious) => 6,
-        (status, _) => status,
-    }
-}
-
-/// [`finish_scan`]'s status.
-fn scan_status(summary: &scan::ScanSummary) -> u8 {
+/// Report a degraded YARA engine, then pick the exit status: a comparison's
+/// when `drift` ([`Cli::compares`]), else a plain scan's.
+fn finish_scan(summary: &scan::ScanSummary, drift: bool) -> ExitCode {
     let degradation = cleave::yara_engine::yara_degradation();
     if let Some(msg) = &degradation {
         eprintln!("\n❌ YARA engine degraded during this run: {msg}");
@@ -1340,9 +1358,39 @@ fn scan_status(summary: &scan::ScanSummary) -> u8 {
             "   Verdicts above were produced WITHOUT the full rule set; treat them as incomplete."
         );
     }
+    let status = if drift { drift_status } else { scan_status };
+    ExitCode::from(status(summary, degradation.is_some()))
+}
+
+/// The exit status of `drift` and of any scan under `--drift`. Whatever is new
+/// stands, however the run went. Otherwise a run that missed something cannot
+/// say that there was nothing new, so it has no answer.
+fn drift_status(summary: &scan::ScanSummary, degraded: bool) -> u8 {
+    if summary.standing.is_new() {
+        summary.standing.code()
+    } else if degraded {
+        scan::drift::EX_SOFTWARE
+    } else if summary.errors > 0 {
+        scan::drift::EX_NOINPUT
+    } else if let Some(code) = summary.undrifted {
+        code
+    } else {
+        summary.standing.code()
+    }
+}
+
+/// A plain scan's exit status, from its worst outcome: 1 hostile, 4 degraded,
+/// 2 suspicious, 3 errors, else 0.
+///
+/// A degraded engine (panic breaker tripped, or rule sources that failed to
+/// compile at runtime) outranks everything but a hostile verdict: the verdicts
+/// were made with fewer rules than the trait set defines, so the run must not
+/// look like a clean scan. A hostile verdict stands even degraded, since rules
+/// only add detections.
+fn scan_status(summary: &scan::ScanSummary, degraded: bool) -> u8 {
     if summary.hostile > 0 {
         1
-    } else if degradation.is_some() {
+    } else if degraded {
         4
     } else if summary.suspicious > 0 || summary.dual_use > 0 {
         2

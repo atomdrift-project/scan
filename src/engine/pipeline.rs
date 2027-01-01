@@ -34,6 +34,7 @@ use super::{
     MemberEvals, Members, Reason, ScanResult, StoredReport, TopFinding, archive_leaf, compact_crit,
     now_rfc3339, ranked_findings,
 };
+use crate::drift::{EX_SOFTWARE, Inline, Standing};
 use crate::explain::ShapImportance;
 use crate::features::{ParsedReport, RawNeeds};
 use crate::interpret::Interpretation;
@@ -247,12 +248,9 @@ pub(crate) fn classify_report(
         .gui_canary
         .then(|| super::gui_canary::verified(&prepared.compact, &req))
         .flatten();
-    let drift_bytes = if req.drift.is_enabled() {
-        req.root_bytes.take()
-    } else {
-        drop(req.root_bytes.take());
-        None
-    };
+    // Only a comparison reads the bytes again.
+    let root_bytes = req.root_bytes.take();
+    let drift_bytes = root_bytes.filter(|_| req.drift.is_enabled());
     let (mut scored, dependency_results) = score_and_grade(&mut prepared, &req)?;
     apply_dependency_drift(&mut scored, &dependency_results, &prepared.fetch.records);
     let initial = scored.decisions.combined();
@@ -322,10 +320,11 @@ pub(crate) fn classify_report(
     }
 
     let drift_started = Instant::now();
-    let drift = run_root_drift(
+    let (drift, undrifted) = run_root_drift(
         &mut stored,
         &mut shown,
         review,
+        &dependency_results,
         &scored,
         &llm,
         &jury,
@@ -421,6 +420,7 @@ pub(crate) fn classify_report(
             floor: scored.floor,
             upload: stored.upload,
             drift,
+            undrifted,
         },
     })
 }
@@ -1275,23 +1275,26 @@ fn render_if_needed(
     )
 }
 
+/// Compare the artifact itself with the release before it. Also gives the
+/// exit status for a comparison that was called for and could not be made.
 #[allow(clippy::too_many_arguments)]
 fn run_root_drift(
     stored: &mut Kept,
     shown: &mut Decision,
     review: Option<crate::hopper::ReviewLabel>,
+    dependencies: &[DepResult],
     scored: &Scored,
     llm: &super::llm::Interpreted,
     jury: &Jury,
     sha256: &str,
     drift_bytes: Option<&[u8]>,
     req: &ClassifyRequest<'_>,
-) -> Option<crate::drift::ScanDrift> {
+) -> (Option<crate::drift::ScanDrift>, Option<u8>) {
     if !req.drift.is_enabled() {
-        return None;
+        return (None, None);
     }
     let (Some(doc), Some(purl)) = (&mut stored.upload, stored.root_purl.as_deref()) else {
-        return None;
+        return (None, None);
     };
     if let Some(p) = req.phase {
         p.set("drift");
@@ -1322,9 +1325,10 @@ fn run_root_drift(
             )
         }),
     };
-    let outcome = crate::drift::run_inline(
+    let compared = crate::drift::run_inline(
         &crate::drift::InlineDrift {
             mode: req.drift,
+            response_fpr: req.response_fpr,
             purl,
             sha256,
             size_bytes: stored.size_bytes,
@@ -1340,7 +1344,32 @@ fn run_root_drift(
             signals,
         },
         doc,
-    )?;
+    );
+    let mut outcome = match compared {
+        Inline::Compared(outcome) => *outcome,
+        Inline::First => {
+            tracing::warn!(purl, "--drift: no earlier release to compare with");
+            return (None, None);
+        }
+        Inline::Skipped => return (None, None),
+        Inline::Failed(code) => {
+            tracing::warn!(purl, "--drift: not compared with the release before it");
+            return (None, Some(code));
+        }
+    };
+    if outcome.referenced {
+        outcome.dependencies = dependencies
+            .iter()
+            .filter_map(|dep| {
+                Some(Standing::of_scan(
+                    dep.verdict?.class,
+                    false,
+                    dep.drift.as_ref(),
+                ))
+            })
+            .max()
+            .unwrap_or_default();
+    }
     if outcome.steered
         && review.is_none()
         && let Some((steered_verdict, _, _)) = doc.artifact_verdict()
@@ -1348,7 +1377,8 @@ fn run_root_drift(
     {
         *shown = steered_verdict;
     }
-    Some(outcome)
+    let unjudged = outcome.verdict.is_none().then_some(EX_SOFTWARE);
+    (Some(outcome), unjudged)
 }
 
 fn apply_dependency_drift(scored: &mut Scored, deps: &[DepResult], edges: &[FetchRecord]) {
@@ -1477,9 +1507,10 @@ fn grade_dependencies(
                                 .ok()
                                 .and_then(|cache| cache.load(&dep.locator));
                             let purl_str = purl.to_string();
-                            dep_drift = crate::drift::run_inline(
+                            let compared = crate::drift::run_inline(
                                 &crate::drift::InlineDrift {
                                     mode: drift,
+                                    response_fpr: None,
                                     purl: &purl_str,
                                     sha256: &dep.content_sha,
                                     size_bytes: dep.size,
@@ -1502,6 +1533,9 @@ fn grade_dependencies(
                                 },
                                 doc,
                             );
+                            if let Inline::Compared(compared) = compared {
+                                dep_drift = Some(*compared);
+                            }
                         }
                         (graded, doc, dep_drift)
                     }

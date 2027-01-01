@@ -85,6 +85,13 @@ pub(super) fn added(
         );
         // What became of a reference is told on the file that made it: npm's
         // placeholder for withdrawn malware has nothing in it to grade.
+        // A behavior the release shows without following anything is judged by
+        // the comparison itself.
+        let behaviors: HashSet<String> = before
+            .iter()
+            .flatten()
+            .map(|id| ::drift::behavior(id).to_owned())
+            .collect();
         for (file, had) in report.files.iter().zip(&before) {
             let member = file.path.split_once(MEMBER).map(|(_, member)| member);
             references.found.extend(
@@ -98,6 +105,8 @@ pub(super) fn added(
                         conf: f.conf,
                         path: member_path(&name, member),
                         about: About::Reference,
+                        new: ::drift::tells_behavior(&f.id, f.crit)
+                            && !behaviors.contains(::drift::behavior(&f.id)),
                     }),
             );
         }
@@ -138,6 +147,7 @@ fn found(reference: &FollowedReference, path: String) -> Option<Found> {
         conf: reference.decision.probability,
         path,
         about: About::Reference,
+        new: true,
     })
 }
 

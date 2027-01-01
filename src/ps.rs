@@ -120,14 +120,25 @@ impl Tally {
 
     fn summary(&self, total_files: u32, started: Instant) -> ScanSummary {
         let load = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
+        let (hostile, suspicious) = (load(&self.hostile), load(&self.suspicious));
+        // No running process is held against an earlier release.
+        let worst = if hostile > 0 {
+            Classification::Hostile
+        } else if suspicious > 0 {
+            Classification::Suspicious
+        } else {
+            Classification::Benign
+        };
         ScanSummary {
             total_files,
-            hostile: load(&self.hostile),
-            suspicious: load(&self.suspicious),
+            hostile,
+            suspicious,
             // A process scan asks no reviewer.
             dual_use: 0,
             benign: load(&self.benign),
             errors: load(&self.errors),
+            standing: crate::drift::Standing::new(worst, false),
+            undrifted: None,
             dependency_attention: crate::engine::DependencyAttention {
                 flagged_candidates: load(&self.flagged_candidates),
             },

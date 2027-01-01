@@ -27,6 +27,9 @@ An interrupted scan (`130`) or closed output pipe (`141`) can leave files unchec
 If the `--llm` endpoint can't be used, atomscan exits `69` without scanning anything.
 Any other startup failure can also exit `1`. Check stderr before calling it malware.
 
+`atomscan drift` and scans with `--drift` use [different codes](packages.md#exit-codes),
+which tell a new finding from one the last release already had.
+
 Need a report? Run `atomscan -f json ./project > scan.jsonl`. Redirecting to a file
 preserves the exit code. Piping straight into `jq` can hide it.
 See [JSON output](JSON.md) for per-file decisions.

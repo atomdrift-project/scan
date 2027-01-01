@@ -71,6 +71,9 @@ Exit codes make CI integration trivial:
 - `2`: suspicious or dual-use sample detected
 - `3`+: analysis error
 
+`atomscan drift` has [its own codes](docs/packages.md#exit-codes), so a pipeline can
+fail only on what a release added.
+
 ## How it works
 
 ![Diagram](docs/media/diagram.png "Atomdrift Scan Diagram")

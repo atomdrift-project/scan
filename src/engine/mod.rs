@@ -576,6 +576,13 @@ pub struct ScanSummary {
     pub benign: u32,
     /// Number of files that could not be analyzed.
     pub errors: u32,
+    /// The worst of them against the releases before them, which decides the
+    /// exit status of `drift` and of a scan under `--drift`. What no
+    /// comparison has shown to be old is new.
+    pub standing: crate::drift::Standing,
+    /// The exit status for a comparison that `--drift` called for and that
+    /// could not be made, when there was one.
+    pub undrifted: Option<u8>,
     /// Analyzed inputs with suspicious/hostile static findings, irrespective of grade.
     pub static_flags: u32,
     /// Dependency coverage and candidate findings, separate from file verdicts.

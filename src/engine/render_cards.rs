@@ -1237,7 +1237,7 @@ pub(super) fn terminal_card(
     card.size = root.map_or(0, |root| root.size);
     card.notes.extend(head.provenance.registry.clone());
     if let Some(drift) = head.drift {
-        let mut note = format!("drift vs {} ({})", drift.previous, drift.source);
+        let mut note = drift_note(drift);
         if let Some(reason) = drift.reason.as_deref()
             && head.said() != Some(reason)
         {
@@ -1473,7 +1473,7 @@ pub(super) fn dependency_cards(
             })
             .and_then(|dep| dep.drift.as_ref())
         {
-            let mut note = format!("drift vs {} ({})", drift.previous, drift.source);
+            let mut note = drift_note(drift);
             if let Some(reason) = drift.reason.as_deref() {
                 note.push_str(" \u{00b7} ");
                 note.push_str(reason);
@@ -1680,6 +1680,20 @@ fn registry_notes(
             .map(|notice| format!("deprecated: {notice}")),
     );
     notes
+}
+
+/// What an artifact was held against, and whether it is as bad as that was.
+fn drift_note(drift: &crate::drift::ScanDrift) -> String {
+    let still = match (drift.verdict, drift.existing_verdict) {
+        (Some(Classification::Benign), Some(before)) if before > Classification::Benign => {
+            format!(
+                " \u{00b7} {} before too, nothing worse added",
+                before.as_str()
+            )
+        }
+        _ => String::new(),
+    };
+    format!("drift vs {} ({}){still}", drift.previous, drift.source)
 }
 
 #[cfg(test)]

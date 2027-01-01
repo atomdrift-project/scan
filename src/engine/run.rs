@@ -4,7 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -24,6 +24,7 @@ use super::{
 use crate::analysis::MIN_MEANINGFUL_BYTES;
 use crate::bloom_repo::{Decision as BloomDecision, Gate, Lookup};
 use crate::corpus_precheck::Verdict;
+use crate::drift::Standing;
 use crate::explain::ShapImportance;
 use crate::hopper::ReviewLabel;
 use crate::model::{Classification, Model};
@@ -972,7 +973,8 @@ impl<'a> Session<'a> {
                 });
             });
             if benign.is_some_and(|n| n > 0) {
-                self.tally.count(Classification::Benign, false);
+                self.tally
+                    .count(Classification::Benign, false, Standing::Clean);
             }
             self.advance();
             return;
@@ -1052,7 +1054,8 @@ impl<'a> Session<'a> {
             tally_bloom(lookup.decide_sha256(&digest), &path.display().to_string());
         }
         tracing::info!(path = %path.display(), sha256 = %replay.sha256, "scan replayed");
-        self.tally.count(replay.response_class, replay.dual_use);
+        self.tally
+            .count(replay.response_class, replay.dual_use, replay.standing);
         self.tally
             .static_flags
             .fetch_add(u32::from(replay.severe), Ordering::Relaxed);
@@ -1186,7 +1189,8 @@ impl<'a> Session<'a> {
             return;
         };
         let dual_use = verdict.reviewed == Some(ReviewLabel::DualUse);
-        self.tally.count(class, dual_use);
+        self.tally
+            .count(class, dual_use, Standing::new(class, dual_use));
         let shown = self.config.format().emits_every_result()
             || bloom_mark.is_some_and(BloomMark::forces_terminal_display)
             || self.config.filter().shows(class);
@@ -1279,8 +1283,14 @@ impl<'a> Session<'a> {
     fn report(&self, target: &Target<'_>, result: ScanResult, settled: Option<String>) {
         let review = result.review();
         let class = result.response_class();
-        self.tally
-            .count(class, review == Some(ReviewLabel::DualUse));
+        self.tally.count(
+            class,
+            review == Some(ReviewLabel::DualUse),
+            result.standing(),
+        );
+        if let Some(code) = result.undrifted {
+            self.tally.undrifted.fetch_max(code, Ordering::Relaxed);
+        }
         // Severe findings a review or the known-good filters answered for are
         // not news: the footer counts what still wants a look.
         let cleared = result.cleared();
@@ -1460,7 +1470,9 @@ impl<'a> Session<'a> {
             // must not read as success because the consumer stopped reading.
             // Otherwise the files never reached are in no tally, so the scan
             // ends in the error, never as a clean one.
-            if reached_a_verdict(&summary) {
+            // Nor may one that `--drift` lets pass hide what was not reached.
+            let passes = self.config.drift().is_enabled() && !summary.standing.is_new();
+            if reached_a_verdict(&summary) && !passes {
                 tracing::info!(
                     hostile = summary.hostile,
                     suspicious = summary.suspicious,
@@ -2019,6 +2031,9 @@ struct Tally {
     dual_use: AtomicU32,
     benign: AtomicU32,
     errors: AtomicU32,
+    standing: Mutex<Standing>,
+    /// Zero when every comparison called for was made.
+    undrifted: AtomicU8,
     static_flags: AtomicU32,
     flagged_candidates: AtomicU32,
 }
@@ -2026,7 +2041,12 @@ struct Tally {
 impl Tally {
     /// Record one classified file against the matching counter. A file a
     /// review ruled `dual_use` is counted as that, whatever class holds it.
-    fn count(&self, classification: Classification, dual_use: bool) {
+    /// The worst `standing` is kept.
+    fn count(&self, classification: Classification, dual_use: bool, standing: Standing) {
+        {
+            let mut worst = self.standing.lock().unwrap_or_else(PoisonError::into_inner);
+            *worst = standing.max(*worst);
+        }
         let counter = match classification {
             _ if dual_use => &self.dual_use,
             Classification::Hostile => &self.hostile,
@@ -2055,6 +2075,8 @@ impl Tally {
             dual_use,
             benign,
             errors,
+            standing: *self.standing.lock().unwrap_or_else(PoisonError::into_inner),
+            undrifted: Some(self.undrifted.load(Ordering::Relaxed)).filter(|&code| code > 0),
             dependency_attention: super::DependencyAttention {
                 flagged_candidates: self.flagged_candidates.load(Ordering::Relaxed),
             },

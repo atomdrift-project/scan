@@ -33,6 +33,7 @@ fn benign_verdict_leads_the_summary() {
         dependency_attention: crate::engine::DependencyAttention {
             flagged_candidates: 1,
         },
+        ..ScanSummary::default()
     };
     // A flagged candidate keeps the grade but loses the ✓.
     let line = summary_status_line(&summary);

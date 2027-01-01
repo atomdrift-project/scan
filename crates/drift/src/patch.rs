@@ -17,8 +17,11 @@ use cleave::{ArchiveMembers, Criticality};
 
 use crate::{MEMBER, ROOT, interdiff};
 
+mod inventory;
+pub use inventory::{Delta, FileChange};
 mod preview;
-pub use preview::{DiffLine, EvidenceLocation, FindingContext, FindingContexts};
+pub(crate) use preview::unmask;
+pub use preview::{DiffLine, EvidenceLocation, FindingContext, FindingContexts, MatchedLine};
 
 mod deb;
 mod jvm;
@@ -955,7 +958,7 @@ fn section(
 }
 
 /// As `git` decides it: a NUL near the start.
-fn is_binary(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
@@ -1220,7 +1223,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Every file and member of this side, by the path a diff gives it.
-    fn paths(&self) -> BTreeSet<String> {
+    pub(crate) fn paths(&self) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
         for file in &self.files {
             if let Some(package) = self.debs.get(file) {

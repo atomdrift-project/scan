@@ -146,6 +146,9 @@ pub struct ScanResult {
     pub upload: Option<UploadDoc>,
     /// Inline release-drift outcome when `--drift` ran on this artifact.
     pub drift: Option<crate::drift::ScanDrift>,
+    /// The exit status for a comparison that `--drift` called for and that
+    /// could not be made.
+    pub undrifted: Option<u8>,
 }
 
 /// See [`ScanResult::hopper_route`].
@@ -405,6 +408,16 @@ impl ScanResult {
             .map_or(self.classification, |(class, _)| class)
     }
 
+    /// Where it stands against the release before it, for the exit status of
+    /// a scan under `--drift`.
+    pub(crate) fn standing(&self) -> crate::drift::Standing {
+        crate::drift::Standing::of_scan(
+            self.response_class(),
+            self.review() == Some(ReviewLabel::DualUse),
+            self.drift.as_ref(),
+        )
+    }
+
     /// The full result: the version 8 body as it is uploaded, but naming no
     /// worker, and with OpenHash's opinion as the `openhash` juror when it was
     /// asked, naming the archive `members` asked for. `None` when the result
@@ -550,6 +563,7 @@ pub(crate) mod tests {
             hopper_route: HopperRoute::Normal,
             upload: None,
             drift: None,
+            undrifted: None,
         }
     }
 

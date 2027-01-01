@@ -588,6 +588,7 @@ pub struct GlobalArgs {
     ///                S0–S9 or any judge flags suspicious);
     ///   `slow`     — always fetch and diff the previous release locally.
     /// Bare `--drift` selects `balanced`. Also settable via `SCAN_DRIFT`.
+    /// The scan then exits as `atomscan drift` does; see its help.
     #[arg(
         long = "drift",
         global = true,

@@ -124,6 +124,8 @@ fn merge(a: &ScanSummary, b: &ScanSummary, start: Instant) -> ScanSummary {
         dual_use: a.dual_use.saturating_add(b.dual_use),
         benign: a.benign.saturating_add(b.benign),
         errors: a.errors.saturating_add(b.errors),
+        standing: a.standing.max(b.standing),
+        undrifted: a.undrifted.max(b.undrifted),
         dependency_attention,
         static_flags: a.static_flags.saturating_add(b.static_flags),
         duration_ms: crate::duration_ms(start.elapsed()),

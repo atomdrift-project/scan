@@ -1346,6 +1346,7 @@ mod tests {
             ml: Some(crate::model::Classification::Suspicious),
             llm: None,
             reason: Some("Patch adds an automatic install hook".into()),
+            ..Default::default()
         });
         let with_drift = serde_json::to_value(V1Decision::scanned(&plain, "/tmp/x")).unwrap();
         assert_eq!(with_drift["drift"]["previous"], "pkg:npm/foo@1.0.0");

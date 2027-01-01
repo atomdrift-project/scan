@@ -18,6 +18,8 @@ cleave = { git = "https://github.com/atomdrift-project/cleave.git", default-feat
 filefacts = { git = "https://github.com/atomdrift-project/filefacts.git" }
 anyhow = "1"
 ar = "0.9"
+# Show what a payload says, not its encoding.
+base64 = "0.22"
 # Write the changed members back in the format of the package.
 flate2 = "1"
 memchr = "2"

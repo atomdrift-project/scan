@@ -46,6 +46,7 @@ fn grade_of((verdict, probability, severe): SideOf<'_>) -> grade::Grade {
             conf: 0.9,
             path: String::new(),
             about: About::File,
+            new: true,
         };
         (id.to_owned(), found)
     });
@@ -54,8 +55,12 @@ fn grade_of((verdict, probability, severe): SideOf<'_>) -> grade::Grade {
         score: Score {
             verdict,
             probability,
+            ruling: None,
         },
         severe: severe.collect(),
+        behaviors: grade::Behaviors::new(),
+        matches: Matches::default(),
+        imports: BTreeMap::new(),
     }
 }
 
@@ -172,6 +177,7 @@ fn a_new_reference_is_judged_as_a_finding() {
             conf: 0.9,
             path: "package.json".to_owned(),
             about: About::Reference,
+            new: true,
         }]
     };
     let side = grade::Side::from([(String::new(), grade_of(CLEAN))]);
@@ -335,6 +341,13 @@ fn an_archive_is_not_counted_among_its_members() {
     assert_eq!(of(json!([changed("<root>"), changed("<root>!!a.js")])), 0);
     assert_eq!(of(json!([changed("<root>")])), 1);
     assert_eq!(of(json!([changed("a.js")])), 1);
+    // Nor is what was decoded out of a file.
+    let inside = json!([changed("<root>"), changed("<root>!!a.js##base64@0x1")]);
+    assert_eq!(of(inside), 0);
+    assert_eq!(
+        of(json!([changed("<root>"), changed("<root>##base64@0x1")])),
+        0
+    );
 }
 
 /// The patch shows every file that differs, also one no rule has a word to say
@@ -534,11 +547,8 @@ fn finding_contexts_pair_each_behavior_with_its_own_added_line() -> Result<()> {
         let Some(FindingContext::Source(rows)) = evidence.get(&("source", id)) else {
             panic!("missing context for {id}: {evidence:?}");
         };
-        assert!(
-            rows.iter()
-                .any(|row| row.new == Some(line) && row.old.is_none() && row.text == expected)
-        );
-        assert_eq!(rows.iter().filter(|row| row.old.is_none()).count(), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].line, rows[0].text.as_str()), (line, expected));
     }
     assert!(matches!(
         evidence.get(&("source", "test::unchanged")),
@@ -556,15 +566,15 @@ fn native_evidence_reads_matched_symbols_from_a_large_artifact() -> Result<()> {
     let old = dir.path().join("old.dylib");
     let new = dir.path().join("new.dylib");
     let offset = 2 * 1024 * 1024;
-    std::fs::write(&old, [])?;
+    std::fs::write(&old, b"moved _kept")?;
     let mut binary = std::fs::File::create(&new)?;
     binary.seek(SeekFrom::Start(offset))?;
-    binary.write_all(b"_send\0_recv")?;
+    binary.write_all(b"_send\0_recv\0_kept")?;
     let entry = json!({
         "path":"<root>", "file_type":"macho", "status":"changed", "scopes":{
             "symbols":{"added":[{"symbol":"send","kind":"import"}]},
             "traits":{"added":[
-                {"id":"test::pair","crit":"notable","trait_section":"test","spans":[[offset,5],[offset+6,5]]}
+                {"id":"test::pair","crit":"notable","trait_section":"test","spans":[[offset,5],[offset+6,5],[offset+12,5]]}
             ]}
         }
     });
@@ -589,15 +599,157 @@ fn native_evidence_reads_matched_symbols_from_a_large_artifact() -> Result<()> {
         FindingContext::Locations(vec![
             EvidenceLocation {
                 offset: usize::try_from(offset)?,
-                bytes: b"_send\0_recv".to_vec(),
-                addition: Some(("import", "send".into()))
+                bytes: b"_send\0_recv\0_kept"[..16].to_vec(),
+                addition: Some("send".into()),
+                xor: None,
+                added: Some(true),
             },
             EvidenceLocation {
                 offset: usize::try_from(offset + 6)?,
-                bytes: b"_recv".to_vec(),
-                addition: None
+                bytes: b"_recv\0_kept".to_vec(),
+                addition: None,
+                xor: None,
+                added: Some(true),
+            },
+            // The older file has it too, at another offset.
+            EvidenceLocation {
+                offset: usize::try_from(offset + 12)?,
+                bytes: b"_kept".to_vec(),
+                addition: None,
+                xor: None,
+                added: Some(false),
             },
         ])
+    );
+    Ok(())
+}
+
+/// A rule that matched a decoded copy of a file can record an offset into that.
+#[test]
+fn a_line_is_quoted_only_where_the_match_is_and_the_older_release_lacks_it() -> Result<()> {
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let before = "keep(ordinaryCall);\n";
+    let after = "keep(ordinaryCall);\nupload(stolenSecrets);\nlisten(backdoorPort);\n";
+    std::fs::write(old.path().join("a.js"), before)?;
+    // What moves from one file to another is not new.
+    std::fs::write(old.path().join("b.js"), "listen(backdoorPort);\n")?;
+    std::fs::write(new.path().join("a.js"), after)?;
+    std::fs::write(new.path().join("b.js"), "moved\n")?;
+    let at = |text: &str| after.find(text).unwrap();
+    let rules = [
+        (
+            "objectives/a/b/c/theft::proven",
+            "stolenSecrets",
+            at("stolenSecrets"),
+        ),
+        (
+            "objectives/a/b/c/other::again",
+            "upload(stolenSecrets",
+            at("upload"),
+        ),
+        (
+            "objectives/a/b/c/wrong::offset",
+            "stolenSecrets",
+            at("listen"),
+        ),
+        (
+            "objectives/a/b/c/kept::older",
+            "ordinaryCall",
+            at("ordinaryCall"),
+        ),
+        (
+            "objectives/a/b/c/moved::older",
+            "backdoorPort",
+            at("backdoorPort"),
+        ),
+    ];
+    let gains: Vec<_> = rules.iter().map(|(id, ..)| found(id, "hostile")).collect();
+    let compared = compared(json!([
+        {"path":"a.js","file_type":"javascript","status":"changed","scopes":{"traits":{"added":gains}}},
+        {"path":"b.js","file_type":"javascript","status":"changed","scopes":{}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    for (id, value, offset) in rules {
+        analyzed.findings.push(serde_json::from_value(json!({
+            "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+            "evidence":[{"method":"text","value":value,"location":format!("{offset:#x}")}]
+        }))?);
+    }
+    let wanted = rules.iter().map(|(id, ..)| *id).collect();
+    report.matches = Matches::of(&analyzed, "a.js", &wanted);
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(
+        side("a", old.path()),
+        side("b", new.path()),
+        &options,
+        compared,
+    );
+    let proof = change.proof(&report, 10)?;
+    assert!(proof.whole);
+    assert_eq!(proof.behaviors.len(), 1, "{proof:?}");
+    let [quote] = proof.behaviors[0].quotes.as_slice() else {
+        panic!("{proof:?}");
+    };
+    assert_eq!(
+        (&quote.place, quote.text.as_str()),
+        (&Place::Line(2), "upload(stolenSecrets);")
+    );
+    // Nothing hostile goes unmentioned.
+    let ids = |all: &[&Found]| all.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
+    assert_eq!(proof.repeated.len(), 1);
+    assert_eq!(
+        ids(&proof.unproven),
+        [
+            "objectives/a/b/c/kept::older",
+            "objectives/a/b/c/moved::older",
+            "objectives/a/b/c/wrong::offset"
+        ]
+    );
+
+    let files = change.files(&["b.js"], 10)?;
+    let told: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.delta)).collect();
+    assert_eq!(
+        told,
+        [("b.js", Delta::Lines(1, 1)), ("a.js", Delta::Lines(2, 0))]
+    );
+    Ok(())
+}
+
+/// A rule can start to fire on bytes that were there all along, as when one
+/// new string has the whole file decoded under its key.
+#[test]
+fn a_behavior_found_only_in_bytes_the_older_file_had_is_not_new() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    std::fs::write(&old, b"\0\0kept bytes")?;
+    std::fs::write(&new, b"kept bytes\0brought")?;
+    let gain = |id: &str, spans: serde_json::Value| json!({"id":id,"crit":"notable","trait_section":"objectives","spans":spans});
+    let mut report = compared(json!([{
+        "path":"<root>", "file_type":"elf", "status":"changed", "scopes":{"traits":{"added":[
+            gain("objectives/a/b/old::x", json!([[0, 4], [5, 5]])),
+            gain("objectives/a/b/mixed::x", json!([[0, 4], [11, 7]])),
+            gain("objectives/a/b/nowhere::x", json!([])),
+        ]}}
+    }]));
+    report.values_tree = Some(Box::new(json!({"delta":{"behavior_families_added":[
+        "objectives/a/b/old", "objectives/a/b/mixed", "objectives/a/b/nowhere"
+    ]}})));
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(side("a", &old), side("b", &new), &options, report);
+    let mut found = gained(change.compared());
+    assert!(found.iter().all(|f| f.new));
+    change.recheck_new(&mut found)?;
+    let new: Vec<_> = found
+        .iter()
+        .filter(|f| f.new)
+        .map(|f| f.id.as_str())
+        .collect();
+    assert_eq!(
+        new,
+        ["objectives/a/b/mixed::x", "objectives/a/b/nowhere::x"]
     );
     Ok(())
 }
@@ -1814,4 +1966,76 @@ fn evidence_in_a_long_line_is_shown_and_can_corroborate() -> Result<()> {
     assert!(shown[0].1.len() < 1_000, "a window, not the line");
     assert!(sections(0)?.is_empty(), "the old file has it too");
     Ok(())
+}
+
+#[test]
+fn only_a_directory_the_older_side_lacked_is_a_new_behavior() {
+    let had = "micro-behaviors/fs/file/open";
+    let gained_dir = "micro-behaviors/communications/http/upload";
+    let another = format!("{had}/call::fopen");
+    let upload = format!("{gained_dir}/client::post");
+    let mut comparison = compared(json!([file(
+        "a.js",
+        "changed",
+        &[
+            (&another, "suspicious"),
+            (&upload, "notable"),
+            ("metadata/file/name::x", "notable"),
+            ("third_party/Author/Family/Rule/One", "hostile"),
+        ],
+        &[],
+    )]));
+    comparison.values_tree = Some(Box::new(json!({"delta": {
+        "behavior_families_added": [gained_dir]
+    }})));
+    let found = gained(&comparison);
+    let new: BTreeSet<_> = found
+        .iter()
+        .filter(|f| f.new)
+        .map(|f| f.id.as_str())
+        .collect();
+    assert_eq!(
+        new,
+        BTreeSet::from([upload.as_str(), "third_party/Author/Family/Rule/One"])
+    );
+    assert_eq!(behavior(&another), had);
+    assert_eq!(
+        behavior("third_party/Author/Family/Rule/One"),
+        "third_party/Author/Family/Rule/One"
+    );
+}
+
+/// The cases of prism's `TestReleaseBehaviorChange`, which must agree.
+#[test]
+fn behavior_change_weighs_the_strongest_finding_of_each_behavior() {
+    use Criticality::{Hostile, Notable, Suspicious};
+    let side = |of: &[(&str, Criticality, f32)]| {
+        let mut grade = grade_of(CLEAN);
+        let behaviors = of
+            .iter()
+            .map(|&(id, crit, conf)| (id.to_owned(), (crit, conf)));
+        grade.behaviors = behaviors.collect();
+        grade::Side::from([(String::new(), grade)])
+    };
+    let rate = |a: &grade::Side, b: &grade::Side| grade::behavior_change(a, b);
+    assert_eq!(rate(&side(&[]), &side(&[])), None);
+    let mut before = vec![
+        ("objectives/promoted", Notable, 1.0),
+        ("objectives/same", Hostile, 1.0),
+        ("objectives/removed", Suspicious, 0.5),
+    ];
+    let mut after = vec![
+        ("objectives/promoted", Suspicious, 1.0),
+        ("objectives/same", Hostile, 0.5),
+        ("objectives/new", Notable, 0.5),
+    ];
+    let found = rate(&side(&before), &side(&after)).unwrap();
+    assert!(
+        (found - (39.0 + 20.0 + 0.5) / 141.0).abs() < 1e-6,
+        "{found}"
+    );
+    assert_eq!(rate(&side(&before), &side(&before)), Some(0.0));
+    before.push(("objectives/old", Hostile, 1.0));
+    after.push(("objectives/other", Hostile, 1.0));
+    assert_eq!(rate(&side(&before), &side(&after)), Some(1.0));
 }

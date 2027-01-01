@@ -1,7 +1,7 @@
 //! What a scan makes of each side, by asking the scanner itself. A comparison
 //! and a scan of the same release therefore cannot disagree about it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -11,15 +11,23 @@ use filefacts::FileType;
 use rayon::prelude::*;
 
 use crate::patch::{Content, DECODED, reader_for_new, readers_for};
+use crate::proof::Matches;
 use crate::{About, Found, MEMBER, ROOT, Scanner, Score, Traits, Verdict, pack, shown_path};
 
 /// One file's grade, and its suspicious and hostile findings by id.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Grade {
     pub(crate) score: Score,
     pub(crate) banners: BTreeMap<(String, String), String>,
     pub(crate) severe: BTreeMap<String, Found>,
+    pub(crate) behaviors: Behaviors,
+    pub(crate) matches: Matches,
+    /// How many symbols each image of a universal binary imports.
+    pub(crate) imports: BTreeMap<String, u64>,
 }
+
+/// The severity and confidence of the strongest finding of each behavior.
+pub(crate) type Behaviors = BTreeMap<String, (Criticality, f32)>;
 
 /// Every file of one side by its path there, which is empty when the side is
 /// itself a file.
@@ -48,18 +56,20 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Grade every file under `root`. The comparison analyzed each a moment ago,
-/// so the analysis is read back and only the grading is new.
+/// so the analysis is read back and only the grading is new. What the `wanted`
+/// rules matched is kept.
 pub(crate) fn side(
     root: &Path,
     traits: Traits,
     options: &cleave::AnalysisOptions,
     scanner: &dyn Scanner,
+    wanted: &BTreeSet<&str>,
 ) -> Result<Side> {
     files(root)?
         .par_iter()
         .map(|file| {
             let name = file.strip_prefix(root).unwrap_or(file).to_string_lossy();
-            let grade = grade(file, &name, traits, options, scanner)
+            let grade = grade(file, &name, traits, options, scanner, wanted)
                 .with_context(|| format!("grading {}", file.display()))?;
             Ok((name.into_owned(), grade))
         })
@@ -78,7 +88,7 @@ pub(crate) fn changes(
     scanner: &dyn Scanner,
 ) -> Result<Option<Grade>> {
     with_changes(old, new, compared, Version::New, |path| {
-        grade(path, "", traits, options, scanner).context("grading the changes")
+        grade(path, "", traits, options, scanner, &BTreeSet::new()).context("grading the changes")
     })
 }
 
@@ -178,15 +188,28 @@ fn grade(
     traits: Traits,
     options: &cleave::AnalysisOptions,
     scanner: &dyn Scanner,
+    wanted: &BTreeSet<&str>,
 ) -> Result<Grade> {
     let report = cleave::analyze_file(file, options)?;
+    let matches = Matches::of(&report, name, wanted);
     let severe = if traits.is_kept() {
         severe_findings(&report, name)
     } else {
         BTreeMap::new()
     };
+    let members = report.files.iter().flat_map(|member| &member.findings);
+    let behaviors = strongest(
+        (members.chain(&report.findings))
+            .filter(|f| f.crit >= Criticality::Notable && crate::in_taxonomy(&f.id))
+            .map(|f| (crate::behavior(&f.id), (f.crit, f.conf))),
+    );
     let banners = if name.is_empty() {
         version_banners(&report)
+    } else {
+        BTreeMap::new()
+    };
+    let imports = if name.is_empty() {
+        imports(&report)
     } else {
         BTreeMap::new()
     };
@@ -201,18 +224,76 @@ fn grade(
         score,
         severe,
         banners,
+        behaviors,
+        matches,
+        imports,
     })
 }
 
-/// The worst file's score, which is what a scan of the side exits on.
+fn strongest<'a>(found: impl Iterator<Item = (&'a str, (Criticality, f32))>) -> Behaviors {
+    let mut behaviors = Behaviors::new();
+    for (behavior, strength) in found {
+        match behaviors.get_mut(behavior) {
+            Some(kept) if *kept >= strength => {}
+            Some(kept) => *kept = strength,
+            None => {
+                behaviors.insert(behavior.to_owned(), strength);
+            }
+        }
+    }
+    behaviors
+}
+
+/// How much of what the two sides do differs: the weight of each behavior one
+/// side lacks, or has at another severity, over that of the heavier side. Keep
+/// in step with `behaviorChange` in prism/release_rates.go.
+pub(crate) fn behavior_change(before: &Side, after: &Side) -> Option<f32> {
+    let whole = |side: &Side| {
+        let all = side.values().flat_map(|file| &file.behaviors);
+        strongest(all.map(|(behavior, strength)| (behavior.as_str(), *strength)))
+    };
+    let weight =
+        |(crit, conf): (Criticality, f32)| f64::from(crit.score_weight()) * f64::from(conf);
+    let (before, after) = (whole(before), whole(after));
+    let total = |side: &Behaviors| side.values().map(|strength| weight(*strength)).sum::<f64>();
+    let heavier = total(&before).max(total(&after));
+    if heavier <= 0.0 {
+        return None;
+    }
+    let mut changed = 0.0;
+    for (behavior, old) in &before {
+        match after.get(behavior) {
+            // Confidence moves with the wording of a file, not what it does.
+            Some(new) if new.0 == old.0 => {}
+            Some(new) => changed += (weight(*new) - weight(*old)).abs(),
+            None => changed += weight(*old),
+        }
+    }
+    for (behavior, new) in &after {
+        if !before.contains_key(behavior) {
+            changed += weight(*new);
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some((changed / heavier).min(1.0) as f32)
+}
+
+/// The worst file's score, which is what a scan of the side exits on. A ruling
+/// is on one file, so it says nothing of a side that has several.
 pub(crate) fn worst(side: &Side) -> Score {
-    side.values()
+    let worst = side
+        .values()
         .map(|file| file.score)
         .max_by(|a, b| (a.verdict.cmp(&b.verdict)).then(a.probability.total_cmp(&b.probability)))
         .unwrap_or(Score {
             verdict: Verdict::Benign,
             probability: 0.0,
-        })
+            ruling: None,
+        });
+    Score {
+        ruling: worst.ruling.filter(|_| side.len() == 1),
+        ..worst
+    }
 }
 
 /// The suspicious and hostile findings of the file called `name`, each told
@@ -243,10 +324,53 @@ fn severe_findings(report: &cleave::AnalysisReport, name: &str) -> BTreeMap<Stri
                 conf: f.conf,
                 path: path.clone(),
                 about: About::File,
+                new: false,
             });
         }
     }
     found
+}
+
+/// The images of a universal Mach-O, as cleave describes them.
+pub(crate) fn slices(report: &cleave::AnalysisReport) -> &[serde_json::Value] {
+    report
+        .values_tree
+        .as_deref()
+        .and_then(|values| values.pointer("/macho/slices"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// How many symbols each image of a universal Mach-O imports.
+fn imports(report: &cleave::AnalysisReport) -> BTreeMap<String, u64> {
+    (slices(report).iter())
+        .filter_map(|slice| {
+            let arch = slice.get("cpu_type")?.as_str()?;
+            Some((arch.to_owned(), slice.get("import_count")?.as_u64()?))
+        })
+        .collect()
+}
+
+/// The images both sides have, when one came to import more or fewer symbols
+/// and another did not do the same.
+pub(crate) fn changed_imports(before: &Side, after: &Side) -> Vec<crate::Imports> {
+    let (Some(old), Some(new)) = (before.get(""), after.get("")) else {
+        return Vec::new();
+    };
+    let rows: Vec<_> = (new.imports.iter())
+        .filter_map(|(arch, count)| {
+            Some(crate::Imports {
+                arch: arch.clone(),
+                old: *old.imports.get(arch)?,
+                new: *count,
+            })
+        })
+        .collect();
+    if rows.iter().any(|row| row.old != row.new) {
+        rows
+    } else {
+        Vec::new()
+    }
 }
 
 /// Reuse Cleave's strings before grading consumes them. A set difference
@@ -256,11 +380,7 @@ fn version_banners(report: &cleave::AnalysisReport) -> BTreeMap<(String, String)
     if !matches!(report.target.file_type.as_str(), "macho" | "elf" | "pe") {
         return banners;
     }
-    let slices = report
-        .values_tree
-        .as_deref()
-        .and_then(|v| v.pointer("/macho/slices"))
-        .and_then(serde_json::Value::as_array);
+    let slices = slices(report);
     for literal in &report.strings {
         let text = literal.value.as_str();
         if text.len() > 96 {
@@ -277,7 +397,9 @@ fn version_banners(report: &cleave::AnalysisReport) -> BTreeMap<(String, String)
         if !token(product) || !token(version) || !version.bytes().any(|b| b.is_ascii_digit()) {
             continue;
         }
-        let arch = if let Some(slices) = slices {
+        let arch = if slices.is_empty() {
+            ""
+        } else {
             let Some(arch) = slices.iter().find_map(|slice| {
                 let start = slice.get("file_offset")?.as_u64()?;
                 let offset = literal.offset?.checked_sub(start)?;
@@ -289,8 +411,6 @@ fn version_banners(report: &cleave::AnalysisReport) -> BTreeMap<(String, String)
                 continue;
             };
             arch
-        } else {
-            ""
         };
         // More than one version of a component in a slice is ambiguous.
         let entry = banners
@@ -310,17 +430,25 @@ pub(crate) fn changed_versions(before: &Side, after: &Side) -> Vec<crate::Embedd
     let (Some(old), Some(new)) = (before.get(""), after.get("")) else {
         return Vec::new();
     };
+    let differs = |key: &(String, String), version: &String| {
+        old.banners
+            .get(key)
+            .is_some_and(|old| !old.is_empty() && !version.is_empty() && old != version)
+    };
+    let changed: BTreeSet<&String> = (new.banners.iter())
+        .filter(|(key, version)| differs(key, version))
+        .map(|(key, _)| &key.0)
+        .collect();
     new.banners
         .iter()
         .filter_map(|(key, version)| {
             let previous = old.banners.get(key)?;
-            (!previous.is_empty() && !version.is_empty() && previous != version).then(|| {
-                crate::EmbeddedVersion {
-                    component: key.0.clone(),
-                    arch: key.1.clone(),
-                    old: previous.clone(),
-                    new: version.clone(),
-                }
+            let known = !previous.is_empty() && !version.is_empty();
+            (known && changed.contains(&key.0)).then(|| crate::EmbeddedVersion {
+                component: key.0.clone(),
+                arch: key.1.clone(),
+                old: previous.clone(),
+                new: version.clone(),
             })
         })
         .collect()

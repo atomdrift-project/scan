@@ -28,14 +28,17 @@ use cleave::diff::{DiffInput, ScopeMask};
 use cleave::{AnalysisOptions, AnalysisReport, Criticality};
 
 use super::jurors::{self, MeasuredContext};
-use super::{Change, Fetched, Side};
+use super::{
+    Change, EX_SOFTWARE, EX_UNAVAILABLE, Fetched, Judge, Side, Standing, Traits, classification,
+    failure_status,
+};
 use crate::DriftMode;
 use crate::engine::{UploadDoc, UploadStamp};
 use crate::interpret::{InterpretConfig, Interpretation};
 use crate::model::{Classification, Decision, Level, Model};
 
 /// Outcome of inline `--drift` analysis on a scanned PURL.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanDrift {
     /// Previous release PURL compared against.
     pub previous: String,
@@ -44,6 +47,31 @@ pub struct ScanDrift {
     pub source: String,
     /// Whether drift steered the artifact's final verdict upward.
     pub steered: bool,
+    /// What the release added, as `atomscan drift` grades it. `None` when the
+    /// comparison could not be judged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_class_name"
+    )]
+    pub verdict: Option<Classification>,
+    /// How the release still grades for what the previous one had too.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_class_name"
+    )]
+    pub existing_verdict: Option<Classification>,
+    /// Whether a reviewer ruled the previous release dual-use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_dual_use: bool,
+    /// Whether every reference the release makes was held against the
+    /// previous one's, so that a dependency it has is one it had.
+    #[serde(skip)]
+    pub(crate) referenced: bool,
+    /// The worst standing of the dependencies, when `referenced`.
+    #[serde(skip)]
+    pub(crate) dependencies: Standing,
     /// Verdict of `drift_traits`, when recorded.
     #[serde(
         default,
@@ -128,6 +156,8 @@ pub(crate) struct InlineDrift<'a> {
     pub(crate) new_path: &'a Path,
     pub(crate) new_bytes: Option<&'a [u8]>,
     pub(crate) model: &'a Model,
+    /// The false-positive budget the scan answers at, when not the model's.
+    pub(crate) response_fpr: Option<u16>,
     pub(crate) interpret: Option<&'a InterpretConfig>,
     pub(crate) file_llm: Option<&'a Interpretation>,
     pub(crate) follow: crate::fetch::FetchPolicy,
@@ -136,24 +166,36 @@ pub(crate) struct InlineDrift<'a> {
     pub(crate) signals: FallbackSignals,
 }
 
+/// What came of `--drift` on one artifact.
+pub(crate) enum Inline {
+    Compared(Box<ScanDrift>),
+    /// There is no earlier release.
+    First,
+    /// The artifact or the mode calls for no comparison.
+    Skipped,
+    /// A comparison was called for and could not be made. Carries the status
+    /// `atomscan drift` exits with for the same reason.
+    Failed(u8),
+}
+
 /// Run inline `--drift` for one scanned artifact, recording opinions on `doc`.
 ///
-/// Always fails open: missing previous versions, network/baseline misses, or
-/// transient comparison errors are logged and return `None`, leaving the
-/// ordinary scan verdict intact.
-pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Option<ScanDrift> {
-    if !req.mode.is_enabled() || doc.verdict().is_none() {
-        return None;
+/// A comparison that cannot be made is logged and leaves the ordinary scan
+/// verdict intact; the caller is told, so that the run does not pass for one
+/// that compared.
+pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Inline {
+    // Only versioned PURLs have a well-defined previous release.
+    let versioned =
+        || fletch::purl::Purl::parse(req.purl).is_ok_and(|purl| purl.version().is_some());
+    if !req.mode.is_enabled() || doc.verdict().is_none() || !versioned() {
+        return Inline::Skipped;
     }
     if req
         .cancellation
         .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     {
-        return None;
+        return Inline::Failed(EX_UNAVAILABLE);
     }
-    // Only versioned PURLs have a well-defined previous release.
-    let parsed = fletch::purl::Purl::parse(req.purl).ok()?;
-    parsed.version()?;
 
     // Under `--local` (or when neither OpenHash nor Hopper is armed), `Fast`
     // behaves like `Balanced` so it gates local fetches on S0–S9 / judges.
@@ -164,11 +206,11 @@ pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Option<S
         Ok(Some(prev)) => prev,
         Ok(None) => {
             tracing::debug!(purl = req.purl, "inline drift: no earlier release");
-            return None;
+            return Inline::First;
         }
         Err(error) => {
-            tracing::debug!(purl = req.purl, %error, "inline drift: could not resolve previous version");
-            return None;
+            tracing::warn!(purl = req.purl, %error, "inline drift: could not resolve previous version");
+            return Inline::Failed(EX_UNAVAILABLE);
         }
     };
 
@@ -176,100 +218,148 @@ pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Option<S
         .cancellation
         .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     {
-        return None;
+        return Inline::Failed(EX_UNAVAILABLE);
     }
 
-    let before = doc.verdict()?;
+    let Some(before) = doc.verdict() else {
+        return Inline::Skipped;
+    };
     let options = inline_options(req.zip_passwords, req.cancellation);
 
-    let source = match mode {
-        DriftMode::Off => return None,
-        DriftMode::Slow => {
-            if !run_local(req, &previous, &options, doc) {
-                return None;
-            }
-            "local"
-        }
+    let (source, judged) = match mode {
+        DriftMode::Off => return Inline::Skipped,
+        DriftMode::Slow => ("local", run_local(req, &previous, &options, doc)),
         DriftMode::Fast | DriftMode::Balanced => {
-            let stored = crate::remote::full_purl(&previous);
+            let fallback = mode == DriftMode::Balanced
+                && qualifies_for_local_fallback(&req.signals, req.model);
+            let stored = crate::remote::full_purl(&previous)
+                .map(|old_v8| run_stored(req, &previous, &old_v8, &options, doc, mode));
             match stored {
-                Some(old_v8) => {
-                    match run_stored(req, &previous, &old_v8, &options, doc, mode) {
-                        StoredOutcome::Done => "stored",
-                        StoredOutcome::Escalate(pending) => {
-                            tracing::info!(
-                                purl = req.purl,
-                                previous = %previous,
-                                "inline drift: stored diff warrants a local baseline fetch"
-                            );
-                            if run_local(req, &previous, &options, doc) {
-                                "local"
-                            } else if pending.record(req, &previous, &options, doc) {
-                                // Fall back to the stored comparison when local fetch fails.
-                                "stored"
-                            } else {
-                                return None;
-                            }
-                        }
-                        StoredOutcome::Unchanged => return None,
-                        StoredOutcome::Failed => {
-                            if mode == DriftMode::Balanced
-                                && qualifies_for_local_fallback(&req.signals, req.model)
-                                && run_local(req, &previous, &options, doc)
-                            {
-                                "local"
-                            } else {
-                                return None;
-                            }
-                        }
+                Some(StoredOutcome::Done(judged)) => ("stored", Ok(judged)),
+                Some(StoredOutcome::Escalate(pending)) => {
+                    tracing::info!(
+                        purl = req.purl,
+                        previous = %previous,
+                        "inline drift: stored diff warrants a local baseline fetch"
+                    );
+                    match run_local(req, &previous, &options, doc) {
+                        Ok(judged) => ("local", Ok(judged)),
+                        // Fall back to the stored comparison when local fetch fails.
+                        Err(code) => (
+                            "stored",
+                            pending.record(req, &previous, &options, doc).ok_or(code),
+                        ),
                     }
                 }
+                Some(StoredOutcome::Failed) | None if fallback => {
+                    tracing::debug!(
+                        purl = req.purl,
+                        previous = %previous,
+                        "inline drift: no usable stored baseline; fetching previous release locally (artifact met S0-S9 / judge cutoff)"
+                    );
+                    ("local", run_local(req, &previous, &options, doc))
+                }
+                Some(StoredOutcome::Failed) => return Inline::Failed(EX_UNAVAILABLE),
                 None => {
-                    if mode == DriftMode::Balanced
-                        && qualifies_for_local_fallback(&req.signals, req.model)
-                    {
-                        tracing::debug!(
-                            purl = req.purl,
-                            previous = %previous,
-                            "inline drift: no stored baseline; fetching previous release locally (artifact met S0-S9 / judge cutoff)"
-                        );
-                        if !run_local(req, &previous, &options, doc) {
-                            return None;
-                        }
-                        "local"
-                    } else {
-                        tracing::debug!(
-                            purl = req.purl,
-                            previous = %previous,
-                            mode = mode.as_str(),
-                            "inline drift: no stored baseline available; skipping"
-                        );
-                        return None;
-                    }
+                    tracing::debug!(
+                        purl = req.purl,
+                        previous = %previous,
+                        mode = mode.as_str(),
+                        "inline drift: no stored baseline available; skipping"
+                    );
+                    return Inline::Skipped;
                 }
             }
         }
     };
+    let judged = match judged {
+        Ok(judged) => judged,
+        Err(code) => return Inline::Failed(code),
+    };
 
-    let after = doc.verdict()?;
-    let steered = crate::engine::decision_outranks(&after, &before);
     let votes = doc.drift_opinions();
-    Some(ScanDrift {
+    Inline::Compared(Box::new(ScanDrift {
         previous,
         source: source.to_owned(),
-        steered,
+        steered: (doc.verdict())
+            .is_some_and(|after| crate::engine::decision_outranks(&after, &before)),
+        verdict: judged.verdict,
+        existing_verdict: judged.existing,
+        was_dual_use: judged.was_dual_use,
+        referenced: judged.referenced,
+        dependencies: Standing::Clean,
         traits: votes.traits,
         heuristic: votes.heuristic,
         ml: votes.ml,
         llm: votes.llm,
         reason: votes.reason,
-    })
+    }))
+}
+
+/// What a comparison says of a release, apart from the votes it casts on the
+/// whole artifact's verdict.
+#[derive(Default)]
+struct Judged {
+    /// What was added. `None`, as `existing` is, when its votes stand but the
+    /// comparison itself could not be judged.
+    verdict: Option<Classification>,
+    /// What was there before, and is still.
+    existing: Option<Classification>,
+    was_dual_use: bool,
+    referenced: bool,
+}
+
+impl Judged {
+    /// Of a release whose bytes, `new_v8`, are those of the one before it.
+    fn same(new_v8: &[u8], sha: &str, req: &InlineDrift<'_>) -> Option<Self> {
+        Some(Self {
+            verdict: Some(Classification::Benign),
+            existing: Some(stored_class(new_v8, req)?),
+            was_dual_use: ruled_dual_use(sha),
+            referenced: true,
+        })
+    }
+}
+
+/// Whether a reviewer ruled the bytes `sha` dual-use.
+fn ruled_dual_use(sha: &str) -> bool {
+    crate::remote::second_opinion(sha)
+        .is_some_and(|verdict| verdict.reviewed == Some(crate::hopper::ReviewLabel::DualUse))
+}
+
+/// How a version 8 result grades its artifact, at the budget this scan
+/// answers at.
+fn stored_class(v8: &[u8], req: &InlineDrift<'_>) -> Option<Classification> {
+    #[derive(serde::Deserialize)]
+    struct Root {
+        verdict: Graded,
+    }
+    #[derive(serde::Deserialize)]
+    struct Graded {
+        #[serde(deserialize_with = "opt_class_name::deserialize")]
+        class: Option<Classification>,
+        #[serde(default)]
+        fires_at: Level,
+    }
+    // The header, then the files, the artifact itself first.
+    let root = v8.split(|&b| b == b'\n').nth(1)?;
+    let Root { verdict } = serde_json::from_slice(root).ok()?;
+    match (verdict.fires_at, req.response_fpr) {
+        (Level::At(level), Some(budget)) => Some(crate::model::verdict_for_level(
+            level,
+            budget,
+            req.model.grid_max(),
+        )),
+        _ => verdict.class,
+    }
 }
 
 /// Deferred stored comparison held when `Balanced` escalates to a local fetch,
 /// avoiding a wasted `drift_ml` pass unless the local fetch fails.
 struct PendingStored {
     old_sha: String,
+    /// The worst that the two releases' own scans both say of them.
+    existing: Classification,
     compared: AnalysisReport,
 }
 
@@ -280,7 +370,7 @@ impl PendingStored {
         previous: &str,
         options: &AnalysisOptions,
         doc: &mut UploadDoc,
-    ) -> bool {
+    ) -> Option<Judged> {
         let staged_new = stage_new(req).ok();
         let new_path = staged_new
             .as_ref()
@@ -306,20 +396,34 @@ impl PendingStored {
             doc,
         ) {
             tracing::warn!(purl = req.purl, previous, %error, "inline drift: recording stored rules failed");
-            return false;
+            return None;
         }
-        true
+        let votes = doc.drift_opinions();
+        // The model alone calls no change worse than suspicious, here as in
+        // `atomscan drift`.
+        let ml = votes.ml.min(Some(Classification::Suspicious));
+        // Each vote is one signal. Without the files to look for a second, the
+        // verdict they blend into says whether they are enough.
+        let blended = doc.verdict()?.class;
+        Some(Judged {
+            verdict: [votes.traits, votes.heuristic, votes.llm, ml]
+                .into_iter()
+                .flatten()
+                .max()
+                .map(|vote| vote.min(blended)),
+            existing: Some(self.existing),
+            was_dual_use: self.existing > Classification::Benign && ruled_dual_use(&self.old_sha),
+            referenced: false,
+        })
     }
 }
 
 enum StoredOutcome {
     /// Stored diff recorded on `doc` and no escalation needed.
-    Done,
+    Done(Judged),
     /// `Balanced` wants a full local byte diff; holds the stored comparison in
     /// case the local fetch fails.
     Escalate(Box<PendingStored>),
-    /// Previous release had identical bytes.
-    Unchanged,
     /// Stored baseline could not be decoded or diffed.
     Failed,
 }
@@ -352,7 +456,11 @@ fn run_stored(
     };
     let (old_sha, compared) = match stored_diff(previous, old_v8, req.purl, &new_v8) {
         Ok(Some(pair)) => pair,
-        Ok(None) => return StoredOutcome::Unchanged,
+        // Identical bytes.
+        Ok(None) => {
+            return Judged::same(&new_v8, req.sha256, req)
+                .map_or(StoredOutcome::Failed, StoredOutcome::Done);
+        }
         Err(error) => {
             tracing::warn!(
                 purl = req.purl,
@@ -375,57 +483,67 @@ fn run_stored(
         options,
         compared,
     );
-    if mode == DriftMode::Balanced && should_escalate_stored(&change) {
-        return StoredOutcome::Escalate(Box::new(PendingStored {
-            old_sha,
-            compared: change.into_compared(),
-        }));
-    }
+    let escalate = mode == DriftMode::Balanced && should_escalate_stored(&change);
     let pending = PendingStored {
         old_sha,
+        // `None`, for a side with no verdict, is the least: nothing known.
+        existing: stored_class(old_v8, req)
+            .min(stored_class(&new_v8, req))
+            .unwrap_or(Classification::Benign),
         compared: change.into_compared(),
     };
-    if pending.record(req, previous, options, doc) {
-        StoredOutcome::Done
-    } else {
-        StoredOutcome::Failed
+    if escalate {
+        return StoredOutcome::Escalate(Box::new(pending));
     }
+    pending
+        .record(req, previous, options, doc)
+        .map_or(StoredOutcome::Failed, StoredOutcome::Done)
 }
 
+/// Fetch the previous release, compare, and judge. Fails with the status that
+/// `atomscan drift` exits with for the same reason.
 fn run_local(
     req: &InlineDrift<'_>,
     previous: &str,
     options: &AnalysisOptions,
     doc: &mut UploadDoc,
-) -> bool {
+) -> std::result::Result<Judged, u8> {
     let before = match Fetched::resolve(previous, false, false) {
         Ok(fetched) => fetched,
         Err(error) => {
             tracing::warn!(purl = req.purl, previous, %error, "inline drift: could not fetch previous release");
-            return false;
+            return Err(failure_status(&error));
         }
     };
     if req
         .cancellation
         .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     {
-        return false;
+        return Err(EX_UNAVAILABLE);
     }
     let base_sha = match sha_for_side(&before.path) {
         Ok(sha) => sha,
         Err(error) => {
             tracing::warn!(purl = req.purl, previous, %error, "inline drift: could not hash previous release");
-            return false;
+            return Err(failure_status(&error));
         }
     };
     if base_sha == req.sha256 {
-        return false;
+        let at = UploadStamp {
+            at: "",
+            model: "",
+            worker: None,
+            ms: None,
+        };
+        return (doc.encode(req.sha256, req.file_llm, &at))
+            .and_then(|v8| Judged::same(&v8, &base_sha, req))
+            .ok_or(EX_SOFTWARE);
     }
     let staged = match stage_new(req) {
         Ok(staged) => staged,
         Err(error) => {
             tracing::warn!(purl = req.purl, %error, "inline drift: could not stage new artifact");
-            return false;
+            return Err(failure_status(&error));
         }
     };
     let change = match Change::measure(
@@ -442,10 +560,10 @@ fn run_local(
         Ok(change) => change,
         Err(error) => {
             tracing::warn!(purl = req.purl, previous, %error, "inline drift: local comparison failed");
-            return false;
+            return Err(failure_status(&error));
         }
     };
-    if let Err(error) = jurors::record_measured_with(
+    let answer = match jurors::record_measured_with(
         &change,
         &base_sha,
         req.size_bytes,
@@ -461,10 +579,41 @@ fn run_local(
         },
         doc,
     ) {
-        tracing::warn!(purl = req.purl, previous, %error, "inline drift: recording local opinions failed");
-        return false;
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!(purl = req.purl, previous, %error, "inline drift: recording local opinions failed");
+            return Err(failure_status(&error));
+        }
+    };
+    // The votes above weigh on the whole artifact's verdict. What is new, and
+    // what was there before, is `atomscan drift`'s to say.
+    let judge = Judge {
+        model: req.model,
+        options,
+        fetch: req.follow,
+        response_fpr: req.response_fpr,
+        zip_passwords: req.zip_passwords,
+        uploads: None,
+    };
+    let report = change
+        .findings(&judge, Traits::Kept)
+        .and_then(|findings| change.judge(&judge, findings));
+    let mut report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::warn!(purl = req.purl, previous, error = %format!("{error:#}"), "inline drift: could not judge the comparison");
+            return Ok(Judged::default());
+        }
+    };
+    if let Some(answer) = answer {
+        report.heed(answer);
     }
-    true
+    Ok(Judged {
+        verdict: Some(classification(report.verdict)),
+        existing: Some(classification(report.existing_verdict)),
+        was_dual_use: report.old_grade.ruling == Some(::drift::Ruling::DualUse),
+        referenced: req.follow.enabled() && report.unjudged.is_empty(),
+    })
 }
 
 struct StagedNew {

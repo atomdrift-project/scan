@@ -173,6 +173,8 @@ pub(super) struct Replay {
     /// Whether a review ruled the file dual-use, which is tallied as that.
     /// A replay stored before this was kept does not decode, and is a miss.
     pub(super) dual_use: bool,
+    /// Where it stood against the release before it, likewise.
+    pub(super) standing: crate::drift::Standing,
     /// Whether it carried suspicious or hostile static findings that
     /// nothing answered for.
     pub(super) severe: bool,
@@ -201,6 +203,7 @@ impl Replay {
             label: label.to_string(),
             response_class: result.response_class(),
             dual_use: result.review() == Some(crate::hopper::ReviewLabel::DualUse),
+            standing: result.standing(),
             severe: !result.cleared() && result.has_severe_findings(),
             flagged_candidates: result.dependency_attention.flagged_candidates,
             notes,
@@ -225,6 +228,7 @@ impl Replay {
             label: label.to_string(),
             response_class,
             dual_use,
+            standing: crate::drift::Standing::new(response_class, dual_use),
             severe: false,
             flagged_candidates: 0,
             notes: String::new(),
@@ -520,6 +524,7 @@ mod tests {
             label: String::new(),
             response_class: Classification::Hostile,
             dual_use: false,
+            standing: crate::drift::Standing::NewHostile,
             severe: true,
             flagged_candidates: 1,
             notes: "    \u{2716} fail\n".to_string(),
@@ -1010,6 +1015,8 @@ mod tests {
         assert!(serde_json::from_value::<Replay>(archived.clone()).is_err());
         let mut current = archived;
         current["response_class"] = current["class"].take();
+        assert!(serde_json::from_value::<Replay>(current.clone()).is_err());
+        current["standing"] = serde_json::json!("Clean");
         assert!(serde_json::from_value::<Replay>(current).is_ok());
     }
 

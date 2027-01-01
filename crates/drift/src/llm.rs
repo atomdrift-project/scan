@@ -1141,6 +1141,7 @@ mod tests {
             conf: 0.9,
             path: path.into(),
             about: About::File,
+            new: true,
         }
     }
 

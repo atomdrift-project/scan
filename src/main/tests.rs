@@ -73,11 +73,11 @@ fn a_closed_pipe_exits_as_sigpipe_would() {
     let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
         .context("stdout closed before every file was analyzed");
     assert_eq!(
-        super::exit_code(Err(pipe)),
+        super::exit_code(Err(pipe), false),
         std::process::ExitCode::from(super::CLOSED_PIPE)
     );
     assert_eq!(
-        super::exit_code(Ok(std::process::ExitCode::SUCCESS)),
+        super::exit_code(Ok(std::process::ExitCode::SUCCESS), false),
         std::process::ExitCode::SUCCESS
     );
 }
@@ -963,14 +963,17 @@ fn an_unusable_llm_endpoint_exits_as_unavailable() -> Result<()> {
     for args in [[dead.as_str()], [chain.as_str()], ["--llm=claude"]] {
         let err = resolve_llm(&args, &llm_env(None)).expect_err("no endpoint can be used");
         assert_eq!(
-            super::exit_code(Err(err.context("starting the scan"))),
+            super::exit_code(Err(err.context("starting the scan")), false),
             std::process::ExitCode::from(super::EX_UNAVAILABLE),
             "{args:?}"
         );
     }
     // A flag that names no endpoint is a mistake in the command, not an outage.
     let typo = resolve_llm(&["--llm=cluade"], &llm_env(None)).expect_err("unknown name");
-    assert_eq!(super::exit_code(Err(typo)), std::process::ExitCode::FAILURE);
+    assert_eq!(
+        super::exit_code(Err(typo), false),
+        std::process::ExitCode::FAILURE
+    );
     Ok(())
 }
 
@@ -1239,25 +1242,59 @@ fn the_shorthand_skips_flag_values() -> Result<()> {
     Ok(())
 }
 
-/// What a release added outranks what was there before it.
+/// Something new stands however the run went. Short of that, a run that missed
+/// something has no answer, and never one that lets a release pass.
 #[test]
-fn a_comparison_exits_on_new_findings_before_existing_ones() {
-    use scan::Classification::{Benign, Hostile, Suspicious};
-    let status = |new, existing| {
-        let one_if = |of| u32::from(new == of);
-        super::drift_status(&scan::drift::Outcome {
-            summary: scan::ScanSummary {
-                total_files: 1,
-                hostile: one_if(Hostile),
-                suspicious: one_if(Suspicious),
+fn a_comparison_that_missed_something_cannot_pass_a_release() {
+    use scan::drift::Standing::{
+        Clean, KnownDualUse, KnownHostile, NewDualUse, NewHostile, NewSuspicious,
+    };
+    let status = |standing, degraded, errors, undrifted| {
+        super::drift_status(
+            &scan::ScanSummary {
+                standing,
+                errors,
+                undrifted,
                 ..scan::ScanSummary::default()
             },
-            existing,
-        })
+            degraded,
+        )
     };
-    assert_eq!(status(Benign, Benign), 0);
-    assert_eq!(status(Benign, Hostile), 5);
-    assert_eq!(status(Benign, Suspicious), 6);
-    assert_eq!(status(Hostile, Hostile), 1);
-    assert_eq!(status(Suspicious, Hostile), 2);
+    for standing in [NewHostile, NewSuspicious, NewDualUse] {
+        for degraded in [false, true] {
+            assert_eq!(status(standing, degraded, 1, Some(69)), standing.code());
+        }
+    }
+    for standing in [Clean, KnownDualUse, KnownHostile] {
+        assert_eq!(status(standing, false, 0, None), standing.code());
+        assert_eq!(status(standing, true, 1, Some(69)), 70);
+        assert_eq!(status(standing, false, 1, Some(69)), 66);
+        assert_eq!(status(standing, false, 0, Some(69)), 69);
+    }
+}
+
+/// The new statuses belong to `drift` and `--drift`; a plain scan keeps its own.
+#[test]
+fn only_a_comparison_exits_as_one() -> Result<()> {
+    let compares = |args: &[&str]| anyhow::Ok(Cli::try_parse_from(args)?.compares());
+    assert!(compares(&["scan", "drift", "npm/a@1.0.0"])?);
+    assert!(compares(&["scan", "--drift", "purl", "npm/a@1.0.0"])?);
+    assert!(compares(&["scan", "--drift=slow", "path", "a"])?);
+    assert!(!compares(&["scan", "--drift=off", "purl", "npm/a@1.0.0"])?);
+    assert!(!compares(&["scan", "purl", "npm/a@1.0.0"])?);
+    assert!(!compares(&["scan", "--drift", "version"])?);
+
+    let hostile = scan::ScanSummary {
+        hostile: 1,
+        errors: 1,
+        ..scan::ScanSummary::default()
+    };
+    assert_eq!(super::scan_status(&hostile, true), 1);
+    let suspicious = scan::ScanSummary {
+        dual_use: 1,
+        ..scan::ScanSummary::default()
+    };
+    assert_eq!(super::scan_status(&suspicious, true), 4);
+    assert_eq!(super::scan_status(&suspicious, false), 2);
+    Ok(())
 }

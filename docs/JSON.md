@@ -33,7 +33,7 @@ To catch suspicious and dual-use files in CI, check `severity` or the
 | `findings` | The strongest evidence, most severe first |
 | `engine_version`, `traits_version` | Scanner build and rules commit |
 | `ingested_at`, `analyzed_at`, `traits_at` | First seen, analyzed, and rules committed (RFC 3339) |
-| `drift` | Present when `--drift` ran on the package: `previous`, `source` (`stored` or `local`), `steered`, and any `heuristic`/`ml`/`llm`/`reason` |
+| `drift` | Present when `--drift` ran on the package: `previous`, `source` (`stored` or `local`), `steered`, `verdict` (what the release added), `existing_verdict` (what was already there), and any `was_dual_use`/`traits`/`heuristic`/`ml`/`llm`/`reason`. The two verdicts decide the [exit code](packages.md#exit-codes). |
 | `schema` | Decision format version, currently `4` |
 
 The [server](SERVER_API.md) uses the same fields. Results from OpenHash add

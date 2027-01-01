@@ -60,15 +60,54 @@ registry only, so it works with `--local`.
 A Debian release is compared twice over: its source package and its built
 `.deb`. Add `?arch=source` or `?arch=arm64` to compare just one.
 
-| Exit | What the newer release did |
-| --- | --- |
-| `1` | Added something hostile |
-| `2` | Added something suspicious |
-| `5` | Added neither, but scans as hostile, as the older one did |
-| `6` | Added neither, but scans as suspicious, as the older one did |
-| `0` | None of these. Anything bad it removed is not counted. |
+### Exit codes
 
-Errors exit as [a scan's](INTEGRATION.md#gate-on-the-exit-code) do.
+`drift` and any scan with `--drift` share these codes. Without `--drift`, a scan
+keeps [its own](INTEGRATION.md#gate-on-the-exit-code).
+
+The first digit says whether it's new. The second says how bad it is.
+
+| | Already there | New |
+| --- | --- | --- |
+| Dual-use | `11` | `21` |
+| Suspicious | `12` | `22` |
+| Hostile | `13` | `23` |
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Nothing to report. Anything bad that was removed is not counted. |
+| `64` | The command line is wrong |
+| `66` | A file or release doesn't exist or can't be read |
+| `69` | The network or a service didn't answer, or the older release couldn't be compared |
+| `70` | Internal error, or some rules failed to load |
+
+If several apply, anything new wins, then a failure, then what was already there.
+A finding counts as new unless a finished comparison shows that the older release
+was as bad. An interrupted run exits `130`, and a closed output pipe `141`.
+
+To fail a build only on something new, or when there is no answer:
+
+```sh
+atomscan drift "$ACCEPTED" "$NEW" || [ $(($? / 10)) -eq 1 ]
+```
+
+Let `$ACCEPTED` be the last release someone approved, not just the one before.
+The second release of a hijacked package adds nothing to the first, so against
+that one it exits `13`. `--drift` always compares with the release before.
+
+Dual-use is a reviewer's ruling that a file is legitimate but open to misuse.
+It carries over to the next release for as long as that adds nothing suspicious
+or hostile.
+
+`drift` and `--drift=slow` judge a change the same way. They can still differ when:
+
+- `--drift` also grades what the package depends on. A hostile dependency is
+  already there only if the older release had it and the dependency's own last
+  release was hostile too.
+- `fast` and `balanced` may compare stored scans instead of files, or skip the
+  comparison. What they can't show to be old counts as new.
+- There is no earlier release. `drift` exits `66`. A scan exits on its own verdict
+  and says that nothing was compared.
 
 `drift` is experimental: its verdicts, options and JSON may change between
 releases.

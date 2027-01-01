@@ -75,7 +75,8 @@ pub fn record_measured(
             background: analysis.background,
         },
         doc,
-    )
+    )?;
+    Ok(())
 }
 
 /// Inputs for recording a full byte-level drift comparison into an [`UploadDoc`].
@@ -90,15 +91,16 @@ pub(super) struct MeasuredContext<'a> {
     pub(super) background: bool,
 }
 
+/// What the LLM answered is returned as well, for a caller that weighs it.
 pub(super) fn record_measured_with(
     change: &Change<'_>,
     base: &str,
     size: u64,
     mut ctx: MeasuredContext<'_>,
     doc: &mut UploadDoc,
-) -> Result<()> {
+) -> Result<Option<Answer>> {
     if doc.verdict().is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let model = ctx.model;
     let interpret = ctx
@@ -123,7 +125,7 @@ pub(super) fn record_measured_with(
             .cancellation
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         {
-            return Ok(());
+            return Ok(None);
         }
         let caller = if ctx.background {
             LlmCaller::Background
@@ -137,9 +139,10 @@ pub(super) fn record_measured_with(
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         {
             record_answer(change, &answer, base, &patch, model, doc)?;
+            return Ok(Some(answer));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Record rule-based drift opinions from a comparison built without raw

@@ -971,12 +971,12 @@ composite_rules:
         "pkg-1.0.4",
         "const a = 'atomscan-drift-launch';\nconst b = 'atomscan-drift-odd';\n",
     );
-    let seconded = compare(&plain, &odd, &[], 2);
+    let seconded = compare(&plain, &odd, &[], 22);
     assert_eq!(seconded["verdict"], "suspicious");
     assert_eq!(seconded["changes_grade"], serde_json::Value::Null);
 
     let patch = f.root.path().join("release.diff");
-    let added = compare(&plain, &hostile, &["--patch", patch.to_str().unwrap()], 1);
+    let added = compare(&plain, &hostile, &["--patch", patch.to_str().unwrap()], 23);
     assert_eq!(added["verdict"], "hostile");
     assert_eq!(
         fs::read_to_string(patch).unwrap(),
@@ -985,7 +985,7 @@ composite_rules:
 
     let output = f.run(
         &mut f.command(&["--local", "drift", &plain, &hostile]),
-        1,
+        23,
         Duration::from_secs(60),
     );
     let banner = String::from_utf8_lossy(&output.stderr);
@@ -996,19 +996,20 @@ composite_rules:
     );
     let card = String::from_utf8(output.stdout).unwrap();
     for expected in [
-        "●  pkg-1.0.0 → pkg-1.0.2  patch",
+        "◆  pkg-1.0.0 → pkg-1.0.2  patch",
         "Hostile · Synthetic hostile marker",
-        "LLM · No endpoint configured. Using built-in heuristics.",
-        "index.js",
-        "1    │ − const a = 'one';",
-        "1 │ + const a = 'atomscan-drift-hostile';",
-        "1 of 1 file changed",
+        "1.0.0 was benign",
+        "Every + line below is absent from 1.0.0",
+        "Behavior changed, by risk weight",
+        "1 new behavior",
+        "◆ Synthetic hostile marker\n       index.js:1  + const a = 'atomscan-drift-hostile';  was 'one'",
+        "index.js  edited   +1 −1 lines",
     ] {
         assert!(card.contains(expected), "missing {expected:?} in {card}");
     }
 
-    assert!(card.contains("╰ Synthetic hostile marker"), "{card}");
     for noise in [
+        "const a = 'one';",
         "Behavior groups",
         "Scanned alone",
         "Trait change",
@@ -1025,7 +1026,7 @@ composite_rules:
         "pkg-1.0.3",
         "const b = 1;\nconst a = 'atomscan-drift-hostile';\n",
     );
-    let kept = compare(&hostile, &edited, &[], 5);
+    let kept = compare(&hostile, &edited, &[], 13);
     assert_eq!(
         (&kept["verdict"], &kept["existing_verdict"]),
         (&"benign".into(), &"hostile".into())
@@ -1072,9 +1073,122 @@ composite_rules:
             "--test-trait-drops",
             "--test-trait-downgrades",
         ]),
-        2,
+        64,
         Duration::from_secs(60),
     );
+    // No failure exits as a finding would.
+    for (args, code) in [
+        (&["drift", &plain, "no-such-file.js"][..], 66),
+        (&["drift", &plain], 64),
+        (&["-f", "tiny", "drift", &plain, &hostile], 64),
+        (&["--offline", "drift", &plain, "npm/left-pad@1.3.0"], 69),
+        (&["--drift", "path", "no-such-file.js"], 66),
+        (&["--drift=sometimes", "path", &plain], 64),
+        (&["--drift", "purl", "not-a-purl"], 64),
+    ] {
+        f.run(&mut f.command(args), code, Duration::from_secs(60));
+    }
+}
+
+/// `drift` and a scan under `--drift` answer the same question about the same
+/// release, so they exit alike. A plain scan keeps its own statuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_scan_under_drift_exits_as_drift_does() {
+    use fletch::fetch::{BlobCache, Fixtures, fetch_ref, previous_version};
+    use fletch::{RefKind, RefLocator, Reference};
+
+    let f = Fixture::new();
+    let rule_dir = f.traits.join("objectives/test");
+    fs::create_dir_all(&rule_dir).unwrap();
+    fs::write(
+        rule_dir.join("standing-fixture.yaml"),
+        r"
+defaults: {platforms: [unix, windows], for: [javascript]}
+traits:
+  - id: standing-fixture-hostile
+    desc: Synthetic hostile marker
+    crit: hostile
+    conf: 1.0
+    if: {type: string_literal, exact: atomscan-standing-hostile}
+",
+    )
+    .unwrap();
+    let hostile = "const a = 'atomscan-standing-hostile';\n";
+    let releases = [
+        ("1.0.0", "const a = 1;\n".to_owned()),
+        ("1.1.0", hostile.to_owned()),
+        ("1.2.0", format!("const b = 2;\n{hostile}")),
+        ("1.3.0", "const b = 3;\n".to_owned()),
+    ];
+    let mut net = Fixtures::default()
+        .with(
+            "https://registry.npmjs.org/standing",
+            br#"{"name":"standing","versions":{"1.0.0":{},"1.1.0":{},"1.2.0":{},"1.3.0":{}}}"#,
+        )
+        .with(
+            "https://api.npmjs.org/downloads/point/last-month/standing",
+            br#"{"downloads":1}"#,
+        );
+    for (version, code) in &releases {
+        let mut tar = tar::Builder::new(Vec::new());
+        let manifest = format!(r#"{{"name":"standing","version":"{version}"}}"#);
+        for (name, body) in [
+            ("package/package.json", manifest.as_str()),
+            ("package/index.js", code),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, body.as_bytes()).unwrap();
+        }
+        net = net.with(
+            &format!("https://registry.npmjs.org/standing/-/standing-{version}.tgz"),
+            &tar.into_inner().unwrap(),
+        );
+    }
+    let cache_root = f.root.path().join(if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        "cache"
+    });
+    let cache = BlobCache::with_dir(cache_root.join("fletch/refs"));
+    assert_eq!(
+        previous_version("pkg:npm/standing@1.1.0", &net, &cache),
+        Ok(Some("pkg:npm/standing@1.0.0".into()))
+    );
+    for (version, _) in &releases {
+        let locator = RefLocator::Purl(format!("pkg:npm/standing@{version}"));
+        let (record, _) = fletch::registry::lookup_recorded(&locator, &net, &cache);
+        assert!(record.is_ok(), "{version}: {record:?}");
+        let reference = Reference::new(locator, RefKind::Dependency, "cli", "");
+        assert!(fetch_ref(&reference, &net, &cache).content_sha256.is_some());
+    }
+    let run = |args: &[&str], version: &str, code: i32| {
+        let package = format!("npm/standing@{version}");
+        let mut cmd = f.command(&[&["--local", "-f", "json"], args, &[&package]].concat());
+        for key in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy"] {
+            cmd.env(key, "http://127.0.0.1:1");
+        }
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+        f.run(&mut cmd, code, Duration::from_secs(60))
+    };
+
+    for (version, plain, compared) in [("1.1.0", 1, 23), ("1.2.0", 1, 13), ("1.3.0", 0, 0)] {
+        run(&["purl"], version, plain);
+        run(&["drift"], version, compared);
+        run(&["--drift=slow", "purl"], version, compared);
+    }
+    let kept = run(&["--drift=slow", "purl"], "1.2.0", 13);
+    let kept: serde_json::Value = serde_json::from_slice(&kept.stdout).unwrap();
+    assert_eq!(kept["drift"]["verdict"], "benign", "{kept}");
+    assert_eq!(kept["drift"]["existing_verdict"], "hostile", "{kept}");
+
+    // With no earlier release `drift` has nothing to do. A scan still has its
+    // own verdict to give, and says that nothing was compared.
+    run(&["drift"], "1.0.0", 66);
+    let first = run(&["--drift=slow", "purl"], "1.0.0", 0);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("no earlier release"));
 }
 
 /// What the newer side refers to and the older one does not is fetched and
@@ -1148,7 +1262,7 @@ traits:
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
 
-    let added = compare(&plain, &loads, &[], 1);
+    let added = compare(&plain, &loads, &[], 23);
     assert_eq!(added["verdict"], "hostile");
     assert_eq!(added["references"], 1);
     let first = &added["findings"][0];
@@ -1296,7 +1410,7 @@ traits:
     run(&["--follow=none", "path", &victim], 0);
 
     let added: serde_json::Value =
-        serde_json::from_str(&run(&["drift", &plain, &victim], 1)).unwrap();
+        serde_json::from_str(&run(&["drift", &plain, &victim], 23)).unwrap();
     assert_eq!(added["verdict"], "hostile");
     let first = &added["findings"][0];
     assert_eq!(
@@ -1486,7 +1600,7 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
     let (alarm, questions) = serve(
         r#"{"changes":[{"path":"index.js","description":"adds JSON serialization","grade":"hostile"}],"summary":"undocumented","grade":"hostile","silent_patch":true}"#,
     );
-    let raised = run(&[&alarm], &[package], 2);
+    let raised = run(&[&alarm], &[package], 22);
     assert_eq!(raised["verdict"], "suspicious");
     assert_eq!(raised["llm"]["opinion"]["grade"], "hostile");
     assert_eq!(raised["llm"]["opinion"]["changes"][0]["path"], "index.js");
@@ -1503,7 +1617,7 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
 
     // The card shows the combined verdict and the model's own assessment.
     let mut cmd = command(&["--local", &alarm, "drift", package]);
-    let card = String::from_utf8(f.run(&mut cmd, 2, Duration::from_secs(60)).stdout).unwrap();
+    let card = String::from_utf8(f.run(&mut cmd, 22, Duration::from_secs(60)).stdout).unwrap();
     for expected in [
         "npm/drift-quiet  1.10.0 → 1.11.0  minor",
         "Suspicious · This release needs review",
@@ -1558,8 +1672,8 @@ fn drift_finds_the_release_before_and_asks_the_llm_what_went_unsaid() {
     assert!(questions.try_recv().is_err(), "no behavior was gained");
 
     // Nothing says what came before a file, or before the first release.
-    run(&[], &[file.to_str().unwrap()], 1);
-    run(&[], &["npm/drift-quiet@1.9.0"], 1);
+    run(&[], &[file.to_str().unwrap()], 64);
+    run(&[], &["npm/drift-quiet@1.9.0"], 66);
 }
 
 #[test]
@@ -1751,7 +1865,6 @@ fn offline_refuses_what_needs_the_network() {
     for args in [
         &["--offline", "url", "https://example.com/x.js"][..],
         &["--offline", "purl", "pkg:npm/left-pad@1.3.0"],
-        &["--offline", "drift", ".", "pkg:npm/left-pad@1.3.0"],
         &["--offline", "rules", "update"],
         &["--offline", "login"],
     ] {
@@ -1759,6 +1872,9 @@ fn offline_refuses_what_needs_the_network() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--offline forbids"), "{args:?}: {stderr}");
     }
+    let output = fixture.smoke(&["--offline", "drift", ".", "pkg:npm/left-pad@1.3.0"], 69);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--offline forbids"), "{stderr}");
     let output = fixture.smoke(&["--offline", "-u", "version"], 2);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("cannot be used with"), "{stderr}");

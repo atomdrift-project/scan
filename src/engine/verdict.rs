@@ -374,17 +374,25 @@ impl TraitFloorCounts<'_> {
     }
 }
 
-/// `well-known/` subtrees that positively identify a sample as a *named piece of
-/// software* rather than as a threat. `malware/` and `unwanted/` are pointedly
-/// absent: those recognizers identify a sample too, but identifying it as
-/// malware is not a reason to hold back.
-const KNOWN_SOFTWARE_PREFIXES: [&str; 5] = [
-    "well-known/app/",
-    "well-known/lib/",
-    "well-known/tool/",
-    "well-known/game/",
-    "well-known/dual-use/",
+/// The engine's findings for a signer it has proven: the signature covers the
+/// file and its chain ends at a pinned authority. Any other signature, a
+/// self-made certificate included, proves nobody.
+const VERIFIED_SIGNER_PREFIXES: [&str; 3] = [
+    "metadata/signature/verified/signer::",
+    "metadata/signature/verified/platform::",
+    "metadata/signature/verified/developer::",
 ];
+
+/// Whether this binary itself carries a proven signature. A signature
+/// inherited from a member says nothing about the file that holds it.
+fn is_signed(findings: &[CompactTrait]) -> bool {
+    findings.iter().any(|f| {
+        f.from.is_empty()
+            && VERIFIED_SIGNER_PREFIXES
+                .iter()
+                .any(|prefix| f.id.starts_with(prefix))
+    })
+}
 
 fn trait_floor_counts(findings: &[CompactTrait]) -> TraitFloorCounts<'_> {
     let mut out = TraitFloorCounts::default();
@@ -557,26 +565,11 @@ fn trait_judgment(
     size: u64,
 ) -> FloorDecision {
     let counts = trait_floor_counts(findings);
-    // Whether cleave confidently recognized this sample as a named application,
-    // library, tool or known dual-use utility. A sample cleave can name is one
-    // whose hostile traits are far more likely to be describing the program's
-    // own advertised function: an automation tool's encoded remote command
-    // execution is how it manages hosts, and its own recognizers fire on the
-    // same render.
-    let known_software = findings.iter().any(|f| {
-        f.confidence >= TRAIT_FLOOR_MIN_CONFIDENCE
-            && KNOWN_SOFTWARE_PREFIXES
-                .iter()
-                .any(|prefix| f.id.starts_with(prefix))
-    });
-    // So recognized software has to clear a higher anchor before the floor will
-    // *block* it. Not an exemption — one extra confident crit-5, which a genuine
-    // compromise adding its own hostile behavior still reaches, while a lone
-    // trait describing the program's own advertised function cannot promote
-    // a model-clean sample straight past review. Falling short here drops
-    // through to the suspicious arm below, which is where "a human should look"
-    // belongs.
-    let required_crit5 = if known_software {
+    // A proven signer has a name to lose, and signed commercial software does
+    // more that looks hostile, so it has to clear one more anchor. Falling
+    // short here drops through to the suspicious arm below, which is where "a
+    // human should look" belongs.
+    let required_crit5 = if is_signed(findings) {
         TRAIT_FLOOR_HOSTILE_CRIT5.saturating_add(1)
     } else {
         TRAIT_FLOOR_HOSTILE_CRIT5
@@ -988,57 +981,45 @@ mod tests {
     }
 
     #[test]
-    fn recognized_software_needs_one_more_anchor_before_the_hostile_arm() {
-        let evidence = || {
-            let mut ts = spread(5, 0.98, 2);
-            ts.extend([finding("execution", 4, 0.94)]);
-            ts
+    fn a_proven_signer_needs_one_more_anchor_before_the_hostile_arm() {
+        let class = |crit5: usize, id: &str, inherited: bool| {
+            let mut ts = spread(5, 0.98, crit5);
+            ts.push(finding("execution", 4, 0.94));
+            let mut extra = CompactTrait {
+                id: id.to_string(),
+                criticality: 3,
+                confidence: 1.0,
+                ..CompactTrait::default()
+            };
+            if inherited {
+                extra.from.push(Default::default());
+            }
+            ts.push(extra);
+            let mut decision = benign();
+            apply_trait_floor(&mut decision, &ts, Some(50), 100, None, SMALL, "test");
+            decision.class
         };
-        // Two anchors clear the arm for a sample cleave cannot name...
-        let mut unknown = benign();
-        apply_trait_floor(
-            &mut unknown,
-            &evidence(),
-            Some(50),
-            100,
-            None,
-            SMALL,
-            "test",
-        );
-        assert_eq!(unknown.class, Classification::Hostile);
-
-        // ...and the same evidence does not, once it can: evidence this thin
-        // against a named application describes what the application does.
-        let mut known = benign();
-        let mut with_id = evidence();
-        with_id.push(cleave::types::CompactTrait {
-            id: "well-known/app/infrastructure/ansible::module-utils-path".to_string(),
-            criticality: 1,
-            confidence: 0.95,
-            ..cleave::types::CompactTrait::default()
-        });
-        apply_trait_floor(&mut known, &with_id, Some(50), 100, None, SMALL, "test");
-        assert_ne!(known.class, Classification::Hostile);
-
-        // Recognizing a sample as *malware* is not recognition that holds back.
-        let mut named_malware = benign();
-        let mut with_malware_id = evidence();
-        with_malware_id.push(cleave::types::CompactTrait {
-            id: "well-known/malware/rat/darkglitch::tasking".to_string(),
-            criticality: 1,
-            confidence: 0.95,
-            ..cleave::types::CompactTrait::default()
-        });
-        apply_trait_floor(
-            &mut named_malware,
-            &with_malware_id,
-            Some(50),
-            100,
-            None,
-            SMALL,
-            "test",
-        );
-        assert_eq!(named_malware.class, Classification::Hostile);
+        for signer in [
+            "metadata/signature/verified/signer::example-ltd",
+            "metadata/signature/verified/platform::microsoft",
+            "metadata/signature/verified/developer::abcde12345",
+        ] {
+            assert_ne!(class(2, signer, false), Classification::Hostile);
+            assert_eq!(class(3, signer, false), Classification::Hostile);
+            // An unsigned installer that carries a signed library is unsigned.
+            assert_eq!(class(2, signer, true), Classification::Hostile);
+        }
+        // Neither an unproven signature nor a familiar name earns the margin.
+        for other in [
+            "metadata/signature/self-signed/signer::example-ltd",
+            "metadata/signature/unverified/signer::example-ltd",
+            "metadata/signature/verified/authenticode::pe-authenticode-verified-intact",
+            "metadata/signature/verified/crx::valid-signature",
+            "well-known/app/infrastructure/ansible::module-utils-path",
+            "well-known/lib/ui/react::production-error-decoder",
+        ] {
+            assert_eq!(class(2, other, false), Classification::Hostile);
+        }
     }
 
     #[test]

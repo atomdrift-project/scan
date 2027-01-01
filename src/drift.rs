@@ -26,14 +26,18 @@ mod card;
 mod jurors;
 mod references;
 mod scan;
+mod standing;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests;
 mod upload;
 
 pub use jurors::{record, record_measured, record_stored_rules};
-pub(crate) use scan::{FallbackSignals, InlineDrift, run_inline};
+pub(crate) use scan::{FallbackSignals, Inline, InlineDrift, run_inline};
 pub use scan::{ScanDrift, should_escalate_stored, stored_diff};
+pub use standing::{
+    EX_NOINPUT, EX_SOFTWARE, EX_UNAVAILABLE, EX_USAGE, Fault, Standing, failure_status,
+};
 
 /// The longest reply asked of a model.
 const REPLY_TOKENS: u32 = 4096;
@@ -52,15 +56,6 @@ pub struct Testing {
     pub prompt: bool,
 }
 
-/// How a comparison came out.
-#[derive(Debug)]
-pub struct Outcome {
-    /// What the release added, as the scan of one artifact.
-    pub summary: ScanSummary,
-    /// The worst of what it still has that the older one had too.
-    pub existing: Classification,
-}
-
 /// `json-full`: cleave's report of the change, and what was made of it.
 #[derive(Serialize)]
 struct Full<'a> {
@@ -71,7 +66,8 @@ struct Full<'a> {
 
 /// Compare `old` with `new` and print what the release brought, writing the
 /// changed text to `patch` when one is named. Each side is a path, a URL or a
-/// package URL; without `old`, it is the release before `new`.
+/// package URL; without `old`, it is the release before `new`. The summary is
+/// of what the release added, as the scan of one artifact.
 ///
 /// # Errors
 /// When a side cannot be found, fetched or analyzed, or the patch written.
@@ -82,13 +78,13 @@ pub fn run(
     testing: &Testing,
     offline: bool,
     config: &ScanConfig,
-) -> Result<Outcome> {
+) -> Result<ScanSummary> {
     anyhow::ensure!(
         matches!(
             config.format(),
             OutputFormat::Terminal | OutputFormat::Json | OutputFormat::JsonFull
         ),
-        "drift prints terminal, json or json-full"
+        Fault::new(EX_USAGE, "drift prints terminal, json or json-full")
     );
     let started = std::time::Instant::now();
     let progress = matches!(config.format(), OutputFormat::Terminal);
@@ -142,9 +138,11 @@ pub fn run(
     let findings = change.findings(&judge, testing.traits)?;
     if testing.prompt {
         out.write_all(change.transcript(&findings)?.as_bytes())?;
-        return Ok(Outcome::nothing());
+        // A test that judged nothing.
+        return Ok(ScanSummary::default());
     }
     let mut report = change.judge(&judge, findings)?;
+    change.recheck_new(&mut report.findings)?;
     let interpret = config.interpret();
     if let Some(cfg) = interpret.filter(|_| jurors::admits_drift_llm(change.compared())) {
         report.consult(&change, |system, question| {
@@ -168,32 +166,22 @@ pub fn run(
         )?,
     }
     let one_if = |of| u32::from(report.verdict == of);
-    Ok(Outcome {
-        summary: ScanSummary {
-            total_files: 1,
-            hostile: one_if(Verdict::Hostile),
-            suspicious: one_if(Verdict::Suspicious),
-            benign: one_if(Verdict::Benign),
-            duration_ms: crate::duration_ms(started.elapsed()),
-            ..ScanSummary::default()
-        },
-        existing: classification(report.existing_verdict),
+    Ok(ScanSummary {
+        total_files: 1,
+        hostile: one_if(Verdict::Hostile),
+        suspicious: one_if(Verdict::Suspicious),
+        benign: one_if(Verdict::Benign),
+        standing: Standing::of_report(&report),
+        duration_ms: crate::duration_ms(started.elapsed()),
+        ..ScanSummary::default()
     })
-}
-
-impl Outcome {
-    /// A test that judged nothing.
-    fn nothing() -> Self {
-        Self {
-            summary: ScanSummary::default(),
-            existing: Classification::Benign,
-        }
-    }
 }
 
 fn options(config: &ScanConfig) -> cleave::AnalysisOptions {
     let mut options = analysis_options(config);
     options.cancellation = Some(crate::interrupt::arm("Interrupted"));
+    // The card quotes what each rule matched, which a compact member drops.
+    options.compact_members = false;
     options
 }
 
@@ -275,6 +263,7 @@ impl ::drift::Scanner for Judge<'_> {
         let score = ::drift::Score {
             verdict: verdict(graded.response_class()),
             probability: graded.probability,
+            ruling: graded.review().and_then(standing::ruling),
         };
         if let Some(uploads) = uploads {
             uploads.capture(file, graded);
@@ -291,21 +280,42 @@ impl ::drift::Scanner for Judge<'_> {
 fn previous(new: &str, offline: bool) -> Result<String> {
     anyhow::ensure!(
         !Path::new(new).exists(),
-        "name the older release too: a file does not say what came before it"
+        Fault::new(
+            EX_USAGE,
+            "name the older release too: a file does not say what came before it"
+        )
     );
     let purl = match locator(new)? {
         RefLocator::Purl(purl) => purl,
-        RefLocator::Url(url) => fletch::purl::url_to_purl(&url)
-            .context("name the older release too: a URL does not say what came before it")?,
-        _ => anyhow::bail!("name the older release too: cannot tell what came before it"),
+        RefLocator::Url(url) => fletch::purl::url_to_purl(&url).context(Fault::new(
+            EX_USAGE,
+            "name the older release too: a URL does not say what came before it",
+        ))?,
+        _ => anyhow::bail!(Fault::new(
+            EX_USAGE,
+            "name the older release too: cannot tell what came before it",
+        )),
     };
     anyhow::ensure!(
         !offline,
-        "finding the release before {new} needs the network, which --offline forbids"
+        Fault::new(
+            EX_UNAVAILABLE,
+            format!("finding the release before {new} needs the network, which --offline forbids")
+        )
     );
     let previous = crate::fetch::previous_version(&purl)
-        .with_context(|| format!("no way to tell which release came before {purl}; name it too"))?
-        .with_context(|| format!("{purl} has no earlier release to compare with"))?;
+        .with_context(|| {
+            Fault::new(
+                EX_UNAVAILABLE,
+                format!("no way to tell which release came before {purl}; name it too"),
+            )
+        })?
+        .with_context(|| {
+            Fault::new(
+                EX_NOINPUT,
+                format!("{purl} has no earlier release to compare with"),
+            )
+        })?;
     tracing::info!(new = purl, previous, "comparing with the release before");
     Ok(previous)
 }
@@ -337,7 +347,10 @@ impl Fetched {
         let locator = locator(target)?;
         anyhow::ensure!(
             !offline,
-            "fetching it needs the network, which --offline forbids"
+            Fault::new(
+                EX_UNAVAILABLE,
+                "fetching it needs the network, which --offline forbids"
+            )
         );
         let dir = tempfile::Builder::new()
             .prefix("atomscan-drift-")
@@ -460,5 +473,8 @@ fn locator(target: &str) -> Result<RefLocator> {
     };
     fletch::purl::normalize(&purl)
         .map(RefLocator::Purl)
-        .context("no such file, and not a URL or a package (such as npm/left-pad@1.3.0)")
+        .context(Fault::new(
+            EX_NOINPUT,
+            "no such file, and not a URL or a package (such as npm/left-pad@1.3.0)",
+        ))
 }

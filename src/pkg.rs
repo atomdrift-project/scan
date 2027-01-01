@@ -10,6 +10,7 @@
 use anyhow::Result;
 use fletch::RefLocator;
 
+use crate::drift::{EX_USAGE, Fault};
 use crate::engine::{Fetched, FetchedKind, ScanConfig};
 use crate::{OutputFormat, ScanSummary};
 
@@ -42,7 +43,10 @@ pub fn run_pkg(purl: &str, config: &ScanConfig) -> Result<ScanSummary> {
         format!("pkg:{raw}")
     };
     let Some(purl) = fletch::purl::normalize(&prefixed) else {
-        anyhow::bail!("not a package URL: {raw} (expected pkg:<type>/<name>[@version])");
+        anyhow::bail!(Fault::new(
+            EX_USAGE,
+            format!("not a package URL: {raw} (expected pkg:<type>/<name>[@version])")
+        ));
     };
     // Atomdrift OpenHash first: a package it already judges is answered
     // without being fetched. Anything else goes through the fetch below,
