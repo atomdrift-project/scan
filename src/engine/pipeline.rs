@@ -1823,6 +1823,39 @@ fn embedded_entries(report: &CompactReport) -> impl Iterator<Item = &CompactFile
     report.files.iter().filter(|file| file.depth > 0)
 }
 
+/// Single-stream compression: a layer around one file, not a place to put
+/// files. A wrapper has no verdict of its own and takes its contents'.
+/// Training leaves the same types out (collimator's `PASS_THROUGH_FILETYPES`).
+const COMPRESSION_WRAPPERS: &[&str] = &["gz", "bz2", "xz", "lzma", "zst", "zlib", "deflate"];
+
+/// The files of a report with nothing but compression between them and the
+/// bytes submitted: `payload.js` in `payload.js.gz`, however many times over.
+///
+/// A file in an archive is not one of them, compressed though the archive may
+/// be. That includes the archive reported under its compression alone, with
+/// its members listed directly beneath (a `.tgz` that is really a `tar.xz`):
+/// a compressed stream holds one file, so a wrapper of several is an archive.
+fn only_compressed(report: &CompactReport) -> HashSet<u32> {
+    use cleave::types::Rel;
+    let mut found = HashSet::new();
+    let Some(mut outer) = report.files.first() else {
+        return found;
+    };
+    while COMPRESSION_WRAPPERS.contains(&outer.file_type.as_str()) {
+        let mut contents = embedded_entries(report).filter(|file| {
+            file.parent == Some(outer.id) && matches!(file.rel, Rel::Member | Rel::Unpacked)
+        });
+        let (Some(inner), None) = (contents.next(), contents.next()) else {
+            break;
+        };
+        if !found.insert(inner.id) {
+            break;
+        }
+        outer = inner;
+    }
+    found
+}
+
 /// Feature-extract and model-score a report's embedded files — the archive
 /// members at depth > 0 — returning one evaluation per member the model could
 /// score.
@@ -1853,6 +1886,7 @@ fn score_embedded_files(
     let root_sha = report.files.first().map_or("", |f| f.sha.as_str());
     let table = ScoreTable::open(root_sha, model, needs);
     let scored_anew = AtomicBool::new(false);
+    let only_compressed = only_compressed(report);
     let (scored, remembered): (Vec<EmbeddedFile>, Vec<_>) = parent
         // An adopted node is an identity placeholder. Its bytes were never
         // analyzed here, and the corpus already supplied its verdict.
@@ -1872,7 +1906,7 @@ fn score_embedded_files(
                 Some((stored, reading)) => (key.map(|k| (k, stored.clone())), reading),
                 None => {
                     let parsed = input.parse(needs);
-                    match read_member(model, ef, &parsed) {
+                    match read_member(model, ef, &parsed, only_compressed.contains(&ef.id)) {
                         Ok(reading) => {
                             scored_anew.store(true, Ordering::Relaxed);
                             (key.map(|k| (k, Stored::new(&reading))), reading)
@@ -1955,10 +1989,15 @@ fn score_embedded_files(
 /// also read as if it had arrived alone, and the graver reading stands. A
 /// member with no such finding keeps its one reading: with nothing but
 /// placement to go on, the second only doubted images and web pages.
+///
+/// A file that is `only_compressed` (see [`only_compressed`]) was not placed
+/// anywhere: it is always read as if it had arrived alone too, so compressing
+/// a file does not clear it.
 fn read_member(
     model: &Model,
     file: &CompactFile,
     parsed: &ParsedReport,
+    only_compressed: bool,
 ) -> Result<(Decision, Vec<RouteScore>, Vec<SkippedRoute>)> {
     let read = |parsed: &ParsedReport| {
         let mut features = model.ctx().extract_from_parsed(parsed);
@@ -1966,7 +2005,7 @@ fn read_member(
         model.predict_for_report_detailed(&file.file_type, &features, parsed)
     };
     let placed = read(parsed)?;
-    if ranked_findings(&file.findings, Criticality::Suspicious, 1).is_empty() {
+    if !only_compressed && ranked_findings(&file.findings, Criticality::Suspicious, 1).is_empty() {
         return Ok(placed);
     }
     let Some(alone) = parsed.unplaced() else {

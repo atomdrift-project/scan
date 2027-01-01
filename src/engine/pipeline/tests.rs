@@ -259,6 +259,84 @@ fn unchanged_members_reuse_their_scores_and_changed_ones_do_not() {
     assert!(rescored.last().expect("scored").top_findings.is_empty());
 }
 
+/// Only compression between a file and the submitted bytes leaves it where it
+/// arrived; an archive, or a fetched payload, does not.
+#[test]
+fn compression_is_not_a_place() {
+    let found = |files: serde_json::Value| {
+        let report: CompactReport =
+            serde_json::from_value(serde_json::json!({"v": "8", "files": files})).expect("report");
+        let mut ids: Vec<_> = only_compressed(&report).into_iter().collect();
+        ids.sort_unstable();
+        ids
+    };
+    let file = |id: u32, parent: Option<u32>, file_type: &str, rel: &str| {
+        serde_json::json!({"id": id, "pid": parent, "depth": u32::from(parent.is_some()), "path": "f",
+            "sha": format!("{id:064}"), "type": file_type, "size": 9, "rel": rel})
+    };
+    // A child may be listed before its parent, and wrappers may be stacked.
+    assert_eq!(
+        found(serde_json::json!([
+            file(0, None, "gz", "member"),
+            file(2, Some(1), "python", "member"),
+            file(1, Some(0), "xz", "unpacked"),
+            file(3, Some(2), "text", "member"),
+            file(4, Some(0), "pe", "fetched"),
+        ])),
+        [1, 2]
+    );
+    // A compressed archive can be reported as its compression alone.
+    assert!(
+        found(serde_json::json!([
+            file(0, None, "xz", "member"),
+            file(1, Some(0), "shell", "member"),
+            file(2, Some(0), "png", "member"),
+        ]))
+        .is_empty()
+    );
+    // What sits in an archive was placed there, compressed or not.
+    for root in ["tar.gz", "zip"] {
+        assert!(
+            found(serde_json::json!([
+                file(0, None, root, "member"),
+                file(1, Some(0), "gz", "member"),
+                file(2, Some(1), "python", "member"),
+            ]))
+            .is_empty()
+        );
+    }
+}
+
+/// A file with no severe finding is graded the same compressed as alone, or
+/// more gravely: compressing it must not clear it.
+#[test]
+fn compressing_a_file_does_not_clear_it() {
+    let Some(dir) = model_bundle() else {
+        eprintln!("skipping: no model bundle (set SCAN_MODELS_DIR)");
+        return;
+    };
+    let model = Model::load(&dir, None, None).expect("load model bundle");
+    for file_type in ["c", "text", "data", "pe"] {
+        let inner = |id: u32, parent: Option<u32>| {
+            serde_json::json!({"id": id, "pid": parent, "depth": u32::from(parent.is_some()),
+                "path": "f", "sha": "7c".repeat(32), "type": file_type, "size": 4096})
+        };
+        let wrapper = serde_json::json!({"id": 0, "path": "f.gz", "sha": "6b".repeat(32),
+            "type": "gz", "size": 900});
+        let report = |files: Vec<serde_json::Value>| {
+            serde_json::json!({"v": "8", "files": files}).to_string()
+        };
+        let (alone, _) = grade(&report(vec![inner(0, None)]), "f", &model).expect("grades");
+        let (_, members) =
+            grade(&report(vec![wrapper, inner(1, Some(0))]), "f.gz", &model).expect("grades");
+        let member = worst_member(members.values()).expect("one member");
+        assert!(
+            !decision_outranks(&alone, &member),
+            "{file_type}: alone={alone:?} compressed={member:?}"
+        );
+    }
+}
+
 /// Members elevate their container: a dependency whose members carry confident
 /// hostile findings must not rank below the same dependency with clean ones.
 /// Relative, not absolute — the thresholds are the model's business.

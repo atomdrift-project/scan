@@ -123,10 +123,11 @@ impl ScoreTable {
         let name = format!("{root_sha}.scores");
         // The deploy level and the thresholds decide the class a probability
         // maps to, and the parsed inputs decide what a route can read; the
-        // model bundle itself is in the cache namespace. `unplaced` marks the
-        // readings taken since a severe member is also read out of its archive.
+        // model bundle itself is in the cache namespace. `unwrapped` marks the
+        // readings taken since a severe member is also read out of its archive,
+        // and any file out of a compression wrapper.
         let seed = Sha256::new_with_prefix(format!(
-            "unplaced|{needs:?}|{:?}|{:?}|",
+            "unwrapped|{needs:?}|{:?}|{:?}|",
             model.active_level(),
             model.thresholds()
         ));
