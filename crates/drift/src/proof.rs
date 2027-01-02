@@ -33,6 +33,10 @@ const MAX_OLDER: usize = 128 * 1024 * 1024;
 const WHOLE: usize = 200;
 /// How telling a match must be to be quoted. See [`Search::telling`].
 const TELLING: f64 = 2.0;
+/// The shortest run of base64 that is taken for a blob.
+const BLOB: usize = 24;
+/// The most places looked at for a match whose own is not recorded.
+const MAX_PLACES: usize = 64;
 /// How telling decoded text is: what someone hid, they meant.
 const DECODED_TELLING: f64 = 16.0;
 /// The length past which a word says no more for being longer.
@@ -44,7 +48,7 @@ const MAX_DECODED: u64 = 4 * 1024 * 1024;
 /// grading, as a comparison itself records only where they matched.
 #[derive(Debug, Default)]
 pub struct Matches {
-    rules: BTreeMap<String, BTreeMap<String, Finding>>,
+    pub(crate) rules: BTreeMap<String, BTreeMap<String, Finding>>,
     /// The architecture of each image in a universal binary, and its bytes.
     images: Vec<(String, Range<usize>)>,
 }
@@ -244,25 +248,50 @@ impl Change<'_> {
         let mut summaries = Vec::new();
         for found in severe {
             let (all, hook) = search.candidates(found)?;
+            let quotes = search.pick(found, &all, &[]);
             if found.about == About::Change && !hook {
-                summaries.push((found, all));
+                summaries.push((found, all, quotes));
                 continue;
             }
-            let strength = strength(&search.pick(found, &all, &[]));
-            if strength == 0.0 {
+            if let Some(first) = quotes.first() {
+                let file = first.quote.path.clone();
+                waiting.push((found, all, strength(&quotes), file));
+            } else {
                 tracing::debug!(id = %found.id, "no line proves it");
                 proof.unproven.push(found);
-            } else {
-                waiting.push((found, all, strength));
             }
         }
+        // One that is worse than all of those is what convicts the release.
+        let worst = waiting.iter().map(|(found, ..)| found.crit).max();
+        let (convicting, summaries): (Vec<_>, Vec<_>) = (summaries.into_iter())
+            .partition(|(found, _, quotes)| Some(found.crit) > worst && !quotes.is_empty());
+        waiting.extend(convicting.into_iter().map(|(found, all, quotes)| {
+            let file = quotes[0].quote.path.clone();
+            (found, all, strength(&quotes), file)
+        }));
         waiting.sort_by(|a, b| {
             (b.0.crit, b.0.about)
                 .cmp(&(a.0.crit, a.0.about))
                 .then(b.2.total_cmp(&a.2))
         });
+        // A large payload has the most to show, and would leave no room for
+        // the one line elsewhere that starts it.
+        let mut files = HashSet::new();
+        let crowded: Vec<_> = (waiting.iter().enumerate())
+            .filter(|(_, (found, _, _, file))| {
+                found.crit == Criticality::Hostile && files.insert(file.as_str())
+            })
+            .map(|(at, _)| at)
+            .filter(|at| *at >= limit)
+            .take(limit / 2)
+            .collect();
+        let room = limit - crowded.len();
+        for (moved, at) in crowded.into_iter().enumerate() {
+            let waited = waiting.remove(at);
+            waiting.insert(room + moved, waited);
+        }
         let mut seen = Vec::new();
-        for (found, all, _) in waiting {
+        for (found, all, ..) in waiting {
             let quotes = search.pick(found, &all, &seen);
             if quotes.is_empty() {
                 proof.repeated.push(found);
@@ -312,7 +341,7 @@ impl Change<'_> {
             left.insert(family);
         }
         proof.routine = left.len();
-        for (found, all) in summaries {
+        for (found, all, _) in summaries {
             let quotes = search.pick(found, &all, &seen);
             if quotes.is_empty() || proof.behaviors.len() == limit {
                 proof.summaries.push(found);
@@ -366,7 +395,8 @@ fn overlap(a: &Quote, b: &Quote) -> bool {
     a.path == b.path
         && if a.place == Place::Recovered || b.place == Place::Recovered {
             a.text.contains(&b.text) || b.text.contains(&a.text)
-        } else if a.hidden.contains(&Hidden::Base64) && b.hidden.contains(&Hidden::Base64) {
+        } else if a.hidden.contains(&Hidden::Base64) || b.hidden.contains(&Hidden::Base64) {
+            // What a blob says is not what the line that runs it says.
             a.text == b.text
         } else {
             a.bytes.start < b.bytes.end && b.bytes.start < a.bytes.end
@@ -729,14 +759,28 @@ impl Search<'_> {
         if value.is_empty() {
             return;
         }
-        let recorded = offsets(evidence);
+        let mut found = Vec::new();
+        let mut hidden = Vec::new();
+        // What is recorded of a script that a file declares counts from where
+        // the script starts, which is not recorded.
+        let declared =
+            (path.strip_prefix(carrier(path))).is_some_and(|inner| inner.starts_with(MEMBER));
+        let recorded = if declared {
+            let all = memchr::memmem::find_iter(&source.bytes, value).take(MAX_PLACES);
+            found.extend(all.map(|at| at..at + value.len()));
+            if found.is_empty() {
+                let blob = |start| decoded(path, source, start, &evidence.value);
+                hidden.extend(blobs(&source.bytes).find_map(blob));
+            }
+            Vec::new()
+        } else {
+            offsets(evidence)
+        };
         // The path of a layer says where in the file it starts, and what is
         // recorded of it counts from there.
         let layer = (path.split_once(DECODED))
             .and_then(|(_, layer)| layer.split(DECODED).next()?.split_once('@'))
             .and_then(|(kind, at)| Some((kind, trailing_offset(at)?)));
-        let mut found = Vec::new();
-        let mut hidden = Vec::new();
         for &offset in &recorded {
             let assembled = evidence.method == "encoded_string";
             let inner = layer
@@ -792,7 +836,7 @@ impl Search<'_> {
         }
         // What a recovered copy and the file both say as often, they say in the
         // same places.
-        if layer.is_some() && found.is_empty() && hidden.is_empty() && !source.binary {
+        if layer.is_some() && !declared && found.is_empty() && hidden.is_empty() && !source.binary {
             let places = recorded.iter().collect::<BTreeSet<_>>().len();
             let all = memchr::memmem::find_iter(&source.bytes, value).take(places + 1);
             let same: Vec<_> = all.map(|at| at..at + value.len()).collect();
@@ -1088,9 +1132,33 @@ fn aliased(aliases: &HashMap<String, String>, path: &str) -> String {
         .map_or_else(|| path.to_owned(), |file| format!("{file}{inside}"))
 }
 
-/// The file that `path` was decoded out of, or `path` itself.
-fn carrier(path: &str) -> &str {
-    path.split_once(DECODED).map_or(path, |(file, _)| file)
+/// The file that holds `path`, where that names something decoded out of a
+/// file or a script that one declares, as a workflow does for each of its
+/// steps. Otherwise, `path` itself.
+#[must_use]
+pub fn carrier(path: &str) -> &str {
+    let file = path.split_once(DECODED).map_or(path, |(file, _)| file);
+    // A member of an archive can have an absolute path too.
+    (file.match_indices("!!/"))
+        .filter_map(|(at, _)| file.get(..at))
+        .find(|outer| outer.ends_with(".yml") || outer.ends_with(".yaml"))
+        .unwrap_or(file)
+}
+
+/// Where each run of base64 in `bytes` that is long enough to hide something
+/// starts.
+fn blobs(bytes: &[u8]) -> impl Iterator<Item = usize> {
+    let mut at = 0;
+    bytes
+        .split(|b| !in_base64(b))
+        .map(move |run| {
+            let start = at;
+            at += run.len() + 1;
+            (start, run.len())
+        })
+        .filter(|(_, len)| *len >= BLOB)
+        .map(|(start, _)| start)
+        .take(MAX_PLACES)
 }
 
 fn holds(bytes: &[u8], part: &[u8]) -> bool {
@@ -1159,8 +1227,6 @@ const fn in_base64(b: &u8) -> bool {
 
 /// The line that holds `value` in what the base64 text at `start` decodes to.
 fn decoded(path: &str, source: &Source, start: usize, value: &str) -> Option<Candidate> {
-    /// The shortest text that is taken for a blob.
-    const BLOB: usize = 24;
     // A layer can be recorded where the statement that holds the blob starts.
     let near = (source.bytes.get(start..)?).iter().take(SLACK + BLOB);
     let near: Vec<bool> = near.map(in_base64).collect();

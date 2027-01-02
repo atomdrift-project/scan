@@ -3,7 +3,7 @@
 
 use super::{Card, PAD, calm, limit, name, versions};
 use crate::output::{Keep, elide, palette, tty_text, with_commas};
-use ::drift::{Delta, DiffLine, FileChange, Report};
+use ::drift::{Delta, DiffLine, FileChange, Report, carrier};
 use cleave::types::{FileDiffEntry, FileStatus, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -55,7 +55,7 @@ impl Card {
         // The longest line is measured per file, and only odd in a new one.
         let longest = files
             .iter()
-            .filter(|file| file.status == FileStatus::Added && !file.path.contains("##"))
+            .filter(|file| file.status == FileStatus::Added && carrier(&file.path) == file.path)
             .filter_map(|file| {
                 let added = &file.scopes.metrics.as_ref()?.added;
                 let value = |key| {

@@ -59,7 +59,8 @@ pub use patch::{
     Delta, DiffLine, EvidenceLocation, FileChange, FindingContext, FindingContexts, MatchedLine,
 };
 pub use proof::{
-    Behavior, Hidden, Hosts, Matches, Place, Proof, Quote, added_hook, hook_target, invisible,
+    Behavior, Hidden, Hosts, Matches, Place, Proof, Quote, added_hook, carrier, hook_target,
+    invisible,
 };
 
 /// What the root of an archive is called in a diff.
