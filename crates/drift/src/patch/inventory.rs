@@ -1,7 +1,7 @@
 //! Which files a release touched, and how much of each.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use anyhow::Result;
 use cleave::types::FileStatus;
@@ -91,15 +91,19 @@ impl Change<'_> {
             files.push((file, texts));
             Ok(())
         })?;
-        // An archive that came or went whole speaks for all that is in it.
-        let whole: HashSet<String> = (files.iter())
-            .filter(|(file, _)| file.status != FileStatus::Changed)
-            .map(|(file, _)| file.path.clone())
+        // The artifact itself is listed only when nothing in it is.
+        if files.len() > 1 {
+            files.retain(|(file, _)| !file.path.is_empty());
+        }
+        // An archive speaks for what is in it that came or went with it, or
+        // that cannot be read out of it.
+        let listed: HashMap<String, FileStatus> = (files.iter())
+            .map(|(file, _)| (file.path.clone(), file.status))
             .collect();
         files.retain(|(file, _)| {
-            let mut inside = file.path.match_indices(MEMBER);
-            !inside
-                .any(|(at, _)| (file.path.get(..at)).is_some_and(|archive| whole.contains(archive)))
+            let mut around = (file.path.match_indices(MEMBER))
+                .filter_map(|(at, _)| listed.get(file.path.get(..at)?));
+            !around.any(|archive| *archive != FileStatus::Changed || file.size.is_none())
         });
         files.sort_by_cached_key(|(file, _)| {
             let cited = first.iter().position(|path| *path == file.path);

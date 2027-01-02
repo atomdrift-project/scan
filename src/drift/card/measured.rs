@@ -1,7 +1,7 @@
 //! The figures a release is judged by, and the files it touched. Only the
 //! figures that say something: an ordinary release has most of them too.
 
-use super::{Card, LIMIT, PAD, calm, name, versions};
+use super::{Card, PAD, calm, limit, name, versions};
 use crate::output::{Keep, elide, palette, tty_text, with_commas};
 use ::drift::{Delta, DiffLine, FileChange, Report};
 use cleave::types::{FileDiffEntry, FileStatus, SymbolKind};
@@ -71,7 +71,7 @@ impl Card {
                 label: format!("Longest line in new {base}"),
                 new: size(length),
                 note: if lines == Some(1.0) {
-                    "the whole file is one line".into()
+                    "the whole file".into()
                 } else {
                     String::new()
                 },
@@ -184,7 +184,7 @@ impl Card {
         );
         // Of several harmless edits, no one line says more than the list.
         let excerpts = excerpts.filter(|_| changed.len() == 1 || !calm(report));
-        let limit = if calm(report) { LIMIT / 2 } else { LIMIT };
+        let limit = limit(report);
         let whole = changed.len() <= limit && excerpts.is_none();
         self.heading("Files changed", if whole { "" } else { &aside });
         let excerpts = excerpts.filter(|all| all.values().any(|lines| lines.iter().any(edits)));
@@ -444,7 +444,7 @@ mod tests {
                 "Measured before after",
                 "Behavior changed, by risk weight <1%",
                 "Package size 2.0 KiB 4.0 KiB +100%",
-                "Longest line in new a.js 48.8 KiB the whole file is one line",
+                "Longest line in new a.js 48.8 KiB the whole file",
                 "Executable files 0 2",
                 "Archive owner name none kali",
             ]

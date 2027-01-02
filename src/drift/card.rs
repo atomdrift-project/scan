@@ -36,19 +36,21 @@ pub(super) fn render(
     };
     let p = palette();
     let mut unread = false;
-    let proof = (change.map(|change| change.proof(report, LIMIT)).transpose())
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot quote the release");
-            unread = true;
-            None
-        })
-        .unwrap_or_else(|| Proof {
-            // With no sides to read, a finding still has its say.
-            unproven: (report.findings.iter())
-                .filter(|f| f.new || f.crit >= Criticality::Suspicious)
-                .collect(),
-            ..Proof::default()
-        });
+    let proof = (change
+        .map(|change| change.proof(report, limit(report)))
+        .transpose())
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot quote the release");
+        unread = true;
+        None
+    })
+    .unwrap_or_else(|| Proof {
+        // With no sides to read, a finding still has its say.
+        unproven: (report.findings.iter())
+            .filter(|f| f.new || f.crit >= Criticality::Suspicious)
+            .collect(),
+        ..Proof::default()
+    });
     let color = card.headline(report, &proof);
     if unread {
         card.line(p.note, "Could not read the releases to quote them");
@@ -66,7 +68,7 @@ pub(super) fn render(
     }
     card.section(|card| card.measured(report, files));
     if let Some(hosts) = &proof.hosts {
-        card.section(|card| card.hosts(hosts, report.new));
+        card.section(|card| card.hosts(hosts, &proof.names, report.new));
     }
     card.behaviors(report, &proof);
     // Nothing quoted leaves what the judges point at, or any change, to show.
@@ -82,7 +84,7 @@ pub(super) fn render(
                 cited.push(&quote.path);
             }
         }
-        match change.files(&cited, LIMIT) {
+        match change.files(&cited, limit(report)) {
             Ok(changed) => card.section(|card| {
                 card.files(report, &changed, excerpts.as_ref().filter(|_| quiet));
             }),
@@ -496,6 +498,11 @@ fn count(n: i64, noun: &str) -> String {
 /// Whether there is nothing to act on, which is best said in few words.
 fn calm(report: &Report<'_>) -> bool {
     Standing::of_report(report) == Standing::Clean
+}
+
+/// The most listed of anything.
+fn limit(report: &Report<'_>) -> usize {
+    if calm(report) { LIMIT / 2 } else { LIMIT }
 }
 
 /// The versions in the names of the two sides, where both have one and they

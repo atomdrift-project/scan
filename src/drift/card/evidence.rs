@@ -1,10 +1,11 @@
 //! Each new behavior with the lines that prove it, and how to check them.
 
-use super::{Card, LIMIT, PAD, calm};
+use super::{Card, LIMIT, PAD, calm, limit};
 use crate::output::{Keep, elide, palette, tty_text, with_commas};
 use ::drift::{Found, Hidden, Hosts, Place, Proof, Quote, Report};
 use cleave::Criticality;
 use cleave::types::{FileDiffEntry, SymbolKind};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_width::UnicodeWidthStr;
@@ -36,7 +37,7 @@ impl Card {
         let rest = proof.more.len() + proof.repeated.len() + proof.summaries.len() + proof.routine;
         let heading = match shown {
             1 => "1 new behavior".to_owned(),
-            n if n >= LIMIT && rest > 0 => format!("Top {n} new behaviors"),
+            n if n >= limit(report) && rest > 0 => format!("Top {n} new behaviors"),
             n => format!("{n} new behaviors"),
         };
         let severe = |found: &Found| found.crit >= Criticality::Suspicious;
@@ -83,7 +84,7 @@ impl Card {
                 && !checked.contains(&(&quote.path, &quote.bytes))
             {
                 checked.push((&quote.path, &quote.bytes));
-                self.check(report.new, quote);
+                self.check(report.new, &proof.names, quote);
             }
         }
     }
@@ -130,9 +131,12 @@ impl Card {
         } else {
             format!("  {}", tty_text(&note))
         };
-        let room = self.width.saturating_sub(gutter + 4 + note.width());
         let text = quote.text.replace('\t', " ");
-        let text = elide(&tty_text(&text), room, Keep::Head);
+        let text = tty_text(&text);
+        let room = self.width.saturating_sub(gutter + 4);
+        // What is quoted matters more than the note on it.
+        let under = text.width() + note.width() > room;
+        let text = elide(&text, room, Keep::Head);
         let wash = p.benign.over(p.canvas, p.wash_mix);
         let _ = writeln!(
             self.body,
@@ -140,19 +144,34 @@ impl Card {
             self.ink.fg(p.label, &label),
             self.ink.fg_on(p.benign, wash, "+ "),
             self.ink.fg_on(p.hit, wash, &text),
-            self.ink.fg(p.dim, &note)
+            self.ink.fg(p.dim, if under { "" } else { &note })
         );
+        if under && !note.is_empty() {
+            let _ = writeln!(
+                self.body,
+                "{PAD}  {}{}",
+                " ".repeat(gutter),
+                self.ink.fg(p.dim, &note)
+            );
+        }
     }
 
     /// How a reader can see hidden text without this program.
-    fn check(&mut self, release: &str, quote: &Quote) {
-        let Some(steps) = command(release, quote) else {
+    fn check(&mut self, release: &str, names: &HashMap<String, String>, quote: &Quote) {
+        let Some(steps) = command(release, names, quote) else {
             return;
         };
         let p = palette();
         let room = self.width.saturating_sub(9);
         let mut rows = vec![String::new()];
-        for step in steps {
+        for mut step in steps {
+            // Only the first step, which names two files, can be this long.
+            if step.width() + 2 > room
+                && let Some((open, member)) = step.rsplit_once(' ')
+            {
+                rows = vec![format!("{open} \\"), String::new()];
+                step = member.to_owned();
+            }
             let last = rows.len() - 1;
             if rows[last].is_empty() {
                 rows[last] = step;
@@ -178,7 +197,7 @@ impl Card {
         }
     }
 
-    pub(super) fn hosts(&mut self, hosts: &Hosts, release: &str) {
+    pub(super) fn hosts(&mut self, hosts: &Hosts, names: &HashMap<String, String>, release: &str) {
         let Some((first, name)) = hosts.found.first() else {
             return;
         };
@@ -204,6 +223,7 @@ impl Card {
         }
         self.check(
             release,
+            names,
             &Quote {
                 path: hosts.path.clone(),
                 place: Place::Offset(*first),
@@ -361,10 +381,10 @@ fn note(quote: &Quote) -> String {
     notes.join("  ")
 }
 
-/// The steps of a shell command that prints what `quote` hides in `release`.
-/// None when a name in it would need quoting: the artifact chose those names,
+/// The steps of a shell command that prints what `quote` hides in `release`,
+/// whose own names for files `names` has where a diff uses others. None when a name in it would need quoting: the artifact chose those names,
 /// and a reader will paste this.
-fn command(release: &str, quote: &Quote) -> Option<Vec<String>> {
+fn command(release: &str, names: &HashMap<String, String>, quote: &Quote) -> Option<Vec<String>> {
     let plain = |name: &str| {
         !name.is_empty()
             && !name.starts_with('-')
@@ -383,13 +403,14 @@ fn command(release: &str, quote: &Quote) -> Option<Vec<String>> {
         let tar = [".tgz", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".crate"];
         let zip = [".zip", ".whl", ".jar", ".vsix", ".xpi", ".nupkg"];
         let ends = |all: &[&str]| all.iter().any(|end| file.ends_with(end));
-        if !plain(&quote.path) {
+        let member = names.get(&quote.path).unwrap_or(&quote.path);
+        if !plain(member) {
             return None;
         }
         let open = if ends(&tar) {
-            format!("tar -xOf {file} {}", quote.path)
+            format!("tar -xOf {file} {member}")
         } else if ends(&zip) {
-            format!("unzip -p {file} {}", quote.path)
+            format!("unzip -p {file} {member}")
         } else {
             return None;
         };
@@ -539,6 +560,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_command_is_continued_and_not_cut() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a-long-package-name-1.0.0.zip");
+        std::fs::write(&path, b"")?;
+        let mut card = card();
+        card.width = 60;
+        let hidden = Quote {
+            hidden: vec![Hidden::Base64],
+            ..quote("a-long-package-name/src/a.php", Place::Line(1), "x")
+        };
+        card.check(path.to_str().unwrap_or_default(), &HashMap::new(), &hidden);
+        let rows: Vec<_> = card.body.lines().map(str::trim).collect();
+        assert_eq!(
+            rows,
+            [
+                "check  unzip -p a-long-package-name-1.0.0.zip \\",
+                "a-long-package-name/src/a.php | tail -c +11 |",
+                "head -c 20 | base64 -d",
+            ]
+        );
+        Ok(())
+    }
+
     /// The artifact names its files, and a reader pastes the command.
     #[test]
     fn a_command_is_only_offered_for_names_a_shell_leaves_alone() -> anyhow::Result<()> {
@@ -546,21 +591,32 @@ mod tests {
         let path = dir.path().join("a-1.0.tgz");
         std::fs::write(&path, b"")?;
         let release = path.to_str().unwrap_or_default();
+        let names = HashMap::from([
+            ("a/b.js".to_owned(), "a-1.0/b.js".to_owned()),
+            ("a/c.js".to_owned(), "a-$(id)/c.js".to_owned()),
+        ]);
         let hidden = |path: &str| Quote {
             hidden: vec![Hidden::Base64, Hidden::Gzip],
             ..quote(path, Place::Line(1), "x")
         };
         assert_eq!(
-            command(release, &hidden("package/a.js")).map(|steps| steps.join(" | ")),
+            command(release, &names, &hidden("package/a.js")).map(|steps| steps.join(" | ")),
             Some(
                 "tar -xOf a-1.0.tgz package/a.js | tail -c +11 | head -c 20 | base64 -d | gunzip"
                     .into()
             )
         );
-        for name in ["a b.js", "$(id).js", "a;id", "-rf", "a`id`", "a'b", "a\nb"] {
-            assert_eq!(command(release, &hidden(name)), None, "{name}");
+        assert_eq!(
+            command(release, &names, &hidden("a/b.js")).map(|steps| steps[0].clone()),
+            Some("tar -xOf a-1.0.tgz a-1.0/b.js".into()),
+            "the name that the archive has"
+        );
+        for name in [
+            "a/c.js", "a b.js", "$(id).js", "a;id", "-rf", "a`id`", "a'b", "a\nb",
+        ] {
+            assert_eq!(command(release, &names, &hidden(name)), None, "{name}");
         }
-        assert_eq!(command("npm/a@1.0", &hidden("a.js")), None);
+        assert_eq!(command("npm/a@1.0", &names, &hidden("a.js")), None);
         Ok(())
     }
 }

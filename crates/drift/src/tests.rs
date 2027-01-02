@@ -761,6 +761,51 @@ fn a_script_hidden_in_a_binary_is_quoted_as_what_it_says() -> Result<()> {
     Ok(())
 }
 
+/// An archive can name its version in the directory that holds everything, and
+/// then a diff leaves that out of every path.
+#[test]
+fn a_line_is_quoted_where_the_top_directory_names_the_version() -> Result<()> {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir()?;
+    let pack = |version: &str, text: &str| -> Result<std::path::PathBuf> {
+        let path = dir.path().join(format!("a-{version}.zip"));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        for (name, text) in [("a.py", text), ("b.py", "pass\n")] {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(format!("a-{version}/{name}"), options)?;
+            zip.write_all(text.as_bytes())?;
+        }
+        zip.finish()?;
+        Ok(path)
+    };
+    let (old, new) = (
+        pack("1.0", "pass\n")?,
+        pack("1.1", "upload(stolenSecrets)\n")?,
+    );
+    let id = "objectives/a/b/c/theft::proven";
+    let compared = compared(json!([
+        {"path":"<root>!!a/a.py","file_type":"python","status":"changed","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    analyzed.findings.push(serde_json::from_value(json!({
+        "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+        "evidence":[{"method":"text","value":"stolenSecrets","location":"0x7"}]
+    }))?);
+    report.matches = Matches::of(&analyzed, "a-1.1/a.py", &[id].into());
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(side("a", &old), side("b", &new), &options, compared);
+    let proof = change.proof(&report, 10)?;
+    let [shown] = proof.behaviors.as_slice() else {
+        panic!("{proof:?}");
+    };
+    assert_eq!(shown.quotes[0].path, "a/a.py");
+    assert_eq!(proof.names["a/a.py"], "a-1.1/a.py");
+    assert_eq!(shown.quotes[0].text, "upload(stolenSecrets)");
+    Ok(())
+}
+
 /// The names that convict are only in the copy that undoes the obfuscation.
 #[test]
 fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
@@ -785,6 +830,7 @@ fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
             "evidence":[
                 evidence("string_literal", "rpc.example.com"),
                 evidence("string_literal", "getSignatures"),
+                evidence("string_literal", "2|1|3|5|4|0|6"),
                 evidence("symbol", "Buffer.from.toString"),
                 evidence("symbol", "atob"),
             ]
@@ -808,6 +854,10 @@ fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
     assert!(
         said.contains(&(Place::Recovered, "rpc.example.com".into())),
         "{said:?}"
+    );
+    assert!(
+        said.iter().all(|(_, text)| !text.contains('|')),
+        "the order of statements shows nothing: {said:?}"
     );
     assert!(
         said.contains(&(Place::Recovered, "getSignatures".into())),

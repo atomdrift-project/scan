@@ -199,6 +199,9 @@ pub struct Proof<'a> {
     pub whole: bool,
     /// The hosts hidden in a native file.
     pub hosts: Option<Hosts>,
+    /// What the archive calls a quoted file, where a diff calls it something
+    /// else, as where the directory that holds them all names the version.
+    pub names: HashMap<String, String>,
 }
 
 impl Change<'_> {
@@ -321,6 +324,17 @@ impl Change<'_> {
             .behaviors
             .sort_by_key(|shown| Reverse(shown.found.crit));
         proof.hosts = search.hosts(&proof.behaviors)?;
+        proof.names = (search.aliases.into_iter())
+            .map(|(name, path)| (path, name))
+            .filter(|(path, _)| {
+                let mut quotes = proof.behaviors.iter().flat_map(|shown| &shown.quotes);
+                quotes.any(|quote| quote.path == *path)
+                    || proof
+                        .hosts
+                        .as_ref()
+                        .is_some_and(|hosts| hosts.path == *path)
+            })
+            .collect();
         Ok(proof)
     }
 }
@@ -350,10 +364,9 @@ struct Candidate {
 /// Whether both quotes show the same piece of the release, or part of it.
 fn overlap(a: &Quote, b: &Quote) -> bool {
     a.path == b.path
-        && if a.place == Place::Recovered
-            || b.place == Place::Recovered
-            || (a.hidden.contains(&Hidden::Base64) && b.hidden.contains(&Hidden::Base64))
-        {
+        && if a.place == Place::Recovered || b.place == Place::Recovered {
+            a.text.contains(&b.text) || b.text.contains(&a.text)
+        } else if a.hidden.contains(&Hidden::Base64) && b.hidden.contains(&Hidden::Base64) {
             a.text == b.text
         } else {
             a.bytes.start < b.bytes.end && b.bytes.start < a.bytes.end
@@ -791,8 +804,7 @@ impl Search<'_> {
             // What the card says is absent is the text a reader would look for.
             let text = candidate.quote.text.as_bytes();
             let raw = &source.bytes[candidate.quote.bytes.clone()];
-            let old = |old: &Vec<u8>| (!raw.is_empty() && holds(old, raw)) || holds(old, text);
-            if !self.before.values().any(old) {
+            if !was(&self.before, text) && (raw.is_empty() || !was(&self.before, raw)) {
                 all.push(candidate);
             }
         }
@@ -845,7 +857,7 @@ impl Search<'_> {
         let value = String::from_utf8_lossy(source.bytes.get(matched)?).into_owned();
         let (telling, word) = self.telling(path, &value);
         let telling = telling * if whole_line { 1.5 } else { 1.0 };
-        if telling < TELLING || self.before.values().any(|old| holds(old, &compared)) {
+        if telling < TELLING || was(&self.before, &compared) {
             return None;
         }
         let was = whole_line.then(|| self.replaced(path, &text)).flatten();
@@ -882,7 +894,7 @@ impl Search<'_> {
                     .take(64)
                     .count()
                     .max(1);
-                let known = self.before.values().any(|old| holds(old, word.as_bytes()));
+                let known = was(&self.before, word.as_bytes());
                 #[allow(clippy::cast_precision_loss)]
                 let telling = word.len().min(LONG_WORD) as f64
                     / (1.0 + (count as f64).log2())
@@ -927,7 +939,9 @@ impl Search<'_> {
             .any(|f| f.status == FileStatus::Added && diff_path(&f.path) == path);
         let text = value.trim();
         let mangled = text.contains('\n') || text.contains("_0x");
-        if !gained || text.len() < 6 || mangled || holds(&source.bytes, text.as_bytes()) {
+        // The order in which an obfuscator runs statements, as in "2|0|1".
+        let order = text.contains('|') && text.bytes().all(|b| b.is_ascii_digit() || b == b'|');
+        if !gained || text.len() < 6 || mangled || order || holds(&source.bytes, text.as_bytes()) {
             return None;
         }
         Some(Candidate {
@@ -1000,7 +1014,7 @@ impl Search<'_> {
             .filter_map(|row| {
                 let masked: Vec<u8> = row.value.bytes().map(|byte| byte ^ key).collect();
                 let at = memchr::memmem::find(&source.bytes, &masked)?;
-                let old = self.before.values().any(|old| holds(old, &masked));
+                let old = was(&self.before, &masked);
                 (!old).then(|| (at, row.value.clone()))
             })
             .collect();
@@ -1091,6 +1105,13 @@ pub const fn invisible(c: char) -> bool {
         '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Whether any file of the older release holds `part`.
+fn was(before: &BTreeMap<String, Vec<u8>>, part: &[u8]) -> bool {
+    // Preparing to look for a long text takes longer than looking, so once.
+    let part = memchr::memmem::Finder::new(part);
+    before.values().any(|old| part.find(old).is_some())
 }
 
 /// The run of printable bytes around `matched`, as `strings` would print it.
