@@ -823,7 +823,15 @@ build_data_apk \
 
 # --- 5. Assemble OCI image via apko ------------------------------------------
 apko_yaml="$GEN_DIR/apko-${FEED}.yaml"
-sed "s|@FEED@|$FEED|g" "$SCRIPT_DIR/apko.yaml.in" >"$apko_yaml"
+# Name the exact packages. Melange only ever adds to the package index, so after
+# a downgrade it still lists the newer version, which apko would prefer.
+sed -e "s|@FEED@|$FEED|g" \
+    -e "s|@VERSION@|$VERSION|g" \
+    -e "s|@MODELS_VERSION@|$models_ver|g" \
+    -e "s|@BLOOM_VERSION@|$bloom_ver|g" \
+    -e "s|@NSRL_VERSION@|$nsrl_ver|g" \
+    -e "s|@TRAITS_VERSION@|$traits_ver|g" \
+    "$SCRIPT_DIR/apko.yaml.in" >"$apko_yaml"
 
 sbom_dir="$OCI_BUILD_DIR/sbom/$FEED"
 mkdir -p "$(dirname "$OUT")" "$sbom_dir"
