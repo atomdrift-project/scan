@@ -1098,6 +1098,35 @@ fn a_dependency_at_a_new_version_is_quoted() -> Result<()> {
 
 /// What starts a payload is one line, and the payload has a hundred to show.
 #[test]
+fn two_commits_are_no_version_step() {
+    let hash = |start: &str| format!("x/a-{start}{}.tar.gz", "a".repeat(36));
+    let (four, older) = (hash("4d48"), hash("0320"));
+    assert_eq!(crate::commit(&four), Some("4d48aaa"));
+    assert_eq!(crate::commit("a-1.0.tgz"), None);
+    let options = AnalysisOptions::default();
+    for (old, new, unit) in [
+        (four.as_str(), older.as_str(), cleave::Unit::Unknown),
+        ("a-1.0.tgz", "a-2.0.tgz", cleave::Unit::Major),
+    ] {
+        let mut compared = compared(json!([]));
+        if let Some(diff) = &mut compared.diff {
+            diff.release.unit = cleave::Unit::Major;
+        }
+        let side = |name| Side {
+            name,
+            path: std::path::Path::new(name),
+        };
+        let change = Change::from_comparison(side(old), side(new), &options, compared);
+        let release = change
+            .compared()
+            .diff
+            .as_ref()
+            .map(|diff| diff.release.unit);
+        assert_eq!(release, Some(unit), "{old}");
+    }
+}
+
+#[test]
 fn every_hostile_file_has_a_place() -> Result<()> {
     has_a_place("objectives/a/b/start::x", "hostile")
 }

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ::drift::{
-    About, Answer, Change, GIT_HEADER, Proof, Report, Ruling, Traits, Verdict, hook_target,
+    About, Answer, Change, GIT_HEADER, Proof, Report, Ruling, Traits, Verdict, commit, hook_target,
 };
 use cleave::types::{FileDiffEntry, FileStatus};
 use cleave::{Criticality, Unit};
@@ -511,22 +511,10 @@ fn limit(report: &Report<'_>) -> usize {
 /// differ.
 fn versions<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
     fn version(side: &str) -> Option<&str> {
-        const ENDS: [&str; 13] = [
-            ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".whl", ".crate", ".gem", ".crx",
-            ".vsix", ".xpi", ".jar", ".nupkg",
-        ];
         let name = side.rsplit('/').next()?;
-        let bare = |text| {
-            (ENDS.iter())
-                .find_map(|end| str::strip_suffix(text, end))
-                .unwrap_or(text)
-        };
         // Source at a commit is known by the start of its hash.
-        if let Some((_, hash)) = bare(name).rsplit_once('-')
-            && hash.len() == 40
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return hash.get(..7);
+        if let Some(hash) = commit(name) {
+            return Some(hash);
         }
         let text = match name.rsplit_once('@') {
             Some((package, version)) if !package.is_empty() => version,
@@ -537,7 +525,13 @@ fn versions<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
                     .find(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             })?,
         };
-        let text = bare(text);
+        let text = [
+            ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".whl", ".crate", ".gem", ".crx",
+            ".vsix", ".xpi", ".jar", ".nupkg",
+        ]
+        .iter()
+        .find_map(|end| text.strip_suffix(end))
+        .unwrap_or(text);
         // A wheel also names what it runs on.
         let wheel = name.ends_with(".whl");
         let text = text.split('-').next().filter(|_| wheel).unwrap_or(text);

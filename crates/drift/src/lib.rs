@@ -63,6 +63,19 @@ pub use proof::{
     invisible,
 };
 
+/// The start of the commit hash that ends the name of an archive of source, as
+/// in `name-<hash>.tar.gz`.
+#[must_use]
+pub fn commit(name: &str) -> Option<&str> {
+    let name = ["tar.gz", "tgz", "zip"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end)?.strip_suffix('.'))
+        .unwrap_or(name);
+    let (_, hash) = name.rsplit_once('-')?;
+    let whole = hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    hash.get(..7).filter(|_| whole)
+}
+
 /// What the root of an archive is called in a diff.
 const ROOT: &str = "<root>";
 /// Separates an archive from its member in a path.
@@ -476,6 +489,10 @@ impl<'a> Change<'a> {
         // The sides were read from wherever they are kept; say what was asked.
         if let Some(diff) = &mut compared.diff {
             (diff.old_root, diff.new_root) = (old.name.to_owned(), new.name.to_owned());
+            // The digits that a hash starts with are no version.
+            if commit(old.name).is_some() && commit(new.name).is_some() {
+                diff.release = cleave::Release::default();
+            }
         }
         Self {
             old,
