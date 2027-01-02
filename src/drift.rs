@@ -461,6 +461,12 @@ fn locator(target: &str) -> Result<RefLocator> {
     if target.contains("://") {
         return Ok(RefLocator::Url(target.to_owned()));
     }
+    // What starts at the root or at a directory can only be a path.
+    let path = !matches!(
+        Path::new(target).components().next(),
+        Some(std::path::Component::Normal(_))
+    );
+    anyhow::ensure!(!path, Fault::new(EX_NOINPUT, "no such file"));
     let purl = if target.starts_with("pkg:") {
         target.to_owned()
     } else {

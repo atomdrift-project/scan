@@ -12,8 +12,15 @@ fn a_target_is_a_url_or_a_package() {
         locator("https://example.com/a.deb"),
         Ok(RefLocator::Url(_))
     ));
-    let missing = locator("no-such-file.tgz").unwrap_err().to_string();
-    assert!(missing.contains("no such file"), "{missing}");
+    for path in [
+        "no-such-file.tgz",
+        "/nope/a-1.0.tgz",
+        "./npm/a@1.0",
+        "../a/b-1.0.tgz",
+    ] {
+        let missing = locator(path).unwrap_err().to_string();
+        assert!(missing.contains("no such file"), "{path}: {missing}");
+    }
 }
 
 #[test]
