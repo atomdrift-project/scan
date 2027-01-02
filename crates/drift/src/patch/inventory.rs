@@ -1,12 +1,13 @@
 //! Which files a release touched, and how much of each.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use anyhow::Result;
 use cleave::types::FileStatus;
 
 use super::{Content, PATIENCE, bytes, is_binary, preview::MAX_BYTES, visit};
-use crate::Change;
+use crate::{Change, MEMBER};
 
 /// A file that is not the same in both releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +91,16 @@ impl Change<'_> {
             files.push((file, texts));
             Ok(())
         })?;
+        // An archive that came or went whole speaks for all that is in it.
+        let whole: HashSet<String> = (files.iter())
+            .filter(|(file, _)| file.status != FileStatus::Changed)
+            .map(|(file, _)| file.path.clone())
+            .collect();
+        files.retain(|(file, _)| {
+            let mut inside = file.path.match_indices(MEMBER);
+            !inside
+                .any(|(at, _)| (file.path.get(..at)).is_some_and(|archive| whole.contains(archive)))
+        });
         files.sort_by_cached_key(|(file, _)| {
             let cited = first.iter().position(|path| *path == file.path);
             (

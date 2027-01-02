@@ -15,7 +15,7 @@ use anyhow::Result;
 use cleave::types::{FileDiffEntry, FileStatus};
 use cleave::{ArchiveMembers, Criticality};
 
-use crate::{MEMBER, ROOT, interdiff};
+use crate::{MEMBER, ROOT, diff_path, interdiff};
 
 mod inventory;
 pub use inventory::{Delta, FileChange};
@@ -1228,6 +1228,19 @@ impl<'a> Reader<'a> {
         before
             .members
             .same_member(old_name, &after.members, new_name)
+    }
+
+    /// The path a diff gives each member whose own name it does not use, as
+    /// where the directory that holds them all names the version.
+    pub(crate) fn aliases(&self) -> HashMap<String, String> {
+        let renamed = self.archives.iter().flat_map(|(file, opened)| {
+            let inside =
+                move |member: &str| diff_path(&format!("{file}{MEMBER}{member}")).to_owned();
+            (opened.names.iter())
+                .filter(|(path, name)| path != name)
+                .map(move |(path, name)| (inside(name), inside(path)))
+        });
+        renamed.collect()
     }
 
     /// Every file and member of this side, by the path a diff gives it.

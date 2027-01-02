@@ -66,6 +66,7 @@ impl Card {
             .max()
             .unwrap_or(0)
             .min(WIDEST);
+        let mut checked = Vec::new();
         for behavior in &proof.behaviors {
             self.claim(behavior.found);
             let mut above: Option<&Quote> = None;
@@ -79,7 +80,9 @@ impl Card {
             }
             if let Some(quote) =
                 (behavior.quotes.iter()).find(|quote| quote.hidden.contains(&Hidden::Base64))
+                && !checked.contains(&(&quote.path, &quote.bytes))
             {
+                checked.push((&quote.path, &quote.bytes));
                 self.check(report.new, quote);
             }
         }

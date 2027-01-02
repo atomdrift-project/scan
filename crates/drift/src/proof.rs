@@ -213,8 +213,14 @@ impl Change<'_> {
         };
         let (older, newer) = readers_for(self.old.path, self.new.path, diff)?;
         let (before, whole) = release(&older)?;
+        let aliases = newer.aliases();
+        let rules = (report.matches.rules.iter())
+            .map(|(path, rules)| (aliased(&aliases, path), rules))
+            .collect();
         let mut search = Search {
-            matches: &report.matches,
+            rules,
+            images: &report.matches.images,
+            aliases,
             files: &diff.files,
             older: &older,
             newer: &newer,
@@ -488,7 +494,10 @@ impl Source {
 }
 
 struct Search<'a> {
-    matches: &'a Matches,
+    /// What matched in each file, by its path in the diff.
+    rules: BTreeMap<String, &'a BTreeMap<String, Finding>>,
+    images: &'a [(String, Range<usize>)],
+    aliases: HashMap<String, String>,
     files: &'a [FileDiffEntry],
     older: &'a Reader<'a>,
     newer: &'a Reader<'a>,
@@ -584,12 +593,13 @@ impl Search<'_> {
                 .filter(|rule| rule.id.as_str() == found.id)
                 .flat_map(|rule| rule.trait_refs.iter().map(ToString::to_string))
                 .collect();
-            let members: Vec<&String> = (self.matches.rules.keys())
+            let members: Vec<String> = (self.rules.keys())
                 .filter(|path| found.path.is_empty() || **path == found.path)
+                .cloned()
                 .collect();
             for path in members {
                 for id in &refs {
-                    self.collect(path, id, &mut all)?;
+                    self.collect(&path, id, &mut all)?;
                 }
             }
             let hook = self.files.iter().find_map(|file| {
@@ -647,8 +657,7 @@ impl Search<'_> {
 
     /// What the rule `id` and the rules it is made of matched in `path`.
     fn collect(&mut self, path: &str, id: &str, all: &mut Vec<Candidate>) -> Result<()> {
-        let matches = self.matches;
-        let Some(rules) = matches.rules.get(path) else {
+        let Some(&rules) = self.rules.get(path) else {
             return Ok(());
         };
         let mut told = HashSet::new();
@@ -663,8 +672,21 @@ impl Search<'_> {
                     .and_then(|location| location.strip_prefix("archive:")?.rsplit_once(':'))
                     .map(|(member, _)| member.trim_end_matches(|c: char| c.is_ascii_digit()))
                     .map(|member| member.trim_end_matches(':'));
-                let path = match member {
+                // One in an archive inside it is joined to that by one mark here.
+                let member = member.map(|member| {
+                    aliased(
+                        &self.aliases,
+                        &member.replace(MEMBER, "!").replace('!', MEMBER),
+                    )
+                });
+                let path = match &member {
                     Some(member) if path.is_empty() => member,
+                    Some(member)
+                        if (member.strip_prefix(path))
+                            .is_some_and(|inner| inner.starts_with(MEMBER)) =>
+                    {
+                        member
+                    }
                     _ => path,
                 };
                 self.load(path)?;
@@ -705,7 +727,7 @@ impl Search<'_> {
         for &offset in &recorded {
             let assembled = evidence.method == "encoded_string";
             let inner = layer
-                .filter(|(kind, _)| *kind == "base64")
+                .filter(|(kind, _)| kind.starts_with("base64"))
                 .and_then(|(_, start)| decoded(path, source, start, &evidence.value));
             let plain =
                 layer.and_then(|(_, start)| source.locate(value, start.checked_add(offset)?));
@@ -749,7 +771,10 @@ impl Search<'_> {
             } else if evidence.match_len.is_some()
                 && let Some(start) = (evidence.location.as_deref()).and_then(trailing_offset)
             {
-                hidden.extend(decoded(path, source, start, &evidence.value));
+                // It can be anywhere in the blob that holds it.
+                let before = source.bytes[..start.min(source.bytes.len())].iter();
+                let inside = before.rev().take_while(|b| in_base64(b)).count();
+                hidden.extend(decoded(path, source, start - inside, &evidence.value));
             }
         }
         // What a recovered copy and the file both say as often, they say in the
@@ -780,11 +805,11 @@ impl Search<'_> {
             if native && evidence.method == "symbol" {
                 let quote = &mut candidate.quote;
                 let inside = |image: &&(String, Range<usize>)| image.1.contains(&quote.bytes.start);
-                if let Some(image) = self.matches.images.iter().find(inside)
+                if let Some(image) = self.images.iter().find(inside)
                     && let Some(Some(source)) = self.sources.get(carrier(path))
                 {
                     quote.place = Place::Image(image.0.clone());
-                    quote.lacking = (self.matches.images.iter())
+                    quote.lacking = (self.images.iter())
                         .filter(|other| {
                             let bytes = source.bytes.get(other.1.clone()).unwrap_or_default();
                             !holds(bytes, value)
@@ -996,7 +1021,7 @@ impl Search<'_> {
             .map(|quote| quote.bytes.start)
             .collect();
         let binary = matches!(self.sources.get(&found.path), Some(Some(s)) if s.binary);
-        let Some(rule) = (self.matches.rules.get(&found.path))
+        let Some(rule) = (self.rules.get(&found.path))
             .filter(|_| !binary)
             .and_then(|rules| rules.get(&found.id))
         else {
@@ -1036,6 +1061,19 @@ impl Search<'_> {
     }
 }
 
+/// `path` as a diff writes it.
+fn aliased(aliases: &HashMap<String, String>, path: &str) -> String {
+    let end = ([MEMBER, DECODED]
+        .iter()
+        .filter_map(|mark| path.find(mark))
+        .min())
+    .unwrap_or(path.len());
+    let (file, inside) = path.split_at(end);
+    aliases
+        .get(file)
+        .map_or_else(|| path.to_owned(), |file| format!("{file}{inside}"))
+}
+
 /// The file that `path` was decoded out of, or `path` itself.
 fn carrier(path: &str) -> &str {
     path.split_once(DECODED).map_or(path, |(file, _)| file)
@@ -1063,6 +1101,9 @@ fn printable(bytes: &[u8], matched: &Range<usize>) -> Range<usize> {
         .iter()
         .rposition(|b| !shown(b))
         .map_or(left, |at| left + at + 1);
+    // The length of a string can be stored before it, and be printable.
+    let length = matched.start == start + 1 || bytes[start + 1..].starts_with(b"http");
+    let start = start + usize::from(length && start < matched.start);
     let right = bytes.len().min(matched.end.saturating_add(WHOLE));
     let end = bytes[matched.end..right]
         .iter()
@@ -1091,11 +1132,27 @@ fn trailing_offset(location: &str) -> Option<usize> {
     }
 }
 
+const fn in_base64(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')
+}
+
 /// The line that holds `value` in what the base64 text at `start` decodes to.
 fn decoded(path: &str, source: &Source, start: usize, value: &str) -> Option<Candidate> {
-    let encoded = |b: &u8| b.is_ascii_alphanumeric() || b"+/".contains(b);
+    /// The shortest text that is taken for a blob.
+    const BLOB: usize = 24;
+    // A layer can be recorded where the statement that holds the blob starts.
+    let near = (source.bytes.get(start..)?).iter().take(SLACK + BLOB);
+    let near: Vec<bool> = near.map(in_base64).collect();
+    let start = start
+        + near
+            .windows(BLOB)
+            .position(|run| run.iter().all(|b| *b))
+            .unwrap_or(0);
     let rest = source.bytes.get(start..)?;
-    let len = rest.iter().position(|b| !encoded(b)).unwrap_or(rest.len());
+    let len = rest
+        .iter()
+        .position(|b| !in_base64(b))
+        .unwrap_or(rest.len());
     let mut text = STANDARD_NO_PAD.decode(rest.get(..len)?).ok()?;
     let mut hidden = vec![Hidden::Base64];
     if text.starts_with(&[0x1f, 0x8b]) {
@@ -1335,6 +1392,9 @@ mod tests {
         assert_eq!(found.quote.text, "secrets: ${{ toJSON(secrets) }}");
         assert_eq!(found.quote.hidden, [Hidden::Base64, Hidden::Gzip]);
         // The bytes are what a reader decodes, padding and all.
+        assert_eq!(text.get(found.quote.bytes), Some(blob.as_str()));
+        // Recorded where the statement starts, it is the same blob.
+        let found = decoded("a.js##base64-obf@0x0", &source(&text), 0, "toJSON(secrets)").unwrap();
         assert_eq!(text.get(found.quote.bytes), Some(blob.as_str()));
         assert!(decoded("a.js", &source(&text), 11, "absent").is_none());
         assert!(decoded("a.js", &source(&text), 9999, "absent").is_none());

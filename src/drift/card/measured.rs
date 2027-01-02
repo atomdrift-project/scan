@@ -267,9 +267,15 @@ fn right(text: &str, width: usize) -> String {
     format!("{}{text}", " ".repeat(width.saturating_sub(text.width())))
 }
 
+/// How much is read of one file in an archive.
+const MOST_READ: u64 = 64 * 1024 * 1024;
+
 fn amount(file: &FileChange) -> String {
     #[allow(clippy::cast_precision_loss)]
-    let bytes = |n: u64| size(n as f64);
+    let bytes = |n: u64| match n {
+        MOST_READ => "over 64 MiB".to_owned(),
+        n => size(n as f64),
+    };
     match (file.status, file.delta) {
         _ if file.size.is_none() => "not read".into(),
         (FileStatus::Added | FileStatus::Removed, _) => bytes(file.size.unwrap_or_default()),
@@ -365,7 +371,10 @@ fn growth(old: f64, new: f64) -> String {
     let change = (new - old) / old * 100.0;
     let sign = if change < 0.0 { '−' } else { '+' };
     let change = change.abs();
-    if change < 15.0 && change.fract() != 0.0 {
+    // Not all of it is gone while some is left.
+    let most = old > new && new > 0.0 && change > 99.0;
+    if (change < 15.0 || most) && change.fract() != 0.0 {
+        let change = if most { change.min(99.9) } else { change };
         format!("{sign}{change:.1}%")
     } else {
         format!("{sign}{}%", whole(change))
