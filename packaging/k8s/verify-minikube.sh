@@ -81,11 +81,17 @@ fi
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/atomscan-k8s-verify.XXXXXXXX")
 PF_PID=""
+stop_port_forward() {
+    [ -n "$PF_PID" ] || return 0
+    # `minikube kubectl` runs kubectl as a child, which outlives a killed parent
+    # and would keep holding the port.
+    pkill -P "$PF_PID" 2>/dev/null || true
+    kill "$PF_PID" 2>/dev/null || true
+    wait "$PF_PID" 2>/dev/null || true
+    PF_PID=""
+}
 cleanup() {
-    if [ -n "$PF_PID" ]; then
-        kill "$PF_PID" 2>/dev/null || true
-        wait "$PF_PID" 2>/dev/null || true
-    fi
+    stop_port_forward
     rm -rf "$WORK_TMP"
     if [ "$KEEP" -eq 0 ]; then
         kctl delete -f "$MANIFEST" --ignore-not-found >/dev/null 2>&1 || true
@@ -99,7 +105,12 @@ kctl create namespace atomscan --dry-run=client -o yaml | kctl apply -f -
 kctl -n atomscan create secret generic atomscan-auth \
     --from-literal="token=$TOKEN" \
     --dry-run=client -o yaml | kctl apply -f -
-sed "s|image: oci.atomdrift.org/scan:latest|image: $IMAGE_REF|" "$MANIFEST" >"$WORK_TMP/manifest.yaml"
+# --local keeps OpenHash out of the test. The server asks it before its own bloom
+# filter, so step 6 would depend on network access and on OpenHash's answer.
+sed -e "s|image: oci.atomdrift.org/scan:latest|image: $IMAGE_REF|" \
+    -e 's/^\( *\)- --no-update$/\1- --no-update\
+\1- --local/' "$MANIFEST" >"$WORK_TMP/manifest.yaml"
+grep -q '^ *- --local$' "$WORK_TMP/manifest.yaml" || die "could not add --local to $MANIFEST"
 kctl apply -f "$WORK_TMP/manifest.yaml"
 
 log "Waiting for Deployment rollout (2/2 replicas ready)"
@@ -167,7 +178,12 @@ PY
 
 log "Opening port-forward to svc/atomscan"
 LOCAL_PORT=49998
-kctl -n atomscan port-forward svc/atomscan "$LOCAL_PORT:49999" >"$WORK_TMP/pf.log" 2>&1 &
+# Not through kctl: a function runs in a subshell, and $! would be the subshell.
+if [ -n "$KUBECTL" ]; then
+    "$KUBECTL" -n atomscan port-forward svc/atomscan "$LOCAL_PORT:49999" >"$WORK_TMP/pf.log" 2>&1 &
+else
+    "$MINIKUBE" kubectl -- -n atomscan port-forward svc/atomscan "$LOCAL_PORT:49999" >"$WORK_TMP/pf.log" 2>&1 &
+fi
 PF_PID=$!
 
 ready=0
@@ -245,7 +261,7 @@ assert any(c >= 5 for c in crits), f"expected crit-5 finding: {v}"
 print(f"  PASS: POST /v1/analyze (rev.sh) -> block/hostile (fires_at={v['fires_at']}, {len(crits)} findings)")
 PY
 
-# 6. PURL bloom lookup (baked-in bloom filter, zero network needed)
+# 6. PURL bloom lookup (baked-in bloom filter; --local means no network)
 curl -fsS -D "$WORK_TMP/purl.hdr" -H "Authorization: Bearer $TOKEN" \
     -X POST "$BASE/v1/analyze?purl=pkg:npm/left-pad@1.3.0" >"$WORK_TMP/purl.json"
 python3 - "$WORK_TMP/purl.json" "$WORK_TMP/purl.hdr" <<'PY'
@@ -258,9 +274,7 @@ print("  PASS: POST /v1/analyze?purl=pkg:npm/left-pad@1.3.0 -> allow (scan:bloom
 PY
 
 # 7. Zero-downtime rolling restart (validates maxUnavailable=0 + preStop.sleep + graceful SIGTERM)
-kill "$PF_PID" 2>/dev/null || true
-wait "$PF_PID" 2>/dev/null || true
-PF_PID=""
+stop_port_forward
 
 log "Asserting zero-downtime rolling restart and graceful shutdown"
 kctl -n atomscan rollout restart deployment/atomscan

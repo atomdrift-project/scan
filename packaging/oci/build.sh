@@ -47,6 +47,9 @@ cd "$REPO_ROOT"
 
 VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [ -n "$VERSION" ] || die "could not read version from Cargo.toml"
+# The traits manifest is keyed by the version of the cleave engine, not of scan.
+CLEAVE_VERSION=$(awk -F'"' '/^name = /{name=$2} /^version = / && name == "cleave" {print $2; exit}' Cargo.lock)
+[ -n "$CLEAVE_VERSION" ] || die "could not read the cleave version from Cargo.lock"
 
 OCI_BUILD_DIR=${OCI_BUILD_DIR:-$REPO_ROOT/build/oci}
 case "$OCI_BUILD_DIR" in /*) ;; *) OCI_BUILD_DIR="$REPO_ROOT/$OCI_BUILD_DIR" ;; esac
@@ -555,12 +558,12 @@ if [ -n "${OCI_TRAITS_DIST:-}" ]; then
     log "Staging $FEED traits locally from $OCI_TRAITS_DIST"
     probe_file="$WORK_TMP/traits-probe.sh"
     printf '#!/bin/sh\necho ok\n' >"$probe_file"
-    python3 - "$OCI_TRAITS_DIST" "$TRAITS_SRC" "$VERSION" "$FEED" "$HOST_ATOMSCAN" "$empty_home" "$DATA_DIR" "$probe_file" <<'PY'
+    python3 - "$OCI_TRAITS_DIST" "$TRAITS_SRC" "$CLEAVE_VERSION" "$FEED" "$HOST_ATOMSCAN" "$empty_home" "$DATA_DIR" "$probe_file" <<'PY'
 import hashlib, os, pathlib, shutil, subprocess, sys, tomllib
 
 dist = pathlib.Path(sys.argv[1])
 dest = pathlib.Path(sys.argv[2])
-version = sys.argv[3]
+version = sys.argv[3]  # cleave
 feed = sys.argv[4]
 atomscan = sys.argv[5]
 empty_home = sys.argv[6]
@@ -573,10 +576,10 @@ if not manifest_path.is_file():
 
 manifest = tomllib.loads(manifest_path.read_text())
 stable = manifest.get("stable") or {}
-vkey = f"v{version}"
-if vkey in stable:
-    art_key = stable[vkey]
-    source_label = f"stable:{vkey}"
+# As cleave resolves it: this engine's own pointer, else `latest`.
+if version in stable:
+    art_key = stable[version]
+    source_label = f"stable:{version}"
 else:
     art_key = manifest.get("latest")
     source_label = "latest"
