@@ -11,20 +11,20 @@ Notable changes to Atomdrift Scan (atomscan)
 ### Features
 
 - The new experimental `drift` subcommand judges what a release added over the last one, by rule, model, and LLM vote.
-- Add `--drift` to a package scan to judge it against its previous release; it is experimental and off by default.
+- Add `--drift` to judge a package against its previous release; exit codes separate new trouble from old.
 - Packages depending on a release withdrawn as malware are now flagged hostile in both scans and drift checks.
+- Code embedded in YAML is now analyzed as code, including ConfigMaps, Tekton steps, inline Lambdas, and Nuclei templates.
+- PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
 - Package lookups on `/v1/lookup` now list every file in the release and promote the worst file's verdict.
-- ClamAV findings on PE uploads now count toward severity and confidence, even without a previous release to compare.
-- Set `SCAN_LLM_TIMEOUT_SECS` to override the LLM response deadline, or set it to zero to disable it.
 
 ### Fixes
 
+- Tarballs split into several compressed streams are now read to the end; everything after the first used to go unscanned.
+- Compressing a lone file no longer softens its verdict; gzip is not an alibi.
+- Resembling well-known software no longer earns leniency on hostile findings; only a verified signature does.
+- APKs stuffed with encrypted filler, bogus compression methods, or padded manifests are now read the way Android reads them.
 - An LLM that finds a package innocent can no longer talk its hostile dependencies out of their verdict.
-- A file cleared by human review stays cleared when the rules change, instead of being tried again.
-- JARs inside encrypted or nested archives now join their own findings with their members' in archive-wide rules.
-- PowerShell is recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
 - The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
-- Empty 7z archives with a folder and no packed streams no longer panic during extraction.
 
 ### Optimizations
 
