@@ -196,9 +196,14 @@ impl Card {
             };
             self.excerpt(path, lines);
         }
-        // One line that says it all needs no table under it.
-        if excerpts.is_some() && changed.len() == 1 {
-            return;
+        // Lines that say it all need no table under them.
+        if let (Some(excerpts), [file]) = (excerpts, changed) {
+            let shown = (excerpts.values().flatten())
+                .filter(|line| line.old.is_none() || line.new.is_none())
+                .count();
+            if matches!(file.delta, Delta::Lines(added, removed) if added + removed == shown) {
+                return;
+            }
         }
         let shown = changed.get(..limit).unwrap_or(changed);
         let amounts: Vec<String> = shown.iter().map(amount).collect();
@@ -229,17 +234,31 @@ impl Card {
         }
     }
 
-    /// The edits among `lines`, the place of the first beside it.
+    /// The edits among `lines`, the place of each that does not follow another
+    /// beside it.
     fn excerpt(&mut self, path: &str, lines: &[DiffLine]) {
         let p = palette();
-        let mut label = lines
-            .iter()
+        let mut above = None;
+        let rows: Vec<(String, &DiffLine)> = (lines.iter())
             .filter(|line| edits(line))
-            .find_map(|line| line.new.or(line.old))
-            .map_or_else(String::new, |line| format!("{path}{line}"));
-        label = elide(&tty_text(&label), self.width / 2, Keep::Tail);
-        let gutter = label.width();
-        for line in lines.iter().filter(|line| edits(line)) {
+            .map(|line| {
+                let at = line.new.or(line.old).unwrap_or_default();
+                let follows = above.is_some_and(|above: usize| at.abs_diff(above) <= 1);
+                above = Some(at);
+                let label = if follows {
+                    String::new()
+                } else {
+                    tty_text(&format!("{path}{at}")).into_owned()
+                };
+                (elide(&label, self.width / 2, Keep::Tail), line)
+            })
+            .collect();
+        let gutter = rows
+            .iter()
+            .map(|(label, _)| label.width())
+            .max()
+            .unwrap_or(0);
+        for (label, line) in rows {
             let added = line.old.is_none();
             let color = if added { p.benign } else { p.hostile };
             let wash = color.over(p.canvas, p.wash_mix);
@@ -249,11 +268,16 @@ impl Card {
             let _ = writeln!(
                 self.body,
                 "{PAD}  {}  {}{}",
-                self.ink.fg(p.label, &format!("{label:<gutter$}")),
+                self.ink.fg(
+                    p.label,
+                    &format!(
+                        "{label}{}",
+                        " ".repeat(gutter.saturating_sub(label.width()))
+                    )
+                ),
                 self.ink.fg_on(color, wash, if added { "+ " } else { "− " }),
                 self.ink.fg_on(p.hit, wash, &text)
             );
-            label.clear();
         }
     }
 }

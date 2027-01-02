@@ -5,7 +5,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use ::drift::{About, Answer, Change, Proof, Report, Ruling, Traits, Verdict, hook_target};
+use ::drift::{
+    About, Answer, Change, GIT_HEADER, Proof, Report, Ruling, Traits, Verdict, hook_target,
+};
 use cleave::types::{FileDiffEntry, FileStatus};
 use cleave::{Criticality, Unit};
 use unicode_width::UnicodeWidthStr;
@@ -509,20 +511,36 @@ fn limit(report: &Report<'_>) -> usize {
 /// differ.
 fn versions<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
     fn version(side: &str) -> Option<&str> {
-        let name = side.rsplit('/').next()?;
-        let text = match name.rsplit_once('@') {
-            Some((package, version)) if !package.is_empty() => version,
-            _ => (name.match_indices('-'))
-                .filter_map(|(at, _)| name.get(at + 1..))
-                .find(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))?,
-        };
-        let text = [
+        const ENDS: [&str; 13] = [
             ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".whl", ".crate", ".gem", ".crx",
             ".vsix", ".xpi", ".jar", ".nupkg",
-        ]
-        .iter()
-        .find_map(|end| text.strip_suffix(end))
-        .unwrap_or(text);
+        ];
+        let name = side.rsplit('/').next()?;
+        let bare = |text| {
+            (ENDS.iter())
+                .find_map(|end| str::strip_suffix(text, end))
+                .unwrap_or(text)
+        };
+        // Source at a commit is known by the start of its hash.
+        if let Some((_, hash)) = bare(name).rsplit_once('-')
+            && hash.len() == 40
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return hash.get(..7);
+        }
+        let text = match name.rsplit_once('@') {
+            Some((package, version)) if !package.is_empty() => version,
+            // WordPress puts a dot before it, and any other a dash.
+            _ => ['-', '.'].iter().find_map(|mark| {
+                (name.match_indices(*mark))
+                    .filter_map(|(at, _)| name.get(at + 1..))
+                    .find(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })?,
+        };
+        let text = bare(text);
+        // A wheel also names what it runs on.
+        let wheel = name.ends_with(".whl");
+        let text = text.split('-').next().filter(|_| wheel).unwrap_or(text);
         let plain = |c: char| c.is_ascii_alphanumeric() || ".+_-".contains(c);
         (text.contains('.') && text.len() <= 24 && text.chars().all(plain)).then_some(text)
     }
@@ -566,6 +584,7 @@ fn select<'a>(report: &'a Report<'_>, files: &'a [FileDiffEntry]) -> Vec<&'a str
                 .iter()
                 .filter(|f| f.status != FileStatus::Unchanged && !f.path.contains("##"))
                 .map(name)
+                .filter(|s| *s != GIT_HEADER)
                 .find(|s| !s.is_empty() || files.len() == 1),
         );
     }
@@ -754,9 +773,24 @@ mod tests {
         for (old, new, pair) in [
             ("npm/a@1.0", "pkg:npm/a@1.1", Some(("1.0", "1.1"))),
             (
+                "a-b.10.8.6.zip",
+                "a-b-10.8.7.zip",
+                Some(("10.8.6", "10.8.7")),
+            ),
+            (
+                "a_b-1.0-py3-none-any.whl",
+                "a_b-1.1-cp312-cp312-win_amd64.whl",
+                Some(("1.0", "1.1")),
+            ),
+            (
                 "/x/@b-cli-2026.3.0.tgz",
                 "cli-2026.4.0-rc.1.tar.gz",
                 Some(("2026.3.0", "2026.4.0-rc.1")),
+            ),
+            (
+                "x/a-bbafb9ae5af90cf8a727263e0deb669b645d17e7.tar.gz",
+                "a-3a46189921a61f0c8603ed182b00b2a14ebad071.tar.gz",
+                Some(("bbafb9a", "3a46189")),
             ),
             ("a-1.0/lib.so", "a-1.1/lib.so", None),
             ("npm/@scope/a", "npm/@scope/a@1.1", None),

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
@@ -962,6 +962,9 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
+/// The most read out of one compressed file in an archive.
+const MAX_GZIP: u64 = 64 << 20;
+
 /// Reads one side's files by the paths a diff gives them.
 pub(crate) struct Reader<'a> {
     root: &'a Path,
@@ -976,6 +979,8 @@ pub(crate) struct Reader<'a> {
 
 enum Nested {
     Text,
+    /// One compressed file, which a diff takes for an archive of it.
+    Gzip(Vec<u8>),
     Archive {
         members: ArchiveMembers,
         _file: tempfile::NamedTempFile,
@@ -1027,7 +1032,7 @@ fn readers_with_debs<'a>(
         names
             .iter()
             .map(String::as_str)
-            .filter(|name| *name != "pax_global_header")
+            .filter(|name| *name != crate::GIT_HEADER)
             .collect()
     }
 
@@ -1090,9 +1095,15 @@ impl<'a> Reader<'a> {
                 None => ArchiveMembers::open(archive)?,
             };
             if let Some(members) = members {
-                let names = (members.names().into_iter())
+                let names = members.names();
+                // Not every archive marks a directory with a slash.
+                let parents: HashSet<&str> = (names.iter())
+                    .filter_map(|name| Some(name.rsplit_once('/')?.0))
+                    .collect();
+                let names = (names.iter())
                     .filter(|name| !name.ends_with('/') && !name.contains('!'))
-                    .map(|name| (name.clone(), name))
+                    .filter(|name| !parents.contains(name.as_str()))
+                    .map(|name| (name.clone(), name.clone()))
                     .collect();
                 let opened = Opened {
                     members,
@@ -1167,8 +1178,10 @@ impl<'a> Reader<'a> {
 
     fn read_nested(&self, container: &str, member: &str) -> Result<Content<'_>> {
         let nested = self.nested(container)?;
-        let Nested::Archive { members, .. } = &*nested else {
-            return Ok(Content::Unreadable);
+        let members = match &*nested {
+            Nested::Archive { members, .. } => members,
+            Nested::Gzip(bytes) => return Ok(Content::Bytes(Cow::Owned(bytes.clone()))),
+            Nested::Text | Nested::Unreadable => return Ok(Content::Unreadable),
         };
         Ok(members
             .member(member)?
@@ -1197,6 +1210,22 @@ impl<'a> Reader<'a> {
         };
         if !is_binary(&bytes) {
             return Ok(Nested::Text);
+        }
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            let mut packed = flate2::read::MultiGzDecoder::new(&*bytes).take(MAX_GZIP + 1);
+            let mut plain = Vec::new();
+            let header = packed.by_ref().take(512).read_to_end(&mut plain);
+            let tar = plain.get(257..262) == Some(b"ustar");
+            if !tar && header.is_ok() {
+                // One that is damaged further on, or too large to keep, is as
+                // good as unreadable.
+                let rest = packed.read_to_end(&mut plain);
+                return Ok(if rest.is_ok() && plain.len() as u64 <= MAX_GZIP {
+                    Nested::Gzip(plain)
+                } else {
+                    Nested::Unreadable
+                });
+            }
         }
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(&bytes)?;
@@ -1501,6 +1530,35 @@ mod tests {
         let reader = Reader::open(&path, None, &HashSet::new(), None)?;
         let bytes = super::bytes(reader.read("<root>!!data.tar!!lib/example.rb")?);
         assert_eq!(bytes.as_deref(), Some(b"example\n".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_of_an_archive_is_not_one_of_its_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.tar");
+        let mut tar = tar::Builder::new(std::fs::File::create(&path)?);
+        for (name, kind, contents) in [
+            ("lib/core", tar::EntryType::Directory, ""),
+            ("lib/core/a.dart", tar::EntryType::Regular, "a\n"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(0o644);
+            header.set_size(contents.len() as u64);
+            tar.append_data(&mut header, name, contents.as_bytes())?;
+        }
+        tar.finish()?;
+        let reader = Reader::open(&path, None, &HashSet::new(), None)?;
+        let paths = reader.paths();
+        assert!(
+            paths.iter().any(|path| path.ends_with("lib/core/a.dart")),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.ends_with("lib/core")),
+            "{paths:?}"
+        );
         Ok(())
     }
 

@@ -1,13 +1,13 @@
 //! Which files a release touched, and how much of each.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use cleave::types::FileStatus;
 
 use super::{Content, PATIENCE, bytes, is_binary, preview::MAX_BYTES, visit};
-use crate::{Change, MEMBER};
+use crate::{Change, GIT_HEADER, MEMBER};
 
 /// A file that is not the same in both releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,8 @@ impl Change<'_> {
         let (old, new) = (self.old.path, self.new.path);
         visit(old, new, self.compared(), (None, None), |_, name, a, b| {
             let archive = |side: &Option<Content<'_>>| matches!(side, Some(Content::Archive));
-            if archive(&a) || archive(&b) {
+            let header = name.rsplit(MEMBER).next() == Some(GIT_HEADER);
+            if header || archive(&a) || archive(&b) {
                 return Ok(());
             }
             let present = (a.is_some(), b.is_some());
@@ -105,6 +106,12 @@ impl Change<'_> {
                 .filter_map(|(at, _)| listed.get(file.path.get(..at)?));
             !around.any(|archive| *archive != FileStatus::Changed || file.size.is_none())
         });
+        // One that only changed did so for what is listed in it.
+        let inside: HashSet<String> = (files.iter())
+            .filter_map(|(file, _)| file.path.rsplit_once(MEMBER))
+            .map(|(archive, _)| archive.to_owned())
+            .collect();
+        files.retain(|(file, _)| !inside.contains(&file.path));
         files.sort_by_cached_key(|(file, _)| {
             let cited = first.iter().position(|path| *path == file.path);
             (

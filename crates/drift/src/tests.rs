@@ -868,24 +868,45 @@ fn the_claim_that_convicts_leads_with_its_lines() -> Result<()> {
 fn an_archive_in_a_release_is_listed_for_what_it_holds() -> Result<()> {
     use std::io::Write as _;
     let dir = tempfile::tempdir()?;
-    let pack = |name: &str, members: &[(&str, &str)]| -> Result<std::path::PathBuf> {
+    let pack = |name: &str, members: &[(&str, &[u8])]| -> Result<std::path::PathBuf> {
         let path = dir.path().join(name);
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&path)?);
-        for (name, text) in members {
+        for (name, bytes) in members {
             zip.start_file(*name, zip::write::SimpleFileOptions::default())?;
-            zip.write_all(text.as_bytes())?;
+            zip.write_all(bytes)?;
         }
         zip.finish()?;
         Ok(path)
     };
-    let old = pack("a.zip", &[("data.gz", "one"), ("b", "b")])?;
+    let gzip = |text: &str| -> Result<Vec<u8>> {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        out.write_all(text.as_bytes())?;
+        Ok(out.finish()?)
+    };
+    let (one, two) = (gzip("a\n")?, gzip("a\nb\n")?);
+    let old = pack(
+        "a.zip",
+        &[
+            ("bad.gz", b"one"),
+            ("m.gz", &one),
+            ("pax_global_header", b"1"),
+        ],
+    )?;
     let new = pack(
         "b.zip",
-        &[("data.gz", "another"), ("b", "b"), ("lib.jar", "jar")],
+        &[
+            ("bad.gz", b"another"),
+            ("m.gz", &two),
+            ("lib.jar", b"jar"),
+            ("pax_global_header", b"2"),
+        ],
     )?;
     let compared = compared(json!([
-        {"path":"<root>!!data.gz","file_type":"gzip","status":"changed","scopes":{}},
-        {"path":"<root>!!data.gz!!data","file_type":"json","status":"changed","scopes":{}},
+        {"path":"<root>!!bad.gz","file_type":"gzip","status":"changed","scopes":{}},
+        {"path":"<root>!!bad.gz!!bad","file_type":"json","status":"changed","scopes":{}},
+        {"path":"<root>!!pax_global_header","file_type":"text","status":"changed","scopes":{}},
+        {"path":"<root>!!m.gz","file_type":"gzip","status":"changed","scopes":{}},
+        {"path":"<root>!!m.gz!!m","file_type":"text","status":"changed","scopes":{}},
         {"path":"<root>!!lib.jar","file_type":"jar","status":"added","scopes":{}},
         {"path":"<root>!!lib.jar!!a.class","file_type":"class","status":"added","scopes":{}}
     ]));
@@ -893,14 +914,201 @@ fn an_archive_in_a_release_is_listed_for_what_it_holds() -> Result<()> {
     let side = |name, path| Side { name, path };
     let change = Change::from_comparison(side("a", &old), side("b", &new), &options, compared);
     let files = change.files(&[], 10)?;
-    let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
-    assert_eq!(paths, ["lib.jar", "data.gz"]);
+    let told: Vec<_> = files.iter().map(|f| (f.path.as_str(), f.delta)).collect();
+    assert_eq!(
+        told,
+        [
+            ("lib.jar", Delta::Bytes(3)),
+            ("bad.gz", Delta::Lines(1, 1)),
+            ("m.gz!!m", Delta::Lines(1, 0))
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn what_character_codes_spell_is_quoted() -> Result<()> {
+    let list = |text: &str| {
+        let codes: Vec<_> = text.bytes().map(|b| b.to_string()).collect();
+        codes.join(",\n\t")
+    };
+    let host = list("collector.example.com");
+    let table = list("ABCDEFGHIJKLMNOP");
+    let source = format!("let n = [1, 2, 3];\nlet t = [{table}];\nlet h = [{host}];\nsend(h);\n");
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    std::fs::write(old.path().join("a.js"), "keep();\n")?;
+    std::fs::write(new.path().join("a.js"), &source)?;
+    let id = "objectives/a/b/c/sends::x";
+    let compared = compared(json!([
+        {"path":"a.js","file_type":"javascript","status":"changed","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    let evidence = |value: &str| {
+        let at = source.find(value).unwrap_or_default();
+        json!({"method":"raw","value":value,"location":format!("{at:#x}")})
+    };
+    analyzed.findings.push(serde_json::from_value(json!({
+        "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+        "evidence":[
+            evidence("[1, 2, 3]"),
+            evidence(&format!("[{table}]")),
+            evidence(&format!("[{host}]")),
+        ]
+    }))?);
+    report.matches = Matches::of(&analyzed, "a.js", &[id].into());
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(
+        side("a", old.path()),
+        side("b", new.path()),
+        &options,
+        compared,
+    );
+    let proof = change.proof(&report, 10)?;
+    let spelled: Vec<_> = (proof.behaviors.iter().flat_map(|shown| &shown.quotes))
+        .filter(|quote| quote.hidden == [Hidden::Codes])
+        .map(|quote| (quote.text.as_str(), source.get(quote.bytes.clone())))
+        .collect();
+    assert_eq!(spelled, [("collector.example.com", Some(host.as_str()))]);
+    Ok(())
+}
+
+#[test]
+fn a_match_of_many_lines_is_quoted_for_the_one_that_is_new() -> Result<()> {
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let first = "- !ruby/object:Gem::Dependency\n  name: rake\n";
+    let both = format!(
+        "{first}- !ruby/object:Gem::Dependency\n  name: credential_manager\n  type: :runtime\n"
+    );
+    std::fs::write(old.path().join("metadata"), first)?;
+    std::fs::write(new.path().join("metadata"), &both)?;
+    let value = "!ruby/object:Gem::Dependency\n  name: credential_manager\n  type: :runtime";
+    let at = both.find(value).unwrap_or_default();
+    let id = "objectives/a/b/c/depends::bad";
+    let compared = compared(json!([
+        {"path":"metadata","file_type":"yaml","status":"changed","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    analyzed.findings.push(serde_json::from_value(json!({
+        "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+        "evidence":[{"method":"raw","value":value,"location":format!("{at:#x}")}]
+    }))?);
+    report.matches = Matches::of(&analyzed, "metadata", &[id].into());
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(
+        side("a", old.path()),
+        side("b", new.path()),
+        &options,
+        compared,
+    );
+    let proof = change.proof(&report, 10)?;
+    let shown: Vec<_> = (proof.behaviors.iter().flat_map(|shown| &shown.quotes))
+        .map(|quote| (quote.place.clone(), quote.text.as_str()))
+        .collect();
+    assert_eq!(shown, [(Place::Line(4), "name: credential_manager")]);
+    Ok(())
+}
+
+#[test]
+fn a_value_recorded_by_its_key_is_quoted_from_the_line_that_says_it() -> Result<()> {
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let sum = "61198155da51b838772eecf5bfaac6cbc4dcc388dccc56658fc28a8e831b34d4";
+    let first = "[[package]]\nname = \"rand\"\nchecksum = \"00aa\"\n";
+    let both = format!("{first}[[package]]\nname = \"proc-macro1\"\nchecksum = \"{sum}\"\n");
+    std::fs::write(old.path().join("Cargo.lock"), first)?;
+    std::fs::write(new.path().join("Cargo.lock"), both)?;
+    let id = "objectives/a/b/c/pins::bad";
+    for (location, quoted) in [
+        ("value:package[*].checksum", true),
+        ("value:package[*].source", false),
+    ] {
+        let compared = compared(json!([
+            {"path":"Cargo.lock","file_type":"toml","status":"changed","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+        ]));
+        let mut report = judged(&compared, CLEAN, CLEAN);
+        let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+        analyzed.findings.push(serde_json::from_value(json!({
+            "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+            "evidence":[{"method":"value","value":sum,"location":location}]
+        }))?);
+        report.matches = Matches::of(&analyzed, "Cargo.lock", &[id].into());
+        let options = AnalysisOptions::default();
+        let side = |name, path| Side { name, path };
+        let change = Change::from_comparison(
+            side("a", old.path()),
+            side("b", new.path()),
+            &options,
+            compared,
+        );
+        let proof = change.proof(&report, 10)?;
+        let shown: Vec<_> = (proof.behaviors.iter().flat_map(|shown| &shown.quotes))
+            .map(|quote| (quote.place.clone(), quote.text.clone()))
+            .collect();
+        let line = (Place::Line(6), format!("checksum = \"{sum}\""));
+        assert_eq!(
+            shown,
+            if quoted { vec![line] } else { vec![] },
+            "{location}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dependency_at_a_new_version_is_quoted() -> Result<()> {
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let manifest = |version: &str| {
+        format!(
+            "{{\n  \"name\": \"grunt-acme\",\n  \"repository\": \"acme\",\n  \"acme\": \"{version}\"\n}}\n"
+        )
+    };
+    std::fs::write(old.path().join("package.json"), manifest("8.15.0"))?;
+    std::fs::write(new.path().join("package.json"), manifest("8.18.0"))?;
+    let at = manifest("8.18.0").rfind("\"acme\"").unwrap_or_default();
+    let id = "objectives/a/b/c/pins::bad";
+    let compared = compared(json!([
+        {"path":"package.json","file_type":"package_json","status":"changed","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    analyzed.findings.push(serde_json::from_value(json!({
+        "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+        "evidence":[{"method":"value","value":"8.18.0","location":format!("offset:{at}")}]
+    }))?);
+    report.matches = Matches::of(&analyzed, "package.json", &[id].into());
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(
+        side("a", old.path()),
+        side("b", new.path()),
+        &options,
+        compared,
+    );
+    let proof = change.proof(&report, 10)?;
+    let [shown] = proof.behaviors.as_slice() else {
+        panic!("{proof:?}");
+    };
+    assert_eq!(shown.quotes[0].text, "\"acme\": \"8.18.0\"");
+    assert_eq!(shown.quotes[0].was.as_deref(), Some("\"8.15.0\""));
     Ok(())
 }
 
 /// What starts a payload is one line, and the payload has a hundred to show.
 #[test]
 fn every_hostile_file_has_a_place() -> Result<()> {
+    has_a_place("objectives/a/b/start::x", "hostile")
+}
+
+#[test]
+fn what_starts_a_payload_has_a_place() -> Result<()> {
+    has_a_place("objectives/execution/trigger/ide::x", "suspicious")
+}
+
+/// That `start` is shown beside a payload that matches more rules than fit.
+fn has_a_place(start: &str, crit: &str) -> Result<()> {
     let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
     let payload: String = (words.iter())
@@ -911,11 +1119,10 @@ fn every_hostile_file_has_a_place() -> Result<()> {
     std::fs::write(new.path().join("run.json"), starter)?;
     std::fs::write(new.path().join("z.js"), &payload)?;
     let id = |word: &str| format!("objectives/a/b/{word}::x");
-    let start = id("start");
     let ids: Vec<_> = words.iter().map(|word| id(word)).collect();
     let all: Vec<_> = ids.iter().map(|id| found(id, "hostile")).collect();
     let compared = compared(json!([
-        {"path":"run.json","file_type":"json","status":"changed","scopes":{"traits":{"added":[found(&start, "hostile")]}}},
+        {"path":"run.json","file_type":"json","status":"changed","scopes":{"traits":{"added":[found(start, crit)]}}},
         {"path":"z.js","file_type":"javascript","status":"added","scopes":{"traits":{"added":all}}}
     ]));
     let mut report = judged(&compared, CLEAN, CLEAN);
@@ -938,7 +1145,7 @@ fn every_hostile_file_has_a_place() -> Result<()> {
         .map(|(id, value)| (id.as_str(), value.as_str()))
         .collect();
     report.matches = matched("z.js", &payload, &rules)?;
-    (report.matches.rules).extend(matched("run.json", starter, &[(&start, "node z.js")])?.rules);
+    (report.matches.rules).extend(matched("run.json", starter, &[(start, "node z.js")])?.rules);
     let options = AnalysisOptions::default();
     let side = |name, path| Side { name, path };
     let change = Change::from_comparison(
@@ -1026,6 +1233,8 @@ fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
                 evidence("string_literal", "rpc.example.com"),
                 evidence("string_literal", "getSignatures"),
                 evidence("string_literal", "2|1|3|5|4|0|6"),
+                evidence("string_literal", "TTUgga[hc1jfK9+1]"),
+                evidence("string_literal", "m)!%*evKO9r=2XcRL&(G]HJ3@S5>~:U^QEAinBwdTFg6yYf8;Ch_u"),
                 evidence("symbol", "Buffer.from.toString"),
                 evidence("symbol", "atob"),
             ]
@@ -1051,8 +1260,8 @@ fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
         "{said:?}"
     );
     assert!(
-        said.iter().all(|(_, text)| !text.contains('|')),
-        "the order of statements shows nothing: {said:?}"
+        (said.iter()).all(|(_, text)| !text.contains(['|', '!', '['])),
+        "what an obfuscator needs shows nothing: {said:?}"
     );
     assert!(
         said.contains(&(Place::Recovered, "getSignatures".into())),

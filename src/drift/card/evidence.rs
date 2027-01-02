@@ -74,13 +74,11 @@ impl Card {
             let brief = calm && !severe(behavior.found);
             let enough = if brief { 1 } else { behavior.quotes.len() };
             for quote in behavior.quotes.iter().take(enough) {
-                let again = above
-                    .is_some_and(|above| above.path == quote.path && above.place == quote.place);
-                self.quote(quote, gutter, again);
+                self.quote(quote, gutter, above);
                 above = Some(quote);
             }
-            if let Some(quote) =
-                (behavior.quotes.iter()).find(|quote| quote.hidden.contains(&Hidden::Base64))
+            if let Some(quote) = (behavior.quotes.iter())
+                .find(|quote| matches!(quote.hidden.first(), Some(Hidden::Base64 | Hidden::Codes)))
                 && !checked.contains(&(&quote.path, &quote.bytes))
             {
                 checked.push((&quote.path, &quote.bytes));
@@ -112,9 +110,12 @@ impl Card {
         let _ = writeln!(self.body, "\n{PAD}{} {text}", self.ink.fg_bold(color, mark));
     }
 
-    /// A quoted line: where it is, what it says, and a note on it.
-    fn quote(&mut self, quote: &Quote, gutter: usize, again: bool) {
+    /// A quoted line: where it is, what it says, and a note on it, without
+    /// what the one `above` it says already.
+    fn quote(&mut self, quote: &Quote, gutter: usize, above: Option<&Quote>) {
         let p = palette();
+        let above = above.filter(|above| above.path == quote.path && above.place == quote.place);
+        let again = above.is_some();
         let label = if again {
             String::new()
         } else {
@@ -124,7 +125,11 @@ impl Card {
                 Keep::Tail,
             )
         };
-        let note = if again { String::new() } else { note(quote) };
+        let note = if above.is_some_and(|above| above.hidden == quote.hidden) {
+            String::new()
+        } else {
+            note(quote)
+        };
         let pad = " ".repeat(gutter.saturating_sub(label.width()));
         let note = if note.is_empty() {
             note
@@ -358,6 +363,7 @@ fn note(quote: &Quote) -> String {
         .filter_map(|layer| match layer {
             Hidden::Base64 => Some("base64"),
             Hidden::Gzip => Some("gzip"),
+            Hidden::Codes => Some("character codes"),
             Hidden::Xor(_) | Hidden::Code | Hidden::Obfuscated => None,
         })
         .collect();
@@ -369,7 +375,7 @@ fn note(quote: &Quote) -> String {
             Hidden::Xor(key) => notes.push(format!("xor {key:#04x}")),
             Hidden::Code => notes.push("built by instructions".into()),
             Hidden::Obfuscated => notes.push("deobfuscated".into()),
-            Hidden::Base64 | Hidden::Gzip => {}
+            Hidden::Base64 | Hidden::Gzip | Hidden::Codes => {}
         }
     }
     if let Some(was) = &quote.was {
@@ -421,6 +427,7 @@ fn command(release: &str, names: &HashMap<String, String>, quote: &Quote) -> Opt
         steps.push(match layer {
             Hidden::Base64 => "base64 -d".into(),
             Hidden::Gzip => "gunzip".into(),
+            Hidden::Codes => "perl -0ne 'print map chr, /\\d+/g'".into(),
             Hidden::Xor(key) if key.is_ascii_alphanumeric() => {
                 format!("perl -pe '$_^=\"{}\"x length'", char::from(*key))
             }

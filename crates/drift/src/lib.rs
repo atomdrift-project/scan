@@ -67,6 +67,9 @@ pub use proof::{
 const ROOT: &str = "<root>";
 /// Separates an archive from its member in a path.
 pub const MEMBER: &str = "!!";
+/// The header in which git names the commit it packed. It reads as a file, and
+/// is none of the release.
+pub const GIT_HEADER: &str = "pax_global_header";
 /// How far the model's log-odds must climb to count: twenty times the odds.
 ///
 /// Measured on 2026-12-26 over 3,619 pairs of known incidents and 1,369

@@ -154,6 +154,8 @@ pub enum Hidden {
     Gzip,
     /// Every byte masked with the same one.
     Xor(u8),
+    /// Spelled as a list of character codes, in decimal.
+    Codes,
     /// Put together by instructions, so that no string holds it.
     Code,
     /// Readable only once the code around it is undone.
@@ -279,7 +281,8 @@ impl Change<'_> {
         let mut files = HashSet::new();
         let crowded: Vec<_> = (waiting.iter().enumerate())
             .filter(|(_, (found, _, _, file))| {
-                found.crit == Criticality::Hostile && files.insert(file.as_str())
+                let starts = found.id.starts_with("objectives/execution/trigger/");
+                (starts || found.crit == Criticality::Hostile) && files.insert(file.as_str())
             })
             .map(|(at, _)| at)
             .filter(|at| *at >= limit)
@@ -395,7 +398,9 @@ fn overlap(a: &Quote, b: &Quote) -> bool {
     a.path == b.path
         && if a.place == Place::Recovered || b.place == Place::Recovered {
             a.text.contains(&b.text) || b.text.contains(&a.text)
-        } else if a.hidden.contains(&Hidden::Base64) || b.hidden.contains(&Hidden::Base64) {
+        } else if [a, b].iter().any(|quote| {
+            quote.hidden.contains(&Hidden::Base64) || quote.hidden.contains(&Hidden::Codes)
+        }) {
             // What a blob says is not what the line that runs it says.
             a.text == b.text
         } else {
@@ -686,7 +691,7 @@ impl Search<'_> {
                 };
                 let places: Vec<usize> = memchr::memmem::find_iter(&source.bytes, &name).collect();
                 for at in places {
-                    if let Some(mut line) = self.quote(path, at..at + name.len()) {
+                    if let Some(mut line) = self.quote(path, at..at + name.len(), 0.0) {
                         line.telling = 2.0 * DECODED_TELLING;
                         // Each such line is a step of its own.
                         line.word.clone_from(&line.quote.text);
@@ -714,7 +719,8 @@ impl Search<'_> {
                 let member = (evidence.location.as_deref())
                     .and_then(|location| location.strip_prefix("archive:")?.rsplit_once(':'))
                     .map(|(member, _)| member.trim_end_matches(|c: char| c.is_ascii_digit()))
-                    .map(|member| member.trim_end_matches(':'));
+                    .map(|member| member.trim_end_matches(':'))
+                    .map(|member| member.strip_suffix(":offset").unwrap_or(member));
                 // One in an archive inside it is joined to that by one mark here.
                 let member = member.map(|member| {
                     aliased(
@@ -844,6 +850,12 @@ impl Search<'_> {
                 found = same;
             }
         }
+        if recorded.is_empty() && !declared && !source.binary {
+            found.extend(keyed(&source.bytes, evidence));
+        }
+        if !source.binary {
+            hidden.extend(found.iter().filter_map(|at| spelled(path, source, at)));
+        }
         for candidate in hidden {
             // What the card says is absent is the text a reader would look for.
             let text = candidate.quote.text.as_bytes();
@@ -852,8 +864,26 @@ impl Search<'_> {
                 all.push(candidate);
             }
         }
+        // A match of many lines is quoted for the one that says the most, and
+        // its first can be one that the older release has.
+        let found: Vec<Vec<_>> = (found.into_iter())
+            .map(|matched| match source.binary {
+                true => vec![matched],
+                false => lines(&source.bytes, matched).take(MAX_PLACES).collect(),
+            })
+            .collect();
         for matched in found {
-            let Some(mut candidate) = self.quote(carrier(path), matched) else {
+            // An entry of a manifest is looked for by name, so that it is
+            // telling even when all that is new is a number.
+            let least = if evidence.method == "value" {
+                TELLING
+            } else {
+                0.0
+            };
+            let Some(mut candidate) = (matched.into_iter().rev())
+                .filter_map(|line| self.quote(carrier(path), line, least))
+                .max_by(|a, b| a.telling.total_cmp(&b.telling))
+            else {
                 continue;
             };
             // A symbol is known by the image that uses it, not its offset.
@@ -883,8 +913,9 @@ impl Search<'_> {
         }
     }
 
-    /// `matched` as its line says it, when that is telling and new.
-    fn quote(&mut self, path: &str, matched: Range<usize>) -> Option<Candidate> {
+    /// `matched` as its line says it, when that is telling and new. It is
+    /// `least` telling in any case.
+    fn quote(&mut self, path: &str, matched: Range<usize>, least: f64) -> Option<Candidate> {
         let source = self.sources.get(path)?.as_ref()?;
         let (place, bytes) = if source.binary {
             (
@@ -900,7 +931,7 @@ impl Search<'_> {
         let whole_line = matches!(place, Place::Line(_));
         let value = String::from_utf8_lossy(source.bytes.get(matched)?).into_owned();
         let (telling, word) = self.telling(path, &value);
-        let telling = telling * if whole_line { 1.5 } else { 1.0 };
+        let telling = (telling * if whole_line { 1.5 } else { 1.0 }).max(least);
         if telling < TELLING || was(&self.before, &compared) {
             return None;
         }
@@ -988,7 +1019,16 @@ impl Search<'_> {
         let mangled = text.contains('\n') || text.contains("_0x");
         // The order in which an obfuscator runs statements, as in "2|0|1".
         let order = text.contains('|') && text.bytes().all(|b| b.is_ascii_digit() || b == b'|');
-        if !gained || text.len() < 6 || mangled || order || holds(&source.bytes, text.as_bytes()) {
+        // The alphabet of an encoding of its own. In text, something repeats.
+        let alphabet = text.len() >= 32 && text.bytes().collect::<HashSet<_>>().len() == text.len();
+        // An entry of a table, as in "TTUgga[hc1jfK9+1]". One worth a look names
+        // what it takes, in a string or after a dot.
+        let entry = text.contains('[')
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"[]+-$_ ".contains(&b));
+        let noise = mangled || order || alphabet || entry;
+        if !gained || text.len() < 6 || noise || holds(&source.bytes, text.as_bytes()) {
             return None;
         }
         Some(Candidate {
@@ -1214,13 +1254,14 @@ fn offsets(evidence: &Evidence) -> Vec<usize> {
     all
 }
 
-/// The offset a location ends in: `0x20`, `offset:0x20`, `offset:32` or
-/// `archive:a.js:0x20`.
+/// The offset a location ends in: `0x20`, `offset:0x20`, `offset:32`,
+/// `archive:a.js:0x20` or `archive:a.json:offset:32`.
 fn trailing_offset(location: &str) -> Option<usize> {
-    let last = location.rsplit(':').next()?;
+    let (before, last) = location.rsplit_once(':').unwrap_or(("", location));
     match last.strip_prefix("0x") {
         Some(hex) => usize::from_str_radix(hex, 16).ok(),
-        None => location.strip_prefix("offset:")?.parse().ok(),
+        None if before.ends_with("offset") => last.parse().ok(),
+        None => None,
     }
 }
 
@@ -1281,6 +1322,94 @@ fn decoded(path: &str, source: &Source, start: usize, value: &str) -> Option<Can
         word: shown.trim().to_owned(),
         order: from,
     })
+}
+
+/// Where a parsed value that is recorded by its key alone is, when the file says
+/// it once, on a line that names the key.
+fn keyed(bytes: &[u8], evidence: &Evidence) -> Option<Range<usize>> {
+    let path = evidence.location.as_deref()?.strip_prefix("value:")?;
+    let key = path.rsplit('.').next()?.split('[').next()?;
+    let value = evidence.value.as_bytes();
+    let mut all = memchr::memmem::find_iter(bytes, value);
+    let (Some(at), None) = (all.next(), all.next()) else {
+        return None;
+    };
+    let start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |end| end + 1);
+    (!key.is_empty() && holds(&bytes[start..at], key.as_bytes())).then(|| at..at + value.len())
+}
+
+/// The part of `matched` that is on each line.
+fn lines(bytes: &[u8], matched: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    let mut start = matched.start;
+    bytes[matched]
+        .split(|b| *b == b'\n')
+        .map(move |line| {
+            let range = start..start + line.len();
+            start = range.end + 1;
+            range
+        })
+        .filter(|range| !range.is_empty())
+}
+
+/// What a list of character codes that starts in `matched` spells.
+fn spelled(path: &str, source: &Source, matched: &Range<usize>) -> Option<Candidate> {
+    /// The fewest codes that are taken for text, and not for numbers.
+    const FEWEST: usize = 8;
+    let bytes = source.bytes.get(matched.start..)?;
+    let digit = |b: &u8| b.is_ascii_digit();
+    let mut at = 0;
+    while at < matched.len() {
+        at += bytes[at..].iter().position(digit)?;
+        let (start, mut end, mut text) = (at, at, String::new());
+        loop {
+            let len = bytes[at..].iter().take_while(|b| digit(b)).count();
+            let code = (bytes.get(at..at + len))
+                .and_then(|code| std::str::from_utf8(code).ok()?.parse::<u8>().ok())
+                .filter(|code| matches!(code, b' '..=b'~'));
+            at += len;
+            let Some(code) = code else { break };
+            text.push(char::from(code));
+            end = at;
+            let space = |b: &&u8| b.is_ascii_whitespace();
+            at += bytes[at..].iter().take_while(space).count();
+            if bytes.get(at) != Some(&b',') {
+                break;
+            }
+            at += 1;
+            at += bytes[at..].iter().take_while(space).count();
+        }
+        let said = |c: &char| c.is_ascii_alphanumeric() || " ./:_-".contains(*c);
+        let letters = text.chars().filter(char::is_ascii_alphabetic).count();
+        if text.len() < FEWEST
+            || letters * 2 < text.len()
+            || text.chars().filter(said).count() * 10 < text.len() * 9
+            // A table of every character spells nothing.
+            || text.as_bytes().windows(4).any(|run| run.windows(2).all(|two| two[1] == two[0] + 1))
+        {
+            continue;
+        }
+        let start = matched.start + start;
+        let (index, line) = source.line(start);
+        return Some(Candidate {
+            quote: Quote {
+                path: carrier(path).to_owned(),
+                place: if line.len() <= WHOLE {
+                    Place::Line(index + 1)
+                } else {
+                    Place::Column(index + 1, start - line.start + 1)
+                },
+                text: text.clone(),
+                hidden: vec![Hidden::Codes],
+                was: None,
+                lacking: Vec::new(),
+                bytes: start..matched.start + end,
+            },
+            telling: DECODED_TELLING,
+            word: text,
+            order: 0,
+        });
+    }
+    None
 }
 
 /// The words of `text` that someone chose: not ones a minifier made up, a

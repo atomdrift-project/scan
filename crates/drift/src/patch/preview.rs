@@ -468,7 +468,8 @@ pub(super) fn location(file: &FileDiffEntry, bytes: &[u8]) -> Option<usize> {
 }
 
 impl Change<'_> {
-    /// A few lines per finding path. Use the empty path for the artifact itself.
+    /// A few lines per finding path, or every edit where those are few. Use the
+    /// empty path for the artifact itself.
     /// Binary files, large changes and unavailable excerpts are omitted.
     ///
     /// # Errors
@@ -497,6 +498,10 @@ impl Change<'_> {
                 continue;
             }
             let text = String::from_utf8_lossy(&section.text);
+            if let Some(lines) = few(&text) {
+                out.insert(path.to_owned(), lines);
+                continue;
+            }
             let hint = section.preview_line.map(|line| line..=line);
             let evidence = if section.behavior_lines.is_empty() {
                 hint.as_slice()
@@ -513,12 +518,47 @@ impl Change<'_> {
     }
 }
 
+/// Every edit of `patch`, when they are few and short enough to show.
+fn few(patch: &str) -> Option<Vec<DiffLine>> {
+    const MOST: usize = 12;
+    const WIDEST: usize = 160;
+    let (mut old, mut new) = (0, 0);
+    let mut edits = Vec::new();
+    for raw in patch.lines().skip_while(|line| !line.starts_with("@@ -")) {
+        if let Some(header) = raw.strip_prefix("@@ -") {
+            (old, new) = starts(header)?;
+            continue;
+        }
+        let (mark, text) = raw.split_at_checked(1)?;
+        if !matches!(mark, "-" | "+" | " ") {
+            continue; // e.g. a missing final newline
+        }
+        if mark != " " {
+            if edits.len() == MOST || text.len() > WIDEST {
+                return None;
+            }
+            edits.push(DiffLine {
+                old: (mark == "-").then_some(old),
+                new: (mark == "+").then_some(new),
+                text: text.to_owned(),
+            });
+        }
+        old += usize::from(mark != "+");
+        new += usize::from(mark != "-");
+    }
+    (!edits.is_empty()).then_some(edits)
+}
+
+/// The first line of a hunk in each release, by what follows its `@@ -`.
+fn starts(header: &str) -> Option<(usize, usize)> {
+    let start = |range: &str| range.split([',', ' ']).next()?.parse::<usize>().ok();
+    let (old, new) = header.split_once(" +")?;
+    Some((start(old)?, start(new)?))
+}
+
 fn numbered(hunk: &str, focus: usize) -> Option<Vec<DiffLine>> {
     let mut lines = hunk.lines();
-    let header = lines.next()?.strip_prefix("@@ -")?;
-    let start = |range: &str| range.split([',', ' ']).next()?.parse::<usize>().ok();
-    let (a, b) = header.split_once(" +")?;
-    let (mut old, mut new) = (start(a)?, start(b)?);
+    let (mut old, mut new) = starts(lines.next()?.strip_prefix("@@ -")?)?;
     let mut result = Vec::with_capacity(3);
     let mut reached = false;
     for (index, raw) in lines.enumerate() {
@@ -594,6 +634,27 @@ fn numbered(hunk: &str, focus: usize) -> Option<Vec<DiffLine>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_few_edits_are_all_shown_and_many_are_not() {
+        let patch = "--- a/m\n+++ b/m\n@@ -2,3 +2,3 @@\n a\n-v1\n+v2\n@@ -50,2 +50,3 @@\n b\n+--- new\n c\n";
+        let all = few(patch).unwrap_or_default();
+        let told: Vec<_> = (all.iter())
+            .map(|line| (line.old, line.new, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (Some(3), None, "v1"),
+                (None, Some(3), "v2"),
+                (None, Some(51), "--- new"),
+            ]
+        );
+        let many = format!("@@ -1,0 +1,13 @@\n{}", "+x\n".repeat(13));
+        assert_eq!(few(&many), None);
+        let wide = format!("@@ -1,0 +1,1 @@\n+{}\n", "x".repeat(200));
+        assert_eq!(few(&wide), None);
+    }
 
     #[test]
     fn follows_the_evidence_and_counts_the_two_sides_independently() {
