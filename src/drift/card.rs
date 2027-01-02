@@ -182,6 +182,8 @@ impl Card {
         let strongest = (proof.behaviors.iter())
             .filter(|shown| worst.is_some_and(|worst| shown.found.crit == worst.crit))
             .filter(|shown| shown.found.about == About::File)
+            // Of equals, the one that is listed first.
+            .rev()
             .max_by(|a, b| a.strength.total_cmp(&b.strength))
             .map(|shown| shown.found)
             .or(worst);
@@ -226,7 +228,8 @@ impl Card {
                 .unwrap_or("This release added hostile behavior"),
         };
         self.sentence(color, label, reason.trim_end_matches('.'), p.voice);
-        if !proof.behaviors.is_empty() {
+        // Whoever reads of an attack will doubt it, and can check.
+        if !proof.behaviors.is_empty() && !calm(report) {
             let single = report.files.added + report.files.changed + report.files.unchanged == 1;
             let (subject, older) = match versions(report.old, report.new) {
                 Some((old, _)) => (old.to_owned(), old.to_owned()),
@@ -490,6 +493,11 @@ fn count(n: i64, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
+/// Whether there is nothing to act on, which is best said in few words.
+fn calm(report: &Report<'_>) -> bool {
+    Standing::of_report(report) == Standing::Clean
+}
+
 /// The versions in the names of the two sides, where both have one and they
 /// differ.
 fn versions<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
@@ -502,7 +510,8 @@ fn versions<'a>(old: &'a str, new: &'a str) -> Option<(&'a str, &'a str)> {
                 .find(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))?,
         };
         let text = [
-            ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".whl", ".crate", ".gem",
+            ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".whl", ".crate", ".gem", ".crx",
+            ".vsix", ".xpi", ".jar", ".nupkg",
         ]
         .iter()
         .find_map(|end| text.strip_suffix(end))

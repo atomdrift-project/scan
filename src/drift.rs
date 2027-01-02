@@ -304,12 +304,7 @@ fn previous(new: &str, offline: bool) -> Result<String> {
         )
     );
     let previous = crate::fetch::previous_version(&purl)
-        .with_context(|| {
-            Fault::new(
-                EX_UNAVAILABLE,
-                format!("no way to tell which release came before {purl}; name it too"),
-            )
-        })?
+        .with_context(|| format!("no way to tell which release came before {purl}; name it too"))?
         .with_context(|| {
             Fault::new(
                 EX_NOINPUT,

@@ -717,6 +717,117 @@ fn a_line_is_quoted_only_where_the_match_is_and_the_older_release_lacks_it() -> 
     Ok(())
 }
 
+/// A rule on decoded text records an offset into that, which in a binary is a
+/// place where something else is.
+#[test]
+fn a_script_hidden_in_a_binary_is_quoted_as_what_it_says() -> Result<()> {
+    use base64::Engine as _;
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let script = "import os\nos.chmod(TARGET, 0o755)\n";
+    let blob = base64::engine::general_purpose::STANDARD.encode(script);
+    std::fs::write(old.path().join("tool"), b"\x7fELF\0\0kept\0")?;
+    std::fs::write(
+        new.path().join("tool"),
+        [b"\x7fELF\0\0kept\0", blob.as_bytes(), b"\0"].concat(),
+    )?;
+    let (id, layer) = ("objectives/a/b/c/drops::program", "tool##base64@0xb");
+    let compared = compared(json!([
+        {"path":"tool","file_type":"elf","status":"changed","scopes":{}},
+        {"path":layer,"file_type":"python","status":"added","scopes":{"traits":{"added":[found(id, "hostile")]}}}
+    ]));
+    let mut report = judged(&compared, CLEAN, CLEAN);
+    let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+    analyzed.findings.push(serde_json::from_value(json!({
+        "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+        "evidence":[{"method":"text","value":"os.chmod(TARGET","location":"0xa"}]
+    }))?);
+    report.matches = Matches::of(&analyzed, layer, &[id].into());
+    let options = AnalysisOptions::default();
+    let side = |name, path| Side { name, path };
+    let change = Change::from_comparison(
+        side("a", old.path()),
+        side("b", new.path()),
+        &options,
+        compared,
+    );
+    let proof = change.proof(&report, 10)?;
+    let [shown] = proof.behaviors.as_slice() else {
+        panic!("{proof:?}");
+    };
+    let quote = &shown.quotes[0];
+    assert_eq!(quote.text, "os.chmod(TARGET, 0o755)");
+    assert_eq!(quote.place, Place::Offset(0xb));
+    assert_eq!(quote.hidden, [Hidden::Base64]);
+    Ok(())
+}
+
+/// The names that convict are only in the copy that undoes the obfuscation.
+#[test]
+fn what_only_a_recovered_copy_says_is_quoted_from_it() -> Result<()> {
+    let (old, new) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    std::fs::write(old.path().join("a.js"), "keep();\n")?;
+    std::fs::write(new.path().join("a.js"), "eval(atob(q(0x1)));\n")?;
+    let (id, layer) = (
+        "objectives/a/b/c/calls::home",
+        "a.js##js-constant-string-table@0x0",
+    );
+    let evidence =
+        |method: &str, value: &str| json!({"method":method,"value":value,"location":"0x400"});
+    let quotes = |status: &str| -> Result<Vec<(Place, String)>> {
+        let compared = compared(json!([
+            {"path":"a.js","file_type":"javascript","status":"changed","scopes":{}},
+            {"path":layer,"file_type":"javascript","status":status,"scopes":{"traits":{"added":[found(id, "hostile")]}}}
+        ]));
+        let mut report = judged(&compared, CLEAN, CLEAN);
+        let mut analyzed = AnalysisReport::new(cleave::TargetInfo::default());
+        analyzed.findings.push(serde_json::from_value(json!({
+            "id":id, "kind":"indicator", "desc":id, "conf":0.9, "crit":"hostile",
+            "evidence":[
+                evidence("string_literal", "rpc.example.com"),
+                evidence("string_literal", "getSignatures"),
+                evidence("symbol", "Buffer.from.toString"),
+                evidence("symbol", "atob"),
+            ]
+        }))?);
+        report.matches = Matches::of(&analyzed, layer, &[id].into());
+        let options = AnalysisOptions::default();
+        let side = |name, path| Side { name, path };
+        let change = Change::from_comparison(
+            side("a", old.path()),
+            side("b", new.path()),
+            &options,
+            compared,
+        );
+        let proof = change.proof(&report, 10)?;
+        Ok((proof.behaviors.iter())
+            .flat_map(|shown| &shown.quotes)
+            .map(|quote| (quote.place.clone(), quote.text.clone()))
+            .collect())
+    };
+    let said = quotes("added")?;
+    assert!(
+        said.contains(&(Place::Recovered, "rpc.example.com".into())),
+        "{said:?}"
+    );
+    assert!(
+        said.contains(&(Place::Recovered, "getSignatures".into())),
+        "{said:?}"
+    );
+    // What the file itself says is quoted from the file, and a method is no news.
+    assert!(
+        said.contains(&(Place::Line(1), "eval(atob(q(0x1)));".into())),
+        "{said:?}"
+    );
+    assert_eq!(said.len(), 3, "{said:?}");
+    // The older release may have hidden the same thing the same way.
+    assert!(
+        quotes("changed")?
+            .iter()
+            .all(|(place, _)| *place != Place::Recovered)
+    );
+    Ok(())
+}
+
 /// A rule can start to fire on bytes that were there all along, as when one
 /// new string has the whole file decoded under its key.
 #[test]

@@ -210,7 +210,7 @@ pub(crate) fn run_inline(req: &InlineDrift<'_>, doc: &mut UploadDoc) -> Inline {
         }
         Err(error) => {
             tracing::warn!(purl = req.purl, %error, "inline drift: could not resolve previous version");
-            return Inline::Failed(EX_UNAVAILABLE);
+            return Inline::Failed(failure_status(&error));
         }
     };
 

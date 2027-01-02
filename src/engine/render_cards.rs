@@ -1682,18 +1682,22 @@ fn registry_notes(
     notes
 }
 
-/// What an artifact was held against, and whether it is as bad as that was.
+/// What an artifact was held against, and what was new: the exit status under
+/// `--drift`, in words.
 fn drift_note(drift: &crate::drift::ScanDrift) -> String {
-    let still = match (drift.verdict, drift.existing_verdict) {
+    let said = match (drift.verdict, drift.existing_verdict) {
         (Some(Classification::Benign), Some(before)) if before > Classification::Benign => {
             format!(
                 " \u{00b7} {} before too, nothing worse added",
                 before.as_str()
             )
         }
+        (Some(added), _) if added > Classification::Benign => {
+            format!(" \u{00b7} what it added is {}", added.as_str())
+        }
         _ => String::new(),
     };
-    format!("drift vs {} ({}){still}", drift.previous, drift.source)
+    format!("drift vs {} ({}){said}", drift.previous, drift.source)
 }
 
 #[cfg(test)]
@@ -1703,6 +1707,30 @@ mod tests {
     /// A name from a sample keeps its hostile characters visible, escaped:
     /// an OSC 8 hyperlink and a bidi override are evidence, never dropped and
     /// never acted on.
+    #[test]
+    fn a_drift_note_says_what_is_new() {
+        use Classification::{Benign, Hostile, Suspicious};
+        let note = |verdict, existing_verdict| {
+            drift_note(&crate::drift::ScanDrift {
+                previous: "pkg:npm/a@1.0.0".into(),
+                source: "local".into(),
+                verdict: Some(verdict),
+                existing_verdict: Some(existing_verdict),
+                ..Default::default()
+            })
+        };
+        let plain = "drift vs pkg:npm/a@1.0.0 (local)";
+        assert_eq!(note(Benign, Benign), plain);
+        assert_eq!(
+            note(Benign, Hostile),
+            format!("{plain} \u{b7} hostile before too, nothing worse added")
+        );
+        assert_eq!(
+            note(Suspicious, Hostile),
+            format!("{plain} \u{b7} what it added is suspicious")
+        );
+    }
+
     #[test]
     fn hostile_characters_in_a_name_are_escaped_not_dropped() {
         let name = "\x1b]8;;https://evil.test\x07setup\u{202e}gpj.exe\x1b]8;;\x07";

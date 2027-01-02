@@ -985,6 +985,8 @@ enum Nested {
 
 struct Opened {
     members: ArchiveMembers,
+    /// What `members` reads, when that is not the file itself.
+    _file: Option<tempfile::NamedTempFile>,
     /// Every member's name in the archive, by the path a diff gives it.
     names: BTreeMap<String, String>,
 }
@@ -1081,17 +1083,23 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let previous = baseline.and_then(|side| side.archives.get(&file));
+            let inner = extension_zip(&on_disk)?;
+            let archive = (inner.as_ref()).map_or(on_disk.as_path(), |file| file.path());
             let members = match previous {
-                Some(archive) => ArchiveMembers::open_comparing(&on_disk, &archive.members)?,
-                None => ArchiveMembers::open(&on_disk)?,
+                Some(previous) => ArchiveMembers::open_comparing(archive, &previous.members)?,
+                None => ArchiveMembers::open(archive)?,
             };
             if let Some(members) = members {
                 let names = (members.names().into_iter())
                     .filter(|name| !name.ends_with('/') && !name.contains('!'))
                     .map(|name| (name.clone(), name))
                     .collect();
-                side.archives
-                    .insert(file.clone(), Opened { members, names });
+                let opened = Opened {
+                    members,
+                    _file: inner,
+                    names,
+                };
+                side.archives.insert(file.clone(), opened);
             } else if debs.contains(file.as_str())
                 && let Some(package) =
                     deb::Deb::open(&on_disk, baseline.and_then(|side| side.debs.get(&file)))?
@@ -1243,6 +1251,33 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The ZIP archive in a Chrome extension, whose signatures come before it.
+fn extension_zip(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0; 16];
+    let read = io::Read::read(&mut file, &mut head)?;
+    let word = |at: usize| {
+        u64::from(u32::from_le_bytes([
+            head[at],
+            head[at + 1],
+            head[at + 2],
+            head[at + 3],
+        ]))
+    };
+    if read < head.len() || !head.starts_with(b"Cr24") {
+        return Ok(None);
+    }
+    let start = match word(4) {
+        2 => 16 + word(8) + word(12),
+        3 => 12 + word(8),
+        _ => return Ok(None),
+    };
+    io::Seek::seek(&mut file, io::SeekFrom::Start(start))?;
+    let mut zip = tempfile::NamedTempFile::new()?;
+    io::copy(&mut file, &mut zip)?;
+    Ok(Some(zip))
+}
+
 /// A diff's path as the file on disk and the member of it.
 fn split(path: &str) -> (&str, Option<&str>) {
     match path.split_once(MEMBER) {
@@ -1255,6 +1290,32 @@ fn split(path: &str) -> (&str, Option<&str>) {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chrome_extension_is_read_past_its_signatures() -> Result<()> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file("rules.json", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"[1]")?;
+        let zip = zip.finish()?.into_inner();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("a.crx");
+        // The header may itself hold what looks like the start of an archive.
+        let signed = b"PK\x03\x04sig";
+        for head in [[3, 7, 0].as_slice(), &[2, 3, 4]] {
+            let words = head.iter().filter(|word| **word != 0);
+            let words: Vec<u8> = words.flat_map(|word| u32::to_le_bytes(*word)).collect();
+            std::fs::write(&path, [b"Cr24", words.as_slice(), signed, &zip].concat())?;
+            let side = Reader::open(&path, None, &HashSet::new(), None)?;
+            let Content::Bytes(bytes) = side.read("<root>!!rules.json")? else {
+                panic!("not read");
+            };
+            assert_eq!(&*bytes, b"[1]");
+        }
+        // One cut short holds nothing, and is no reason to stop.
+        std::fs::write(&path, b"Cr24\x03\0\0\0\xff\xff\xff\xff0000")?;
+        assert!(Reader::open(&path, None, &HashSet::new(), None).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn evidence_offsets_map_to_source_lines() {

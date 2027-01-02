@@ -118,6 +118,8 @@ pub enum Place {
     Offset(usize),
     /// A symbol one image of a universal binary uses.
     Image(String),
+    /// Only in a copy that was recovered from the file.
+    Recovered,
 }
 
 /// A piece of the newer release that the older one does not have.
@@ -150,6 +152,8 @@ pub enum Hidden {
     Xor(u8),
     /// Put together by instructions, so that no string holds it.
     Code,
+    /// Readable only once the code around it is undone.
+    Obfuscated,
 }
 
 /// Something the release newly does, and the lines that show it.
@@ -340,7 +344,10 @@ struct Candidate {
 /// Whether both quotes show the same piece of the release, or part of it.
 fn overlap(a: &Quote, b: &Quote) -> bool {
     a.path == b.path
-        && if a.hidden.contains(&Hidden::Base64) && b.hidden.contains(&Hidden::Base64) {
+        && if a.place == Place::Recovered
+            || b.place == Place::Recovered
+            || (a.hidden.contains(&Hidden::Base64) && b.hidden.contains(&Hidden::Base64))
+        {
             a.text == b.text
         } else {
             a.bytes.start < b.bytes.end && b.bytes.start < a.bytes.end
@@ -464,7 +471,18 @@ impl Source {
                 break;
             }
         }
-        let end = end.unwrap_or(limit);
+        let mut end = end.unwrap_or(limit);
+        // Text hidden in invisible characters is as long as it is.
+        while end < line.end && self.bytes[end] & 0xc0 == 0x80 {
+            end += 1;
+        }
+        let rest = &self.bytes[end..line.end];
+        if rest.first().is_some_and(|b| !b.is_ascii())
+            && let Ok(rest) = std::str::from_utf8(rest)
+        {
+            let hidden = rest.chars().take_while(|c| invisible(*c));
+            end += hidden.map(char::len_utf8).sum::<usize>();
+        }
         (Place::Column(index + 1, start - line.start + 1), start..end)
     }
 }
@@ -650,7 +668,18 @@ impl Search<'_> {
                     _ => path,
                 };
                 self.load(path)?;
+                let before = all.len();
                 self.evidence(path, evidence, all);
+                tracing::trace!(
+                    id,
+                    path,
+                    method = evidence.method.as_str(),
+                    value = %evidence.value.escape_debug(),
+                    location = ?evidence.location,
+                    offsets = ?evidence.offsets,
+                    quoted = all.len() - before,
+                    "evidence"
+                );
             }
             next.extend(rule.trait_refs.iter().map(cleave::types::Istr::as_str));
         }
@@ -666,11 +695,25 @@ impl Search<'_> {
             return;
         }
         let recorded = offsets(evidence);
+        // The path of a layer says where in the file it starts, and what is
+        // recorded of it counts from there.
+        let layer = (path.split_once(DECODED))
+            .and_then(|(_, layer)| layer.split(DECODED).next()?.split_once('@'))
+            .and_then(|(kind, at)| Some((kind, trailing_offset(at)?)));
         let mut found = Vec::new();
         let mut hidden = Vec::new();
         for &offset in &recorded {
             let assembled = evidence.method == "encoded_string";
-            if let Some(at) = source
+            let inner = layer
+                .filter(|(kind, _)| *kind == "base64")
+                .and_then(|(_, start)| decoded(path, source, start, &evidence.value));
+            let plain =
+                layer.and_then(|(_, start)| source.locate(value, start.checked_add(offset)?));
+            if inner.is_some() {
+                hidden.extend(inner);
+            } else if let Some(at) = plain {
+                found.push(at..at + value.len());
+            } else if let Some(at) = source
                 .locate(value, offset)
                 .filter(|_| assembled && source.binary)
             {
@@ -689,20 +732,42 @@ impl Search<'_> {
                     order: 0,
                 });
             } else if let Some(at) = source.locate(value, offset) {
-                found.push(at..at + value.len());
-            } else if source.binary {
-                hidden.extend(self.masked(path, source, offset));
+                // A parsed value is recorded where its key is, and a version
+                // says nothing without the name of what it is of.
+                let entry = evidence.method == "value" && !source.binary;
+                let from = if entry { offset.min(at) } else { at };
+                found.push(from..at + value.len());
+            } else if let Some(masked) = (source.binary)
+                .then(|| self.masked(path, source, offset))
+                .flatten()
+            {
+                hidden.push(masked);
+            } else if layer.is_some() && !matches!(evidence.method.as_str(), "symbol" | "ast_query")
+            {
+                // Any program calls methods; it is the strings that are telling.
+                hidden.extend(self.recovered(path, source, offset, &evidence.value));
             } else if evidence.match_len.is_some()
                 && let Some(start) = (evidence.location.as_deref()).and_then(trailing_offset)
             {
                 hidden.extend(decoded(path, source, start, &evidence.value));
             }
         }
+        // What a recovered copy and the file both say as often, they say in the
+        // same places.
+        if layer.is_some() && found.is_empty() && hidden.is_empty() && !source.binary {
+            let places = recorded.iter().collect::<BTreeSet<_>>().len();
+            let all = memchr::memmem::find_iter(&source.bytes, value).take(places + 1);
+            let same: Vec<_> = all.map(|at| at..at + value.len()).collect();
+            if same.len() == places {
+                found = same;
+            }
+        }
         for candidate in hidden {
             // What the card says is absent is the text a reader would look for.
             let text = candidate.quote.text.as_bytes();
             let raw = &source.bytes[candidate.quote.bytes.clone()];
-            if (self.before.values()).all(|old| !holds(old, raw) && !holds(old, text)) {
+            let old = |old: &Vec<u8>| (!raw.is_empty() && holds(old, raw)) || holds(old, text);
+            if !self.before.values().any(old) {
                 all.push(candidate);
             }
         }
@@ -824,6 +889,43 @@ impl Search<'_> {
         Some(value.trim_end_matches([',', ';']).to_owned())
     }
 
+    /// `value`, when it was matched at `offset` of a copy of the file that the
+    /// older release does not yield, and the file itself does not say it.
+    fn recovered(
+        &self,
+        path: &str,
+        source: &Source,
+        offset: usize,
+        value: &str,
+    ) -> Option<Candidate> {
+        let gained = (self.files.iter())
+            .any(|f| f.status == FileStatus::Added && diff_path(&f.path) == path);
+        let text = value.trim();
+        let mangled = text.contains('\n') || text.contains("_0x");
+        if !gained || text.len() < 6 || mangled || holds(&source.bytes, text.as_bytes()) {
+            return None;
+        }
+        Some(Candidate {
+            quote: Quote {
+                path: carrier(path).to_owned(),
+                place: Place::Recovered,
+                text: text.to_owned(),
+                hidden: vec![Hidden::Obfuscated],
+                was: None,
+                lacking: Vec::new(),
+                bytes: 0..0,
+            },
+            // A short word was hidden too, and says less.
+            telling: if text.len() < LONG_WORD {
+                DECODED_TELLING / 4.0
+            } else {
+                DECODED_TELLING
+            },
+            word: text.to_owned(),
+            order: offset,
+        })
+    }
+
     /// The text at `offset` of a binary, when one byte masks it.
     fn masked(&self, path: &str, source: &Source, offset: usize) -> Option<Candidate> {
         let bytes = source.bytes.get(offset..)?;
@@ -887,7 +989,10 @@ impl Search<'_> {
         let places: Vec<usize> = shown
             .iter()
             .flat_map(|behavior| &behavior.quotes)
-            .filter(|quote| quote.path == found.path && !matches!(quote.place, Place::Image(_)))
+            .filter(|quote| {
+                quote.path == found.path
+                    && !matches!(quote.place, Place::Image(_) | Place::Recovered)
+            })
             .map(|quote| quote.bytes.start)
             .collect();
         let binary = matches!(self.sources.get(&found.path), Some(Some(s)) if s.binary);
@@ -938,6 +1043,16 @@ fn carrier(path: &str) -> &str {
 
 fn holds(bytes: &[u8], part: &[u8]) -> bool {
     memchr::memmem::find(bytes, part).is_some()
+}
+
+/// Whether `c` takes up no room or shows as nothing, so that text can be
+/// hidden in a run of them: variation selectors, tags, joiners and fillers.
+#[must_use]
+pub const fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// The run of printable bytes around `matched`, as `strings` would print it.
@@ -1002,7 +1117,9 @@ fn decoded(path: &str, source: &Source, start: usize, value: &str) -> Option<Can
     Some(Candidate {
         quote: Quote {
             path: carrier(path).to_owned(),
-            place: if line.len() <= WHOLE {
+            place: if source.binary {
+                Place::Offset(start)
+            } else if line.len() <= WHOLE {
                 Place::Line(index + 1)
             } else {
                 Place::Column(index + 1, start - line.start + 1)
@@ -1165,6 +1282,15 @@ mod tests {
             quoted(&long, "gh[op]_").1,
             "'token':/gh[op]_[A-Za-z0-9]{36}/g"
         );
+    }
+
+    #[test]
+    fn a_hidden_run_is_quoted_to_its_end() {
+        let hidden = "\u{e0101}".repeat(500);
+        let line = format!("const a = 1;{}eval(s(`{hidden}`));", ";".repeat(200));
+        let at = line.find("eval(").unwrap();
+        let (_, range) = source(&line).excerpt(&(at..at + 5));
+        assert_eq!(line.get(range), Some(&*format!("eval(s(`{hidden}")));
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub enum Delta {
     Bytes(i64),
 }
 
+/// How long the lines of a file are, on average, when nobody wrote them.
+const MINIFIED: usize = 500;
 /// The most text kept to count lines in.
 const MAX_KEPT: usize = 32 * MAX_BYTES;
 
@@ -54,7 +56,8 @@ impl Change<'_> {
             let status = match present {
                 (false, _) => FileStatus::Added,
                 (_, false) => FileStatus::Removed,
-                _ if a == b => return Ok(()),
+                // Two that cannot be read are not known to be the same.
+                _ if a.is_some() && a == b => return Ok(()),
                 _ => FileStatus::Changed,
             };
             let size = |side: &Option<Cow<'_, [u8]>>| side.as_ref().map(|bytes| bytes.len());
@@ -98,6 +101,11 @@ impl Change<'_> {
         });
         for (file, texts) in files.iter_mut().take(limit) {
             let Some((a, b)) = texts else { continue };
+            // Of a minified file, one line can be all of it.
+            let lines = memchr::memchr_iter(b'\n', b).count() + 1;
+            if b.len() / lines > MINIFIED {
+                continue;
+            }
             let diff = similar::TextDiff::configure()
                 .timeout(PATIENCE)
                 .diff_lines(a.as_slice(), b.as_slice());

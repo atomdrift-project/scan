@@ -1,6 +1,6 @@
 //! Each new behavior with the lines that prove it, and how to check them.
 
-use super::{Card, LIMIT, PAD};
+use super::{Card, LIMIT, PAD, calm};
 use crate::output::{Keep, elide, palette, tty_text, with_commas};
 use ::drift::{Found, Hidden, Hosts, Place, Proof, Quote, Report};
 use cleave::Criticality;
@@ -39,6 +39,15 @@ impl Card {
             n if n >= LIMIT && rest > 0 => format!("Top {n} new behaviors"),
             n => format!("{n} new behaviors"),
         };
+        let severe = |found: &Found| found.crit >= Criticality::Suspicious;
+        let calm = calm(report);
+        let all = (proof.behaviors.iter().map(|shown| shown.found)).chain(bare.iter().copied());
+        let heading = if calm && leads.is_empty() && !all.into_iter().any(severe) {
+            let none = if shown == 1 { "not" } else { "none" };
+            format!("{heading}, {none} suspicious")
+        } else {
+            heading
+        };
         self.heading(&heading, "");
         for found in leads {
             self.claim(found);
@@ -60,7 +69,9 @@ impl Card {
         for behavior in &proof.behaviors {
             self.claim(behavior.found);
             let mut above: Option<&Quote> = None;
-            for quote in &behavior.quotes {
+            let brief = calm && !severe(behavior.found);
+            let enough = if brief { 1 } else { behavior.quotes.len() };
+            for quote in behavior.quotes.iter().take(enough) {
                 let again = above
                     .is_some_and(|above| above.path == quote.path && above.place == quote.place);
                 self.quote(quote, gutter, again);
@@ -305,6 +316,8 @@ fn place(quote: &Quote) -> String {
         Place::Column(line, column) => format!("{line}:{column}"),
         Place::Offset(offset) => format!("{offset:#x}"),
         Place::Image(arch) => arch.clone(),
+        Place::Recovered if path.is_empty() => return "hidden".into(),
+        Place::Recovered => return path.clone(),
     };
     if path.is_empty() {
         match quote.place {
@@ -322,7 +335,7 @@ fn note(quote: &Quote) -> String {
         .filter_map(|layer| match layer {
             Hidden::Base64 => Some("base64"),
             Hidden::Gzip => Some("gzip"),
-            Hidden::Xor(_) | Hidden::Code => None,
+            Hidden::Xor(_) | Hidden::Code | Hidden::Obfuscated => None,
         })
         .collect();
     if !layers.is_empty() {
@@ -332,6 +345,7 @@ fn note(quote: &Quote) -> String {
         match layer {
             Hidden::Xor(key) => notes.push(format!("xor {key:#04x}")),
             Hidden::Code => notes.push("built by instructions".into()),
+            Hidden::Obfuscated => notes.push("deobfuscated".into()),
             Hidden::Base64 | Hidden::Gzip => {}
         }
     }
@@ -364,7 +378,7 @@ fn command(release: &str, quote: &Quote) -> Option<Vec<String>> {
         vec![format!("tail -c +{start} {file}")]
     } else {
         let tar = [".tgz", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2", ".crate"];
-        let zip = [".zip", ".whl", ".jar", ".vsix", ".nupkg"];
+        let zip = [".zip", ".whl", ".jar", ".vsix", ".xpi", ".nupkg"];
         let ends = |all: &[&str]| all.iter().any(|end| file.ends_with(end));
         if !plain(&quote.path) {
             return None;
@@ -387,7 +401,7 @@ fn command(release: &str, quote: &Quote) -> Option<Vec<String>> {
                 format!("perl -pe '$_^=\"{}\"x length'", char::from(*key))
             }
             Hidden::Xor(key) => format!("perl -pe '$_^=\"\\x{key:02x}\"x length'"),
-            Hidden::Code => return None,
+            Hidden::Code | Hidden::Obfuscated => return None,
         });
     }
     Some(steps)

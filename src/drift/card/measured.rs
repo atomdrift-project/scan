@@ -1,7 +1,7 @@
 //! The figures a release is judged by, and the files it touched. Only the
 //! figures that say something: an ordinary release has most of them too.
 
-use super::{Card, LIMIT, PAD, name, versions};
+use super::{Card, LIMIT, PAD, calm, name, versions};
 use crate::output::{Keep, elide, palette, tty_text, with_commas};
 use ::drift::{Delta, DiffLine, FileChange, Report};
 use cleave::types::{FileDiffEntry, FileStatus, SymbolKind};
@@ -182,7 +182,10 @@ impl Card {
             with_commas(changed.len() as u64),
             with_commas(total.max(changed.len() as u64))
         );
-        let whole = changed.len() <= LIMIT && excerpts.is_none();
+        // Of several harmless edits, no one line says more than the list.
+        let excerpts = excerpts.filter(|_| changed.len() == 1 || !calm(report));
+        let limit = if calm(report) { LIMIT / 2 } else { LIMIT };
+        let whole = changed.len() <= limit && excerpts.is_none();
         self.heading("Files changed", if whole { "" } else { &aside });
         let excerpts = excerpts.filter(|all| all.values().any(|lines| lines.iter().any(edits)));
         for (path, lines) in excerpts.into_iter().flatten() {
@@ -197,7 +200,7 @@ impl Card {
         if excerpts.is_some() && changed.len() == 1 {
             return;
         }
-        let shown = changed.get(..LIMIT).unwrap_or(changed);
+        let shown = changed.get(..limit).unwrap_or(changed);
         let amounts: Vec<String> = shown.iter().map(amount).collect();
         let last = amounts.iter().map(|text| text.width()).max().unwrap_or(0);
         let widest = (shown.iter().map(|file| tty_text(&file.path).width()))
@@ -220,8 +223,8 @@ impl Card {
                 self.ink.fg(p.path_name, &right(amount, last))
             );
         }
-        if changed.len() > LIMIT {
-            let more = with_commas((changed.len() - LIMIT) as u64);
+        if changed.len() > limit {
+            let more = with_commas((changed.len() - limit) as u64);
             self.line(p.dim, &format!("  {more} more"));
         }
     }
@@ -268,9 +271,8 @@ fn amount(file: &FileChange) -> String {
     #[allow(clippy::cast_precision_loss)]
     let bytes = |n: u64| size(n as f64);
     match (file.status, file.delta) {
-        (FileStatus::Added | FileStatus::Removed, _) => {
-            file.size.map_or_else(|| "not read".into(), bytes)
-        }
+        _ if file.size.is_none() => "not read".into(),
+        (FileStatus::Added | FileStatus::Removed, _) => bytes(file.size.unwrap_or_default()),
         (_, Delta::Lines(added, removed)) => {
             let lines = |n: usize| with_commas(n as u64);
             let noun = if added + removed == 1 {

@@ -46,17 +46,36 @@ pub(crate) fn tty_hostile(c: char) -> bool {
     c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// How many [`::drift::invisible`] characters an emoji can have in a row.
+const EMOJI_JOINERS: usize = 2;
+
 /// `text` safe to print to a terminal: every [`tty_hostile`] character is
-/// shown as its `\u{…}` escape instead of being interpreted. File names,
+/// shown as its `\u{…}` escape instead of being interpreted, and a run of
+/// [`::drift::invisible`] ones as how many there are. File names,
 /// paths, package names and URLs come from hostile samples; a member named
 /// `a\x1b[1A\x1b[2K✓ clean.js` must not erase the verdict printed above it.
 pub(crate) fn tty_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(tty_hostile) {
+    if !text
+        .chars()
+        .any(|c| tty_hostile(c) || ::drift::invisible(c))
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if tty_hostile(c) {
+    let mut rest = text.chars();
+    while let Some(c) = rest.next() {
+        let run = 1 + rest
+            .clone()
+            .take_while(|next| ::drift::invisible(*next))
+            .count();
+        if ::drift::invisible(c) && run > EMOJI_JOINERS {
+            let _ = write!(
+                out,
+                "\u{27e8}{} invisible characters\u{27e9}",
+                with_commas(run as u64)
+            );
+            rest.nth(run - 2);
+        } else if tty_hostile(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);

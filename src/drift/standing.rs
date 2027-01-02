@@ -8,6 +8,7 @@
 use std::fmt;
 
 use ::drift::{Report, Ruling};
+use fletch::fetch::ResolveError;
 
 use super::{ScanDrift, classification};
 use crate::Classification;
@@ -190,6 +191,12 @@ pub fn failure_status(error: &anyhow::Error) -> u8 {
             EX_UNAVAILABLE
         };
     }
+    // The registry named no such release, or could not be read.
+    match error.downcast_ref::<ResolveError>() {
+        Some(ResolveError::Unresolved(_)) => return EX_NOINPUT,
+        Some(_) => return EX_UNAVAILABLE,
+        None => {}
+    }
     if error.is::<crate::cli::LlmUnavailable>()
         || error
             .chain()
@@ -350,6 +357,19 @@ mod tests {
             .context("new: x")
             .unwrap_err();
         assert_eq!(failure_status(&fault), EX_UNAVAILABLE);
+        for (error, status) in [
+            (
+                ResolveError::Unresolved(fletch::fetch::Unresolved::NoRelease),
+                EX_NOINPUT,
+            ),
+            (
+                ResolveError::Failed(fletch::fetch::FetchError::Timeout),
+                EX_UNAVAILABLE,
+            ),
+        ] {
+            let error = anyhow::Error::new(error).context("no way to tell");
+            assert_eq!(failure_status(&error), status);
+        }
         // Gone from its registry, or a registry that did not answer.
         use fletch::fetch::{FetchError, Outcome};
         for (error, status) in [

@@ -349,6 +349,18 @@ fn strip_ansi_removes_osc_sequences() {
 }
 
 #[test]
+fn hidden_text_is_counted_and_not_printed() {
+    let hidden = "\u{e0101}".repeat(1234);
+    assert_eq!(
+        tty_text(&format!("eval(`{hidden}`)\u{1b}")),
+        "eval(`\u{27e8}1,234 invisible characters\u{27e9}`)\\u{1b}"
+    );
+    // One in an emoji is how the emoji is written.
+    let heart = "\u{2764}\u{fe0f}\u{200d}\u{1f525}";
+    assert_eq!(tty_text(heart), heart);
+}
+
+#[test]
 fn elide_keeps_both_ends() {
     // Fits within the width: returned untouched.
     assert_eq!(elide("short", 10, Keep::Ends), "short");

@@ -58,7 +58,9 @@ pub use llm::{Answer, Opinion, Undocumented};
 pub use patch::{
     Delta, DiffLine, EvidenceLocation, FileChange, FindingContext, FindingContexts, MatchedLine,
 };
-pub use proof::{Behavior, Hidden, Hosts, Matches, Place, Proof, Quote, added_hook, hook_target};
+pub use proof::{
+    Behavior, Hidden, Hosts, Matches, Place, Proof, Quote, added_hook, hook_target, invisible,
+};
 
 /// What the root of an archive is called in a diff.
 const ROOT: &str = "<root>";
