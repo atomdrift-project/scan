@@ -957,7 +957,10 @@ impl Search<'_> {
     fn replaced(&self, path: &str, text: &str) -> Option<String> {
         let key = |line: &str| {
             let end = line.find([':', '='])?;
-            Some(line.get(..end)?.trim().to_owned())
+            let key = line.get(..end)?.trim();
+            // Markup and prose have those marks in them too.
+            let named = |c: char| c.is_alphanumeric() || " \"'$@_-./[]".contains(c);
+            (key.chars().all(named) && key.split(' ').count() <= 3).then(|| key.to_owned())
         };
         let wanted = key(text)?;
         let old = std::str::from_utf8(self.before.get(path)?).ok()?;

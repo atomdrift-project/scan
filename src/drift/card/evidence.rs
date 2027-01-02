@@ -151,7 +151,7 @@ impl Card {
                 self.body,
                 "{PAD}  {}{}",
                 " ".repeat(gutter),
-                self.ink.fg(p.dim, &note)
+                self.ink.fg(p.dim, &elide(&note, room, Keep::Head))
             );
         }
     }
